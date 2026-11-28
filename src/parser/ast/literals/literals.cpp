@@ -76,16 +76,22 @@ static void spread_fast_copy(Object* target, const std::string* const* names, co
     spread_src_shape = nullptr;
     spread_target_from = target_from;
     spread_memo_n = 0;
-    bool any_index = false;
+    // The replay above appends one slot for each name: only a walk that did just that may be remembered. A name the target already has (a property written before the
+    // spread in the same literal) writes into its own slot, and replayed as an append it went into the last one.
+    bool appends_only = true;
     for (uint32_t i = 0; i < n; i++) {
         uint32_t idx;
-        if (target->is_array_index(*names[i], &idx)) any_index = true;
+        if (target->is_array_index(*names[i], &idx)) appends_only = false;
+        const Shape* before = target->get_shape();
+        const uint32_t had = before ? before->slot_count() : 0;
         spread_create_own_data_property(target, *names[i], vals[i]);
-        if (!any_index && spread_memo_n < Shape::kMaxSlots) {
+        const Shape* after = target->get_shape();
+        if (!after || after->slot_count() != had + 1) appends_only = false;
+        if (appends_only && spread_memo_n < Shape::kMaxSlots) {
             spread_target_after[spread_memo_n++] = target->get_shape();
         }
     }
-    if (!any_index && spread_memo_n == n) spread_src_shape = src_shape;
+    if (appends_only && spread_memo_n == n) spread_src_shape = src_shape;
 }
 
 // One definition of what an object spread copies, shared by the tree-walker's
