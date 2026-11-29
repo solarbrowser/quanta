@@ -7168,13 +7168,13 @@ QUANTA_HANDLER Value h_CallResolvedLean(HANDLER_PARAMS) {
     auto& sites = const_cast<BytecodeChunk&>(caller).ensure_ic_feedback().call_sites;
     const FunctionExecutable* exe = fn->get_executable().get();
     const void* id = exe ? static_cast<const void*>(exe) : static_cast<const void*>(fn);
-    BytecodeChunk::IcFeedback::CallSite* site = nullptr;
-    for (auto& s : sites) if (s.pc == pc) { site = &s; break; }
-    if (!site) {
-        sites.emplace_back();
-        site = &sites.back();
-        site->pc = pc;
+    // Kept in the order of pc, and found by halving: a function that sets up a program has thousands of call sites, and each call looked through all of them.
+    auto at = std::lower_bound(sites.begin(), sites.end(), pc, [](const BytecodeChunk::IcFeedback::CallSite& s, uint32_t p) { return s.pc < p; });
+    if (at == sites.end() || at->pc != pc) {
+        at = sites.emplace(at);
+        at->pc = pc;
     }
+    BytecodeChunk::IcFeedback::CallSite* site = &*at;
     if (site->mega) return;
     for (uint8_t k = 0; k < site->n; k++) if (site->ids[k] == id) return;
     if (site->n == BytecodeChunk::IcFeedback::CallSite::kMaxTargets) { site->mega = true; return; }
