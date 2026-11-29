@@ -2227,10 +2227,13 @@ inline bool Builder::inline_targets(int32_t fi, const Insn& in, std::vector<Func
             // a plain function as far as the call goes, and inlines as one. (What it closes over is read the way a function's is.)
             if (fn->is_arrow()) {
                 const BytecodeChunk& ac = *exe->bytecode_chunk;
-                // (new.target and a `this` still waiting for super() are of the instance, not of the body: the interpreter does not make a frame for such a one, so the site is
-                // told by the function itself -- see by_identity.)
-                if (ac.uses_this || ac.uses_super || ac.needs_arguments || fn->has_internal_slot("__arrow_new_target__") ||
-                    (fn->get_closure_context() && fn->get_closure_context()->this_needs_super())) return no(4);
+                if (ac.uses_this || ac.uses_super || ac.needs_arguments || fn->has_internal_slot("__arrow_new_target__")) return no(4);
+                // The site is checked against the body, so another instance of it can run here: one with a new.target, or made where `this` still waits for super(). The frame made
+                // when a guard fails inside it (opt_materialize) has neither, which a body must have no way to see: it reads no new.target and makes no function that could.
+                if (ac.has_nested_closures) return no(4);
+                for (uint32_t at = 0; at < ac.code.size(); at += 1 + static_cast<uint32_t>(op_operand_bytes(static_cast<Op>(ac.code[at])))) {
+                    if (static_cast<Op>(ac.code[at]) == Op::LdaNewTarget) return no(4);
+                }
             }
             const BytecodeChunk& c = *exe->bytecode_chunk;
             if (!construct) {
@@ -2808,8 +2811,7 @@ inline int32_t Builder::make_instance(int32_t fi, const Insn& call, Function* ta
     f.leaf = leaf;
     f.exe = exe;
     f.fnp = target;          // what the call site is checked against: the forwarder itself, not the method it forwards to
-    // An arrow is checked by identity: another instance of the same body can be one the interpreter makes no frame for, and a guard failing inside it could not be left.
-    f.by_identity = c.uses_lookup_cache || plan.inner || body->is_arrow() || target->is_arrow();
+    f.by_identity = c.uses_lookup_cache || plan.inner;
     f.lookup = c.lookup_cache.data();
     if (c.uses_lookup_cache) {
         PrivateFeedback* unused = nullptr;

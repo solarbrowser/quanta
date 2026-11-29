@@ -2875,7 +2875,7 @@ static bool arrow_env_ok(Function* fn) {
 [[gnu::noinline]] bool inline_call_enter_env(Frame* fp, Context& ctx, Function* fn, const FunctionExecutable& exe,
                                               const BytecodeChunk& chunk, const Value* argv, uint32_t argc,
                                               const Value& this_value, uint32_t return_pc, Frame*& out,
-                                              uint8_t verdict, Environment* existing = nullptr) {
+                                              uint8_t verdict, Environment* existing = nullptr, bool rebuild = false) {
     if (UNLIKELY(exe.owner_realm() != g_current_realm || !fn->fast_env_callable() ||
                  (ctx.is_in_constructor_call() && !ctx.get_new_target().is_undefined()))) {
         return false;
@@ -2888,8 +2888,9 @@ static bool arrow_env_ok(Function* fn) {
     if (UNLIKELY(fn->is_arrow())) {
         // An arrow runs with the `this` it was made with, whatever it is called on (a closure made in it takes that one off the context); it has a new.target
         // only if it captured one, and one inside a constructor that is still waiting for super() is the general path's.
-        if (UNLIKELY(fn->has_internal_slot(kArrowNewTarget) || ctx.this_needs_super() ||
-                     (fn->get_closure_context() && fn->get_closure_context()->this_needs_super()))) return false;
+        // (`rebuild`: the frame of a body the optimizing tier ran inline, which can see neither -- see its choice of arrows.)
+        if (UNLIKELY(!rebuild && (fn->has_internal_slot(kArrowNewTarget) || ctx.this_needs_super() ||
+                     (fn->get_closure_context() && fn->get_closure_context()->this_needs_super())))) return false;
         if (fn->has_arrow_this()) actual_this = fn->arrow_this();
     } else if (!strict) {
         if (this_value.is_undefined() || this_value.is_null()) {
@@ -3015,7 +3016,7 @@ namespace {
 // to whoever started it).
 template <bool NoteCall = true>
 [[gnu::always_inline]] inline bool inline_call_enter_p(Frame* fp, Context& ctx, Function* fn, const Value* argv, uint32_t argc,
-                                                       const Value& this_value, uint32_t return_pc, Frame*& out, Environment* existing = nullptr) {
+                                                       const Value& this_value, uint32_t return_pc, Frame*& out, Environment* existing = nullptr, bool rebuild = false) {
     const FunctionExecutable& exe = *fn->get_executable().get();
     const BytecodeChunk& chunk = *exe.bytecode_chunk;
     if (UNLIKELY(static_cast<uint8_t>(chunk.jit_state - 1) > 1)) bl_consider(chunk);      // (0 not seen, 3 and 4 counting: neither 1 compiled nor 2 never)
@@ -3026,7 +3027,7 @@ template <bool NoteCall = true>
         if (!(verdict & kInlineOk)) return false;
     }
     if (UNLIKELY(verdict & kInlineEnv))
-        return inline_call_enter_env(fp, ctx, fn, exe, chunk, argv, argc, this_value, return_pc, out, verdict, existing);
+        return inline_call_enter_env(fp, ctx, fn, exe, chunk, argv, argc, this_value, return_pc, out, verdict, existing, rebuild);
     const bool offer_loops = UNLIKELY(verdict & kInlineHasOpt);
     // An arrow reads the `this` it was created with, not the receiver, and has a new.target only if it captured one;
     // one that is inside a constructor still waiting for super() is the general path's.
@@ -3035,7 +3036,7 @@ template <bool NoteCall = true>
     bool arrow = false;
     if (UNLIKELY(fn->is_arrow())) {
         arrow = true;
-        if (UNLIKELY(fn->has_internal_slot(kArrowNewTarget) || (fn->get_closure_context() && fn->get_closure_context()->this_needs_super()))) return false;
+        if (UNLIKELY(!rebuild && (fn->has_internal_slot(kArrowNewTarget) || (fn->get_closure_context() && fn->get_closure_context()->this_needs_super())))) return false;
         if (exe.fast_uses_this && fn->has_arrow_this()) { arrow_this = fn->arrow_this(); tv = &arrow_this; }
     }
     // A call that changes the strictness, needs a boxed `this`, or runs in another realm is the
@@ -3128,8 +3129,8 @@ template <bool NoteCall = true>
 
 template <bool NoteCall = true>
 [[gnu::always_inline]] inline bool inline_call_enter(Frame& f, Function* fn, const Value* argv, uint32_t argc,
-                                                       const Value& this_value, uint32_t return_pc, Frame*& out, Environment* existing = nullptr) {
-    return inline_call_enter_p<NoteCall>(&f, *f.ctx, fn, argv, argc, this_value, return_pc, out, existing);
+                                                       const Value& this_value, uint32_t return_pc, Frame*& out, Environment* existing = nullptr, bool rebuild = false) {
+    return inline_call_enter_p<NoteCall>(&f, *f.ctx, fn, argv, argc, this_value, return_pc, out, existing, rebuild);
 }
 
 }  // namespace
