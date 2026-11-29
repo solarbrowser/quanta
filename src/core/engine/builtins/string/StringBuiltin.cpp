@@ -1248,7 +1248,12 @@ void register_string_builtins(Context& ctx) {
             // subject is ASCII, which is why that case skips the work rather
             // than being the only case that was ever right.
             const bool ascii = bytes_are_ascii(this_value, str);
+            const size_t units = ascii ? str.length() : bytes_utf16_length(this_value, str);
+            // The empty string is at every position, the end and one between the halves of a surrogate pair (which names no byte) included.
+            if (search.empty()) return Value(static_cast<double>(std::min(start, units)));
             size_t start_bytes = ascii ? start : bytes_byte_pos(this_value, str, start);
+            // From between the halves of a pair the first character a match can start at is the next one.
+            if (!ascii && start < units && bytes_index_of_byte(this_value, str, start_bytes) != start) start_bytes = bytes_byte_pos(this_value, str, start + 1);
             size_t found_pos = str.find(search, start_bytes);
             if (found_pos == std::string::npos) return Value(-1.0);
             return Value(static_cast<double>(
@@ -1660,10 +1665,12 @@ void register_string_builtins(Context& ctx) {
             const bool ascii = bytes_are_ascii(this_value, str);
             const size_t units = ascii ? str.length() : bytes_utf16_length(this_value, str);
             size_t start = str.length();
+            double position = static_cast<double>(units);  // what was asked for, in units (converted once: it can run script)
 
             if (args.size() > 1 && !args[1].is_undefined()) {
                 double pos = args[1].to_number();
                 if (ctx.has_exception()) return Value();
+                if (!std::isnan(pos)) position = std::min(std::max(std::trunc(pos), 0.0), position);
                 if (std::isnan(pos) || pos >= static_cast<double>(units)) {
                     start = str.length();
                 } else if (pos < 0) {
@@ -1671,19 +1678,16 @@ void register_string_builtins(Context& ctx) {
                 } else {
                     size_t pos_bytes = ascii ? static_cast<size_t>(pos)
                                              : bytes_byte_pos(this_value, str, static_cast<size_t>(pos));
-                    start = pos_bytes + search.length();
-                    if (start > str.length()) {
-                        start = str.length();
+                    start = std::min(pos_bytes, str.length());
+                    // (A position between the halves of a surrogate pair names no byte: the character it is in is the last one a match can start at.)
+                    if (!ascii && bytes_index_of_byte(this_value, str, start) > static_cast<size_t>(pos)) {
+                        start = bytes_byte_pos(this_value, str, static_cast<size_t>(pos) - 1);
                     }
                 }
             }
 
             // Search backwards from start position
-            if (search.empty()) {
-                size_t at = std::min(start, str.length());
-                return Value(static_cast<double>(
-                    ascii ? at : bytes_index_of_byte(this_value, str, at)));
-            }
+            if (search.empty()) return Value(position);
 
             size_t found_pos = str.rfind(search, start);
             if (found_pos == std::string::npos) return Value(-1.0);
