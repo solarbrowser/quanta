@@ -8,6 +8,7 @@
 #define QUANTA_RUNTIME_SHAPE_H
 
 #include "quanta/core/runtime/SmallMapPool.h"
+#include <string_view>
 #include <algorithm>
 #include <array>
 #include <cstdint>
@@ -362,17 +363,24 @@ private:
     // Grows incrementally via std::vector's own amortized doubling instead
     // of jumping straight to a fixed-width array the moment a node gets
     // its 2nd child, so a node with e.g. 2-3 children isn't charged for
-    // capacity it never uses. A linear scan in find()/insert() is fine
-    // here (unlike SlotMap's find_slot, this is transition()'s cache-miss/
-    // cache-hit path only, never the property get/set hot path -- see
-    // Shape::intern's own doc comment on why interning stays cheap too).
+    // capacity it never uses. Few children are looked through in turn; a
+    // node with many (the root has one for every name an object begins
+    // with: thousands on a large page, and every such store looked at
+    // hundreds of them) also keeps them by name.
     // Entries own their child unique_ptr<Shape>, never Shape by value:
     // Shape* is cached permanently elsewhere (FeedbackSlot, Object::shape_).
     struct TransitionMap {
         struct Entry { const std::string* key; std::unique_ptr<Shape> value; };
+        static constexpr size_t kByNameFrom = 9;
         std::vector<Entry> entries;
+        // (The names are the interned ones, which stay where they are.)
+        std::unique_ptr<std::unordered_map<std::string_view, Shape*>> by_name;
 
         Shape* find(const std::string& key) const {
+            if (by_name) {
+                const auto found = by_name->find(key);
+                return found == by_name->end() ? nullptr : found->second;
+            }
             for (const auto& e : entries) {
                 if (*e.key == key) return e.value.get();
             }
@@ -383,6 +391,12 @@ private:
         Shape* insert(const std::string* key, std::unique_ptr<Shape> child) {
             Shape* raw = child.get();
             entries.push_back({key, std::move(child)});
+            if (by_name) {
+                by_name->emplace(*key, raw);
+            } else if (entries.size() >= kByNameFrom) {
+                by_name = std::make_unique<std::unordered_map<std::string_view, Shape*>>();
+                for (const auto& e : entries) by_name->emplace(*e.key, e.value.get());
+            }
             return raw;
         }
     };
