@@ -260,6 +260,7 @@ static bool legacy_own(const DOMObject* self, const DOMLegacyHooks& h, Context& 
     Context* exotic_ctx = exotic && exotic->member && g_ordinary_self != this ? hook_context() : nullptr;
 
 bool DOMObject::answers_with_hooks() const { return type_ && (type_->legacy || type_->exotic) && g_ordinary_self != this; }
+bool DOMObject::answers_with_legacy_hooks_only() const { return type_ && type_->legacy && !type_->exotic && g_ordinary_self != this; }
 
 bool DOMObject::legacy_has_own_property(const std::string& key) const {
     {

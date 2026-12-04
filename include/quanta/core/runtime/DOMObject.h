@@ -293,6 +293,8 @@ public:
 
     // Whether the operations of the object are answered by hooks of its type (legacy or exotic) rather than by the plain object it also is.
     bool answers_with_hooks() const;
+    // Legacy hooks and no exotic ones: a read is [[GetOwnProperty]] and then the ordinary walk of the prototypes, so what the descriptor query found is the answer.
+    bool answers_with_legacy_hooks_only() const;
 
     // Collector entry points.
     void trace(Visitor& v);

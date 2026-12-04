@@ -1257,6 +1257,11 @@ Value get_named(Context& ctx, const Value& receiver, const std::string& name,
         // from a descriptor) that this shortcut must not bypass -- Date/
         // RegExp/Error/Promise have none, same reasoning as everywhere else
         // this helper is used.
+        // (Asking get_property for a legacy platform object ran its hooks and its walk a second time: style.color was two named getter calls.)
+        const bool legacy_plain = obj->get_type() == Object::ObjectType::Custom &&
+            static_cast<const CustomObjectBase*>(obj)->get_custom_kind() == CustomObjectBase::CustomKind::Host &&
+            static_cast<const DOMObject*>(static_cast<const CustomObjectBase*>(obj))->answers_with_legacy_hooks_only();
+        if (legacy_plain && desc.has_value()) return desc.get_value();
         if (desc.has_value() && fast_type_ok) {
             if (cacheable) {
                 Shape* s = obj->get_shape();
@@ -1388,7 +1393,7 @@ Value get_named(Context& ctx, const Value& receiver, const std::string& name,
                     // Ordinary/exotic_proto_ok only: any OTHER exotic receiver
                     // reaches its prototype through logic of its own, and
                     // this shortcut must not stand in for it.
-                    if (obj->get_type() == Object::ObjectType::Ordinary || exotic_proto_ok) {
+                    if (obj->get_type() == Object::ObjectType::Ordinary || exotic_proto_ok || legacy_plain) {
                         return proto_desc.get_value();
                     }
                     walked_to_end = false;
@@ -1402,6 +1407,7 @@ Value get_named(Context& ctx, const Value& receiver, const std::string& name,
             // here -- private storage is deliberately not reported as an own
             // property (Object::has_own_property_default), so an absence
             // observed for one of those keys is not an absence.
+            if (walked_to_end && legacy_plain && (name.empty() || name[0] != '#')) return Value();
             if (walked_to_end && (obj->get_type() == Object::ObjectType::Ordinary || exotic_proto_ok) &&
                 (name.empty() || name[0] != '#')) {
                 // Record the absence, so the next read of this key on this
