@@ -329,7 +329,13 @@ bool Object::cacheable_data_slot(const std::string& key, uint32_t& slot_index,
 }
 
 bool Object::try_read_own_data_slot(const std::string& key, Value& out) const {
-    if (get_type() != ObjectType::Ordinary || !shape_) return false;
+    if (!shape_) return false;
+    // (An embedder's object with no hooks keeps its own properties as a plain object does.)
+    if (get_type() != ObjectType::Ordinary) {
+        if (get_type() != ObjectType::Custom) return false;
+        const CustomObjectBase* custom = static_cast<const CustomObjectBase*>(this);
+        if (custom->get_custom_kind() != CustomObjectBase::CustomKind::Host || static_cast<const DOMObject*>(custom)->answers_with_hooks()) return false;
+    }
     int32_t idx = shape_->find_data_slot(key);
     if (idx < 0) return false;
     // Same rule get_own_property follows: for a data property the shape slot

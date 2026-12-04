@@ -595,6 +595,16 @@ inline bool shape_fast_path_ok(Object::ObjectType t) {
     return (kMask >> (static_cast<unsigned>(t) & 31u)) & 1u;
 }
 
+// The receivers whose own properties are the plain object's: the types above, and an embedder's object whose type has no hooks (a DOM node), whose own properties are kept in
+// shape slots as any object's. (A page keeps its state on its elements: every such read and write was the general one.)
+inline bool plain_receiver(const Object* o) {
+    if (shape_fast_path_ok(o->get_type())) return true;
+    if (o->get_type() != Object::ObjectType::Custom) return false;
+    const CustomObjectBase* custom = static_cast<const CustomObjectBase*>(o);
+    return custom->get_custom_kind() == CustomObjectBase::CustomKind::Host &&
+           !static_cast<const DOMObject*>(custom)->answers_with_hooks();
+}
+
 // Function::get_property intercepts exactly these five names before an
 // own-or-prototype lookup would ever run (arguments/caller: poison-pilled
 // or legacy-undefined on a strict/non-native function; name/length:
@@ -1016,7 +1026,7 @@ Value get_named(Context& ctx, const Value& receiver, const std::string& name,
     Shape* obj_shape = obj->get_shape();
     // A function's own data properties (statics, `F.superConstructor`) live in shape slots like an ordinary object's: every name but the five
     // Function::get_property answers itself is as cacheable as on an ordinary receiver.
-    bool fast_type_ok = shape_fast_path_ok(obj->get_type()) ||
+    bool fast_type_ok = plain_receiver(obj) ||
                         (obj->get_type() == Object::ObjectType::Function && function_proto_read_cacheable(name));
     uint64_t cur_epoch = Object::descriptor_epoch();
 
@@ -1480,7 +1490,7 @@ void set_named(Context& ctx, const Value& receiver, const std::string& name,
         if (!ok && ctx.is_strict_mode()) ctx.throw_type_error(strict_store_failure(obj, name));
         return;
     }
-    bool ordinary_recv = shape_fast_path_ok(obj->get_type());
+    bool ordinary_recv = plain_receiver(obj);
     // Same epoch-trusting fast path as get_named's own -- skips
     // has_descriptor_override entirely on a hit. See Object::
     // descriptor_epoch_'s doc comment for why a global epoch is safe here
@@ -1638,12 +1648,12 @@ void set_named(Context& ctx, const Value& receiver, const std::string& name,
     // obj to dictionary mode (shape transition cap hit while adding a new
     // property), which changes has_descriptor_override's answer for `name`.
     if (fb_slot && !(fb && fb->mega) &&
-        (shape_fast_path_ok(obj->get_type()) || (obj->get_type() == Object::ObjectType::Function && function_proto_read_cacheable(name))) &&
+        (plain_receiver(obj) || (obj->get_type() == Object::ObjectType::Function && function_proto_read_cacheable(name))) &&
         !obj->has_descriptor_override(name)) {
         Shape* s = obj->get_shape();
         int32_t idx = s ? s->find_slot(name) : -1;
         if (idx >= 0) learn_feedback(fb_slot, s, static_cast<uint32_t>(idx), false, obj);
-    } else if (fb_slot && !(fb && fb->mega) && shape_fast_path_ok(obj->get_type()) &&
+    } else if (fb_slot && !(fb && fb->mega) && plain_receiver(obj) &&
                !obj->find_descriptor_override(name)) {
         // has_descriptor_override is also true for an accessor-kind shape slot,
         // which is what a write to an own `set x()` finds. With no descriptor of
@@ -1659,7 +1669,7 @@ void set_named(Context& ctx, const Value& receiver, const std::string& name,
     // obj's shape via set_property_descriptor, always leaving a descriptors_
     // entry behind -- is naturally excluded from being learned here.
     if (was_new && ok && fb_slot && !(fb && fb->transition_mega) &&
-        shape_fast_path_ok(obj->get_type()) && !obj->has_descriptor_override(name)) {
+        plain_receiver(obj) && !obj->has_descriptor_override(name)) {
         Shape* s = obj->get_shape();
         int32_t idx = s ? s->find_slot(name) : -1;
         if (idx >= 0) {
@@ -1670,7 +1680,7 @@ void set_named(Context& ctx, const Value& receiver, const std::string& name,
     // A site whose own cache is spent still records what it learned where every site
     // can see it (see MegaTransition).
     else if (was_new && ok && fb_slot && fb && fb->transition_mega &&
-             shape_fast_path_ok(obj->get_type()) && !obj->has_descriptor_override(name)) {
+             plain_receiver(obj) && !obj->has_descriptor_override(name)) {
         mega_transition_learn(shape_before, obj->get_shape(), name, obj);
     }
 }

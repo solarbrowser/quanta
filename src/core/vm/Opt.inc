@@ -1523,7 +1523,8 @@ inline bool Builder::translate_fast(const Insn& in, bool& ended) {
         if (!ok_reg(rcv) || (fused && !ok_reg(dst)) || fbi >= F().chunk->feedback.size()) return false;
         if (F().ctor && resolve(value(rcv)) == resolve(value(static_cast<uint32_t>(F().this_var)))) return false;   // mid-construction shapes
         const FeedbackBody& fb = F().chunk->feedback[fbi].read();
-        const bool own = fb.count >= 1 && !fb.mega && !fb.entries[0].is_accessor;
+        // (A slow entry is of a receiver whose word no guard matches: a host object. A unit that speculated on it would leave every time.)
+        const bool own = fb.count >= 1 && !fb.mega && !fb.entries[0].is_accessor && !(fb.entries[0].word & FeedbackBody::Entry::kSlow);
         const bool array_len = !own && fb.array_length && fb.count == 0;
         // A property in the receiver's own descriptor map (every builtin namespace function): the receiver is known by
         // identity and the value by the descriptor epoch.
