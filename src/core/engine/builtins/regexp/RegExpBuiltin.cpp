@@ -928,7 +928,16 @@ void register_regexp_builtins(Context& ctx) {
                         auto fast_array = ObjectFactory::create_array();
                         Engine::fixup_new_array_realm(fast_array.get(), regexp_realm_hint(this_obj));
                         uint32_t n = 0;
-                        for (const std::string& t : texts) fast_array->set_element(n++, Value(t));
+                        // Appended to room made up front, and a one-character match is the shared cell: set_element
+                        // looked "length" up by name for every match (a line counter matching /\n/g over a prefix of
+                        // its text made a string and a lookup per newline).
+                        fast_array->reserve_elements(static_cast<uint32_t>(texts.size()));
+                        for (const std::string& t : texts) {
+                            const Value v = t.size() == 1 && static_cast<unsigned char>(t[0]) < 0x80
+                                ? Value(String::single_char(static_cast<unsigned char>(t[0]))) : Value(t);
+                            if (!fast_array->store_dense_element(n, v)) fast_array->set_element(n, v);
+                            n++;
+                        }
                         fast_array->set_length(n);
                         return Value(fast_array.release());
                     }
