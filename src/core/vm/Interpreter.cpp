@@ -872,6 +872,74 @@ inline bool mega_probe(const Object* obj, const std::string* name, Value& out) {
     return false;
 }
 
+// What a read that has no site to learn into (a computed key, `visitor["visit" + name]`) resolves to on the
+// prototype chain, kept by (receiver shape, interned name, prototype). The shared cache above keeps shape
+// slots only; every method of a class lives in its prototype's descriptor map, so a read of one through a key
+// that is not a constant walked the chain with a descriptor built at each step. An entry is good for one
+// proto_epoch (nothing on the chain changed) and, for a descriptor-map value, one descriptor_epoch (it was not
+// redefined), and is empty once the collector has swept (it keeps a raw cell pointer, like MegaEntry).
+struct ChainEntry {
+    Shape* shape = nullptr;
+    const std::string* name = nullptr;
+    Object* proto = nullptr;
+    Object* holder = nullptr;
+    uint64_t value_bits = 0;
+    uint64_t epoch = 0;
+    uint64_t desc_epoch = 0;
+    uint64_t generation = ~0ull;
+    uint32_t slot = 0;
+    enum Kind : uint8_t { None = 0, Slot = 1, Desc = 2, Absent = 3 } kind = None;
+};
+constexpr size_t kChainEntries = 4096;
+constinit thread_local ChainEntry g_chain[kChainEntries];
+
+inline bool chain_probe(const Object* obj, const std::string& name, Value& out) {
+    if (obj->get_type() != Object::ObjectType::Ordinary) return false;
+    Shape* shape = obj->get_shape();
+    if (!shape || obj->has_any_descriptor_override() || !mega_name_ok(name)) return false;
+    const std::string* interned = Shape::intern_existing(name);
+    if (!interned) return false;
+    Object* const proto = obj->get_prototype_raw();
+    const ChainEntry& e = g_chain[mega_hash(shape, interned, proto, kChainEntries - 1)];
+    if (e.kind == ChainEntry::None || e.shape != shape || e.name != interned || e.proto != proto ||
+        e.generation != Collector::sweep_generation() || e.epoch != Object::proto_epoch()) return false;
+    switch (e.kind) {
+        case ChainEntry::Slot: {
+            const Value* slot = e.holder->get_shape_slot_unchecked(e.slot);
+            if (!slot) return false;
+            out = *slot;
+            return true;
+        }
+        case ChainEntry::Desc:
+            if (e.desc_epoch != Object::descriptor_epoch()) return false;
+            out = std::bit_cast<Value>(e.value_bits);
+            return true;
+        case ChainEntry::Absent:
+            out = Value();
+            return true;
+        default: return false;
+    }
+}
+
+inline void chain_learn(const Object* obj, const std::string& name, ChainEntry::Kind kind, Object* holder, uint32_t slot, const Value& value) {
+    if (obj->get_type() != Object::ObjectType::Ordinary || !mega_name_ok(name)) return;
+    Shape* shape = obj->get_shape();
+    if (!shape || obj->has_any_descriptor_override()) return;
+    const std::string* interned = Shape::intern(name);
+    Object* const proto = obj->get_prototype_raw();
+    ChainEntry& e = g_chain[mega_hash(shape, interned, proto, kChainEntries - 1)];
+    e.shape = shape;
+    e.name = interned;
+    e.proto = proto;
+    e.holder = holder;
+    e.value_bits = std::bit_cast<uint64_t>(value);
+    e.epoch = Object::proto_epoch();
+    e.desc_epoch = Object::descriptor_epoch();
+    e.generation = Collector::sweep_generation();
+    e.slot = slot;
+    e.kind = kind;
+}
+
 // Works out what a read of `name` on `obj` resolves to and records it, if it is a
 // shape slot. Called after the general path has answered, so a miss costs a second
 // walk once per (shape, name) per sweep generation, never per read.
@@ -1023,6 +1091,10 @@ Value get_named(Context& ctx, const Value& receiver, const std::string& name,
         return obj->get_property(name);
     }
 
+    if (!fb_slot) {
+        Value remembered;
+        if (chain_probe(obj, name, remembered)) return remembered;
+    }
     Shape* obj_shape = obj->get_shape();
     // A function's own data properties (statics, `F.superConstructor`) live in shape slots like an ordinary object's: every name but the five
     // Function::get_property answers itself is as cacheable as on an ordinary receiver.
@@ -1375,6 +1447,14 @@ Value get_named(Context& ctx, const Value& receiver, const std::string& name,
                          !(!name.empty() && name[0] >= '0' && name[0] <= '9')) ||
                         (proto->get_type() == Object::ObjectType::Function &&
                          function_proto_read_cacheable(name));
+                    if (!fb_slot && shape_fast_path_ok(proto->get_type()) && !proto->has_descriptor_override(name)) {
+                        Shape* chs = proto->get_shape();
+                        const int32_t chidx = chs ? chs->find_slot(name) : -1;
+                        if (chidx >= 0) chain_learn(obj, name, ChainEntry::Slot, proto, static_cast<uint32_t>(chidx), Value());
+                    } else if (!fb_slot && shape_fast_path_ok(proto->get_type()) && !proto_desc.is_accessor_descriptor() &&
+                               proto->note_descriptor_value_cached(name)) {
+                        chain_learn(obj, name, ChainEntry::Desc, proto, 0, proto_desc.get_value());
+                    }
                     if (rooted && fb_slot && !(fb && fb->proto_mega) &&
                         (fast_type_ok || exotic_proto_ok) &&
                         holder_ok) {
@@ -1433,6 +1513,7 @@ Value get_named(Context& ctx, const Value& receiver, const std::string& name,
                 //  - a digit-leading key is refused, because an exotic object
                 //    on the chain can answer one out of its elements, and an
                 //    element write does not move proto_epoch.
+                if (!fb_slot) chain_learn(obj, name, ChainEntry::Absent, nullptr, 0, Value());
                 if (rooted && fb_slot && !(fb && fb->proto_mega) && obj->get_shape() &&
                     !(!name.empty() && name[0] >= '0' && name[0] <= '9')) {
                     learn_proto(fb_slot, obj, obj->get_shape(), obj->get_prototype(), nullptr, 0,
