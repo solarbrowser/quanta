@@ -1439,10 +1439,10 @@ bool object_literal_is_complex(const ObjectLiteral* lit) {
             return true;
         }
     }
-    // The only structural limit is Op::CreateObject's u16 property count;
-    // each property's key/value temps are freed within its own iteration, so
-    // a long literal costs no more registers than a short one.
-    return lit->get_properties().size() > 0xFFFF;
+    // Op::CreateObject's u16 count is only a room hint (emit_create_object
+    // clamps it); each property's key/value temps are freed within its own
+    // iteration, so a long literal costs no more registers than a short one.
+    return false;
 }
 
 // True if an always-delegated expression -- a bare destructuring assignment
@@ -7896,7 +7896,7 @@ int BytecodeCompiler::emit_create_object(size_t count, bool plain_properties) {
         return index;
     }
     emit(Op::CreateObject);
-    emit_u16(static_cast<uint16_t>(count));
+    emit_u16(static_cast<uint16_t>(std::min<size_t>(count, 0xFFFF)));
     return -1;
 }
 
@@ -13195,6 +13195,28 @@ bool BytecodeCompiler::compile_expression(const ASTNode* node, bool discard) {
                     } else {
                         key = numeric_key_text(
                             static_cast<const NumberLiteral*>(prop->key.get())->get_value());
+                    }
+
+                    // A literal with more distinct keys than the u16 name operand
+                    // can address (a generated data table) defines the keys past
+                    // that point (with room left for the names the rest of the
+                    // chunk needs) through the computed-key form, whose key is a
+                    // constant and so has a wide operand.
+                    if (!is_method && !is_getter && !is_setter && key != "__proto__" &&
+                        names_.size() > 0xE000u && name_index_.find(key) == name_index_.end()) {
+                        int key_reg = alloc_temp();
+                        if (failed_) return false;
+                        emit_load_const(Value(key));
+                        emit(Op::Star);
+                        emit_u8(static_cast<uint8_t>(key_reg));
+                        if (!compile_expression(prop->value.get())) return false;
+                        emit(Op::FinalizeComputedProperty);
+                        emit_u8(static_cast<uint8_t>(obj_reg));
+                        emit_u8(static_cast<uint8_t>(key_reg));
+                        emit_u8(static_cast<uint8_t>(key_reg));
+                        emit_u8(is_anon_fn_def(prop->value.get()) ? 1 : 0);
+                        free_temp(key_reg);
+                        continue;
                     }
 
                     // Asked before the value is compiled: compiling it is
