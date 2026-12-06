@@ -7047,9 +7047,10 @@ std::unique_ptr<ASTNode> Parser::parse_function_declaration() {
                    (current_token().get_type() == TokenType::YIELD &&
                     !is_generator && !options_.strict_mode) ||
                    ((current_token().get_type() == TokenType::LET ||
-                     current_token().get_type() == TokenType::STATIC ||
-                     current_token().get_type() == TokenType::UNDEFINED) &&
-                    !options_.strict_mode)) {
+                     current_token().get_type() == TokenType::STATIC) &&
+                    !options_.strict_mode) ||
+                   // (`undefined` is no reserved word, in strict code too: (function(undefined) {...})() is how libraries have a safe one.)
+                   current_token().get_type() == TokenType::UNDEFINED) {
             param_name = std::make_unique<Identifier>(token_string(current_token()),
                                                       current_token().get_start(), current_token().get_end());
             advance();
@@ -8821,9 +8822,10 @@ std::unique_ptr<ASTNode> Parser::parse_function_expression() {
                    (current_token().get_type() == TokenType::YIELD &&
                     !is_generator && !options_.strict_mode) ||
                    ((current_token().get_type() == TokenType::LET ||
-                     current_token().get_type() == TokenType::STATIC ||
-                     current_token().get_type() == TokenType::UNDEFINED) &&
-                    !options_.strict_mode)) {
+                     current_token().get_type() == TokenType::STATIC) &&
+                    !options_.strict_mode) ||
+                   // (`undefined` is no reserved word, in strict code too: (function(undefined) {...})() is how libraries have a safe one.)
+                   current_token().get_type() == TokenType::UNDEFINED) {
             param_name = std::make_unique<Identifier>(token_string(current_token()),
                                                       current_token().get_start(), current_token().get_end());
             advance();
