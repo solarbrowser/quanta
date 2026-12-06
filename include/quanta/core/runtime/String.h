@@ -307,6 +307,7 @@ public:
 
 size_t utf16_length(const std::string& utf8);
 int32_t utf16_code_unit_at(const std::string& utf8, size_t utf16_index);
+std::u16string utf16_units_of(const std::string& utf8);
 int32_t utf16_code_point_at(const std::string& utf8, size_t utf16_index);
 std::string encode_utf16_unit(uint32_t unit);
 size_t utf16_index_to_byte_pos(const std::string& utf8, size_t index);

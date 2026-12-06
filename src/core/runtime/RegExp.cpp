@@ -3241,11 +3241,19 @@ Value RegExp::exec(const std::string& str, const String* cell, const std::u16str
     };
     // The text of a capture as a string value. An ASCII subject's code units are its bytes, so the piece is made from them directly, without going through UTF-16
     // and a temporary std::string.
-    const bool ascii_subject = cell && !subject_is_sanitized && cell->is_ascii() && cell->str().size() == orig.size();
+    // Read from the decoded units, not from cell->str(): asking a slice for its bytes copies the whole slice out of its parent, and a lexer that matches the rest of
+    // its input once for each token paid that for every match.
+    const bool ascii_subject = cell && !subject_is_sanitized && cell->is_ascii();
     auto piece = [&](size_t from, size_t to) -> Value {
         if (ascii_subject) {
-            if (String* flat = String::make_flat(cell->str().data() + from, to - from)) return Value(flat);
-            return Value(String::make_slice(const_cast<String*>(cell), from, to - from));
+            const size_t n = to - from;
+            if (n <= 256) {
+                char narrow[256];
+                for (size_t i = 0; i < n; ++i) narrow[i] = static_cast<char>(orig[from + i]);
+                if (String* flat = String::make_flat(narrow, n)) return Value(flat);
+                return Value(std::string(narrow, n));
+            }
+            return Value(String::make_slice(const_cast<String*>(cell), from, n));
         }
         return Value(slice(from, to));
     };

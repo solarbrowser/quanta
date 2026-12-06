@@ -4497,10 +4497,9 @@ std::unique_ptr<Object> create_string(const std::string& value) {
     str_obj->set_property_descriptor("length", length_desc);
     str_obj->set_property("[[PrimitiveValue]]", Value(value), PropertyAttributes::Writable);
     // String exotic: each index is a non-writable, non-configurable, enumerable character property
-    for (size_t i = 0; i < units; i++) {
-        const int32_t unit = utf16_code_unit_at(value, i);
-        if (unit < 0) break;
-        PropertyDescriptor char_desc(Value(encode_utf16_unit(static_cast<uint32_t>(unit))),
+    const std::u16string all_units = utf16_units_of(value);
+    for (size_t i = 0; i < all_units.size(); i++) {
+        PropertyDescriptor char_desc(Value(encode_utf16_unit(all_units[i])),
             static_cast<PropertyAttributes>(PropertyAttributes::Enumerable));
         str_obj->set_property_descriptor(std::to_string(i), char_desc);
     }

@@ -1605,9 +1605,12 @@ void register_string_builtins(Context& ctx) {
                 owned = toString_helper(ctx, this_value);
                 if (ctx.has_exception()) return Value();
             }
-            const std::string& str = self ? self->str() : owned;
+            // Not self->str(): asking a slice for its bytes copies it out of its parent, and
+            // slicing the rest of a string off piece by piece would then copy it each time.
+            static const std::string kNoBytes;
+            const std::string& str = self ? kNoBytes : owned;
 
-            if (args.empty()) return Value(str);
+            if (args.empty()) return self ? this_value : Value(str);
 
             // Spec uses UTF-16 code unit positions, not byte positions.
             int utf16len = static_cast<int>(self ? self->utf16_length() : utf16_length(str));
@@ -1710,7 +1713,8 @@ void register_string_builtins(Context& ctx) {
                 owned = toString_helper(ctx, this_value);
                 if (ctx.has_exception()) return Value();
             }
-            const std::string& str = self ? self->str() : owned;
+            static const std::string kNoBytes;  // (not self->str(): that copies a slice out of its parent)
+            const std::string& str = self ? kNoBytes : owned;
 
             // Spec uses UTF-16 code unit positions, not byte positions.
             size_t len = self ? self->utf16_length() : utf16_length(str);
@@ -1823,7 +1827,8 @@ void register_string_builtins(Context& ctx) {
                 owned = get_string_this(ctx, this_value, ok);
                 if (!ok || ctx.has_exception()) return Value();
             }
-            const std::string& str = self ? self->str() : owned;
+            static const std::string kNoBytes;  // (not self->str(): that copies a slice out of its parent)
+            const std::string& str = self ? kNoBytes : owned;
             // Spec uses UTF-16 code unit positions, not byte positions.
             int64_t size = static_cast<int64_t>(self ? self->utf16_length() : utf16_length(str));
 

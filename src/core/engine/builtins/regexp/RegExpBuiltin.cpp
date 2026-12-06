@@ -906,7 +906,16 @@ void register_regexp_builtins(Context& ctx) {
             std::string str;
             if (arg0_m.is_symbol()) { ctx.throw_type_error("Cannot convert Symbol to string"); return Value(); }
             else if (arg0_m.is_object() || arg0_m.is_function()) { str = arg0_m.to_property_key(); if (ctx.has_exception()) return Value(); }
-            else { str = arg0_m.to_string(); }
+            else if (!subject_cell) { str = arg0_m.to_string(); }
+            // Not copied while the subject is a cell: a match against it reads the cell, and the
+            // copy cost the subject's whole length on every call (a lexer that matches the rest of
+            // its input against a dozen patterns for each token paid it ~10 times a token).
+            static const std::string kNoBytes;
+            auto subject_bytes = [&]() -> const std::string& {
+                if (subject_cell && str.empty()) str = subject_cell->str();
+                return str;
+            };
+            const std::string& match_str = subject_cell ? kNoBytes : str;
             // An ordinary global pattern: the matches are the pattern's own, and nothing in between can be observed (no exec to replace, no flags to read).
             if (Object::regexp_proto_protector_intact() && this_obj->get_prototype() == Object::watched_regexp_prototype() && !regexp_has_shortcut_override(this_obj)) {
                 if (RegExpObject* reo = RegExpObject::from(this_obj); reo && reo->impl() && reo->impl()->get_global() && !reo->impl()->get_sticky()) {
@@ -914,7 +923,7 @@ void register_regexp_builtins(Context& ctx) {
                     if (ctx.has_exception()) return Value();
                     if (!li_ok) { ctx.throw_type_error("Cannot assign to read only property 'lastIndex'"); return Value(); }
                     std::vector<std::string> texts;
-                    if (reo->impl()->match_all_texts(str, texts)) {
+                    if (reo->impl()->match_all_texts(subject_bytes(), texts)) {
                         if (texts.empty()) return Value::null();
                         auto fast_array = ObjectFactory::create_array();
                         Engine::fixup_new_array_realm(fast_array.get(), regexp_realm_hint(this_obj));
@@ -958,7 +967,7 @@ void register_regexp_builtins(Context& ctx) {
             if (!is_global) {
                 // Non-global: RegExpExec once
                 Value res;
-                if (!regexp_exec_abstract(ctx, this_obj, str, res)) return Value();
+                if (!regexp_exec_abstract(ctx, this_obj, match_str, res, subject_cell)) return Value();
                 return res;
             }
             // Global: Set(rx, "lastIndex", 0, true) -- strict
@@ -972,7 +981,7 @@ void register_regexp_builtins(Context& ctx) {
             size_t match_count = 0;
             while (true) {
                 Value match;
-                if (!regexp_exec_abstract(ctx, this_obj, str, match, subject_cell)) return Value();
+                if (!regexp_exec_abstract(ctx, this_obj, match_str, match, subject_cell)) return Value();
                 if (match.is_null() || match.is_undefined()) break;
                 Object* m_obj = match.is_function() ? static_cast<Object*>(match.as_function()) : match.as_object();
                 Value matched_v = m_obj->get_element(0);
@@ -999,7 +1008,7 @@ void register_regexp_builtins(Context& ctx) {
                     size_t match_pos = static_cast<size_t>(idx_d);
                     size_t nextIdx = match_pos + 1;
                     if (full_unicode_m) {
-                        std::u16string s16 = wtf8_to_utf16(str);
+                        std::u16string s16 = wtf8_to_utf16(subject_bytes());
                         if (match_pos < s16.size() && s16[match_pos] >= 0xD800 && s16[match_pos] <= 0xDBFF)
                             nextIdx = match_pos + 2;
                     }

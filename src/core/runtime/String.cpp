@@ -904,6 +904,24 @@ int32_t utf16_code_unit_at(const std::string& s, size_t index) {
     return -1;
 }
 
+std::u16string utf16_units_of(const std::string& s) {
+    std::u16string out;
+    out.reserve(s.size());
+    for (size_t pos = 0; pos < s.size();) {
+        size_t len;
+        const uint32_t cp = decode_utf8_at(s, pos, &len);
+        if (cp <= 0xFFFF) {
+            out.push_back(static_cast<char16_t>(cp));
+        } else {
+            const uint32_t v = cp - 0x10000;
+            out.push_back(static_cast<char16_t>(0xD800 + (v >> 10)));
+            out.push_back(static_cast<char16_t>(0xDC00 + (v & 0x3FF)));
+        }
+        pos += len;
+    }
+    return out;
+}
+
 int32_t utf16_code_point_at(const std::string& s, size_t index) {
     size_t pos = 0, units = 0;
     while (pos < s.size()) {
