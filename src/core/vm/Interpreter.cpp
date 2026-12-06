@@ -1027,7 +1027,8 @@ Value get_named(Context& ctx, const Value& receiver, const std::string& name,
     // A function's own data properties (statics, `F.superConstructor`) live in shape slots like an ordinary object's: every name but the five
     // Function::get_property answers itself is as cacheable as on an ordinary receiver.
     bool fast_type_ok = plain_receiver(obj) ||
-                        (obj->get_type() == Object::ObjectType::Function && function_proto_read_cacheable(name));
+                        (obj->get_type() == Object::ObjectType::Function && function_proto_read_cacheable(name)) ||
+                        (obj->get_type() == Object::ObjectType::Array && !name.empty() && !(name[0] >= '0' && name[0] <= '9') && name != "length");
     uint64_t cur_epoch = Object::descriptor_epoch();
 
     // An own property answered out of the receiver's descriptor map, learned

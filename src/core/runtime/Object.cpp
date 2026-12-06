@@ -332,9 +332,15 @@ bool Object::try_read_own_data_slot(const std::string& key, Value& out) const {
     if (!shape_) return false;
     // (An embedder's object with no hooks keeps its own properties as a plain object does.)
     if (get_type() != ObjectType::Ordinary) {
-        if (get_type() != ObjectType::Custom) return false;
-        const CustomObjectBase* custom = static_cast<const CustomObjectBase*>(this);
-        if (custom->get_custom_kind() != CustomObjectBase::CustomKind::Host || static_cast<const DOMObject*>(custom)->answers_with_hooks()) return false;
+        // An array answers `length` and its indices itself; any other name is kept in the shape as an ordinary object keeps it
+        // (a match result's index and input, a matrix's rows and columns).
+        if (get_type() == ObjectType::Array) {
+            if (key.empty() || (key[0] >= '0' && key[0] <= '9') || key == "length") return false;
+        } else {
+            if (get_type() != ObjectType::Custom) return false;
+            const CustomObjectBase* custom = static_cast<const CustomObjectBase*>(this);
+            if (custom->get_custom_kind() != CustomObjectBase::CustomKind::Host || static_cast<const DOMObject*>(custom)->answers_with_hooks()) return false;
+        }
     }
     int32_t idx = shape_->find_data_slot(key);
     if (idx < 0) return false;
