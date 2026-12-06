@@ -160,12 +160,27 @@ void register_collator(Context& ctx, Object* intl) {
 }
 
 bool locale_compare(Context& ctx, const std::string& a, const std::string& b, const Value& locales, const Value& options, double& out) {
+    // Building a collator resolves the locale and loads its collation data, which costs far more than the comparison:
+    // with no options, the collator a locale (or the default one) gives is always the same, so the ICU object is kept.
+    // Only the ICU object is kept, not the JS wrapper: it is a plain value the heap does not have to know about.
+    const bool cacheable = options.is_undefined() && (locales.is_undefined() || locales.is_string());
+    static thread_local std::vector<std::pair<std::string, std::unique_ptr<icu4x::Collator>>> kept;
+    const std::string key = locales.is_string() ? locales.to_string() : std::string();
+    if (cacheable) {
+        for (auto& entry : kept) {
+            if (entry.first == key) {
+                out = static_cast<double>(entry.second->compare(a, b));
+                return true;
+            }
+        }
+    }
     const Value arguments[2] = {locales, options};
     Value created = construct_collator(ctx, arguments, Value(), true, Value());
     if (ctx.has_exception()) return false;
     CollatorObject* collator = DOMObject::Cast<CollatorObject>(created);
     if (!collator) return false;
     out = static_cast<double>(collator->collator->compare(a, b));
+    if (cacheable && kept.size() < 16) kept.emplace_back(key, std::move(collator->collator));
     return true;
 }
 
