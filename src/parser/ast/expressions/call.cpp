@@ -162,14 +162,43 @@ Value perform_super_call(Context& ctx, std::span<const Value> arg_values,
     // is args evaluated, parent [[Construct]] runs again, and only then
     // BindThisValue throws (checked below, after the parent returns).
 
-    // Check for class extends null -- super() always throws TypeError
-    Value super_is_null = ctx.get_binding("__super_is_null__");
-    if (super_is_null.to_boolean()) {
-        ctx.throw_type_error("Super constructor is not a constructor");
-        return Value();
+    // The constructor whose body is running holds the parent it extends: asking for it by name made a hash lookup (and a binding
+    // created for the call to be looked up) for every construction. An arrow inside the constructor has no slots of its own and
+    // goes through the bindings as before.
+    Function* running_ctor = nullptr;
+    {
+        CallStack& rcs = CallStack::instance();
+        if (!rcs.is_empty()) {
+            Function* top = rcs.top().function_ptr;
+            if (top && top->is_class_constructor() && !top->is_arrow()) running_ctor = top;
+        }
     }
-
-    Value parent_constructor = ctx.get_binding("__super__");
+    Value parent_constructor;
+    if (running_ctor) {
+        const Function::ClassSlots& cs = running_ctor->class_slots();
+        if (cs.super_is_null) {
+            ctx.throw_type_error("Super constructor is not a constructor");
+            return Value();
+        }
+        parent_constructor = cs.super_ctor ? Value(cs.super_ctor) : Value();
+#ifdef QUANTA_VERIFY_SUPER
+        Value b_null = ctx.get_binding("__super_is_null__");
+        Value b_super = ctx.get_binding("__super__");
+        if (b_null.to_boolean() || b_super.is_function() != parent_constructor.is_function() ||
+            (parent_constructor.is_function() && b_super.as_function() != parent_constructor.as_function())) {
+            std::fprintf(stderr, "[verify-super] slots and bindings disagree\n");
+            std::abort();
+        }
+#endif
+    } else {
+        // Check for class extends null -- super() always throws TypeError
+        Value super_is_null = ctx.get_binding("__super_is_null__");
+        if (super_is_null.to_boolean()) {
+            ctx.throw_type_error("Super constructor is not a constructor");
+            return Value();
+        }
+        parent_constructor = ctx.get_binding("__super__");
+    }
 
 
     if ((parent_constructor.is_undefined() && parent_constructor.is_function()) ||
@@ -203,7 +232,10 @@ Value perform_super_call(Context& ctx, std::span<const Value> arg_values,
             Value result;
             // call() and construct() still take a vector; a super call is not
             // a hot path, so the arguments are materialized here.
-            const std::vector<Value> parent_args(arg_values.begin(), arg_values.end());
+            // A plain JS parent takes the arguments as they are; every other kind keeps them past the call, so is given a copy.
+            const bool plain_parent = !parent_func->is_native() && !parent_func->is_default_ctor() && this_obj &&
+                                      parent_func->get_function_kind() == Function::FunctionKind::Plain;
+            const std::vector<Value> parent_args = plain_parent ? std::vector<Value>() : std::vector<Value>(arg_values.begin(), arg_values.end());
             // Default before the call: a native parent_func never touches
             // last_construct_explicit_return, so leaving it here means "no
             // JS return statement produced this" -- correct for a native.
@@ -222,7 +254,8 @@ Value perform_super_call(Context& ctx, std::span<const Value> arg_values,
                     parent_func->initialize_base_instance(ctx, this_obj);
                     if (ctx.has_exception()) return Value();
                 }
-                result = parent_func->call(ctx, parent_args, this_value);
+                result = plain_parent ? parent_func->call_register_args(ctx, arg_values, this_value)
+                                      : parent_func->call(ctx, parent_args, this_value);
                 // call() has no auto-super/this-value swapping machinery of its
                 // own, so any differing result is either parent_func's own JS
                 // return statement, or (native) its C++ implementation's

@@ -1544,18 +1544,21 @@ bool Function::call_pure_native(Context& ctx, std::span<const Value> args, const
     // opcodes for super.x and #private access resolve them by ordinary
     // environment lookup, same as the tree-walker path below.
     const ClassSlots& slots = class_slots();
-    if (slots.home_object) {
-        function_context.create_binding("__home_object__", Value(slots.home_object), false);
-    }
-    if (slots.super_ctor) {
-        function_context.create_binding("__super__", Value(slots.super_ctor), false);
-        // member.cpp's super lookup needs to know if this is a static method (resolves on the parent constructor itself) or an instance method (resolves on its .prototype).
-        if (slots.is_static_method) {
-            function_context.create_binding("__super_is_static__", Value(true), false);
+    // The names are interned once: create_binding interned (hashed) each of them for every call.
+    static const std::string* const k_home_object = Shape::intern("__home_object__");
+    static const std::string* const k_super = Shape::intern("__super__");
+    static const std::string* const k_super_is_static = Shape::intern("__super_is_static__");
+    static const std::string* const k_super_is_null = Shape::intern("__super_is_null__");
+    if (slots.home_object || slots.super_ctor || slots.super_is_null) {
+        if (Environment* bind_env = function_context.get_variable_environment()) {
+            if (slots.home_object) bind_env->create_binding_interned(k_home_object, Value(slots.home_object), false);
+            if (slots.super_ctor) {
+                bind_env->create_binding_interned(k_super, Value(slots.super_ctor), false);
+                // member.cpp's super lookup needs to know if this is a static method (resolves on the parent constructor itself) or an instance method (resolves on its .prototype).
+                if (slots.is_static_method) bind_env->create_binding_interned(k_super_is_static, Value(true), false);
+            }
+            if (slots.super_is_null) bind_env->create_binding_interned(k_super_is_null, Value(true), false);
         }
-    }
-    if (slots.super_is_null) {
-        function_context.create_binding("__super_is_null__", Value(true), false);
     }
     if (!vm_register_fast && slots.private_brands) {
         function_context.create_binding("__eval_private_names__", Value(slots.private_brands), false);
