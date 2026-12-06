@@ -1186,6 +1186,77 @@ Value Function::call_default_impl(Context& ctx, std::span<const Value> args, Val
         }
     }
 
+    // A derived class constructor whose compiled body makes no closure, reads no `arguments` and has nothing the general path
+    // would bind beyond the super bindings: the same call as call_tree_walker below makes, on a pooled Context and one
+    // Environment instead of a heap Context with a survivor guard around it.
+    {
+        static const bool disabled = std::getenv("QUANTA_NO_FAST_CTOR") != nullptr;
+        if (!disabled && is_class_constructor_ && !is_arrow_ && !own_context && executable_ && !executable_->vm_incompatible &&
+            executable_->bytecode_chunk && executable_->fast_no_closures && executable_->closure_props_state == 0 &&
+            executable_->self_name_state >= 0 && executable_->self_name_state != 1 && is_derived_ctor() && !is_default_ctor() &&
+            !is_field_initializer() && !is_param_default() && !executable_->bytecode_chunk->needs_arguments &&
+            executable_->strict_directive_state >= 0 && ctx.is_in_constructor_call() && this_value.is_object()) {
+            const ClassSlots& slots = class_slots();
+            if (!slots.private_brands) {
+                Engine* env_engine = ctx.get_engine();
+                Context& env_ctx = *CallContextPool::acquire(env_engine, closure_context_ ? closure_context_ : &ctx);
+                struct PoolRelease {
+                    Context* c; Engine* e;
+                    ~PoolRelease() { CallContextPool::release(c, e); }
+                } env_release{&env_ctx, env_engine};
+                Environment* outer_env = get_closure_environment();
+                if (!outer_env && closure_context_) outer_env = closure_context_->get_lexical_environment();
+                if (!outer_env) outer_env = ctx.get_lexical_environment();
+                if (outer_env && !executable_->fast_no_closures) outer_env->mark_escaped();
+                Environment* call_env = Environment::create(Environment::Type::Function, outer_env, 0, 3);
+                env_ctx.set_lexical_environment(call_env);
+                env_ctx.set_variable_environment(call_env);
+                env_ctx.set_owned_env(call_env);
+                ExecContextScope gc_frame(&env_ctx);
+                env_ctx.set_strict_mode(true);
+                if (!ctx.get_new_target().is_undefined()) env_ctx.set_new_target(ctx.get_new_target());
+                env_ctx.set_this_binding(this_value.as_object());
+                env_ctx.set_this_needs_super(true);
+                env_ctx.set_super_called(false);
+                env_ctx.create_binding("this", this_value, true);
+                // The order the general path binds them in: the compiler laid the environment's slots out for it.
+                static const std::string* const k_home_object = Shape::intern("__home_object__");
+                static const std::string* const k_super = Shape::intern("__super__");
+                static const std::string* const k_super_is_static = Shape::intern("__super_is_static__");
+                static const std::string* const k_super_is_null = Shape::intern("__super_is_null__");
+                if (slots.home_object) call_env->create_binding_interned(k_home_object, Value(slots.home_object), false);
+                if (slots.super_ctor) {
+                    call_env->create_binding_interned(k_super, Value(slots.super_ctor), false);
+                    if (slots.is_static_method) call_env->create_binding_interned(k_super_is_static, Value(true), false);
+                }
+                if (slots.super_is_null) call_env->create_binding_interned(k_super_is_null, Value(true), false);
+                if (executable_->self_name_state == 1) env_ctx.create_binding(get_name(), Value(this), false);
+
+                Context* prev_context = Object::current_context_;
+                Object::current_context_ = &env_ctx;
+                Value vm_result = VM::run(*executable_->bytecode_chunk, env_ctx, args, nullptr, this);
+                Object::current_context_ = prev_context;
+
+                if (env_ctx.was_super_called()) {
+                    ctx.set_super_called(true);
+                    if (env_ctx.last_super_override()) {
+                        ctx.set_last_super_override(env_ctx.last_super_override());
+                        ctx.set_last_super_override_needs_reparent(env_ctx.last_super_override_needs_reparent());
+                    }
+                }
+                if (env_ctx.has_exception()) {
+                    ctx.throw_exception(env_ctx.get_exception(), true);
+                    return Value();
+                }
+                if (vm_result.is_undefined()) {
+                    Object* final_this = env_ctx.get_this_binding();
+                    if (final_this && final_this != this_value.as_object()) return Value(final_this);
+                }
+                return vm_result;
+            }
+        }
+    }
+
     return call_tree_walker(ctx, args, this_value);
 }
 
