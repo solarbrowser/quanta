@@ -1709,26 +1709,25 @@ void register_regexp_builtins(Context& ctx) {
                     return Value();
                 }
                 auto make_result = [self](const Value& value, bool done) {
-                    auto result = ObjectFactory::create_object();
                     Value stored_re = self->get_own_property("[[RegExpStringIteratorRegExp]]");
                     Object* stored_re_obj = stored_re.is_function()
                         ? static_cast<Object*>(stored_re.as_function()) : stored_re.as_object_or_null();
-                    Engine::fixup_new_object_realm(result.get(), regexp_realm_hint(stored_re_obj));
-                    result->set_property("value", value);
-                    result->set_property("done", Value(done));
-                    return Value(result.release());
+                    return Iterator::create_iterator_result(value, done, regexp_realm_hint(stored_re_obj));
                 };
                 if (self->get_own_property("[[RegExpStringIteratorDone]]").to_boolean()) {
                     return make_result(Value(), true);
                 }
                 Value r_v = self->get_own_property("[[RegExpStringIteratorRegExp]]");
                 Object* r_obj = r_v.is_function() ? static_cast<Object*>(r_v.as_function()) : r_v.as_object();
-                std::string s = self->get_own_property("[[RegExpStringIteratorString]]").to_string();
+                // The subject's own cell, not a copy of it: a copy cost its whole length at every match, and a fresh decode of it.
+                const Value subject = self->get_own_property("[[RegExpStringIteratorString]]");
+                const String* cell = subject.is_string() ? subject.as_string() : nullptr;
+                static const std::string kNoBytes;
                 bool global = self->get_own_property("[[RegExpStringIteratorGlobal]]").to_boolean();
                 bool full_unicode = self->get_own_property("[[RegExpStringIteratorUnicode]]").to_boolean();
 
                 Value match;
-                if (!regexp_exec_abstract(ctx, r_obj, s, match)) return Value();
+                if (!regexp_exec_abstract(ctx, r_obj, kNoBytes, match, cell)) return Value();
                 if (match.is_null() || match.is_undefined()) {
                     self->set_property("[[RegExpStringIteratorDone]]", Value(true));
                     return make_result(Value(), true);
@@ -1753,7 +1752,7 @@ void register_regexp_builtins(Context& ctx) {
                     size_t idx_sz = static_cast<size_t>(this_idx);
                     size_t next_idx = idx_sz + 1;
                     if (full_unicode) {
-                        std::u16string s16 = wtf8_to_utf16(s);
+                        std::u16string s16 = wtf8_to_utf16(subject.to_string());
                         if (idx_sz < s16.size() && s16[idx_sz] >= 0xD800 && s16[idx_sz] <= 0xDBFF) next_idx = idx_sz + 2;
                     }
                     bool ok = regexp_set_last_index(r_obj, static_cast<double>(next_idx));
@@ -1789,10 +1788,10 @@ void register_regexp_builtins(Context& ctx) {
                 if (!this_obj) { ctx.throw_type_error("RegExp.prototype[Symbol.matchAll] requires an object this value"); return Value(); }
                 // Step 2: S = ToString(string)
                 Value arg0_ma = args.empty() ? Value() : args[0];
-                std::string str;
+                Value subject_ma = arg0_ma;
                 if (arg0_ma.is_symbol()) { ctx.throw_type_error("Cannot convert Symbol to string"); return Value(); }
-                else if (arg0_ma.is_object() || arg0_ma.is_function()) { str = arg0_ma.to_property_key(); if (ctx.has_exception()) return Value(); }
-                else { str = arg0_ma.to_string(); }
+                else if (arg0_ma.is_object() || arg0_ma.is_function()) { subject_ma = Value(arg0_ma.to_property_key()); if (ctx.has_exception()) return Value(); }
+                else if (!arg0_ma.is_string()) { subject_ma = Value(arg0_ma.to_string()); }
                 // Step 3: C = SpeciesConstructor(rx, %RegExp%)
                 Object* spec_ctor = nullptr;
                 Value ctor_v = this_obj->get_property("constructor");
@@ -1858,7 +1857,7 @@ void register_regexp_builtins(Context& ctx) {
                 auto iterator = ObjectFactory::create_object();
                 iterator->initialize_prototype(regexp_string_iter_proto);
                 iterator->set_property_descriptor("[[RegExpStringIteratorRegExp]]", PropertyDescriptor(matcher_obj_v, PropertyAttributes::None));
-                iterator->set_property_descriptor("[[RegExpStringIteratorString]]", PropertyDescriptor(Value(str), PropertyAttributes::None));
+                iterator->set_property_descriptor("[[RegExpStringIteratorString]]", PropertyDescriptor(subject_ma, PropertyAttributes::None));
                 iterator->set_property_descriptor("[[RegExpStringIteratorGlobal]]", PropertyDescriptor(Value(global_ma), PropertyAttributes::None));
                 iterator->set_property_descriptor("[[RegExpStringIteratorUnicode]]", PropertyDescriptor(Value(full_unicode_ma), PropertyAttributes::None));
                 iterator->set_property_descriptor("[[RegExpStringIteratorDone]]", PropertyDescriptor(Value(false), PropertyAttributes::Writable));

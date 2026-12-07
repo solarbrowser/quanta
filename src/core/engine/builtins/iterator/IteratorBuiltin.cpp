@@ -24,18 +24,11 @@ static std::pair<Value, bool> iterator_helper_step(Context& ctx, const Value& it
         ctx.throw_type_error("Iterator helper's underlying next is not a function");
         return {Value(), true};
     }
-    Value result = next_method.as_function()->call(ctx, {}, iter_val);
-    if (ctx.has_exception()) return {Value(), true};
-    if (!result.is_object()) {
-        ctx.throw_type_error("Iterator result is not an object");
-        return {Value(), true};
-    }
-    Value done_val = result.as_object()->get_property("done");
-    if (ctx.has_exception()) return {Value(), true};
-    if (done_val.to_boolean()) return {Value(), true};
-    Value val = result.as_object()->get_property("value");
-    if (ctx.has_exception()) return {Value(), true};
-    return {val, false};
+    // for-of's own step: a builtin iterator or a generator is stepped without a {value, done} object to read back by name.
+    Value next = next_method, value;
+    bool done = false;
+    if (!ForOfStatement::iterator_step(ctx, iter_val, next, done, value) || ctx.has_exception() || done) return {Value(), true};
+    return {value, false};
 }
 
 // IteratorClose: a pending throw completion survives both a throwing "return"
@@ -78,11 +71,8 @@ static void iterator_helper_close(Context& ctx, const Value& iter_val) {
 }
 
 static Object* make_iter_result(const Value& value, bool done, Context* realm_hint = nullptr) {
-    auto result = ObjectFactory::create_object_with_slots(2);
-    Engine::fixup_new_object_realm(result.get(), realm_hint);
-    result->set_property("value", done ? Value() : value);
-    result->set_property("done", Value(done));
-    return result.release();
+    // (the shape every iterator result has, remembered there instead of two stores by name)
+    return Iterator::create_iterator_result(done ? Value() : value, done, realm_hint).as_object();
 }
 
 // Scaffolding shared by all Iterator Helpers: stores iter/next in internal slots (so the GC
@@ -346,7 +336,7 @@ void register_iterator_helpers(Context& ctx) {
                 Value next_method = it->get_property("next");
                 if (ctx.has_exception()) return Value();
                 auto a = ObjectFactory::create_array(); Engine::fixup_new_array_realm(a.get(), home_ctx); uint32_t i=0;
-                while(true){auto[v,d]=iterator_helper_step(ctx,Value(it),next_method); if(ctx.has_exception())return Value(); if(d)break; a->set_property(std::to_string(i++),v);}
+                while(true){auto[v,d]=iterator_helper_step(ctx,Value(it),next_method); if(ctx.has_exception())return Value(); if(d)break; if(!a->store_dense_element(i,v)) a->set_element(i,v); i++;}
                 a->set_length(i); return Value(a.release());
             },0);
         iter_proto_obj->set_property("toArray", Value(iter_toArray.release()));
