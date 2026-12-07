@@ -10,8 +10,31 @@
 #include "quanta/core/runtime/StackFloor.h"
 #include "minicoro.h"
 #include "quanta/core/runtime/FiberStackPool.h"
+#include <vector>
 
 namespace Quanta {
+
+struct FiberState;
+class ExecContextScope;
+class Engine;
+
+// What a suspended fiber's frames had put on the thread's root lists, taken off them while it is suspended (see
+// FiberState::owner_traced) and put back before it runs again.
+struct FiberHeldRoots {
+    std::vector<const void*> value_vectors;
+    std::vector<const void*> value_arrays;
+    struct Scopes { Engine* engine; ExecContextScope* head; ExecContextScope* tail; };
+    std::vector<Scopes> scopes;
+};
+void fiber_roots_enter(FiberState& fs, struct FiberRootMark& mark);
+void fiber_roots_leave(FiberState& fs, const struct FiberRootMark& mark);
+// Before a fiber is destroyed while suspended: what its frames had registered goes with it.
+void fiber_roots_forget(FiberState& fs);
+struct FiberRootMark {
+    size_t value_vectors = 0;
+    size_t value_arrays = 0;
+    std::vector<ExecContextScope*> scope_tops;
+};
 
 // A fiber's minicoro handle, kept out of the owning GC cell: mco_coro's
 // control block + saved-register area would bloat Generator/AsyncGenerator
@@ -30,6 +53,11 @@ struct FiberState {
     // Set by FiberRegistry::abandon_realm for a suspended fiber of a realm that was left: it is no longer a root, what its stack registered as roots is gone, and
     // whoever would resume it does nothing instead (its body will never run again).
     bool abandoned_ = false;
+    // The fiber belongs to a cell that traces it (a generator): while suspended it is not a root, and its stack and the roots
+    // its frames registered are marked only when the cell is. A fiber nothing resumes any more dies with its cell.
+    bool owner_traced = false;
+    bool holds_roots = false;   // (kept beside the cell, not in it: the cell's size is fixed)
+    bool suspended_in_owner() const { return owner_traced && suspend_sp && co; }
     bool abandoned() const { return abandoned_; }
     void abandon() { abandoned_ = true; }
 };
@@ -50,7 +78,14 @@ inline void quanta_fiber_resume(FiberState* fs) {
     // first time gets parsed where it is called -- has to be bounded by that
     // stack, not by the one this call came from.
     StackFloorScope floor(static_cast<const char*>(fs->co->stack_base), fs->co->stack_size);
+    if (!fs->owner_traced) {
+        mco_resume(fs->co);
+        return;
+    }
+    FiberRootMark mark;
+    fiber_roots_enter(*fs, mark);
     mco_resume(fs->co);
+    fiber_roots_leave(*fs, mark);
 }
 
 // mco_desc alloc_cb/dealloc_cb: routes minicoro's single combined allocation

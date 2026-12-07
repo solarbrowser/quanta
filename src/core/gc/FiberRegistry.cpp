@@ -8,6 +8,7 @@
 #include "quanta/core/engine/Realm.h"
 #include "quanta/core/gc/Collector.h"
 #include "quanta/core/runtime/FiberState.h"
+#include <unordered_map>
 #include <vector>
 
 namespace Quanta {
@@ -21,6 +22,12 @@ std::vector<FiberRegistry::Record>& records() {
     return r;
 }
 
+// Where each owner's record is: a program that drops generators unregisters them by the tens of thousands.
+std::unordered_map<const void*, size_t>& record_index() {
+    static thread_local std::unordered_map<const void*, size_t> m;
+    return m;
+}
+
 std::vector<const void*>& enter_sps() {
     static thread_local std::vector<const void*> s;
     return s;
@@ -31,18 +38,22 @@ std::vector<const void*>& enter_sps() {
 void FiberRegistry::register_fiber(const void* owner, const char* stack, size_t size,
                                    const FiberState* state, Object* owner_cell,
                                    std::function<void(Visitor&)> extra_roots, std::function<void()> on_abandon) {
+    record_index()[owner] = records().size();
     records().push_back({owner, stack, stack + size, state, owner_cell, std::move(extra_roots), g_current_realm ? g_current_realm->id() : 0, std::move(on_abandon)});
 }
 
 void FiberRegistry::unregister_fiber(const void* owner) {
     auto& r = records();
-    for (size_t i = 0; i < r.size(); i++) {
-        if (r[i].owner == owner) {
-            r[i] = r.back();
-            r.pop_back();
-            return;
-        }
+    auto& index = record_index();
+    const auto found = index.find(owner);
+    if (found == index.end()) return;
+    const size_t i = found->second;
+    index.erase(found);
+    if (i + 1 != r.size()) {
+        r[i] = std::move(r.back());
+        index[r[i].owner] = i;
     }
+    r.pop_back();
 }
 
 size_t FiberRegistry::abandon_realm(uint64_t realm_id) {

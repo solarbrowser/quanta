@@ -44,6 +44,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <unordered_set>
+#include <unordered_map>
 #include <vector>
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -1096,6 +1097,9 @@ void scan_stacks_t(V& v) {
     FiberRegistry::for_each([&](const FiberRegistry::Record& rec) {
         // An abandoned fiber is not a root: its stack, its registers and what its owner reports are not held for it any more.
         if (rec.state && rec.state->abandoned()) return;
+        // Nor is a suspended generator's, for marking: its cell marks it (trace_suspended_fiber). Asking whether a return
+        // address points into compiled code still looks at every stack.
+        if constexpr (std::is_same_v<V, MarkVisitor>) { if (rec.state && rec.state->suspended_in_owner()) return; }
         // A fiber's live region is [sp, stack_hi] -- stacks grow down, so
         // anything below the deepest point it currently reaches is dead. Take
         // the deepest of the three things that can be holding frames: where it
@@ -1464,7 +1468,7 @@ void run_minor_collection() {
     remembered_values().clear();
     // See FiberRegistry::Record::owner_cell for why these are minor roots.
     FiberRegistry::for_each([&](const FiberRegistry::Record& rec) {
-        if (rec.owner_cell && !Heap::is_retiring() && !(rec.state && rec.state->abandoned())) v.visit_object(rec.owner_cell);
+        if (rec.owner_cell && !Heap::is_retiring() && !(rec.state && (rec.state->abandoned() || rec.state->suspended_in_owner()))) v.visit_object(rec.owner_cell);
     });
     scan_stacks(v);
     auto t1 = std::chrono::steady_clock::now();
@@ -1631,7 +1635,7 @@ void scan_major_roots(MarkVisitor& v) {
     auto pr1 = std::chrono::steady_clock::now();
     // See FiberRegistry::Record::owner_cell for why these are roots here too.
     FiberRegistry::for_each([&](const FiberRegistry::Record& rec) {
-        if (rec.owner_cell && !Heap::is_retiring() && !(rec.state && rec.state->abandoned())) v.visit_object(rec.owner_cell);
+        if (rec.owner_cell && !Heap::is_retiring() && !(rec.state && (rec.state->abandoned() || rec.state->suspended_in_owner()))) v.visit_object(rec.owner_cell);
     });
     // revisit_context, not visit_context: root contexts must be re-traced
     // every slice, not only the first.
@@ -2216,6 +2220,89 @@ void Collector::pop_value_vector(const std::vector<Value>* vec) {
     for (size_t i = roots.size(); i-- > 0;) {
         if (roots[i] == vec) { roots.erase(roots.begin() + i); return; }
     }
+}
+
+static std::unordered_map<const FiberState*, FiberHeldRoots>& held_fiber_roots() {
+    static thread_local std::unordered_map<const FiberState*, FiberHeldRoots> held;
+    return held;
+}
+
+void fiber_roots_forget(FiberState& fs) {
+    if (!fs.holds_roots) return;
+    held_fiber_roots().erase(&fs);
+    fs.holds_roots = false;
+}
+
+void fiber_roots_enter(FiberState& fs, FiberRootMark& mark) {
+    // Back on the lists first, below the mark taken after, so that leaving takes them off again with whatever was added.
+    mark.value_vectors = value_vector_roots().size();
+    mark.value_arrays = value_array_roots().size();
+    for (Engine* engine : Engine::all_engines()) mark.scope_tops.push_back(engine->exec_top_scope());
+    if (!fs.holds_roots) return;
+    const FiberHeldRoots& held = held_fiber_roots()[&fs];
+    for (const void* p : held.value_vectors) value_vector_roots().push_back(static_cast<const std::vector<Value>*>(p));
+    for (const void* p : held.value_arrays) value_array_roots().push_back(static_cast<const FixedArray<Value>*>(p));
+    for (const FiberHeldRoots::Scopes& s : held.scopes) {
+        s.tail->relink_below(s.engine->exec_top_scope());
+        s.engine->set_exec_top_scope(s.head);
+    }
+    fiber_roots_forget(fs);
+}
+
+void fiber_roots_leave(FiberState& fs, const FiberRootMark& mark) {
+    // A fiber that ran to its end is destroyed by its owner: its frames have unwound and taken their roots with them.
+    FiberHeldRoots held;
+    auto& vectors = value_vector_roots();
+    if (vectors.size() > mark.value_vectors) {
+        held.value_vectors.assign(vectors.begin() + static_cast<std::ptrdiff_t>(mark.value_vectors), vectors.end());
+        vectors.resize(mark.value_vectors);
+    }
+    auto& arrays = value_array_roots();
+    if (arrays.size() > mark.value_arrays) {
+        held.value_arrays.assign(arrays.begin() + static_cast<std::ptrdiff_t>(mark.value_arrays), arrays.end());
+        arrays.resize(mark.value_arrays);
+    }
+    size_t i = 0;
+    for (Engine* engine : Engine::all_engines()) {
+        ExecContextScope* below = i < mark.scope_tops.size() ? mark.scope_tops[i] : nullptr;
+        ++i;
+        ExecContextScope* head = engine->exec_top_scope();
+        if (head == below) continue;
+        ExecContextScope* tail = head;
+        while (tail && tail->prev() != below) tail = tail->prev();
+        if (!tail) continue;
+        tail->relink_below(nullptr);
+        engine->set_exec_top_scope(below);
+        held.scopes.push_back({engine, head, tail});
+    }
+    if (!held.value_vectors.empty() || !held.value_arrays.empty() || !held.scopes.empty()) {
+        held_fiber_roots()[&fs] = std::move(held);
+        fs.holds_roots = true;
+    }
+}
+
+void Collector::trace_suspended_fiber(Visitor& v, const FiberState& fs) {
+    if (!fs.suspended_in_owner() || fs.abandoned() || Heap::is_retiring()) return;
+    MarkVisitor* mv = dynamic_cast<MarkVisitor*>(&v);
+    if (!mv) return;
+    const char* lo = static_cast<const char*>(fs.co->stack_base);
+    const char* hi = lo + fs.co->stack_size;
+    // The switch itself writes a little below the recorded point.
+    constexpr std::ptrdiff_t kSwitchMargin = 1024;
+    const char* from = fs.suspend_sp - lo > kSwitchMargin ? fs.suspend_sp - kSwitchMargin : lo;
+    scan_range(*mv, from, hi);
+    if (lo > reinterpret_cast<const char*>(fs.co)) scan_range(*mv, fs.co, lo);
+    if (!fs.holds_roots) return;
+    const auto found = held_fiber_roots().find(&fs);
+    if (found == held_fiber_roots().end()) return;
+    const FiberHeldRoots& held = found->second;
+    for (const void* p : held.value_vectors)
+        for (const Value& val : *static_cast<const std::vector<Value>*>(p)) v.visit(val);
+    for (const void* p : held.value_arrays) {
+        for (const Value& val : *static_cast<const FixedArray<Value>*>(p)) v.visit(val);
+    }
+    for (const FiberHeldRoots::Scopes& s : held.scopes)
+        for (ExecContextScope* scope = s.head; scope; scope = scope->prev()) v.visit_context(scope->context());
 }
 
 void Collector::stack_words_hit(const std::pair<uintptr_t, uintptr_t>* ranges, size_t n, bool* hit) {

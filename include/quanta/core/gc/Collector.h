@@ -231,6 +231,8 @@ public:
     static void push_value_array(const FixedArray<Value>* arr);
     // Forgets the roots registered from inside [lo, hi), the stack of a fiber that was abandoned.
     static void purge_stack_roots(const void* lo, const void* hi);
+    // Marks what a suspended fiber of a traced owner holds: its stack, its saved registers and the roots its frames registered.
+    static void trace_suspended_fiber(Visitor& v, const struct FiberState& fs);
     // Sets hit[i] when some word of this thread's stacks (the host stack and its fibers', registers included) lies in [ranges[i].first, ranges[i].second): machine code that has
     // a return address on a stack is still running, and must not be freed.
     static void stack_words_hit(const std::pair<uintptr_t, uintptr_t>* ranges, size_t n, bool* hit);

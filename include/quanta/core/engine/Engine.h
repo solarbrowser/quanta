@@ -413,6 +413,8 @@ public:
 
     Context* context() const { return ctx_; }
     ExecContextScope* prev() const { return prev_; }
+    // For a fiber's scopes, moved off the engine's chain while it is suspended and back before it runs.
+    void relink_below(ExecContextScope* below) { prev_ = below; }
 
     ExecContextScope(const ExecContextScope&) = delete;
     ExecContextScope& operator=(const ExecContextScope&) = delete;

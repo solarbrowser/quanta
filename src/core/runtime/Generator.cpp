@@ -43,6 +43,7 @@ void Generator::trace(Visitor& v) {
     v.visit(sent_value_);
     v.visit(throw_value_);
     v.visit(return_argument_);
+    Collector::trace_suspended_fiber(v, fiber_);
 }
 
 
@@ -125,6 +126,8 @@ void Generator::ensure_fiber() {
     desc.alloc_cb = fiber_alloc_cb;
     desc.dealloc_cb = fiber_dealloc_cb;
     mco_create(&fiber_.co, &desc);
+    static const bool strong = std::getenv("QUANTA_STRONG_GENERATORS") != nullptr;
+    fiber_.owner_traced = !strong;
     FiberRegistry::register_fiber(this, static_cast<char*>(fiber_.co->stack_base),
                                    fiber_.co->stack_size, &fiber_, this);
 }
@@ -136,6 +139,7 @@ Generator::~Generator() {
 void Generator::release_fiber() {
     if (!fiber_.co) return;
     FiberRegistry::unregister_fiber(this);
+    fiber_roots_forget(fiber_);
     EnvironmentRoot::purge(fiber_.co->stack_base, static_cast<char*>(fiber_.co->stack_base) + fiber_.co->stack_size);
     mco_destroy(fiber_.co);
     fiber_.co = nullptr;
@@ -162,6 +166,7 @@ Generator::GeneratorResult Generator::next(const Value& value) {
         GeneratorFrameGuard frame(&generator_context_->get_current_filename(), generator_function_);
         FiberEnterScope enter_scope;
         quanta_fiber_resume(&fiber_);
+        Collector::write_barrier(this);
     }
     current_generator_ = prev;
     if (state_ == State::Completed) release_fiber();
@@ -213,6 +218,7 @@ Generator::GeneratorResult Generator::return_value(const Value& value) {
         GeneratorFrameGuard frame(&generator_context_->get_current_filename(), generator_function_);
         FiberEnterScope enter_scope;
         quanta_fiber_resume(&fiber_);
+        Collector::write_barrier(this);
     }
     current_generator_ = prev;
     if (state_ == State::Completed) release_fiber();
@@ -269,6 +275,7 @@ Generator::GeneratorResult Generator::throw_exception(const Value& exception) {
         GeneratorFrameGuard frame(&generator_context_->get_current_filename(), generator_function_);
         FiberEnterScope enter_scope;
         quanta_fiber_resume(&fiber_);
+        Collector::write_barrier(this);
     }
     current_generator_ = prev;
     if (state_ == State::Completed) release_fiber();
