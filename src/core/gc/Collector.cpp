@@ -2238,16 +2238,7 @@ void fiber_roots_forget(FiberState& fs) {
     fs.holds_roots = false;
 }
 
-void fiber_roots_enter(FiberState& fs, FiberRootMark& mark) {
-    // Back on the lists first, below the mark taken after, so that leaving takes them off again with whatever was added.
-    mark.value_vectors = value_vector_roots().size();
-    mark.value_arrays = value_array_roots().size();
-    bool first = true;
-    for (Engine* engine : Engine::all_engines()) {
-        if (first) mark.first_scope_top = engine->exec_top_scope();
-        else mark.more_scope_tops.push_back(engine->exec_top_scope());
-        first = false;
-    }
+void fiber_roots_enter(FiberState& fs) {
     if (!fs.holds_roots) return;
     FiberHeldRoots& held = held_fiber_roots()[&fs];
     for (const void* p : held.value_vectors) value_vector_roots().push_back(static_cast<const std::vector<Value>*>(p));
@@ -2262,41 +2253,52 @@ void fiber_roots_enter(FiberState& fs, FiberRootMark& mark) {
     fs.holds_roots = false;
 }
 
-void fiber_roots_leave(FiberState& fs, const FiberRootMark& mark) {
+void fiber_roots_leave(FiberState& fs) {
     // A fiber that ran to its end is destroyed by its owner: its frames have unwound and taken their roots with them.
-    auto& vectors = value_vector_roots();
-    auto& arrays = value_array_roots();
-    bool scoped = false;
-    size_t i = 0;
+    if (!fs.co) return;
+    const char* lo = static_cast<const char*>(fs.co->stack_base);
+    const char* hi = lo + fs.co->stack_size;
+    const auto own = [lo, hi](const void* p) {
+        const char* c = static_cast<const char*>(p);
+        return c >= lo && c < hi;
+    };
+    FiberHeldRoots* held = nullptr;
+    const auto keep = [&]() -> FiberHeldRoots& {
+        if (!held) held = &held_fiber_roots()[&fs];
+        return *held;
+    };
+    const auto take = [&](auto& list, auto member) {
+        size_t out = 0;
+        for (size_t i = 0; i < list.size(); i++) {
+            if (own(list[i])) (keep().*member).push_back(list[i]);
+            else list[out++] = list[i];
+        }
+        list.resize(out);
+    };
+    take(value_vector_roots(), &FiberHeldRoots::value_vectors);
+    take(value_array_roots(), &FiberHeldRoots::value_arrays);
     for (Engine* engine : Engine::all_engines()) {
-        const ExecContextScope* below = i == 0 ? mark.first_scope_top : i - 1 < mark.more_scope_tops.size() ? mark.more_scope_tops[i - 1] : nullptr;
-        ++i;
-        scoped = scoped || engine->exec_top_scope() != below;
+        // The chain, parted into the fiber's own scopes and the rest, each keeping its order.
+        ExecContextScope* mine = nullptr;
+        ExecContextScope* mine_tail = nullptr;
+        ExecContextScope* rest = nullptr;
+        ExecContextScope* rest_tail = nullptr;
+        for (ExecContextScope* scope = engine->exec_top_scope(); scope;) {
+            ExecContextScope* below = scope->prev();
+            const bool is_mine = own(scope);
+            ExecContextScope*& head = is_mine ? mine : rest;
+            ExecContextScope*& tail = is_mine ? mine_tail : rest_tail;
+            if (tail) tail->relink_below(scope);
+            else head = scope;
+            tail = scope;
+            scope = below;
+        }
+        if (rest_tail) rest_tail->relink_below(nullptr);
+        if (mine_tail) mine_tail->relink_below(nullptr);
+        engine->set_exec_top_scope(rest);
+        if (mine) keep().scopes.push_back({engine, mine, mine_tail});
     }
-    if (vectors.size() <= mark.value_vectors && arrays.size() <= mark.value_arrays && !scoped) return;
-    FiberHeldRoots& held = held_fiber_roots()[&fs];
-    if (vectors.size() > mark.value_vectors) {
-        held.value_vectors.assign(vectors.begin() + static_cast<std::ptrdiff_t>(mark.value_vectors), vectors.end());
-        vectors.resize(mark.value_vectors);
-    }
-    if (arrays.size() > mark.value_arrays) {
-        held.value_arrays.assign(arrays.begin() + static_cast<std::ptrdiff_t>(mark.value_arrays), arrays.end());
-        arrays.resize(mark.value_arrays);
-    }
-    i = 0;
-    for (Engine* engine : Engine::all_engines()) {
-        ExecContextScope* below = i == 0 ? mark.first_scope_top : i - 1 < mark.more_scope_tops.size() ? mark.more_scope_tops[i - 1] : nullptr;
-        ++i;
-        ExecContextScope* head = engine->exec_top_scope();
-        if (head == below) continue;
-        ExecContextScope* tail = head;
-        while (tail && tail->prev() != below) tail = tail->prev();
-        if (!tail) continue;
-        tail->relink_below(nullptr);
-        engine->set_exec_top_scope(below);
-        held.scopes.push_back({engine, head, tail});
-    }
-    fs.holds_roots = true;
+    if (held) fs.holds_roots = true;
 }
 
 void Collector::trace_suspended_fiber(Visitor& v, const FiberState& fs) {
@@ -2323,8 +2325,14 @@ void Collector::trace_held_fiber_roots(Visitor& v, const FiberState& fs) {
     for (const void* p : held.value_arrays) {
         for (const Value& val : *static_cast<const FixedArray<Value>*>(p)) v.visit(val);
     }
-    for (const FiberHeldRoots::Scopes& s : held.scopes)
-        for (ExecContextScope* scope = s.head; scope; scope = scope->prev()) v.visit_context(scope->context());
+    // Traced again at every slice of a major, as the contexts on the chain are: their own fields have no barrier.
+    MarkVisitor* mv = dynamic_cast<MarkVisitor*>(&v);
+    for (const FiberHeldRoots::Scopes& s : held.scopes) {
+        for (ExecContextScope* scope = s.head; scope; scope = scope->prev()) {
+            if (mv) mv->revisit_context(scope->context());
+            else v.visit_context(scope->context());
+        }
+    }
 }
 
 void Collector::stack_words_hit(const std::pair<uintptr_t, uintptr_t>* ranges, size_t n, bool* hit) {

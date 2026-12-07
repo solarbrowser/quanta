@@ -18,25 +18,19 @@ struct FiberState;
 class ExecContextScope;
 class Engine;
 
-// What a suspended fiber's frames had put on the thread's root lists, taken off them while it is suspended (see
-// FiberState::owner_traced) and put back before it runs again.
+// What a suspended fiber's frames had put on the thread's root lists, taken off them while it is suspended and put back
+// before it runs again. Only what lies on the fiber's own stack is its: a fiber destroyed while suspended never unwinds, so
+// those would dangle. A root registered while it happened to be running, and kept anywhere else, is not.
 struct FiberHeldRoots {
     std::vector<const void*> value_vectors;
     std::vector<const void*> value_arrays;
     struct Scopes { Engine* engine; ExecContextScope* head; ExecContextScope* tail; };
     std::vector<Scopes> scopes;
 };
-void fiber_roots_enter(FiberState& fs, struct FiberRootMark& mark);
-void fiber_roots_leave(FiberState& fs, const struct FiberRootMark& mark);
+void fiber_roots_enter(FiberState& fs);
+void fiber_roots_leave(FiberState& fs);
 // Before a fiber is destroyed while suspended: what its frames had registered goes with it.
 void fiber_roots_forget(FiberState& fs);
-struct FiberRootMark {
-    size_t value_vectors = 0;
-    size_t value_arrays = 0;
-    // The top of each engine's scope chain; a thread has one engine as a rule, which is not worth an allocation per resume.
-    ExecContextScope* first_scope_top = nullptr;
-    std::vector<ExecContextScope*> more_scope_tops;
-};
 
 // A fiber's minicoro handle, kept out of the owning GC cell: mco_coro's
 // control block + saved-register area would bloat Generator/AsyncGenerator
@@ -90,10 +84,9 @@ inline void quanta_fiber_resume(FiberState* fs) {
         mco_resume(fs->co);
         return;
     }
-    FiberRootMark mark;
-    fiber_roots_enter(*fs, mark);
+    fiber_roots_enter(*fs);
     mco_resume(fs->co);
-    fiber_roots_leave(*fs, mark);
+    fiber_roots_leave(*fs);
 }
 
 // mco_desc alloc_cb/dealloc_cb: routes minicoro's single combined allocation
