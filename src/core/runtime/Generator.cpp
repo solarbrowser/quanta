@@ -128,6 +128,7 @@ void Generator::ensure_fiber() {
     mco_create(&fiber_.co, &desc);
     static const bool strong = std::getenv("QUANTA_STRONG_GENERATORS") != nullptr;
     fiber_.owner_traced = !strong;
+    fiber_.weak_capable = !strong;
     FiberRegistry::register_fiber(this, static_cast<char*>(fiber_.co->stack_base),
                                    fiber_.co->stack_size, &fiber_, this);
 }

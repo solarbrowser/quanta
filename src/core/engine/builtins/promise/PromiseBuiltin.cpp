@@ -301,6 +301,7 @@ void register_promise_builtins(Context& ctx) {
             
             // Invisible-capture rule: the resolve/reject closures hold the
             // promise only in lambda storage; mirror it as a traced property.
+            static_cast<Promise*>(promise.get())->mark_settlers_traced();
             resolve_fn->set_property("[[Promise]]", Value(promise.get()));
             reject_fn->set_property("[[Promise]]", Value(promise.get()));
 

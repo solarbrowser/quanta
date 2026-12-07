@@ -1152,6 +1152,8 @@ public:
         Generator, AsyncGenerator, AsyncIterator,
         ArrayIterator, StringIterator, MapIterator, SetIterator,
         ModuleNamespace, DeferredNamespace, ImportBinding,
+        // What holds a suspended async function (AsyncHold).
+        AsyncHold,
         // An embedder-defined native object (DOMObject): the concrete type is
         // open-ended, so trace/destroy dispatch through a per-type table
         // instead of one more case here per class.

@@ -75,7 +75,15 @@ public:
     static constexpr size_t STACK_SIZE = 2 * 1024 * 1024;
     std::unique_ptr<FiberState> fiber_ = std::make_unique<FiberState>();
 
+    // Suspending on a promise that is still pending: the fiber stops being a root, and is marked by the cell returned,
+    // which the reactions that would resume it must name. Null where it stays a root (a module body, or a promise whose
+    // settlers are not known to hold it).
+    class Object* hold_until_resumed(const class Promise* awaited);
+    void resumed();
+    void trace_state(class Visitor& v);
+
 private:
+    class Object* hold_ = nullptr;
     AsyncFunction* owner_fn_;
     // Owned here, not by the module's parse tree: the tree is gone by the time
     // a suspended module body resumes. The roots go with it -- nothing else
@@ -88,6 +96,17 @@ private:
     void start_fiber();
 };
 
+
+// A suspended async function, as the collector sees it: reached from the reactions of the promise it waits for, and from
+// nowhere else, so that it goes when they can no longer be called.
+class AsyncHold : public CustomObjectBase {
+public:
+    explicit AsyncHold(std::shared_ptr<AsyncExecutor> executor);
+    void trace(class Visitor& v);
+
+private:
+    std::shared_ptr<AsyncExecutor> executor_;
+};
 
 class Parameter;
 

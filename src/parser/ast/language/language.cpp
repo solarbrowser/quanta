@@ -2363,6 +2363,9 @@ Value perform_await(Context& ctx, Value awaited, bool has_argument) {
                 [wrapped_raw](Context&, std::span<const Value> args, Value receiver) -> Value {
                     wrapped_raw->reject(args.empty() ? Value() : args[0]); return Value();
                 });
+            // (see await_value: the thenable may keep these and call them long after)
+            res_fn->set_internal_slot("__owner_", Value(wrapped_raw));
+            rej_fn->set_internal_slot("__owner_", Value(wrapped_raw));
             wrapped_raw->set_internal_slot("__tr_", Value(res_fn.release()));
             wrapped_raw->set_internal_slot("__tj_", Value(rej_fn.release()));
             Object* thenable_obj = expr_val.as_object();
@@ -2404,6 +2407,10 @@ Value perform_await(Context& ctx, Value awaited, bool has_argument) {
                     self->resume(reason, true);
                     return Value();
                 });
+            if (Object* hold = exec->hold_until_resumed(awaited_promise)) {
+                on_f->set_internal_slot("__async_", Value(hold));
+                on_r->set_internal_slot("__async_", Value(hold));
+            }
             std::string key = std::to_string(reinterpret_cast<uintptr_t>(exec));
             Function* ff_tmp_ = on_f.get(); Function* fr_tmp_ = on_r.get();
             awaited_promise->set_internal_slot("__af_" + key, Value(on_f.release()));
@@ -2419,6 +2426,7 @@ Value perform_await(Context& ctx, Value awaited, bool has_argument) {
         }
 
         quanta_fiber_yield(exec->fiber_.get());
+        exec->resumed();
         exec->outer_promise_->delete_internal_slot(aw_pin_key);
         exec->outer_promise_->delete_internal_slot(aw_pin_key + "_v");
 

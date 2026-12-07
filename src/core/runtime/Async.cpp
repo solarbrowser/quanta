@@ -103,12 +103,48 @@ void AsyncExecutor::start_fiber() {
             v.visit_object(owner_fn_);
         },
         // Abandoned (its realm was left while it waited): the hold the engine keeps on its context for as long as the body may run is given back.
-        [this] { if (!module_chunk_ && exec_context_) EventLoop::instance().release_context(exec_context_); });
+        [this] { if (!module_chunk_ && exec_context_ && !fiber_->weak_capable) EventLoop::instance().release_context(exec_context_); });
+    static const bool strong = std::getenv("QUANTA_STRONG_ASYNC") != nullptr;
+    fiber_->weak_capable = !module_chunk_ && !strong;
 
+}
+
+Object* AsyncExecutor::hold_until_resumed(const Promise* awaited) {
+    // Only for a promise whose settlers are known to hold it: the engine's own promises are held by pointers the collector
+    // does not see in places, which the fiber being a root has covered.
+    if (!fiber_->weak_capable || !awaited->settlers_traced()) return nullptr;
+    hold_ = new AsyncHold(shared_from_this());
+    fiber_->owner_traced = true;
+    return hold_;
+}
+
+void AsyncExecutor::resumed() {
+    fiber_->owner_traced = false;
+    hold_ = nullptr;
+}
+
+void AsyncExecutor::trace_state(Visitor& v) {
+    if (!fiber_->owner_traced) return;   // (running, or waiting for a job: it is a root then)
+    v.visit_object(outer_promise_);
+    v.visit_context(exec_context_);
+    v.visit(await_result_);
+    v.visit_object(owner_fn_);
+    Collector::trace_suspended_fiber(v, *fiber_);
+}
+
+AsyncHold::AsyncHold(std::shared_ptr<AsyncExecutor> executor)
+    : CustomObjectBase(ObjectType::Custom), executor_(std::move(executor)) {
+    set_custom_kind(CustomKind::AsyncHold);
+}
+
+void AsyncHold::trace(Visitor& v) {
+    Object::trace_default(v);
+    if (executor_) executor_->trace_state(v);
 }
 
 AsyncExecutor::~AsyncExecutor() {
     FiberRegistry::unregister_fiber(this);
+    fiber_roots_forget(*fiber_);
     if (fiber_->co) {
         EnvironmentRoot::purge(fiber_->co->stack_base, static_cast<char*>(fiber_->co->stack_base) + fiber_->co->stack_size);
         mco_destroy(fiber_->co);
@@ -185,7 +221,7 @@ void AsyncExecutor::fiber_entry(mco_coro* co) {
     // Function is fully done and won't be resumed again -- release the retain taken in AsyncFunction::call.
     // A module's context is borrowed and the module keeps it: there is no
     // retain of ours to give back.
-    if (!self->module_chunk_) EventLoop::instance().release_context(ctx);
+    if (!self->module_chunk_ && !self->fiber_->weak_capable) EventLoop::instance().release_context(ctx);
 
     // Return control to whoever called run()/resume()
     quanta_fiber_yield(self->fiber_.get());
@@ -203,6 +239,8 @@ void AsyncExecutor::run() {
     {
         FiberEnterScope enter_scope;
         quanta_fiber_resume(fiber_.get());  // enter or re-enter fiber
+        // It suspended weakly: what is on its stack now is an edge of the cell that holds it.
+        if (fiber_->owner_traced && hold_) Collector::write_barrier(hold_);
     }
     Object::current_context_ = prev_context;
     current_ = prev;
@@ -259,6 +297,7 @@ Value AsyncFunction::call(Context& ctx, std::span<const Value> args, Value recei
     ctx.mark_exposed_to_escape();
     auto promise_obj = ObjectFactory::create_promise(&ctx);
     Promise* promise_raw = static_cast<Promise*>(promise_obj.get());
+    promise_raw->mark_settlers_traced();
     Value promise_value(promise_obj.release());
 
     // Create a persistent function-level context for this execution
@@ -515,7 +554,8 @@ Value AsyncFunction::call(Context& ctx, std::span<const Value> args, Value recei
     // afterwards would leave a +1 nobody is ever coming back to drop, which
     // pins the Context in the survivor pool for the rest of the process.
     Context* exec_ctx_raw = executor->exec_context_owned_.get();
-    if (exec_ctx_raw) EventLoop::instance().retain_context(exec_ctx_raw);
+    // (A function that can be held weakly is not retained: its context is marked by what marks the fiber.)
+    if (exec_ctx_raw && !executor->fiber_->weak_capable) EventLoop::instance().retain_context(exec_ctx_raw);
 
     executor->run();
 

@@ -1669,6 +1669,10 @@ bool await_value(Context& ctx, const Value& value, Value& out_result) {
             [wrapped_raw](Context&, std::span<const Value> args, Value receiver) -> Value {
                 wrapped_raw->reject(args.empty() ? Value() : args[0]); return Value();
             }, 1);
+        // The functions hold the wrapper only in lambda storage, which the collector cannot see, and the thenable may keep
+        // them and call them long after.
+        res_fn->set_internal_slot("__owner_", Value(wrapped_raw));
+        rej_fn->set_internal_slot("__owner_", Value(wrapped_raw));
         wrapped_raw->set_internal_slot("__tr_", Value(res_fn.release()));
         wrapped_raw->set_internal_slot("__tj_", Value(rej_fn.release()));
         Object* thenable_obj = value.as_object();
@@ -1745,6 +1749,10 @@ bool await_value(Context& ctx, const Value& value, Value& out_result) {
                     self->resume(reason, true);
                     return Value();
                 });
+            if (Object* hold = exec->hold_until_resumed(awaited_promise)) {
+                on_f->set_internal_slot("__async_", Value(hold));
+                on_r->set_internal_slot("__async_", Value(hold));
+            }
             awaited_promise->then(on_f.release(), on_r.release());
         } else {
             auto self = exec->shared_from_this();
@@ -1753,6 +1761,7 @@ bool await_value(Context& ctx, const Value& value, Value& out_result) {
         }
         exec->await_result_ = wrapped_keepalive.is_undefined() ? value : wrapped_keepalive;
         quanta_fiber_yield(exec->fiber_.get());
+        exec->resumed();
         if (exec->await_is_throw_) {
             out_result = exec->await_result_;
             exec->await_is_throw_ = false;

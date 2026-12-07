@@ -33,7 +33,9 @@ void fiber_roots_forget(FiberState& fs);
 struct FiberRootMark {
     size_t value_vectors = 0;
     size_t value_arrays = 0;
-    std::vector<ExecContextScope*> scope_tops;
+    // The top of each engine's scope chain; a thread has one engine as a rule, which is not worth an allocation per resume.
+    ExecContextScope* first_scope_top = nullptr;
+    std::vector<ExecContextScope*> more_scope_tops;
 };
 
 // A fiber's minicoro handle, kept out of the owning GC cell: mco_coro's
@@ -56,6 +58,9 @@ struct FiberState {
     // The fiber belongs to a cell that traces it (a generator): while suspended it is not a root, and its stack and the roots
     // its frames registered are marked only when the cell is. A fiber nothing resumes any more dies with its cell.
     bool owner_traced = false;
+    // Whether owner_traced can ever be set: such a fiber's registered roots are taken off the thread's lists at every
+    // suspension (one that is a root meanwhile has them marked from here).
+    bool weak_capable = false;
     bool holds_roots = false;   // (kept beside the cell, not in it: the cell's size is fixed)
     bool suspended_in_owner() const { return owner_traced && suspend_sp && co; }
     bool abandoned() const { return abandoned_; }
@@ -78,7 +83,7 @@ inline void quanta_fiber_resume(FiberState* fs) {
     // first time gets parsed where it is called -- has to be bounded by that
     // stack, not by the one this call came from.
     StackFloorScope floor(static_cast<const char*>(fs->co->stack_base), fs->co->stack_size);
-    if (!fs->owner_traced) {
+    if (!fs->weak_capable) {
         mco_resume(fs->co);
         return;
     }

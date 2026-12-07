@@ -488,6 +488,7 @@ Value Promise::withResolvers(Context& ctx, std::span<const Value> args, Value re
 
     auto promise_obj = ObjectFactory::create_promise(Object::current_context_);
     auto* promise = static_cast<Promise*>(promise_obj.release());
+    promise->mark_settlers_traced();
     auto result_obj = ObjectFactory::create_object();
 
     auto resolve_fn = ObjectFactory::create_native_function("resolve",

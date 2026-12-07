@@ -3308,6 +3308,7 @@ void CustomObjectBase::trace(Visitor& v) {
     switch (get_custom_kind()) {
         case CustomKind::Generator: static_cast<Generator*>(this)->trace(v); return;
         case CustomKind::AsyncGenerator: static_cast<AsyncGenerator*>(this)->trace(v); return;
+        case CustomKind::AsyncHold: static_cast<AsyncHold*>(this)->trace(v); return;
         case CustomKind::ArrayIterator: static_cast<ArrayIterator*>(this)->trace(v); return;
         case CustomKind::MapIterator: static_cast<MapIterator*>(this)->trace(v); return;
         case CustomKind::SetIterator: static_cast<SetIterator*>(this)->trace(v); return;

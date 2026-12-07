@@ -1130,7 +1130,10 @@ void scan_stacks_t(V& v) {
             }
         }
         // A fiber of the heap being retired is going with it, and what it holds with it.
-        if constexpr (std::is_same_v<V, MarkVisitor>) { if (rec.extra_roots && !Heap::is_retiring()) rec.extra_roots(v); }
+        if constexpr (std::is_same_v<V, MarkVisitor>) {
+            if (rec.state && !Heap::is_retiring()) Collector::trace_held_fiber_roots(v, *rec.state);
+            if (rec.extra_roots && !Heap::is_retiring()) rec.extra_roots(v);
+        }
     });
 }
 
@@ -1318,6 +1321,7 @@ size_t run_sweep(bool minor) {
                             case CK::Generator: static_cast<Generator*>(cob)->~Generator(); break;
                             case CK::AsyncGenerator: static_cast<AsyncGenerator*>(cob)->~AsyncGenerator(); break;
                             case CK::AsyncIterator: static_cast<AsyncIterator*>(cob)->~AsyncIterator(); break;
+                            case CK::AsyncHold: static_cast<AsyncHold*>(cob)->~AsyncHold(); break;
                             case CK::ArrayIterator: static_cast<ArrayIterator*>(cob)->~ArrayIterator(); break;
                             case CK::StringIterator: static_cast<StringIterator*>(cob)->~StringIterator(); break;
                             case CK::MapIterator: static_cast<MapIterator*>(cob)->~MapIterator(); break;
@@ -2227,8 +2231,9 @@ static std::unordered_map<const FiberState*, FiberHeldRoots>& held_fiber_roots()
     return held;
 }
 
+// (The entry stays for as long as its fiber does, its vectors' room with it: a fiber suspends and resumes many times.)
 void fiber_roots_forget(FiberState& fs) {
-    if (!fs.holds_roots) return;
+    if (!fs.weak_capable) return;
     held_fiber_roots().erase(&fs);
     fs.holds_roots = false;
 }
@@ -2237,34 +2242,50 @@ void fiber_roots_enter(FiberState& fs, FiberRootMark& mark) {
     // Back on the lists first, below the mark taken after, so that leaving takes them off again with whatever was added.
     mark.value_vectors = value_vector_roots().size();
     mark.value_arrays = value_array_roots().size();
-    for (Engine* engine : Engine::all_engines()) mark.scope_tops.push_back(engine->exec_top_scope());
+    bool first = true;
+    for (Engine* engine : Engine::all_engines()) {
+        if (first) mark.first_scope_top = engine->exec_top_scope();
+        else mark.more_scope_tops.push_back(engine->exec_top_scope());
+        first = false;
+    }
     if (!fs.holds_roots) return;
-    const FiberHeldRoots& held = held_fiber_roots()[&fs];
+    FiberHeldRoots& held = held_fiber_roots()[&fs];
     for (const void* p : held.value_vectors) value_vector_roots().push_back(static_cast<const std::vector<Value>*>(p));
     for (const void* p : held.value_arrays) value_array_roots().push_back(static_cast<const FixedArray<Value>*>(p));
     for (const FiberHeldRoots::Scopes& s : held.scopes) {
         s.tail->relink_below(s.engine->exec_top_scope());
         s.engine->set_exec_top_scope(s.head);
     }
-    fiber_roots_forget(fs);
+    held.value_vectors.clear();
+    held.value_arrays.clear();
+    held.scopes.clear();
+    fs.holds_roots = false;
 }
 
 void fiber_roots_leave(FiberState& fs, const FiberRootMark& mark) {
     // A fiber that ran to its end is destroyed by its owner: its frames have unwound and taken their roots with them.
-    FiberHeldRoots held;
     auto& vectors = value_vector_roots();
+    auto& arrays = value_array_roots();
+    bool scoped = false;
+    size_t i = 0;
+    for (Engine* engine : Engine::all_engines()) {
+        const ExecContextScope* below = i == 0 ? mark.first_scope_top : i - 1 < mark.more_scope_tops.size() ? mark.more_scope_tops[i - 1] : nullptr;
+        ++i;
+        scoped = scoped || engine->exec_top_scope() != below;
+    }
+    if (vectors.size() <= mark.value_vectors && arrays.size() <= mark.value_arrays && !scoped) return;
+    FiberHeldRoots& held = held_fiber_roots()[&fs];
     if (vectors.size() > mark.value_vectors) {
         held.value_vectors.assign(vectors.begin() + static_cast<std::ptrdiff_t>(mark.value_vectors), vectors.end());
         vectors.resize(mark.value_vectors);
     }
-    auto& arrays = value_array_roots();
     if (arrays.size() > mark.value_arrays) {
         held.value_arrays.assign(arrays.begin() + static_cast<std::ptrdiff_t>(mark.value_arrays), arrays.end());
         arrays.resize(mark.value_arrays);
     }
-    size_t i = 0;
+    i = 0;
     for (Engine* engine : Engine::all_engines()) {
-        ExecContextScope* below = i < mark.scope_tops.size() ? mark.scope_tops[i] : nullptr;
+        ExecContextScope* below = i == 0 ? mark.first_scope_top : i - 1 < mark.more_scope_tops.size() ? mark.more_scope_tops[i - 1] : nullptr;
         ++i;
         ExecContextScope* head = engine->exec_top_scope();
         if (head == below) continue;
@@ -2275,10 +2296,7 @@ void fiber_roots_leave(FiberState& fs, const FiberRootMark& mark) {
         engine->set_exec_top_scope(below);
         held.scopes.push_back({engine, head, tail});
     }
-    if (!held.value_vectors.empty() || !held.value_arrays.empty() || !held.scopes.empty()) {
-        held_fiber_roots()[&fs] = std::move(held);
-        fs.holds_roots = true;
-    }
+    fs.holds_roots = true;
 }
 
 void Collector::trace_suspended_fiber(Visitor& v, const FiberState& fs) {
@@ -2292,6 +2310,10 @@ void Collector::trace_suspended_fiber(Visitor& v, const FiberState& fs) {
     const char* from = fs.suspend_sp - lo > kSwitchMargin ? fs.suspend_sp - kSwitchMargin : lo;
     scan_range(*mv, from, hi);
     if (lo > reinterpret_cast<const char*>(fs.co)) scan_range(*mv, fs.co, lo);
+    trace_held_fiber_roots(v, fs);
+}
+
+void Collector::trace_held_fiber_roots(Visitor& v, const FiberState& fs) {
     if (!fs.holds_roots) return;
     const auto found = held_fiber_roots().find(&fs);
     if (found == held_fiber_roots().end()) return;

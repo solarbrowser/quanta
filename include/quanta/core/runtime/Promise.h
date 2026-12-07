@@ -40,6 +40,9 @@ private:
     // [[PromiseIsHandled]]. Sits here to land in the padding the following
     // Value's alignment already leaves behind.
     bool is_handled_ = false;
+    // Everything that can settle it reaches it by an edge the collector sees (resolve and reject of its constructor, or the
+    // async function it is the result of): an async function that waits for it need not be a root.
+    bool settlers_traced_ = false;
     Value value_;
     std::vector<ThenRecord> then_records_;
     Context* context_;
@@ -67,6 +70,8 @@ public:
     static Value withResolvers(Context& ctx, std::span<const Value> args, Value receiver);
     static Value try_method(Context& ctx, std::span<const Value> args, Value receiver);
     
+    void mark_settlers_traced() { settlers_traced_ = true; }
+    bool settlers_traced() const { return settlers_traced_; }
     PromiseState get_state() const { return state_; }
     // The context the promise was made in, and so the realm it belongs to.
     Context* creation_context() const { return context_; }
