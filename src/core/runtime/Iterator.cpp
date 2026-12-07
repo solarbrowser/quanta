@@ -89,6 +89,18 @@ static Context* iterator_realm_hint(Iterator* iterator) {
     }
 }
 
+namespace {
+// [key, value] of an entries() step: an element at a time through set_element, each looked "length" up by name.
+std::unique_ptr<Object> make_entry_pair(const Value& first, const Value& second) {
+    const Value both[2] = {first, second};   // (on the stack, where the collector sees them while the array is made)
+    auto pair = ObjectFactory::create_array_with_room(2);
+    pair->set_length(2);
+    pair->reserve_elements(2);
+    pair->fill_new_array(both, 2);
+    return pair;
+}
+}
+
 Value Iterator::iterator_next(Context& ctx, std::span<const Value> args, Value receiver) {
     (void)args;
 
@@ -335,9 +347,7 @@ Iterator::IteratorResult ArrayIterator::next_impl() {
             return IteratorResult(element, false);
             
         case Kind::Entries: {
-            auto entry_array = ObjectFactory::create_array(2);
-            entry_array->set_element(0, Value(static_cast<double>(index_)));
-            entry_array->set_element(1, element);
+            auto entry_array = make_entry_pair(Value(static_cast<double>(index_)), element);
             index_++;
             return IteratorResult(Value(entry_array.release()), false);
         }
@@ -419,9 +429,7 @@ Iterator::IteratorResult MapIterator::next_impl() {
             return IteratorResult(value, false);
             
         case Kind::Entries: {
-            auto entry_array = ObjectFactory::create_array(2);
-            entry_array->set_element(0, key);
-            entry_array->set_element(1, value);
+            auto entry_array = make_entry_pair(key, value);
             return IteratorResult(Value(entry_array.release()), false);
         }
     }
@@ -458,9 +466,7 @@ Iterator::IteratorResult SetIterator::next_impl() {
             return IteratorResult(value, false);
             
         case Kind::Entries: {
-            auto entry_array = ObjectFactory::create_array(2);
-            entry_array->set_element(0, value);
-            entry_array->set_element(1, value);
+            auto entry_array = make_entry_pair(value, value);
             return IteratorResult(Value(entry_array.release()), false);
         }
     }

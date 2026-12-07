@@ -93,16 +93,14 @@ void append_spread_values(Context& ctx, const Value& spread_value, std::vector<V
                     ctx.throw_type_error("Iterator has no callable next method");
                     return;
                 }
+                // for-of's own step: a builtin iterator or a generator is stepped without a {value, done} object.
                 for (;;) {
                     Collector::safepoint();
-                    Value res = next_fn.as_function()->call(ctx, {}, iter_obj);
-                    if (ctx.has_exception()) return;
-                    if (!res.is_object()) {
-                        ctx.throw_type_error("Iterator result is not an object");
-                        return;
-                    }
-                    if (res.as_object()->get_property("done").to_boolean()) break;
-                    arg_values.push_back(res.as_object()->get_property("value"));
+                    bool done = false;
+                    Value step_value;
+                    if (!ForOfStatement::iterator_step(ctx, iter_obj, next_fn, done, step_value) || ctx.has_exception()) return;
+                    if (done) break;
+                    arg_values.push_back(step_value);
                 }
             } else if (spread_value.is_string()) {
                 const std::string& str = spread_value.as_string()->str();

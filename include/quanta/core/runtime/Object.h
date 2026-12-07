@@ -1974,6 +1974,13 @@ public:
     // The node of parameter i when it has something to run (a default or a pattern), else null.
     const class Parameter* parameter_node(size_t i) const;
     bool is_native() const { return is_native_; }
+    // Whether this is a native function whose body is that plain function (a builtin a caller can do the work of itself).
+    bool runs_native(Value (*body)(Context&, std::span<const Value>, Value)) const {
+        const NativeFunctionData* data = native_data();
+        if (!data || has_construct_native_) return false;
+        const auto* target = data->fn.target<Value (*)(Context&, std::span<const Value>, Value)>();
+        return target && *target == body;
+    }
     bool native_captures_ctx() const { return native_captures_ctx_; }
     // For natives that read and compute only: no closure over the context, no
     // queued job, nothing stored anywhere the call does not own.

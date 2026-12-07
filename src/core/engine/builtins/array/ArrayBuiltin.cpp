@@ -1443,11 +1443,16 @@ void register_array_builtins(Context& ctx, Object* function_prototype) {
             double end = end_raw < 0 ? std::max(length + end_raw, 0.0) : std::min(end_raw, length);
 
             bool fill_fast = dense_fast(this_obj);
+            // An ordinary array's holes (`new Array(n).fill(x)` is all holes): with nothing on it or above it that a
+            // write to an index could run into, the element write is [[Set]] there too.
+            const bool holes_fast = this_obj->get_type() == Object::ObjectType::Array && !this_obj->has_index_descriptor() &&
+                                    this_obj->is_extensible() && this_obj->has_plain_array_length() &&
+                                    this_obj->proto_chain_has_no_indices() && end <= 4294967294.0;
             for (double k = start; k < end; k++) {
                 // Within a dense array the receiver already owns the index, so
                 // [[Set]] never reaches the prototype and the element write is
                 // the same operation.
-                if (fill_fast && k < this_obj->element_count()) {
+                if (holes_fast || (fill_fast && k < this_obj->element_count())) {
                     this_obj->set_element(static_cast<uint32_t>(k), fill_value);
                     if (ctx.has_exception()) return Value();
                     continue;

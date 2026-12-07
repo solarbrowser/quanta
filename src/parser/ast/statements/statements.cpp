@@ -1135,6 +1135,26 @@ bool ForOfStatement::iterator_step(Context& ctx, const Value& iterator, Value& n
     }
     Value result;
     bool have_result = false;
+    // The builtin `next` of an array, string, Map or Set iterator: the {value, done} it makes is read and dropped here, so the
+    // step is taken without making it.
+    if (iterator.is_object() && next_fn.as_function()->runs_native(&Iterator::iterator_next)) {
+        Object* iter_obj = iterator.as_object();
+        if (iter_obj->get_type() == Object::ObjectType::Custom) {
+            using CK = CustomObjectBase::CustomKind;
+            const CK kind = static_cast<CustomObjectBase*>(iter_obj)->get_custom_kind();
+            if (kind == CK::ArrayIterator || kind == CK::MapIterator || kind == CK::SetIterator || kind == CK::StringIterator) {
+                // (A typed array resized out from under its iterator is `next`'s to report.)
+                Object* target = kind == CK::ArrayIterator ? static_cast<ArrayIterator*>(iter_obj)->get_array() : nullptr;
+                if (!(target && target->is_typed_array())) {
+                    auto step = static_cast<Iterator*>(iter_obj)->next();
+                    if (ctx.has_exception()) return false;
+                    out_done = step.done;
+                    if (!out_done) out_value = step.value;
+                    return true;
+                }
+            }
+        }
+    }
     // `next` resolved to the exact function %GeneratorPrototype%.next still is
     // -- the same identity check the array-index form above relies on, since
     // GetIterator read `.next` once for the whole loop and a mid-loop
