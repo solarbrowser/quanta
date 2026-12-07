@@ -84,6 +84,8 @@ public:
 
 private:
     class Object* hold_ = nullptr;
+    bool finished_ = false;
+    void release_fiber();
     AsyncFunction* owner_fn_;
     // Owned here, not by the module's parse tree: the tree is gone by the time
     // a suspended module body resumes. The roots go with it -- nothing else

@@ -55,6 +55,7 @@ void AsyncGenerator::trace(Visitor& v) {
         v.visit(req.value);
         v.visit_object(req.promise);
     }
+    if (fiber_) Collector::trace_suspended_fiber(v, *fiber_);
 }
 
 
@@ -142,13 +143,17 @@ void AsyncHold::trace(Visitor& v) {
     if (executor_) executor_->trace_state(v);
 }
 
-AsyncExecutor::~AsyncExecutor() {
+void AsyncExecutor::release_fiber() {
+    if (!fiber_->co) return;
     FiberRegistry::unregister_fiber(this);
     fiber_roots_forget(*fiber_);
-    if (fiber_->co) {
-        EnvironmentRoot::purge(fiber_->co->stack_base, static_cast<char*>(fiber_->co->stack_base) + fiber_->co->stack_size);
-        mco_destroy(fiber_->co);
-    }
+    EnvironmentRoot::purge(fiber_->co->stack_base, static_cast<char*>(fiber_->co->stack_base) + fiber_->co->stack_size);
+    mco_destroy(fiber_->co);
+    fiber_->co = nullptr;
+}
+
+AsyncExecutor::~AsyncExecutor() {
+    release_fiber();
 }
 
 // Shared by fiber_entry's tail (a real fiber, below) and AsyncFunction::
@@ -224,12 +229,13 @@ void AsyncExecutor::fiber_entry(mco_coro* co) {
     if (!self->module_chunk_ && !self->fiber_->weak_capable) EventLoop::instance().release_context(ctx);
 
     // Return control to whoever called run()/resume()
+    self->finished_ = true;
     quanta_fiber_yield(self->fiber_.get());
 }
 
 void AsyncExecutor::run() {
     // Abandoned: the page whose function this is was left, and its body is never entered again (see FiberState::abandoned).
-    if (fiber_->abandoned()) return;
+    if (fiber_->abandoned() || !fiber_->co) return;
     auto* prev = current_;
     current_ = this;
     // The body about to run belongs to exec_context_, and a resume arrives from
@@ -244,6 +250,9 @@ void AsyncExecutor::run() {
     }
     Object::current_context_ = prev_context;
     current_ = prev;
+    // A body that has ended lets its stack go now. Left to the executor's own end it stayed a root, and what was left on it
+    // could hold the very reactions that held the executor: a function that had awaited a pending result was never freed.
+    if (finished_) release_fiber();
 }
 
 void AsyncExecutor::resume(Value result, bool is_throw) {
@@ -614,6 +623,8 @@ AsyncGenerator::AsyncGenerator(std::unique_ptr<Context> ctx,
     desc.alloc_cb = fiber_alloc_cb;
     desc.dealloc_cb = fiber_dealloc_cb;
     mco_create(&fiber_->co, &desc);
+    static const bool strong = std::getenv("QUANTA_STRONG_ASYNC") != nullptr;
+    fiber_->weak_capable = fiber_->owner_traced = fiber_->unstarted = !strong;
     FiberRegistry::register_fiber(this, static_cast<char*>(fiber_->co->stack_base),
                                    fiber_->co->stack_size, fiber_.get(), this);
     // GetPrototypeFromConstructor's fallback: the function's own realm.
@@ -625,6 +636,7 @@ AsyncGenerator::AsyncGenerator(std::unique_ptr<Context> ctx,
 void AsyncGenerator::release_fiber() {
     if (!fiber_->co) return;
     FiberRegistry::unregister_fiber(this);
+    fiber_roots_forget(*fiber_);
     EnvironmentRoot::purge(fiber_->co->stack_base, static_cast<char*>(fiber_->co->stack_base) + fiber_->co->stack_size);
     mco_destroy(fiber_->co);
     fiber_->co = nullptr;
@@ -699,9 +711,17 @@ void AsyncGenerator::enter_fiber() {
     {
         GeneratorFrameGuard frame(&get_generator_context()->get_current_filename(), owner_fn_);
         FiberEnterScope enter_scope;
+        fiber_->owner_traced = false;
+        fiber_->held_by_waker = false;
         quanta_fiber_resume(fiber_.get());
     }
     current_ = prev;
+    // At a `yield` only next/return/throw resume it, which their caller has the generator for; at an await, only where what
+    // will resume it names it. Elsewhere it stays a root.
+    if (fiber_->weak_capable && (suspend_reason_ == SuspendReason::Yield || fiber_->held_by_waker)) {
+        fiber_->owner_traced = true;
+        Collector::write_barrier(this);
+    }
     handle_suspension();
     // After handle_suspension, which settles the Done case's promise while the
     // fiber is still registered.
@@ -792,6 +812,7 @@ void AsyncGenerator::process_next_request() {
                         break;
                     }
                     pending_promise_ = p;
+                    Collector::write_barrier(this);
                     Value gen_val(static_cast<Object*>(this));
                     auto on_ok = ObjectFactory::create_native_function("",
                         [gen_val](Context&, std::span<const Value> a, Value receiver) -> Value {
@@ -816,7 +837,10 @@ void AsyncGenerator::process_next_request() {
                             return Value();
                         }, 1);
                     // Handlers are pinned on the generator so GC keeps them alive
-                    // until the awaited promise settles.
+                    // until the awaited promise settles, and name it back: they
+                    // hold it only in lambda storage.
+                    on_ok->set_internal_slot("__gen_", gen_val);
+                    on_err->set_internal_slot("__gen_", gen_val);
                     set_property("[[AwaitReturnOk]]", Value(on_ok.get()));
                     set_property("[[AwaitReturnErr]]", Value(on_err.get()));
                     static_cast<Promise*>(front.value.as_object())->then(on_ok.release(), on_err.release());
@@ -880,6 +904,7 @@ AsyncGenerator::AsyncGeneratorResult AsyncGenerator::next(const Value& value) {
     Context* promise_ctx = outer_context_ ? outer_context_ : get_generator_context();
     auto promise_obj = ObjectFactory::create_promise(promise_ctx);
     auto promise = std::unique_ptr<Promise>(static_cast<Promise*>(promise_obj.release()));
+    promise->mark_settlers_traced();
     return enqueue_request(Request::Type::Next, value, std::move(promise));
 }
 
@@ -887,6 +912,7 @@ AsyncGenerator::AsyncGeneratorResult AsyncGenerator::return_value(const Value& v
     Context* promise_ctx = outer_context_ ? outer_context_ : get_generator_context();
     auto promise_obj = ObjectFactory::create_promise(promise_ctx);
     auto promise = std::unique_ptr<Promise>(static_cast<Promise*>(promise_obj.release()));
+    promise->mark_settlers_traced();
     return enqueue_request(Request::Type::Return, value, std::move(promise));
 }
 
@@ -894,6 +920,7 @@ AsyncGenerator::AsyncGeneratorResult AsyncGenerator::throw_exception(const Value
     Context* promise_ctx = outer_context_ ? outer_context_ : get_generator_context();
     auto promise_obj = ObjectFactory::create_promise(promise_ctx);
     auto promise = std::unique_ptr<Promise>(static_cast<Promise*>(promise_obj.release()));
+    promise->mark_settlers_traced();
     return enqueue_request(Request::Type::Throw, exception, std::move(promise));
 }
 

@@ -2285,6 +2285,11 @@ Value perform_await(Context& ctx, Value awaited, bool has_argument) {
                     self->resume_from_await(reason, true);
                     return Value();
                 });
+            if (async_gen->fiber_->weak_capable && awaited_promise->settlers_traced()) {
+                on_f->set_internal_slot("__async_", Value(static_cast<Object*>(async_gen)));
+                on_r->set_internal_slot("__async_", Value(static_cast<Object*>(async_gen)));
+                async_gen->fiber_->held_by_waker = true;
+            }
             std::string key = std::to_string(reinterpret_cast<uintptr_t>(async_gen));
             Function* ff_tmp_ = on_f.get(); Function* fr_tmp_ = on_r.get();
             awaited_promise->set_internal_slot("__af_" + key, Value(on_f.release()));

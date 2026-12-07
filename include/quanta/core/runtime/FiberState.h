@@ -61,8 +61,10 @@ struct FiberState {
     // Whether owner_traced can ever be set: such a fiber's registered roots are taken off the thread's lists at every
     // suspension (one that is a root meanwhile has them marked from here).
     bool weak_capable = false;
-    bool holds_roots = false;   // (kept beside the cell, not in it: the cell's size is fixed)
-    bool suspended_in_owner() const { return owner_traced && suspend_sp && co; }
+    bool holds_roots = false;
+    bool unstarted = false;       // made, never run: there is nothing on its stack to scan
+    bool held_by_waker = false;   // (an async generator) what will resume it from the await it is at names its cell   // (kept beside the cell, not in it: the cell's size is fixed)
+    bool suspended_in_owner() const { return owner_traced && co && (suspend_sp || unstarted); }
     bool abandoned() const { return abandoned_; }
     void abandon() { abandoned_ = true; }
 };
@@ -78,6 +80,7 @@ inline void quanta_fiber_yield(FiberState* fs) {
 }
 inline void quanta_fiber_resume(FiberState* fs) {
     fs->suspend_sp = nullptr;
+    fs->unstarted = false;
     // The fiber runs on its own stack, which is a fraction of the thread's.
     // Anything that recurses over there -- a function body reached for the
     // first time gets parsed where it is called -- has to be bounded by that

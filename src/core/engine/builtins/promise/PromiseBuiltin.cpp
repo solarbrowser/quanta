@@ -425,6 +425,7 @@ void register_promise_builtins(Context& ctx) {
             if (species_ctor == Context::intrinsic_promise()) {
                 auto owned = ObjectFactory::create_promise(&ctx);
                 fast_child = static_cast<Promise*>(owned.get());
+                fast_child->mark_settlers_traced();   // (the reaction record of `this` holds it)
                 result_promise = Value(owned.release());
             } else {
                 if (!new_promise_capability(ctx, Value(species_ctor), cap)) return Value();

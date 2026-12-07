@@ -1714,6 +1714,11 @@ bool await_value(Context& ctx, const Value& value, Value& out_result) {
                     self->resume_from_await(reason, true);
                     return Value();
                 });
+            if (async_gen->fiber_->weak_capable && awaited_promise->settlers_traced()) {
+                on_f->set_internal_slot("__async_", Value(static_cast<Object*>(async_gen)));
+                on_r->set_internal_slot("__async_", Value(static_cast<Object*>(async_gen)));
+                async_gen->fiber_->held_by_waker = true;
+            }
             awaited_promise->then(on_f.release(), on_r.release());
         } else {
             auto self = async_gen;

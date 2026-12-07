@@ -2300,7 +2300,7 @@ void fiber_roots_leave(FiberState& fs, const FiberRootMark& mark) {
 }
 
 void Collector::trace_suspended_fiber(Visitor& v, const FiberState& fs) {
-    if (!fs.suspended_in_owner() || fs.abandoned() || Heap::is_retiring()) return;
+    if (!fs.suspended_in_owner() || !fs.suspend_sp || fs.abandoned() || Heap::is_retiring()) return;
     MarkVisitor* mv = dynamic_cast<MarkVisitor*>(&v);
     if (!mv) return;
     const char* lo = static_cast<const char*>(fs.co->stack_base);
