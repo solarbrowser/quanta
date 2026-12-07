@@ -27,7 +27,11 @@ public:
 private:
     struct Bucket { size_t size; std::vector<char*> free; };
     static thread_local std::vector<Bucket> buckets_;
-    static constexpr size_t kMaxPerBucket = 8;
+#ifdef _WIN32
+    static constexpr size_t kMaxPerBucket = 8;      // (committed in full there: a kept stack costs its whole size)
+#else
+    static constexpr size_t kMaxPerBucket = 256;    // only the pages a fiber touched are resident
+#endif
 };
 
 }

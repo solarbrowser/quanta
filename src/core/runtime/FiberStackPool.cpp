@@ -10,12 +10,14 @@
 // and the AST names tokens after several of them. Nothing here includes an
 // engine header beyond the pool's own.
 #include "quanta/core/runtime/FiberStackPool.h"
+#include "quanta/core/gc/Heap.h"
 
 #ifdef _WIN32
 #include <windows.h>
 #else
 #include <sys/mman.h>
 #endif
+#include <algorithm>
 #include <cstdlib>
 
 namespace Quanta {
@@ -55,7 +57,16 @@ void unmap_stack(char* p, size_t size) {
 
 thread_local std::vector<FiberStackPool::Bucket> FiberStackPool::buckets_;
 
+namespace {
+constinit thread_local size_t g_mapped = 0;     // stacks mapped since a collection was last asked for
+constinit thread_local size_t g_returned = 0;   // stacks given back since then
+constinit thread_local size_t g_patience = 0;   // how many to map before asking again when none come back
+constinit thread_local size_t g_in_use = 0;     // stacks that are out
+constinit thread_local size_t g_survived = 0;   // the fewest that were out since a collection was last asked for
+}
+
 char* FiberStackPool::acquire(size_t size) {
+    ++g_in_use;
     for (auto& b : buckets_) {
         if (b.size == size && !b.free.empty()) {
             char* p = b.free.back();
@@ -63,12 +74,33 @@ char* FiberStackPool::acquire(size_t size) {
             return p;
         }
     }
+#ifndef _WIN32
+    // None to hand out. The stacks of dropped generators come back only when their cells are collected, and a collection
+    // for reasons of heap size alone comes thousands of them apart, giving back far more than is kept. So one is asked for
+    // here: at once if the last one brought stacks back (the program is dropping them), and otherwise (it is keeping them)
+    // after a poolful has been mapped, twice as many each time that brings nothing.
+    // And never sooner than the live fibers pay for: every collection walks the stack of each one that is left, so it
+    // waits for as many new ones as survived the last.
+    ++g_mapped;
+    const bool dropping = g_returned >= kMaxPerBucket / 2;   // (a body that ran to its end gives its stack back too: one or two are not that)
+    const size_t patience = g_patience ? g_patience : kMaxPerBucket;
+    if (g_mapped >= std::max(dropping ? size_t(1) : patience, g_survived)) {
+        g_patience = dropping ? kMaxPerBucket : std::min<size_t>(patience * 2, 64 * kMaxPerBucket);
+        g_mapped = 0;
+        g_returned = 0;
+        g_survived = g_in_use;   // (and lower as the collection gives stacks back)
+        Heap::request_gc();
+    }
+#endif
     char* p = map_stack(size);
     if (!p) std::abort();  // OOM on a stack map: no sane recovery path
     return p;
 }
 
 void FiberStackPool::release(char* p, size_t size) {
+    ++g_returned;
+    if (g_in_use) --g_in_use;
+    g_survived = std::min(g_survived, g_in_use);
     for (auto& b : buckets_) {
         if (b.size == size) {
             if (b.free.size() >= kMaxPerBucket) { unmap_stack(p, size); return; }
