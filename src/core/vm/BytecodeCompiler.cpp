@@ -4426,6 +4426,42 @@ void collect_lexical_regions(const ASTNode* node, const ASTNode* current_region,
     }
 }
 
+// A name a pattern binds is as much a declaration as a plain one: one that is left out of these makes two scopes that overlap look like siblings, which
+// may then share a register.
+void add_declarator_regions(const VariableDeclarator* d, const ASTNode* region,
+                            std::unordered_map<std::string, std::vector<const ASTNode*>>& out) {
+    if (d->get_id() && !d->get_id()->get_name().empty()) {
+        out[d->get_id()->get_name()].push_back(region);
+        return;
+    }
+    const ASTNode* init = d->get_init();
+    if (init && init->get_type() == ASTNode::Type::ASSIGNMENT_EXPRESSION) {
+        init = static_cast<const AssignmentExpression*>(init)->get_left();
+    }
+    if (init && init->get_type() == ASTNode::Type::DESTRUCTURING_ASSIGNMENT) {
+        std::vector<std::string> bound;
+        static_cast<const DestructuringAssignment*>(init)->collect_bound_names(bound);
+        for (const auto& name : bound) {
+            if (!name.empty()) out[name].push_back(region);
+        }
+    }
+}
+
+void add_loop_head_regions(const ASTNode* left, int decl_kind, const ASTNode* region,
+                           std::unordered_map<std::string, std::vector<const ASTNode*>>& out) {
+    if (left->get_type() == ASTNode::Type::VARIABLE_DECLARATION) {
+        const auto* vd = static_cast<const VariableDeclaration*>(left);
+        if (vd->get_kind() == VariableDeclarator::Kind::VAR) return;
+        for (const auto& d : vd->get_declarations()) add_declarator_regions(d.get(), region, out);
+    } else if (left->get_type() == ASTNode::Type::DESTRUCTURING_ASSIGNMENT && decl_kind > 0) {
+        std::vector<std::string> bound;
+        static_cast<const DestructuringAssignment*>(left)->collect_bound_names(bound);
+        for (const auto& name : bound) {
+            if (!name.empty()) out[name].push_back(region);
+        }
+    }
+}
+
 // Multi-region variant of collect_lexical_regions above: that function's
 // plain out.emplace() silently keeps only the FIRST region for a repeated
 // name (env_resident's escape check only ever needs one region to prove
@@ -4455,11 +4491,7 @@ void collect_lexical_regions_multi(
         case ASTNode::Type::VARIABLE_DECLARATION: {
             const auto* decl = static_cast<const VariableDeclaration*>(node);
             if (decl->get_kind() == VariableDeclarator::Kind::VAR) return;
-            for (const auto& d : decl->get_declarations()) {
-                if (d->get_id() && !d->get_id()->get_name().empty()) {
-                    out[d->get_id()->get_name()].push_back(current_region);
-                }
-            }
+            for (const auto& d : decl->get_declarations()) add_declarator_regions(d.get(), current_region, out);
             return;
         }
         case ASTNode::Type::BLOCK_STATEMENT: {
@@ -4489,9 +4521,7 @@ void collect_lexical_regions_multi(
             if (n->get_init() && n->get_init()->get_type() == ASTNode::Type::VARIABLE_DECLARATION) {
                 const auto* vd = static_cast<const VariableDeclaration*>(n->get_init());
                 if (vd->get_kind() != VariableDeclarator::Kind::VAR) {
-                    for (const auto& d : vd->get_declarations()) {
-                        if (d->get_id()) out[d->get_id()->get_name()].push_back(node);
-                    }
+                    for (const auto& d : vd->get_declarations()) add_declarator_regions(d.get(), node, out);
                 }
             }
             // The body is walked as a child of THIS statement, not of the
@@ -4503,20 +4533,36 @@ void collect_lexical_regions_multi(
             collect_lexical_regions_multi(n->get_body(), node, out, parent_of);
             return;
         }
-        case ASTNode::Type::FOR_OF_STATEMENT:
-            collect_lexical_regions_multi(static_cast<const ForOfStatement*>(node)->get_body(),
-                                           current_region, out, parent_of);
+        case ASTNode::Type::FOR_OF_STATEMENT: {
+            const auto* n = static_cast<const ForOfStatement*>(node);
+            parent_of[node] = current_region;
+            add_loop_head_regions(n->get_left(), n->get_left_decl_kind(), node, out);
+            collect_lexical_regions_multi(n->get_body(), node, out, parent_of);
             return;
-        case ASTNode::Type::FOR_IN_STATEMENT:
-            collect_lexical_regions_multi(static_cast<const ForInStatement*>(node)->get_body(),
-                                           current_region, out, parent_of);
+        }
+        case ASTNode::Type::FOR_IN_STATEMENT: {
+            const auto* n = static_cast<const ForInStatement*>(node);
+            parent_of[node] = current_region;
+            add_loop_head_regions(n->get_left(), n->get_left_decl_kind(), node, out);
+            collect_lexical_regions_multi(n->get_body(), node, out, parent_of);
             return;
+        }
         case ASTNode::Type::TRY_STATEMENT: {
             const auto* n = static_cast<const TryStatement*>(node);
             collect_lexical_regions_multi(n->get_try_block(), current_region, out, parent_of);
             if (const ASTNode* cc = n->get_catch_clause()) {
-                collect_lexical_regions_multi(static_cast<const CatchClause*>(cc)->get_body(),
-                                               current_region, out, parent_of);
+                const auto* clause = static_cast<const CatchClause*>(cc);
+                parent_of[cc] = current_region;
+                if (!clause->get_parameter_name().empty()) out[clause->get_parameter_name()].push_back(cc);
+                if (const ASTNode* pattern = clause->get_destructuring_pattern();
+                    pattern && pattern->get_type() == ASTNode::Type::DESTRUCTURING_ASSIGNMENT) {
+                    std::vector<std::string> bound;
+                    static_cast<const DestructuringAssignment*>(pattern)->collect_bound_names(bound);
+                    for (const auto& name : bound) {
+                        if (!name.empty()) out[name].push_back(cc);
+                    }
+                }
+                collect_lexical_regions_multi(clause->get_body(), cc, out, parent_of);
             }
             collect_lexical_regions_multi(n->get_finally_block(), current_region, out, parent_of);
             return;
