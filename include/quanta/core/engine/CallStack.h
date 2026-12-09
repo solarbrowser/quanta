@@ -123,6 +123,11 @@ public:
     const CallStackFrame& at(size_t index) const;
     std::span<const CallStackFrame> frames() const { return {frames_.data(), depth_}; }
     
+    // A script of the embedder's own (what it is built of, not what it runs): its frames, and those of the
+    // natives it calls, are left out of stack traces. Said before any script runs.
+    static void hide_script(const std::string& filename);
+    static bool is_hidden_script(const std::string& filename);
+
     std::string generate_stack_trace() const;
     std::string generate_stack_trace(size_t max_frames) const;
     // Without the `skip_top` innermost frames (an Error's own constructor, which is not where it was thrown).

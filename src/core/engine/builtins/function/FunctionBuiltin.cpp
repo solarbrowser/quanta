@@ -8,6 +8,7 @@
 #include "quanta/core/engine/builtins/ArrayBuiltin.h"
 #include "quanta/core/engine/builtins/StringBuiltin.h"
 #include "quanta/core/engine/Context.h"
+#include "quanta/core/engine/CallStack.h"
 #include "quanta/core/engine/Engine.h"
 #include "quanta/lexer/Lexer.h"
 #include "quanta/parser/Parser.h"
@@ -503,6 +504,15 @@ void register_function_builtins(Context& ctx) {
             }
 
             Function* func = static_cast<Function*>(function_obj);
+            // What an embedder wrote its own APIs in (script it hides from stack traces) is shown as a native
+            // function is: the source of a getter or of fetch is not for a page to read.
+            if (!func->is_native()) {
+                // (The file its function was written in: the same one a stack trace says.)
+                const std::string* file = CallStackFrame(nullptr, func).file();
+                if (file && !file->empty() && CallStack::is_hidden_script(*file)) {
+                    return Value("function " + func->get_name() + "() { [native code] }");
+                }
+            }
             return Value(func->to_string());
         });
 

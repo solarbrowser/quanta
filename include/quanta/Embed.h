@@ -62,6 +62,10 @@ using NativeFn = Value (*)(Context& ctx, Value thisValue, Args args, Value newTa
 // it: the engine does not produce one for scripts (only eval has an observable
 // result), so a script that wants to hand something back sets a global, or calls a
 // function the embedder defined.
+// A script the host is built of rather than one it runs (its own parts written in script), by the filename it is
+// evaluated under: stack traces leave out its frames and those of the natives it calls. Before any script runs.
+void HideFromStackTraces(const std::string& filename);
+
 // One line of a stack trace. The position is the call the frame is making when
 // Isolate::SetSourcePositionTracking is on, and where its function is declared when it is not
 // (line and column are 0 when unknown).

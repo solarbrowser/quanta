@@ -2017,7 +2017,7 @@ static void test_source_positions() {
         "(async function () { await null; globalThis.fromAsync = thrower(); })();\n",
         "fibers.js");
     CHECK(through_fibers.ok);
-    CHECK(eval_in(r, "fromGenerator.includes('at <anonymous> (fibers.js:3:')").as_boolean());
+    CHECK(eval_in(r, "fromGenerator.includes('at fibers.js:3:')").as_boolean());
     CHECK(eval_in(r, "typeof fromAsync").to_string() == "string");
 
     // Switching it off again takes effect for the calls made after.

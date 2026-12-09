@@ -12,6 +12,7 @@
 #include "quanta/core/vm/Bytecode.h"
 #include "quanta/core/engine/Context.h"
 #include <algorithm>
+#include <set>
 
 namespace Quanta {
 
@@ -178,6 +179,19 @@ const VM::FrameLink* resolve_positions(const CallStack& stack, size_t depth, std
 
 }
 
+namespace {
+std::set<std::string>& hidden_scripts() {
+    static std::set<std::string> scripts;
+    return scripts;
+}
+bool hidden_script_file(const std::string* file) {
+    return file && !hidden_scripts().empty() && hidden_scripts().count(*file);
+}
+}
+
+void CallStack::hide_script(const std::string& filename) { hidden_scripts().insert(filename); }
+bool CallStack::is_hidden_script(const std::string& filename) { return hidden_script_file(&filename); }
+
 std::string CallStack::generate_stack_trace(size_t max_frames, size_t skip_top) const {
     if (depth_ <= skip_top && !VM::g_frame_links) {
         return "";
@@ -186,33 +200,44 @@ std::string CallStack::generate_stack_trace(size_t max_frames, size_t skip_top) 
     std::string trace;
     std::vector<ResolvedPosition> resolved;
     const VM::FrameLink* rest = resolve_positions(*this, depth_, resolved);
-    const size_t available = depth_ > skip_top ? depth_ - skip_top : 0;
-    size_t frame_count = std::min(max_frames, available);
+    // As V8 has it: a native called from the embedder's own code is part of that code, and `call` and `apply`
+    // have no frames.
+    std::vector<size_t> shown;
+    bool inside = false;
+    const size_t end = depth_ > skip_top ? depth_ - skip_top : 0;
+    for (size_t idx = 0; idx < end; ++idx) {
+        const Function* function = frames_[idx].function_ptr;
+        const bool native = !function || function->is_native();
+        if (!native) inside = hidden_script_file(frames_[idx].file());
+        else if (idx == 0) inside = hidden_script_file(frames_[idx].filename);  // (called by the embedder itself)
+        if (inside) continue;
+        if (native) {
+            const std::string& name = frames_[idx].name();
+            if (name.empty() || name == "<anonymous>" || name == "call" || name == "apply") continue;
+        }
+        shown.push_back(idx);
+    }
 
+    const size_t frame_count = std::min(max_frames, shown.size());
     for (size_t i = 0; i < frame_count; ++i) {
-        size_t frame_idx = depth_ - 1 - skip_top - i;
+        const size_t frame_idx = shown[shown.size() - 1 - i];
+        if (!trace.empty()) trace += "\n";
         trace += "    ";
         Position actual(resolved[frame_idx].line, resolved[frame_idx].column, 0);
         trace += format_frame(frames_[frame_idx], i, resolved[frame_idx].known ? &actual : nullptr);
-        if (i < frame_count - 1) {
-            trace += "\n";
-        }
     }
 
-    if (max_frames < available) {
-        trace += "\n    ... and ";
-        trace += std::to_string(available - max_frames);
-        trace += " more frames";
-    } else if (rest && !rest->owner && frame_count < max_frames) {
+    if (rest && !rest->owner && frame_count < max_frames) {
         // The script itself, outside every function.
         uint32_t line = 0, column = 0;
         if (rest->chunk->position_at(*rest->pc, line, column)) {
             Context* ctx = Object::current_context_;
             const std::string file = ctx ? ctx->get_current_filename() : std::string();
-            if (frame_count > 0) trace += "\n";
-            trace += "    at <anonymous>";
-            if (!file.empty()) {
-                trace += " (" + file + ":" + std::to_string(line) + ":" + std::to_string(column) + ")";
+            if (!hidden_script_file(&file)) {
+                if (!trace.empty()) trace += "\n";
+                trace += "    at ";
+                if (file.empty()) trace += "<anonymous>";
+                else trace += file + ":" + std::to_string(line) + ":" + std::to_string(column);
             }
         }
     }
@@ -257,24 +282,28 @@ std::string CallStack::format_frame(const CallStackFrame& frame, size_t index) c
 std::string CallStack::format_frame(const CallStackFrame& frame, size_t index, const Position* actual) const {
     std::string out = "at ";
 
-    const Position frame_pos = actual ? *actual : frame.position();
-    out += frame.name().empty() ? "<anonymous>" : frame.name();
-
-    if (const std::string* file_name = frame.file(); file_name && !file_name->empty()) {
-        out += " (";
-        out += *file_name;
-        if (frame_pos.line > 0) {
-            out += ":";
-            out += std::to_string(frame_pos.line);
-            if (frame_pos.column > 0) {
-                out += ":";
-                out += std::to_string(frame_pos.column);
-            }
-        }
-        out += ")";
-    } else {
-        out += " (<unknown>)";
+    const std::string& name = frame.name();
+    if (frame.function_ptr && frame.function_ptr->is_native()) {
+        out += name.empty() ? "<anonymous>" : name;
+        out += " (<anonymous>)";
+        return out;
     }
+
+    const Position frame_pos = actual ? *actual : frame.position();
+    const std::string* file_name = frame.file();
+    if (!file_name || file_name->empty()) {
+        out += name.empty() ? "<anonymous>" : name;
+        out += " (<unknown>)";
+        return out;
+    }
+    std::string where = *file_name;
+    if (frame_pos.line > 0) {
+        where += ":" + std::to_string(frame_pos.line);
+        if (frame_pos.column > 0) where += ":" + std::to_string(frame_pos.column);
+    }
+    // (A function with no name is said by its place alone.)
+    if (name.empty() || name == "<anonymous>") return out + where;
+    out += name + " (" + where + ")";
 
     return out;
 }

@@ -853,6 +853,10 @@ void Isolate::SetPromiseRejectionHandler(PromiseRejectionHandler handler) {
     });
 }
 
+void HideFromStackTraces(const std::string& filename) {
+    CallStack::hide_script(filename);
+}
+
 void Isolate::SetSourcePositionTracking(bool on) {
     VM::set_position_tracking(on);
 }
@@ -1989,6 +1993,9 @@ bool parse_stack_line(std::string_view line, StackFrame& out) {
             function = line.substr(0, open);
             location = line.substr(open + 2, line.size() - open - 3);
         }
+    } else if (!line.empty() && line.back() >= '0' && line.back() <= '9' && line.find(':') != std::string_view::npos) {
+        function = "<anonymous>";   // (a function with no name is said by its place alone)
+        location = line;
     }
     out.function = std::string(function);
     // file:line:column, the file possibly holding colons of its own (https://host/x.js).
