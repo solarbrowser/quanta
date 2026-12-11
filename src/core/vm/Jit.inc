@@ -922,6 +922,43 @@ QUANTA_JIT_ABI int fast_lookup(Frame* f, uint32_t pc) noexcept {
     return 0;
 }
 
+// StaLookup / CheckLookupResolvable / StaLookupChecked: the cached forms of
+// h_StaLookupFast, h_CheckLookupResolvableFast and h_StaLookupCheckedFast. A
+// top-level script's own `let`/`var` that a loop writes is stored through here.
+// kind 0 StaLookup, 1 CheckLookupResolvable, 2 StaLookupChecked.
+QUANTA_JIT_ABI int fast_sta_lookup(Frame* f, uint32_t pc, uint32_t kind) noexcept {
+    if (!f->lookup_cache_data) return 0;
+    const uint8_t* code = f->chunk->code.data();
+    const uint32_t name_at = kind == 2 ? pc + 2 : pc + 1;
+    const auto& entry = f->lookup_cache_data[read_u16(code, name_at)];
+    if (entry.shadow_epoch != Environment::binding_shadow_epoch()) return 0;
+    if (kind == 1) {
+        if (entry.slot() && !entry.obj_shape()) { f->acc = Value(true); return 1; }
+        if (entry.obj_shape()) {
+            Object* bo = entry.env->get_binding_object();
+            if (bo && bo->get_shape() == entry.obj_shape() && entry.descriptor_epoch == Object::descriptor_epoch() &&
+                bo->get_shape_slot_unchecked(entry.obj_slot_index)) {
+                f->acc = Value(true);
+                return 1;
+            }
+        }
+        return 0;
+    }
+    if (kind == 2) {
+        const Value& resolved = f->regs[code[pc + 1]];
+        if (!(resolved.is_boolean() && resolved.as_boolean())) return 0;
+    }
+    if (!entry.writable) return 0;
+    const Value acc = f->acc;
+    if (entry.slot() && !entry.obj_shape()) {
+        Collector::write_barrier_env_for(entry.env, acc);
+        *entry.slot() = acc;
+        return 1;
+    }
+    if ((entry.obj_shape() || entry.dict_desc()) && store_via_object_entry(entry, acc)) return 1;
+    return 0;
+}
+
 // The environment-slot forms (h_LdaEnvSlotFast, h_StaEnvSlotFast and their
 // hop-walking counterparts): kind 0 LdaEnvSlot, 1 StaEnvSlot, 2 LdaEnvSlotAt,
 // 3 StaEnvSlotAt.
@@ -2594,6 +2631,15 @@ void Compiler::emit_insn(size_t idx) {
 
     auto step_only = [&]() { emit_step(in); };
     switch (op) {
+    case Op::StaLookup:
+        emit_fast_inline(in, reinterpret_cast<const void*>(&fast_sta_lookup), 0, false, -1);
+        break;
+    case Op::CheckLookupResolvable:
+        emit_fast_inline(in, reinterpret_cast<const void*>(&fast_sta_lookup), 1, true, -1);
+        break;
+    case Op::StaLookupChecked:
+        emit_fast_inline(in, reinterpret_cast<const void*>(&fast_sta_lookup), 2, false, -1);
+        break;
     case Op::LdaZero: a_.mov_imm64(R13, bits_of_double(0.0)); break;
     case Op::LdaUndefined: a_.mov_imm64(R13, kUndefinedBits); break;
     case Op::LdaNull: a_.mov_imm64(R13, kNullBits); break;

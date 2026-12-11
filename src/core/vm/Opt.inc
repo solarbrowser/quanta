@@ -1492,7 +1492,9 @@ inline bool Builder::translate_fast(const Insn& in, bool& ended) {
     case Op::CheckLookupResolvable: case Op::StaLookup: case Op::StaLookupChecked: {
         // An assignment to a name that is not a local: the check that it resolves (before the right side runs) and the store, through the same cache entry LdaLookup reads.
         // An entry that is not good when the code runs leaves (before anything is done) and the interpreter's own handler does the whole thing.
-        if (!config().sta_lookup) return false;
+        // Off (the default) still compiles the store in the unit's own function: what lost with it on was an
+        // inlined callee that assigns a global (it got inlined, where as a step it refuses the inline).
+        if (!config().sta_lookup && cf_ != 0) return false;
         const bool checked = op == Op::StaLookupChecked;
         const uint32_t nidx = u16(pc + (checked ? 2 : 1));
         if (nidx >= F().chunk->names.size() || nidx >= F().chunk->lookup_cache.size()) return false;
@@ -5952,10 +5954,13 @@ inline void Emitter::emit_barrier_check(int32_t val_node, Reg o, Reg v) {
     }
     Label& cold = new_label();
     Label& back = new_label();
+    // Only a value that can hold a cell (string, symbol, bigint, object, function -- tags 4 to 9 under the quiet NaN) asks the collector: a double, undefined,
+    // null, a boolean or an infinity holds nothing to record, and a store of one is most of what a constructor or a list update does.
     a_.mov(RCX, v);
-    a_.shr_imm(RCX, 52);
-    a_.cmp32_imm(RCX, 0x7FF);
-    a_.jcc(CC_E, cold);       // everything but a finite double asks the collector
+    a_.shr_imm(RCX, 48);
+    a_.sub32_imm(RCX, 0x7FF4);
+    a_.cmp32_imm(RCX, 5);
+    a_.jcc(CC_BE, cold);
     a_.bind(back);
     cold_.push_back([this, o, v, &cold, &back]() {
         a_.bind(cold);
@@ -5982,9 +5987,10 @@ inline void Emitter::emit_env_barrier_check(int32_t val_node, Reg v) {
     Label& cold = new_label();
     Label& back = new_label();
     a_.mov(RCX, v);
-    a_.shr_imm(RCX, 52);
-    a_.cmp32_imm(RCX, 0x7FF);
-    a_.jcc(CC_E, cold);
+    a_.shr_imm(RCX, 48);
+    a_.sub32_imm(RCX, 0x7FF4);
+    a_.cmp32_imm(RCX, 5);
+    a_.jcc(CC_BE, cold);
     a_.bind(back);
     cold_.push_back([this, v, &cold, &back]() {
         a_.bind(cold);
