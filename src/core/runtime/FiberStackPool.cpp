@@ -84,7 +84,7 @@ char* FiberStackPool::acquire(size_t size) {
     ++g_mapped;
     const bool dropping = g_returned >= kMaxPerBucket / 2;   // (a body that ran to its end gives its stack back too: one or two are not that)
     const size_t patience = g_patience ? g_patience : kMaxPerBucket;
-    if (g_mapped >= std::max(dropping ? size_t(1) : patience, g_survived)) {
+    if (g_mapped >= (std::max)(dropping ? size_t(1) : patience, g_survived)) {
         g_patience = dropping ? kMaxPerBucket : std::min<size_t>(patience * 2, 64 * kMaxPerBucket);
         g_mapped = 0;
         g_returned = 0;
@@ -100,7 +100,7 @@ char* FiberStackPool::acquire(size_t size) {
 void FiberStackPool::release(char* p, size_t size) {
     ++g_returned;
     if (g_in_use) --g_in_use;
-    g_survived = std::min(g_survived, g_in_use);
+    g_survived = (std::min)(g_survived, g_in_use);
     for (auto& b : buckets_) {
         if (b.size == size) {
             if (b.free.size() >= kMaxPerBucket) { unmap_stack(p, size); return; }
