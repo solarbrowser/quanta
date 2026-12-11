@@ -171,7 +171,18 @@ void Heap::retune_budget(size_t live_bytes, size_t root_scan_bytes) {
     size_t want = live_bytes / kLiveShareDivisor;
     if (want < root_scan_bytes) want = root_scan_bytes;
     if (want < kGcBudgetFloor) want = kGcBudgetFloor;
-    if (want > kGcBudgetCap) want = kGcBudgetCap;
+    static const size_t cap = [] {
+        if (const char* e = std::getenv("QUANTA_GC_BUDGET_CAP_KB")) { const long kb = std::atol(e); if (kb > 0) return static_cast<size_t>(kb) << 10; }
+        return kGcBudgetCap;
+    }();
+    static const size_t div = [] {
+        if (const char* e = std::getenv("QUANTA_GC_BUDGET_DIV")) { const long d = std::atol(e); if (d > 0) return static_cast<size_t>(d); }
+        return kLiveShareDivisor;
+    }();
+    want = live_bytes / div;
+    if (want < root_scan_bytes) want = root_scan_bytes;
+    if (want < kGcBudgetFloor) want = kGcBudgetFloor;
+    if (want > cap) want = cap;
     g_gc_budget = want;
 }
 
