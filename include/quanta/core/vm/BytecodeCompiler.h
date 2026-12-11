@@ -718,6 +718,12 @@ private:
     struct PositionMark { uint32_t pc, line, column; };
     std::vector<PositionMark> positions_;
     void mark_position(const ASTNode* node);
+    // Where a call or construction is, as other engines say it (V8: the `new` of a construction, the name of a plain callee, the last property of a member callee, the `(` of any
+    // other): the stack trace of a frame in the middle of the call says that, not the start of its statement. Marked at the call's own instruction, while tracking positions.
+    void mark_position_at(const Position& at);
+    std::vector<Position> call_sites_;
+    static Position call_site_of(const ASTNode* node);
+    friend struct CallSiteScope;
     FixedArray<uint8_t> encode_positions();
     std::vector<Value> constants_;
     std::vector<std::string> names_;

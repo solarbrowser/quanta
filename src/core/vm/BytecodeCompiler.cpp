@@ -7767,6 +7767,47 @@ void BytecodeCompiler::fuse_store_pairs() {
     code_.swap(out);
 }
 
+namespace VM { extern constinit thread_local bool g_track_positions; }
+
+void BytecodeCompiler::mark_position_at(const Position& start) {
+    if (start.line == 0) return;
+    const uint32_t pc = static_cast<uint32_t>(code_.size());
+    if (!positions_.empty()) {
+        PositionMark& last = positions_.back();
+        if (last.line == start.line && last.column == start.column) return;
+        if (last.pc == pc) {
+            last = {pc, static_cast<uint32_t>(start.line), static_cast<uint32_t>(start.column)};
+            return;
+        }
+    }
+    positions_.push_back({pc, static_cast<uint32_t>(start.line), static_cast<uint32_t>(start.column)});
+}
+
+Position BytecodeCompiler::call_site_of(const ASTNode* node) {
+    if (node->get_type() == ASTNode::Type::NEW_EXPRESSION) return node->get_start();
+    const ASTNode* callee = static_cast<const CallExpression*>(node)->get_callee();
+    switch (callee->get_type()) {
+        case ASTNode::Type::IDENTIFIER: return callee->get_start();
+        case ASTNode::Type::MEMBER_EXPRESSION: {
+            const auto* member = static_cast<const MemberExpression*>(callee);
+            if (!member->is_computed() && member->get_property()) return member->get_property()->get_start();
+            return callee->get_end();
+        }
+        default: return callee->get_end();
+    }
+}
+
+struct CallSiteScope {
+    BytecodeCompiler* compiler;
+    bool active;
+    CallSiteScope(BytecodeCompiler* c, const ASTNode* node)
+        : compiler(c), active(__builtin_expect(VM::g_track_positions, 0) && node &&
+                              (node->get_type() == ASTNode::Type::CALL_EXPRESSION || node->get_type() == ASTNode::Type::NEW_EXPRESSION)) {
+        if (active) compiler->call_sites_.push_back(BytecodeCompiler::call_site_of(node));
+    }
+    ~CallSiteScope() { if (active) compiler->call_sites_.pop_back(); }
+};
+
 void BytecodeCompiler::mark_position(const ASTNode* node) {
     if (!node) return;
     const Position start = node->get_start();
@@ -7807,6 +7848,11 @@ FixedArray<uint8_t> BytecodeCompiler::encode_positions() {
 }
 
 void BytecodeCompiler::emit(Op op) {
+    if (__builtin_expect(VM::g_track_positions, 0) && !call_sites_.empty() &&
+        (op == Op::Call || op == Op::CallResolved || op == Op::CallViaFunctionCall || op == Op::CallViaFunctionApply || op == Op::Construct || op == Op::CallSpread ||
+         op == Op::ConstructSpread || op == Op::CallDirectEval || op == Op::CallViaFunctionCallWide || op == Op::CallViaFunctionApplyWide)) {
+        mark_position_at(call_sites_.back());
+    }
     if (op == Op::LdaLookup || op == Op::StaLookup ||
         op == Op::LdaLookupWide || op == Op::StaLookupWide ||
         op == Op::CheckLookupResolvable || op == Op::StaLookupChecked) chunk_->uses_lookup_cache = true;
@@ -11256,6 +11302,7 @@ bool BytecodeCompiler::tape_cannot_write_registers(TapeView tape, size_t index) 
 
 bool BytecodeCompiler::compile_expression(const ASTNode* node, bool discard) {
     if (!node || failed_) return false;
+    CallSiteScope call_site(this, node);
     // A call, a construction, or the first thing a chunk does (a concise arrow's body).
     if (positions_.empty() || node->get_type() == ASTNode::Type::CALL_EXPRESSION ||
         node->get_type() == ASTNode::Type::NEW_EXPRESSION) {

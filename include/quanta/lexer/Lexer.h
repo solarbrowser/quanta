@@ -100,6 +100,9 @@ public:
                                       const LexerOptions& options);
     
     Position get_position() const { return current_position_; }
+    // The line and column of `to_offset` in `source`, counting from `from` (which has its own offset) the way the lexer does: a body that opens on the line its function does must not
+    // take the function's column for its own.
+    static Position position_at_offset(const std::string& source, Position from, size_t to_offset);
     void reset(size_t position = 0);
     // reset() walks the source from the start to work out the line and column
     // of `position`. A caller that already knows them -- a deferred body

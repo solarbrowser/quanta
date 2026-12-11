@@ -475,7 +475,8 @@ public:
     // are open and off after. Scripts are always compiled with the positions, so it takes effect for code
     // already loaded; only calls made after it is switched on are placed. Frames of a generator's or an
     // async function's body are not placed.
-    void SetSourcePositionTracking(bool on);
+    // exact_calls: the column of each call is the one V8 reports. It reads every expression as a tree (not the compact form), which costs time and stack.
+    void SetSourcePositionTracking(bool on, bool exact_calls = false);
 
     // Parses `source` once into a Script that can be run in any realm of this Isolate, any number of times. A
     // SyntaxError is in the result, not thrown. With a `cache` from an earlier compile of this very text

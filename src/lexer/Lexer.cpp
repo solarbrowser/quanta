@@ -151,6 +151,21 @@ Lexer::Lexer(const std::string& source, const LexerOptions& options)
     }
 }
 
+Position Lexer::position_at_offset(const std::string& source, Position from, size_t to_offset) {
+    to_offset = std::min(to_offset, source.size());
+    for (size_t at = from.offset; at < to_offset; ++at) {
+        const char ch = source[at];
+        if (ch == '\n' || (ch == '\r' && !(at + 1 < source.size() && source[at + 1] == '\n'))) {
+            from.line++;
+            from.column = 1;
+        } else {
+            from.column++;
+        }
+    }
+    from.offset = static_cast<uint32_t>(to_offset);
+    return from;
+}
+
 void Lexer::reset_to(const Position& at) {
     position_ = std::min(static_cast<size_t>(at.offset), source().length());
     current_position_ = at;

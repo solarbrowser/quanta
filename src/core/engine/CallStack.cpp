@@ -9,6 +9,7 @@
 #include "quanta/core/runtime/Object.h"
 #include "quanta/parser/AST.h"
 #include "quanta/core/vm/Interpreter.h"
+#include "quanta/core/runtime/FiberState.h"
 #include "quanta/core/vm/Bytecode.h"
 #include "quanta/core/engine/Context.h"
 #include <algorithm>
@@ -191,6 +192,38 @@ bool hidden_script_file(const std::string* file) {
 
 void CallStack::hide_script(const std::string& filename) { hidden_scripts().insert(filename); }
 bool CallStack::is_hidden_script(const std::string& filename) { return hidden_script_file(&filename); }
+
+// The frames on a fiber (see FiberState.h): `g_fiber_resumer_links` is the chain of whoever resumed the fiber running now, which the bottom of the fiber's own links point at.
+namespace { constinit thread_local VM::FrameLink* g_fiber_resumer_links = nullptr; }
+
+void fiber_links_resume_enter(void*& saved_chain, void*& saved_base) {
+    saved_chain = VM::g_frame_links;
+    saved_base = g_fiber_resumer_links;
+    g_fiber_resumer_links = VM::g_frame_links;
+}
+
+void fiber_links_resume_leave(void* saved_chain, void* saved_base) {
+    VM::g_frame_links = static_cast<VM::FrameLink*>(saved_chain);
+    g_fiber_resumer_links = static_cast<VM::FrameLink*>(saved_base);
+}
+
+void fiber_links_before_yield(void*& top, void*& bottom) {
+    VM::FrameLink* head = VM::g_frame_links;
+    if (!head || head == g_fiber_resumer_links) { top = bottom = nullptr; return; }
+    VM::FrameLink* low = head;
+    while (low->prev && low->prev != g_fiber_resumer_links) low = low->prev;
+    top = head;
+    bottom = low;
+}
+
+void fiber_links_after_yield(void* top, void* bottom) {
+    if (top) {
+        static_cast<VM::FrameLink*>(bottom)->prev = g_fiber_resumer_links;
+        VM::g_frame_links = static_cast<VM::FrameLink*>(top);
+    } else {
+        VM::g_frame_links = g_fiber_resumer_links;
+    }
+}
 
 std::string CallStack::generate_stack_trace(size_t max_frames, size_t skip_top) const {
     if (depth_ <= skip_top && !VM::g_frame_links) {

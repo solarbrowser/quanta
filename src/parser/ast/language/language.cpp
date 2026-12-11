@@ -10,6 +10,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include "quanta/parser/ScriptUnit.h"
+#include "quanta/lexer/Lexer.h"
 #include "quanta/core/engine/Context.h"
 #include "quanta/core/engine/Engine.h"
 #include "quanta/core/runtime/Object.h"
@@ -390,12 +391,9 @@ static void defer_leaf_body(const Literal* lit, FunctionExecutable* exe, bool fr
         // read that range off, so the literal hands it over itself.
         const BodyScopeInfo* info = unit->scope_info_at(lit->body_source_first());
         if (!info || info->body_end <= lit->body_source_first()) return;
-        // The line and column are the literal's own: a frame reports where
-        // the function was written, and the body opens on the same line as
-        // often as not. The offset has to be the body's, since that is what a
-        // record of it is keyed on.
-        Position body_start = lit->get_start();
-        body_start.offset = lit->body_source_first();
+        // Where the body opens, line and column both: the tokens of a body read back are placed from this, and a body that opens on the line its function does
+        // would otherwise have its first line's columns counted from the function's.
+        Position body_start = Lexer::position_at_offset(unit->source(), lit->get_start(), lit->body_source_first());
         exe->set_body_range(body_start, info->body_end);
         exe->defer_body(ExecutableRef<ScriptUnit>(unit), strict, is_generator, is_async, concise);
         return;

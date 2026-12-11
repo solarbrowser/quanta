@@ -11568,8 +11568,9 @@ bool native_call_stackless(Context& ctx, Function* fn, const Value& this_value, 
 
 constinit thread_local FrameLink* g_frame_links = nullptr;
 constinit thread_local bool g_track_positions = false;
+constinit thread_local bool g_exact_call_positions = false;
 
-void set_position_tracking(bool on) { g_track_positions = on; }
+void set_position_tracking(bool on, bool exact_calls) { g_track_positions = on; g_exact_call_positions = on && exact_calls; }
 
 Value run(const BytecodeChunk& chunk, Context& ctx, std::span<const Value> args,
           const Value* this_val, Function* owner, const Value* initial_acc,

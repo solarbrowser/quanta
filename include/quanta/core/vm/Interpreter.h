@@ -49,9 +49,9 @@ extern constinit thread_local bool g_track_positions;
 class FrameLinkScope {
 public:
     [[gnu::always_inline]] FrameLinkScope(const BytecodeChunk* chunk, const uint32_t* pc, Function* owner) {
-        // A frame on a fiber (a generator's or an async function's body) is left out: its stack
-        // comes and goes with the fiber, and a link into it would outlive the frame in the chain.
-        if (__builtin_expect(g_track_positions, 0) && !current_stack_floor()) {
+        // A frame on a fiber (a generator's or an async function's body) links like any other: the fiber's own chain is joined to its resumer's each time it runs (fiber_links_enter),
+        // and taken off again when it suspends.
+        if (__builtin_expect(g_track_positions, 0)) {
             link_ = {g_frame_links, chunk, pc, owner};
             g_frame_links = &link_;
             linked_ = true;
@@ -82,7 +82,7 @@ void jit_print_stats();
 
 // Whether new calls record where they are (see FrameLink). Frames already running when it is
 // switched on are not in the chain, so a trace made then lacks their positions.
-void set_position_tracking(bool on);
+void set_position_tracking(bool on, bool exact_calls = false);
 
 // Executes a chunk to completion. The register file lives on the C++ stack
 // so the conservative GC scan covers it for free (and generator fibers

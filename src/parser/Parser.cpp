@@ -26,6 +26,8 @@
 
 namespace Quanta {
 
+namespace VM { extern constinit thread_local bool g_exact_call_positions; }
+
 namespace {
 
 // A token's text is a view into the source, so the fixed name tables the
@@ -6612,6 +6614,8 @@ std::unique_ptr<ASTNode> Parser::parse_tape_or_tree(bool sequence, bool for_init
     // narrower like checking source_type_module specifically.
     auto real_parse = [&]() { return sequence ? parse_expression() : parse_assignment_expression(); };
     if (!source_) return real_parse();
+    // A tape has no place to keep where each call is; with positions tracked (for the stack traces of an embedder that wants them as another engine's) the tree is built.
+    if (VM::g_exact_call_positions) return real_parse();
     const size_t saved_pos = current_token_index_;
     const Position tape_start = get_current_position();
 

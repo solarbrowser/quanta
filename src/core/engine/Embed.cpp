@@ -857,8 +857,8 @@ void HideFromStackTraces(const std::string& filename) {
     CallStack::hide_script(filename);
 }
 
-void Isolate::SetSourcePositionTracking(bool on) {
-    VM::set_position_tracking(on);
+void Isolate::SetSourcePositionTracking(bool on, bool exact_calls) {
+    VM::set_position_tracking(on, exact_calls);
 }
 
 bool Isolate::JsStackEmpty() const {
