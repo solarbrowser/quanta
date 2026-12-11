@@ -2313,6 +2313,14 @@ Value Function::construct(Context& ctx, std::span<const Value> args) {
     return construct_general(ctx, args);
 }
 
+// A default constructor whose body is the empty block the compiler makes for a class without one (make_default_class_constructor_executable). The tree-walking
+// class definition puts its field initialisers into that body instead, so the body is looked at, not assumed.
+bool Function::has_empty_default_body() const {
+    if (!executable_ || executable_->body_is_deferred()) return false;
+    const ASTNode* body = executable_->ensure_body();
+    return body && body->get_type() == ASTNode::Type::BLOCK_STATEMENT && static_cast<const BlockStatement*>(body)->statement_count() == 0;
+}
+
 [[gnu::noinline]] Value Function::construct_general(Context& ctx, std::span<const Value> args) {
     // The prototype is resolved before the object exists, so nothing runs
     // between allocating it and giving it one -- which is what lets the
@@ -2472,9 +2480,17 @@ Value Function::construct(Context& ctx, std::span<const Value> args) {
 
     ctx.set_last_super_override(nullptr);
     ctx.set_last_super_override_needs_reparent(false);
-    ctx.set_pending_construct_call(true);
-    Value result = call_register_args(ctx, args, this_value);
-    bool super_was_called = ctx.was_super_called();
+    Value result;
+    bool super_was_called;
+    if (default_ctor && has_empty_default_body()) {
+        // `constructor() {}` as the compiler synthesises it: nothing to run. Calling it still built a context, an environment and a walk of an empty tree (more than
+        // the base class's whole construction), and a call that runs nothing can neither throw nor call super().
+        super_was_called = ctx.was_super_called();
+    } else {
+        ctx.set_pending_construct_call(true);
+        result = call_register_args(ctx, args, this_value);
+        super_was_called = ctx.was_super_called();
+    }
     ctx.set_in_constructor_call(false);
     ctx.set_new_target(old_new_target);
 

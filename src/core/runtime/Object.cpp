@@ -1852,6 +1852,25 @@ bool Object::set_property_default(const std::string& key, const Value& value, Pr
     return stored;
 }
 
+bool Object::try_add_dictionary_data(const std::string& key, const Value& value) {
+    if (get_type() != ObjectType::Ordinary || shape_ || !is_extensible()) return false;
+    HybridDescriptorMap* d = descriptors();
+    if (!d || key.empty() || key[0] == '#' || is_array_index(key) || d->find(key)) return false;
+    // What ordinary_set and set_property_default ask of the chain before they add: an accessor, a read-only property or a
+    // Proxy there changes what the assignment does. Any property of that name sends the add to them.
+    for (Object* p = get_prototype(); p; p = p->get_prototype()) {
+        if (p->get_type() != ObjectType::Ordinary || p->has_own_property(key)) return false;
+    }
+    Collector::write_barrier(this);
+    // (As store_in_overflow: only the spill moves an address a cache can hold.)
+    if (!d->insert_keeps_addresses()) bump_descriptor_epoch();
+    proto_.set_flag(kHasDescriptors);
+    (*d)[key] = PropertyDescriptor(value, PropertyAttributes::Default);
+    push_extra_property_order(key);
+    if (used_as_prototype()) bump_proto_epoch();
+    return true;
+}
+
 bool Object::create_own_data_property(const std::string& key, const Value& value) {
     Collector::write_barrier(this);
     uint32_t index;
@@ -4073,7 +4092,18 @@ bool Object::store_in_overflow(const std::string& key, const Value& value) {
         // Either the transition cap was hit on a new key, or this object already
         // migrated -- either way the value now belongs directly in descriptors_.
         migrate_to_dictionary_mode();
-        HybridDescriptorMap& descs = ensure_descriptors();
+        // ensure_descriptors() moves the descriptor epoch, which retires every global's lookup cache in the program: the
+        // promise it keeps is that no descriptor address a cache holds has moved. An object already in dictionary mode that
+        // gains a key without the spill (insert_keeps_addresses), or rewrites one no cache holds the value of, moves no
+        // address -- and a dictionary-mode object is never a receiver a shape-keyed cache matches (learn_proto). So a script
+        // that fills an object used as a map no longer sends every global access back to resolve the name again.
+        HybridDescriptorMap* existing = descriptors();
+        HybridDescriptorMap& descs = existing ? *existing : ensure_descriptors();
+        if (existing) {
+            auto* hit = existing->find(key);
+            if ((hit && hit->value_cached()) || (!hit && !existing->insert_keeps_addresses())) bump_descriptor_epoch();
+            proto_.set_flag(kHasDescriptors);
+        }
         auto* it = descs.find(key);
         if (it) {
             it->set_value(value);

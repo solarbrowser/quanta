@@ -961,6 +961,9 @@ public:
     // get_property_descriptor() back to back re-scans the same map for the
     // same key with no mutation in between.
     PropertyDescriptor* find_descriptor_override(const std::string& key) const;
+    // A new plain data property on a dictionary-mode ordinary object that nothing on its (ordinary) prototype chain names: added
+    // the way an assignment would add it, with one lookup per object. False, with nothing done, for anything else.
+    bool try_add_dictionary_data(const std::string& key, const Value& value);
     // The value a property keeps in a shape slot, or null. For a reader that took
     // a descriptor straight from the map: when the property has a slot the slot's
     // value is the current one, and the descriptor's copy may be behind.
@@ -1348,6 +1351,9 @@ public:
         return const_cast<HybridDescriptorMap*>(this)->find(key);
     }
     bool count(const std::string& key) const { return find(key) != nullptr; }
+    // Whether inserting a new key leaves every present entry where it is: true unless the insert is the one that spills the
+    // inline entries into the overflow map (an overflow node never moves, and an inline insert appends).
+    bool insert_keeps_addresses() const { return overflow_ || inline_count_ < kInlineCapacity; }
 
     // Asked once per prototype per for-in, where the answer for every
     // built-in prototype is "no" -- so it must not allocate or build keys.
@@ -2147,6 +2153,7 @@ public:
     Object* private_brands() const { return class_slots().private_brands; }
     const std::string& pm_brand_slot() const { return class_slots().pm_brand_slot; }
     bool is_default_ctor() const { return class_slots().is_default_ctor; }
+    bool has_empty_default_body() const;
     bool super_is_null() const { return class_slots().super_is_null; }
     bool is_static_method() const { return class_slots().is_static_method; }
     // Derived in the spec sense: `extends <anything>`, `extends null` included.

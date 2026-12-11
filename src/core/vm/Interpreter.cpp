@@ -1091,6 +1091,20 @@ Value get_named(Context& ctx, const Value& receiver, const std::string& name,
         return obj->get_property(name);
     }
 
+    // An own data property of a dictionary-mode ordinary object, read where it is (the store's counterpart in set_named).
+    if (obj->get_type() == Object::ObjectType::Ordinary && !obj->get_shape() && !name.empty() && !(name[0] >= '0' && name[0] <= '9') && name[0] != '#') {
+        const PropertyDescriptor* pd = obj->find_descriptor_override(name);
+        if (pd && pd->is_data_descriptor()) return pd->get_value();
+        // Not an own property of a dictionary (one of the map's own keys, a descriptor map always exists there): with
+        // an ordinary chain that does not name it either, the read is undefined -- `(counts[w] | 0) + 1` on a new word.
+        if (!pd && obj->has_any_descriptor_override()) {
+            bool absent = true;
+            for (Object* p = obj->get_prototype(); p; p = p->get_prototype()) {
+                if (p->get_type() != Object::ObjectType::Ordinary || p->has_own_property(name)) { absent = false; break; }
+            }
+            if (absent) return Value();
+        }
+    }
     if (!fb_slot) {
         Value remembered;
         if (chain_probe(obj, name, remembered)) return remembered;
@@ -1571,6 +1585,17 @@ void set_named(Context& ctx, const Value& receiver, const std::string& name,
         if (ctx.has_exception()) return;
         if (!ok && ctx.is_strict_mode()) ctx.throw_type_error(strict_store_failure(obj, name));
         return;
+    }
+    // An own writable data property of a dictionary-mode ordinary object (one used as a hash map: `counts[word] = ...`): the
+    // value is written where it lives. The general path asked the descriptor map for the same key five times on the way.
+    // A descriptor some cache holds the value of (value_cached) and an index name are left to it.
+    if (obj->get_type() == Object::ObjectType::Ordinary && !obj->get_shape() && !name.empty() && !(name[0] >= '0' && name[0] <= '9') && name[0] != '#') {
+        PropertyDescriptor* pd = obj->find_descriptor_override(name);
+        if (pd && pd->is_data_descriptor() && pd->is_writable() && !pd->value_cached()) {
+            pd->set_value(value);
+            return;
+        }
+        if (!pd && obj->try_add_dictionary_data(name, value)) return;
     }
     bool ordinary_recv = plain_receiver(obj);
     // Same epoch-trusting fast path as get_named's own -- skips
