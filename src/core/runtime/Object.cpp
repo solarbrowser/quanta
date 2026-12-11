@@ -659,6 +659,9 @@ void Function::add_field_initializer(const std::string& key, const Value& initia
     // function written anonymously in place does. Bit 1: the field is private.
     slots.field_inits->set_element(n + 2, Value(static_cast<double>(flags)));
     slots.field_keys_ready = false;
+    slots.const_fields_state = 0;
+    slots.const_fields_from = nullptr;
+    slots.const_fields_to.clear();
     // What the instance is about to grow, so its storage is sized once.
     set_construct_slot_hint((n + 3) / 3);
 }
@@ -693,7 +696,13 @@ void Function::initialize_instance_fields(Context& ctx, Object* instance) const 
         mut.field_keys_ready = true;
     }
     const ClassSlots& cached = class_slots();
+    if (cached.const_fields_state == 1 && init_const_fields_fast(instance)) return;
     instance->reserve_private_fields(cached.private_field_count);
+    // Whether this instance can teach the shapes for the next ones (see const_fields_state).
+    bool learning = cached.const_fields_state == 0 && dense && instance->get_type() == Object::ObjectType::Ordinary &&
+                    instance->get_shape() && !instance->has_any_descriptor_override();
+    Shape* learn_from = learning ? instance->get_shape() : nullptr;
+    std::vector<Shape*> learn_to;
     for (uint32_t i = 0; i + 2 < n; i += 3) {
         const Value key_value = element(i);
         std::string key_copy;
@@ -728,12 +737,28 @@ void Function::initialize_instance_fields(Context& ctx, Object* instance) const 
             // A private field is a slot of the instance's own, under the key
             // the name resolves to against the object that brands it.
             instance->add_private_field(cached.field_keys[i / 3], value);
+            if (learning) { learning = false; const_cast<Function*>(this)->mutable_class_slots().const_fields_state = -1; }
             continue;
+        }
+        if (learning && (!is_constant || !key_value.is_string() || key.empty() || is_array_index(key))) {
+            learning = false;
+            const_cast<Function*>(this)->mutable_class_slots().const_fields_state = -1;
         }
         // CreateDataPropertyOrThrow: an earlier field's initializer can have
         // frozen the very object being built, and a derived class's parent can
         // have handed back a Proxy, whose trap has to see each field.
-        if (instance->add_default_data_property(key, value)) continue;
+        if (instance->add_default_data_property(key, value)) {
+            if (learning) {
+                Shape* before = learn_to.empty() ? learn_from : learn_to.back();
+                Shape* now = instance->get_shape();
+                if (now && now != before && now->slot_count() == before->slot_count() + 1 && !instance->has_any_descriptor_override())
+                    learn_to.push_back(now);
+                else
+                    learning = false;
+            }
+            continue;
+        }
+        learning = false;
         PropertyDescriptor d(value, static_cast<PropertyAttributes>(
             PropertyAttributes::Writable | PropertyAttributes::Enumerable |
             PropertyAttributes::Configurable));
@@ -747,6 +772,7 @@ void Function::initialize_instance_fields(Context& ctx, Object* instance) const 
             return;
         }
     }
+    if (learning && learn_to.size() == n / 3) learn_const_fields(learn_from, std::move(learn_to));
 }
 
 void Function::initialize_base_instance(Context& ctx, Object* instance) const {
@@ -1480,6 +1506,33 @@ inline void note_protector_write(const Object* target, const std::string& key) {
     if (maybe_watched(target)) note_watched_write(target, key);
 }
 }  // namespace
+
+void Function::learn_const_fields(Shape* from, std::vector<Shape*>&& to) const {
+    ClassSlots& slots = const_cast<Function*>(this)->mutable_class_slots();
+    slots.const_fields_from = from;
+    slots.const_fields_to = std::move(to);
+    slots.const_fields_state = 1;
+}
+
+// The fields of a class that has only public, literal ones, for an instance that starts at the shape the first one
+// started at: each is the same new data property add_default_data_property would add, in the shape it went to then.
+bool Function::init_const_fields_fast(Object* instance) const {
+    const ClassSlots& s = class_slots();
+    Object* fields = s.field_inits;
+    if (instance->get_type() != ObjectType::Ordinary || instance->get_shape() != s.const_fields_from ||
+        instance->has_any_descriptor_override() || !instance->is_extensible() || !fields->has_only_dense_elements())
+        return false;
+    const uint32_t m = static_cast<uint32_t>(s.const_fields_to.size());
+    if (static_cast<uint32_t>(fields->get_length()) != m * 3) return false;
+    Collector::write_barrier(instance);
+    for (uint32_t i = 0; i < m; i++) {
+        const Value key_value = fields->get_element_unchecked(i * 3);
+        const std::string& key = key_value.as_string()->str();
+        note_protector_write(instance, key);
+        instance->add_shape_property_cached(key, fields->get_element_unchecked(i * 3 + 1), s.const_fields_to[i]);
+    }
+    return true;
+}
 
 Object::ProtectorInitScope::ProtectorInitScope()
     : array_iterator_intact_(g_array_iterator_intact), has_instance_intact_(g_has_instance_intact) {}

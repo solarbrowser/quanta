@@ -7470,7 +7470,7 @@ static int decode_ctor_leaf(const BytecodeChunk& c, CtorLeafStore* out) {
     CtorLeafStore st[kCtorLeafMax];
     int n;
     if (UNLIKELY(chunk.ctor_leaf == 0)) {
-        n = (fn->is_class_constructor() || fn->is_arrow() || exe->owner_realm() != g_current_realm) ? -1 : decode_ctor_leaf(chunk, st);
+        n = ((fn->is_class_constructor() && !fn->plain_class_ctor()) || fn->is_arrow() || exe->owner_realm() != g_current_realm) ? -1 : decode_ctor_leaf(chunk, st);
         if (n < 0) { chunk.ctor_leaf = 2; return false; }
         chunk.ctor_leaf = 1;
     } else {

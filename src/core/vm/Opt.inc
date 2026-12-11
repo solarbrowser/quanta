@@ -2248,10 +2248,12 @@ inline bool Builder::inline_targets(int32_t fi, const Insn& in, std::vector<Func
             if (construct) {
                 Graph::CtorPlan plan;
                 uint32_t n = 0;
-                const bool sc = fn->stackless_constructible() && !fn->is_class_constructor();
+                const bool sc = fn->stackless_constructible() && (!fn->is_class_constructor() || fn->plain_class_ctor());
                 const bool ok = sc && ctor_plan(fn, plan, n, false);
+                // A class with literal fields: its object is made with them (helper_new_object), and its body inlined as a function's.
+                const bool gsc = sc || (fn->stackless_constructible() && fn->const_fields_class());
                 if (config().log) std::fprintf(stderr, "[opt] new at pc %u: constructible=%d plan=%d (%s, plan.inner %s)\n", in.pc, sc, ok, fn->get_name().c_str(), plan.inner ? plan.inner->get_name().c_str() : "-");
-                if (!ok && !(sc && ctor_generic_ok(fn, n))) return no(6);
+                if (!ok && !(gsc && ctor_generic_ok(fn, n))) return no(6);
                 out.push_back(fn);
                 continue;
             }
@@ -2630,7 +2632,7 @@ inline bool apply_forwarder(const BytecodeChunk& c, uint32_t& name_index) {
 // read new.target or use super, and returns nothing (the object is the result). The object is made plain; the body's stores are ordinary ones.
 inline bool Builder::ctor_generic_ok(Function* fn, uint32_t& insns, Graph::CtorPlan* out) {
     auto gfail = [&](int w) { if (config().log) std::fprintf(stderr, "[opt] generic ctor refused: %d\n", w); return false; };
-    if (!config().gctor || !g_.frame || fn->is_class_constructor() || fn->is_arrow()) return gfail(1);
+    if (!config().gctor || !g_.frame || (fn->is_class_constructor() && !fn->plain_class_ctor() && !fn->const_fields_class()) || fn->is_arrow()) return gfail(1);
     const Value pv = fn->constructor_prototype();
     Object* proto = pv.is_function() ? static_cast<Object*>(pv.as_function()) : pv.is_object() ? pv.as_object() : nullptr;
     if (!proto) return gfail(2);
@@ -2777,7 +2779,7 @@ inline int32_t Builder::make_instance(int32_t fi, const Insn& call, Function* ta
     uint32_t n = 0;
     Graph::CtorPlan plan;
     bool generic = false;
-    if (is_ctor && !ctor_plan(target, plan, n, true)) {
+    if (is_ctor && (target->is_class_constructor() && target->field_initializers() ? true : !ctor_plan(target, plan, n, true))) {
         plan = Graph::CtorPlan();
         if (!ctor_generic_ok(target, n, &plan)) return -1;
         generic = true;
@@ -5096,7 +5098,15 @@ inline const void* const kRtHelpers[] = {reinterpret_cast<const void*>(&helper_r
         // A constructor of no plan: the object the interpreter's `new` makes, to be given its properties by the body.
         if (!proto) return 0;
         Object* self = fn->new_construct_object(proto);
-        if (d) {
+        bool cell_fields = false;
+        if (fn->field_initializers()) {
+            // A class's literal fields come on before its body (ctor_generic_ok takes no other kind of class with fields).
+            if (!fn->const_fields_class() || !fn->init_const_fields_fast(self)) return 0;
+            Object* fields = fn->field_initializers();
+            for (uint32_t i = 1; i < static_cast<uint32_t>(fields->get_length()); i += 3)
+                { const Value fv2 = fields->get_element_unchecked(i); if (!(fv2.is_number() || fv2.is_boolean() || fv2.is_nullish())) cell_fields = true; }
+        }
+        if (d && !cell_fields) {
             const size_t n = self->inline_cell_bytes(sizeof(d->tmpl));
             if (n && n % 8 == 0) {
                 auto* wd = const_cast<JitCode::OptUnit::NewDesc*>(d);

@@ -1799,6 +1799,11 @@ public:
         std::vector<PrivateKey> field_keys;
         uint32_t private_field_count = 0;
         bool field_keys_ready = false;
+        // A class whose fields are all public and written with a literal: the shapes an instance goes through,
+        // learned from the first one built (from the shape it had then), so the next ones skip the keyed lookups.
+        int8_t const_fields_state = 0;      // 0 not learned yet, 1 learned, -1 not such a class
+        Shape* const_fields_from = nullptr;
+        std::vector<Shape*> const_fields_to;
         std::string pm_brand_slot;
         bool is_default_ctor = false;
         bool super_is_null = false;         // `extends null`: derived, but super() cannot succeed
@@ -2137,6 +2142,8 @@ public:
     // Runs them against a freshly built instance: spec 7.3.32 DefineField, so
     // an own property each time, never a set through the prototype.
     void initialize_instance_fields(Context& ctx, Object* instance) const;
+    bool init_const_fields_fast(Object* instance) const;
+    void learn_const_fields(Shape* from, std::vector<Shape*>&& to) const;
     // InitializeInstanceElements for a base class: its private-method brand and
     // its fields, put on an object that already exists. [[Construct]] does this
     // for the class it builds; a base class run as some derived class's super
@@ -2277,6 +2284,13 @@ public:
     bool stackless_constructible() const {
         return is_constructor_ && !is_native_ && executable_ && executable_->fast_gate &&
                get_function_kind() == FunctionKind::Plain && !is_derived_ctor() && !is_default_ctor();
+    }
+    // A base class constructor with no fields and no private methods: its `new` is the `new` of a strict function
+    // (InitializeInstanceElements has nothing to do), so the fast roads that take a plain constructor take it too.
+    bool plain_class_ctor() const { return is_class_constructor() && !is_derived_ctor() && pm_brand_slot().empty() && !field_initializers(); }
+    // A base class constructor whose fields are all public literals, with the shapes they give an instance learned (init_const_fields_fast).
+    bool const_fields_class() const {
+        return is_class_constructor() && !is_derived_ctor() && pm_brand_slot().empty() && field_initializers() && class_slots().const_fields_state == 1;
     }
     Object* new_construct_object(Object* pending_proto);
     Value construct_general(Context& ctx, std::span<const Value> args);
