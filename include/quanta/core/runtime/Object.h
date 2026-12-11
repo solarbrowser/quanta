@@ -882,6 +882,7 @@ public:
     // Own enumerable keys of a plain object in insertion order, or false when
     // this object is not one of the shapes this can answer for.
     bool for_in_own_keys_fast(std::vector<std::string>& out) const;
+    bool for_in_dictionary_keys_fast(const RareExtras& extras, std::vector<std::string>& out) const;
     // Whether `k` is one of the names the property table carries but no
     // enumeration may surface: an internal "[[...]]" slot, a private field or
     // brand, or a symbol key.

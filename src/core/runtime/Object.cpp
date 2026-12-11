@@ -2447,12 +2447,47 @@ bool Object::is_hidden_key(const std::string& k) { return is_hidden_own_key(k); 
 
 bool Object::is_internal_key(const std::string& k) { return is_internal_own_key(k); }
 
+// The same for an object in dictionary mode (one used as a map): every own property is a descriptor, and the order is
+// extra_property_order's. Each key is asked of the map once, for being there and being enumerable; the general path asked
+// four questions of it and kept two sets of copies. Only the plain case: no shape, no sparse or deleted elements, and an
+// order list that is exactly the map's keys (so there is nothing to deduplicate). Anything else is false, untouched.
+bool Object::for_in_dictionary_keys_fast(const RareExtras& extras, std::vector<std::string>& out) const {
+    if (shape_ || !extras.descriptors) return false;
+    if (extras.sparse_overflow && !extras.sparse_overflow->empty()) return false;
+    if (extras.deleted_elements && !extras.deleted_elements->empty()) return false;
+    const HybridDescriptorMap& d = *extras.descriptors;
+    const auto& order = extras.extra_property_order;
+    const size_t map_size = d.inline_size() + (d.overflow() ? d.overflow()->size() : 0);
+    if (order.size() != map_size) return false;
+    for (size_t i = 1; i < order.size(); i++) {
+        if (order[i].second < order[i - 1].second) return false;   // migration's batch out of clock order: the general path sorts
+    }
+    const size_t start = out.size();
+    out.reserve(start + order.size());
+    // Every order entry found in the map, with as many entries as the map has keys: that is the map's keys exactly once
+    // each, unless an entry repeats -- which the descriptor addresses, sorted, would show.
+    std::vector<const PropertyDescriptor*> seen;
+    seen.reserve(order.size());
+    for (const auto& [key, snapshot] : order) {
+        const PropertyDescriptor* pd = d.find(key);
+        if (!pd || is_hidden_own_key(key) || key.rfind("Symbol.", 0) == 0 || key.rfind("@@sym:", 0) == 0 || is_array_index(key)) {
+            out.resize(start);
+            return false;
+        }
+        seen.push_back(pd);
+        if (pd->is_enumerable()) out.push_back(key);
+    }
+    std::sort(seen.begin(), seen.end());
+    if (std::adjacent_find(seen.begin(), seen.end()) != seen.end()) { out.resize(start); return false; }
+    return true;
+}
+
 bool Object::for_in_own_keys_fast(std::vector<std::string>& out) const {
     if (get_type() != ObjectType::Ordinary) return false;
     if (elements_length() > 0) return false;
     // Extras mean descriptors, sparse elements or deletions, any of which can
     // change what the shape order alone would say.
-    if (peek_extras()) return false;
+    if (const RareExtras* extras = peek_extras()) return for_in_dictionary_keys_fast(*extras, out);
     Shape* sh = get_shape();
     if (!sh) return true;
     out.reserve(out.size() + sh->slot_count());
