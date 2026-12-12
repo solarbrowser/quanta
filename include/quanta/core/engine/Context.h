@@ -1216,7 +1216,7 @@ public:
     // already interned (see BytecodeChunk::EnvBundle::env_param_keys). An
     // object environment has no interned form -- it defines a property, which
     // needs the name itself -- so those fall through to the string versions.
-    bool create_binding_interned(const std::string* key, const Value& value, bool mutable_binding);
+    bool create_binding_interned(const std::string* key, const Value& value, bool mutable_binding, bool deletable = false);
     void create_uninitialized_binding_interned(const std::string* key, bool is_mutable);
 
     // Interned counterparts of the lookups/writes above, all following the same

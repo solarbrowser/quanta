@@ -1330,7 +1330,7 @@ void Environment::create_global_function_binding(const std::string& name, const 
     }
 }
 
-bool Environment::create_binding_interned(const std::string* key, const Value& value, bool mutable_binding) {
+bool Environment::create_binding_interned(const std::string* key, const Value& value, bool mutable_binding, bool deletable) {
     Collector::write_barrier_env_for(this, value);
     if (type_ == Type::Object && binding_object_ && !is_internal_env_slot(*key)) {
         return create_binding(*key, value, mutable_binding, true, true);
@@ -1342,7 +1342,7 @@ bool Environment::create_binding_interned(const std::string* key, const Value& v
     // code makes a deletable var, and eval is never compiled.
     BindingSlot* slot = slots_.create_interned_if_absent(key);
     if (!slot) return false;
-    *slot = BindingSlot{value, mutable_binding, true, false};
+    *slot = BindingSlot{value, mutable_binding, true, deletable};
     return true;
 }
 

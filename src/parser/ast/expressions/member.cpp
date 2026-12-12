@@ -210,6 +210,15 @@ Value super_get_on(Context& ctx, Object* base, const std::string& prop_name, con
         ctx.throw_type_error("Cannot read properties of null (reading super property)");
         return Value();
     }
+    // The usual case first: a method on a plain prototype. Each object of the chain that keeps all of its properties in its shape (no
+    // descriptor, no element, no dictionary) either has the name as a plain data property, which is the answer, or has nothing of that
+    // name, and the walk goes on; anything else is the general walk's.
+    for (Object* holder = base; holder; holder = holder->get_prototype()) {
+        Value v;
+        const int r = holder->read_plain_own(prop_name, v);
+        if (r > 0) return v;
+        if (r < 0) break;
+    }
     // For getter properties, invoke with current 'this' as receiver (spec super[[Get]])
     // (the getter may sit further up the chain than the base itself: a class between
     // the one that defines it and the one asking has none of its own)

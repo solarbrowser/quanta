@@ -190,6 +190,17 @@ const Value* Object::find_shape_slot(const std::string& key) const {
     return slot >= 0 ? shape_slot_ptr(static_cast<uint32_t>(slot)) : nullptr;
 }
 
+int Object::read_plain_own(const std::string& key, Value& out) const {
+    // (has_own_property_default's three places, for the names it can answer for: a private or index name is the general lookup's.)
+    if (get_type() != ObjectType::Ordinary || key.empty() || key[0] == '#') return -1;
+    uint32_t index;
+    if (is_array_index(key, &index)) return -1;
+    if (try_read_own_data_slot(key, out)) return 1;
+    if (has_shape_slot(key)) return -1;
+    if (auto* d = descriptors(); d && d->find(key)) return -1;
+    return 0;
+}
+
 bool Object::has_shape_slot(const std::string& key) const {
     return shape_ && shape_->find_slot(key) >= 0;
 }
@@ -659,6 +670,9 @@ void Function::add_field_initializer(const std::string& key, const Value& initia
     // function written anonymously in place does. Bit 1: the field is private.
     slots.field_inits->set_element(n + 2, Value(static_cast<double>(flags)));
     slots.field_keys_ready = false;
+    slots.const_fields_state = 0;
+    slots.const_fields_from = nullptr;
+    slots.const_fields_to.clear();
     // What the instance is about to grow, so its storage is sized once.
     set_construct_slot_hint((n + 3) / 3);
 }
@@ -693,7 +707,13 @@ void Function::initialize_instance_fields(Context& ctx, Object* instance) const 
         mut.field_keys_ready = true;
     }
     const ClassSlots& cached = class_slots();
+    if (cached.const_fields_state == 1 && init_const_fields_fast(instance)) return;
     instance->reserve_private_fields(cached.private_field_count);
+    // Whether this instance can teach the shapes for the next ones (see const_fields_state).
+    bool learning = cached.const_fields_state == 0 && dense && instance->get_type() == Object::ObjectType::Ordinary &&
+                    instance->get_shape() && !instance->has_any_descriptor_override();
+    Shape* learn_from = learning ? instance->get_shape() : nullptr;
+    std::vector<Shape*> learn_to;
     for (uint32_t i = 0; i + 2 < n; i += 3) {
         const Value key_value = element(i);
         std::string key_copy;
@@ -728,12 +748,28 @@ void Function::initialize_instance_fields(Context& ctx, Object* instance) const 
             // A private field is a slot of the instance's own, under the key
             // the name resolves to against the object that brands it.
             instance->add_private_field(cached.field_keys[i / 3], value);
+            if (learning) { learning = false; const_cast<Function*>(this)->mutable_class_slots().const_fields_state = -1; }
             continue;
+        }
+        if (learning && (!is_constant || !key_value.is_string() || key.empty() || is_array_index(key))) {
+            learning = false;
+            const_cast<Function*>(this)->mutable_class_slots().const_fields_state = -1;
         }
         // CreateDataPropertyOrThrow: an earlier field's initializer can have
         // frozen the very object being built, and a derived class's parent can
         // have handed back a Proxy, whose trap has to see each field.
-        if (instance->add_default_data_property(key, value)) continue;
+        if (instance->add_default_data_property(key, value)) {
+            if (learning) {
+                Shape* before = learn_to.empty() ? learn_from : learn_to.back();
+                Shape* now = instance->get_shape();
+                if (now && now != before && now->slot_count() == before->slot_count() + 1 && !instance->has_any_descriptor_override())
+                    learn_to.push_back(now);
+                else
+                    learning = false;
+            }
+            continue;
+        }
+        learning = false;
         PropertyDescriptor d(value, static_cast<PropertyAttributes>(
             PropertyAttributes::Writable | PropertyAttributes::Enumerable |
             PropertyAttributes::Configurable));
@@ -747,6 +783,7 @@ void Function::initialize_instance_fields(Context& ctx, Object* instance) const 
             return;
         }
     }
+    if (learning && learn_to.size() == n / 3) learn_const_fields(learn_from, std::move(learn_to));
 }
 
 void Function::initialize_base_instance(Context& ctx, Object* instance) const {
@@ -1481,6 +1518,33 @@ inline void note_protector_write(const Object* target, const std::string& key) {
 }
 }  // namespace
 
+void Function::learn_const_fields(Shape* from, std::vector<Shape*>&& to) const {
+    ClassSlots& slots = const_cast<Function*>(this)->mutable_class_slots();
+    slots.const_fields_from = from;
+    slots.const_fields_to = std::move(to);
+    slots.const_fields_state = 1;
+}
+
+// The fields of a class that has only public, literal ones, for an instance that starts at the shape the first one
+// started at: each is the same new data property add_default_data_property would add, in the shape it went to then.
+bool Function::init_const_fields_fast(Object* instance) const {
+    const ClassSlots& s = class_slots();
+    Object* fields = s.field_inits;
+    if (instance->get_type() != ObjectType::Ordinary || instance->get_shape() != s.const_fields_from ||
+        instance->has_any_descriptor_override() || !instance->is_extensible() || !fields->has_only_dense_elements())
+        return false;
+    const uint32_t m = static_cast<uint32_t>(s.const_fields_to.size());
+    if (static_cast<uint32_t>(fields->get_length()) != m * 3) return false;
+    Collector::write_barrier(instance);
+    for (uint32_t i = 0; i < m; i++) {
+        const Value key_value = fields->get_element_unchecked(i * 3);
+        const std::string& key = key_value.as_string()->str();
+        note_protector_write(instance, key);
+        instance->add_shape_property_cached(key, fields->get_element_unchecked(i * 3 + 1), s.const_fields_to[i]);
+    }
+    return true;
+}
+
 Object::ProtectorInitScope::ProtectorInitScope()
     : array_iterator_intact_(g_array_iterator_intact), has_instance_intact_(g_has_instance_intact) {}
 
@@ -1850,6 +1914,25 @@ bool Object::set_property_default(const std::string& key, const Value& value, Pr
     }
 
     return stored;
+}
+
+bool Object::try_add_dictionary_data(const std::string& key, const Value& value) {
+    if (get_type() != ObjectType::Ordinary || shape_ || !is_extensible()) return false;
+    HybridDescriptorMap* d = descriptors();
+    if (!d || key.empty() || key[0] == '#' || is_array_index(key) || d->find(key)) return false;
+    // What ordinary_set and set_property_default ask of the chain before they add: an accessor, a read-only property or a
+    // Proxy there changes what the assignment does. Any property of that name sends the add to them.
+    for (Object* p = get_prototype(); p; p = p->get_prototype()) {
+        if (p->get_type() != ObjectType::Ordinary || p->has_own_property(key)) return false;
+    }
+    Collector::write_barrier(this);
+    // (As store_in_overflow: only the spill moves an address a cache can hold.)
+    if (!d->insert_keeps_addresses()) bump_descriptor_epoch();
+    proto_.set_flag(kHasDescriptors);
+    (*d)[key] = PropertyDescriptor(value, PropertyAttributes::Default);
+    push_extra_property_order(key);
+    if (used_as_prototype()) bump_proto_epoch();
+    return true;
 }
 
 bool Object::create_own_data_property(const std::string& key, const Value& value) {
@@ -2428,12 +2511,47 @@ bool Object::is_hidden_key(const std::string& k) { return is_hidden_own_key(k); 
 
 bool Object::is_internal_key(const std::string& k) { return is_internal_own_key(k); }
 
+// The same for an object in dictionary mode (one used as a map): every own property is a descriptor, and the order is
+// extra_property_order's. Each key is asked of the map once, for being there and being enumerable; the general path asked
+// four questions of it and kept two sets of copies. Only the plain case: no shape, no sparse or deleted elements, and an
+// order list that is exactly the map's keys (so there is nothing to deduplicate). Anything else is false, untouched.
+bool Object::for_in_dictionary_keys_fast(const RareExtras& extras, std::vector<std::string>& out) const {
+    if (shape_ || !extras.descriptors) return false;
+    if (extras.sparse_overflow && !extras.sparse_overflow->empty()) return false;
+    if (extras.deleted_elements && !extras.deleted_elements->empty()) return false;
+    const HybridDescriptorMap& d = *extras.descriptors;
+    const auto& order = extras.extra_property_order;
+    const size_t map_size = d.inline_size() + (d.overflow() ? d.overflow()->size() : 0);
+    if (order.size() != map_size) return false;
+    for (size_t i = 1; i < order.size(); i++) {
+        if (order[i].second < order[i - 1].second) return false;   // migration's batch out of clock order: the general path sorts
+    }
+    const size_t start = out.size();
+    out.reserve(start + order.size());
+    // Every order entry found in the map, with as many entries as the map has keys: that is the map's keys exactly once
+    // each, unless an entry repeats -- which the descriptor addresses, sorted, would show.
+    std::vector<const PropertyDescriptor*> seen;
+    seen.reserve(order.size());
+    for (const auto& [key, snapshot] : order) {
+        const PropertyDescriptor* pd = d.find(key);
+        if (!pd || is_hidden_own_key(key) || key.rfind("Symbol.", 0) == 0 || key.rfind("@@sym:", 0) == 0 || is_array_index(key)) {
+            out.resize(start);
+            return false;
+        }
+        seen.push_back(pd);
+        if (pd->is_enumerable()) out.push_back(key);
+    }
+    std::sort(seen.begin(), seen.end());
+    if (std::adjacent_find(seen.begin(), seen.end()) != seen.end()) { out.resize(start); return false; }
+    return true;
+}
+
 bool Object::for_in_own_keys_fast(std::vector<std::string>& out) const {
     if (get_type() != ObjectType::Ordinary) return false;
     if (elements_length() > 0) return false;
     // Extras mean descriptors, sparse elements or deletions, any of which can
     // change what the shape order alone would say.
-    if (peek_extras()) return false;
+    if (const RareExtras* extras = peek_extras()) return for_in_dictionary_keys_fast(*extras, out);
     Shape* sh = get_shape();
     if (!sh) return true;
     out.reserve(out.size() + sh->slot_count());
@@ -4073,7 +4191,18 @@ bool Object::store_in_overflow(const std::string& key, const Value& value) {
         // Either the transition cap was hit on a new key, or this object already
         // migrated -- either way the value now belongs directly in descriptors_.
         migrate_to_dictionary_mode();
-        HybridDescriptorMap& descs = ensure_descriptors();
+        // ensure_descriptors() moves the descriptor epoch, which retires every global's lookup cache in the program: the
+        // promise it keeps is that no descriptor address a cache holds has moved. An object already in dictionary mode that
+        // gains a key without the spill (insert_keeps_addresses), or rewrites one no cache holds the value of, moves no
+        // address -- and a dictionary-mode object is never a receiver a shape-keyed cache matches (learn_proto). So a script
+        // that fills an object used as a map no longer sends every global access back to resolve the name again.
+        HybridDescriptorMap* existing = descriptors();
+        HybridDescriptorMap& descs = existing ? *existing : ensure_descriptors();
+        if (existing) {
+            auto* hit = existing->find(key);
+            if ((hit && hit->value_cached()) || (!hit && !existing->insert_keeps_addresses())) bump_descriptor_epoch();
+            proto_.set_flag(kHasDescriptors);
+        }
         auto* it = descs.find(key);
         if (it) {
             it->set_value(value);

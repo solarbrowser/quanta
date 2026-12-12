@@ -216,6 +216,12 @@ public:
     void sar32_cl(Reg r) { emit(0x1AC02800u | (phys(RCX) << 16) | (phys(r) << 5) | phys(r)); }
     // x86's bt sets CF to the bit. The only reader branches on CC_B ("carry set"), which here
     // is "carry clear", so the flags are arranged for that: 0 - bit borrows exactly when set.
+    void imul64(Reg d, Reg s) { emit(0x9B007C00u | (phys(s) << 16) | (phys(d) << 5) | phys(d)); }    // mul d, d, s
+    void bt(Reg r, Reg bit) {                                                 // as bt r, bit: the bit (index mod 64) in C's x86 sense, so CC_B reads it
+        emit(0x9AC02400u | (phys(bit) << 16) | (phys(r) << 5) | kScratchData);   // lsr x17, r, bit
+        emit(0xD3400000u | (kScratchData << 5) | kScratchData);                  // ubfx x17, x17, #0, #1
+        emit(0xEB0003FFu | (kScratchData << 16));                                // cmp xzr, x17
+    }
     void bt_imm(Reg r, uint8_t bit) {
         emit(0xD3400000u | (static_cast<uint32_t>(bit) << 16) | (static_cast<uint32_t>(bit) << 10) |
              (phys(r) << 5) | kScratchData);                                  // ubfx x17, r, #bit, #1

@@ -167,6 +167,9 @@ public:
     void shl32_cl(Reg r) { if (r >> 3) byte(0x41); byte(0xD3); modrm_rr(static_cast<Reg>(4), r); }
     void shr32_cl(Reg r) { if (r >> 3) byte(0x41); byte(0xD3); modrm_rr(static_cast<Reg>(5), r); }
     void sar32_cl(Reg r) { if (r >> 3) byte(0x41); byte(0xD3); modrm_rr(static_cast<Reg>(7), r); }
+    void bt(Reg r, Reg bit) {                                                                // bt r64, r64 -> CF (bit `bit` of r)
+        rex_rr(true, bit, r); byte(0x0F); byte(0xA3); modrm_rr(bit, r);
+    }
     void bt_imm(Reg r, uint8_t bit) {                                                        // bt r64, imm8 -> CF
         rex(true, 0, 0, r >> 3); byte(0x0F); byte(0xBA); modrm_rr(static_cast<Reg>(4), r); byte(bit);
     }
