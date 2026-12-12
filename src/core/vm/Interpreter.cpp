@@ -6127,6 +6127,8 @@ QUANTA_HANDLER Value h_gen_GetIterator(HANDLER_PARAMS) {
                 }
                 regs[next_fn_reg] = next_fn;
                 acc = iterator;
+                // (Not the index form of an array: the optimizing tier's loop over an array is not for this site.)
+                if (!next_fn.is_finite_double()) note_odd_operand(chunk, instr_pc);
                 break;
             }
     } while (0);
@@ -6148,6 +6150,7 @@ QUANTA_HANDLER Value h_gen_IteratorNextOrJump(HANDLER_PARAMS) {
                 pc += 4;
                 bool done = false;
                 Value value;
+                if (!regs[next_fn_reg].is_finite_double()) note_odd_operand(chunk, instr_pc);
                 if (!ForOfStatement::iterator_step(ctx, regs[iter_reg], regs[next_fn_reg], done, value)) {
                     CHECK_EXC();
                     break;

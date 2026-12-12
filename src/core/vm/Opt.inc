@@ -1194,7 +1194,7 @@ inline bool Builder::translate_fast(const Insn& in, bool& ended) {
     if (use_types && F().chunk->saw_odd_operand(pc)) {
         switch (op) {
         case Op::Add: case Op::Sub: case Op::Mul: case Op::Div: case Op::Mod: case Op::BitAnd: case Op::BitOr: case Op::BitXor: case Op::Shl: case Op::Sar: case Op::Shr:
-        case Op::TestLt: case Op::TestGt: case Op::TestLe: case Op::TestGe: case Op::TestStrictEq: case Op::TestStrictNe: case Op::Inc: case Op::Dec: case Op::GetKeyed: case Op::SetKeyed: return false;
+        case Op::TestLt: case Op::TestGt: case Op::TestLe: case Op::TestGe: case Op::TestStrictEq: case Op::TestStrictNe: case Op::Inc: case Op::Dec: case Op::GetKeyed: case Op::SetKeyed: case Op::GetIterator: case Op::IteratorNextOrJump: return false;
         default: break;
         }
     }
@@ -5498,6 +5498,28 @@ inline QUANTA_JIT_ABI uint64_t helper_lookup_refresh(VM::Frame* f, uint64_t byte
     }
     return refill_global_entry(*f, static_cast<uint32_t>(idx)) ? 1 : 0;
 }
+// What a unit's global or captured load reads when its guards do not hold: the name looked up again, with nothing that would have to run to answer. The TDZ
+// marker (which no load answers with) leaves it to the interpreter.
+inline QUANTA_JIT_ABI uint64_t helper_lookup_value(VM::Frame* f, uint64_t byte_off) noexcept {
+    const uint32_t idx = static_cast<uint32_t>(byte_off / JitLookupLayout::kSize);
+    const BytecodeChunk& chunk = *f->chunk;
+    if (idx >= chunk.names.size() || frame_is_in_tdz_interned(*f, chunk.names[idx])) return kTdzBits;
+    Value v;
+    if (refill_global_entry(*f, idx)) {
+        const auto& e = f->lookup_cache_data[idx];
+        if (e.dict_desc()) v = e.dict_desc()->get_value();
+        else {
+            const Value* slot = e.env->get_binding_object()->get_shape_slot_unchecked(e.obj_slot_index);
+            if (!slot) return kTdzBits;
+            v = *slot;
+        }
+    } else if (!frame_lexical_env(*f)->try_read_declarative_chain(chunk.names[idx], v)) {
+        return kTdzBits;
+    }
+    uint64_t bits;
+    std::memcpy(&bits, &v, 8);
+    return bits;
+}
 // A global's lookup entry whose descriptor epoch has moved (some descriptor was defined somewhere since it was learned): checked again the way the interpreter
 // would look the name up -- the binding is still a plain data property in the same place -- and given the current epoch. 1 when the entry is good again.
 inline QUANTA_JIT_ABI uint64_t helper_lookup_revalidate(VM::Frame* f, uint64_t byte_off) noexcept {
@@ -7686,7 +7708,11 @@ inline void Emitter::emit_node(int32_t id) {
     }
     case K::LoadLookup: {
         const Reg d = def_g(id, RAX);
-        Label& dl = deopt_label(n.state);
+        // (A root's guards do not leave the unit: what they guard is the short way, and the name is looked up where they fail.)
+        Label& leave = deopt_label(n.state);
+        Label& miss = new_label();
+        const bool root_load = (n.aux & 0x100) != 0;
+        Label& dl = root_load ? miss : leave;
         Label& again = new_label();
         Label& done = new_label();
         a_.bind(again);
@@ -7804,6 +7830,22 @@ inline void Emitter::emit_node(int32_t id) {
             a_.and_imm(RDX, 0xFFFF);                 // the kind and the flag lie after the index
             a_.mov_load(R11, mem(R11, static_cast<int32_t>(JitObjectLayout::butterfly())));
             a_.mov_load(d, mem_idx(R11, RDX, 8, 0));
+        }
+        if (root_load) {
+            cold_.push_back([this, &miss, &done, out = &leave, d, off = n.imm]() {
+                a_.bind(miss);
+                int32_t bytes;
+                save_live(bytes);
+                a_.mov(abi::A0, RBX);
+                a_.mov_imm64(abi::A1, off);
+                call_c(reinterpret_cast<const void*>(&helper_lookup_value));
+                restore_live(bytes);
+                a_.mov_imm64(RCX, kTdzBits);
+                a_.cmp(RAX, RCX);
+                a_.jcc(CC_E, *out);
+                if (d != RAX) a_.mov(d, RAX);
+                a_.jmp(done);
+            });
         }
         a_.bind(done);
         commit_g(id, d);
