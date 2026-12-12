@@ -514,6 +514,7 @@ public:
     // flag below.
     mutable uint8_t gc_traced_epoch_ = 0;
     mutable bool gc_feedback_dirty_ = false;
+    mutable uint32_t gc_minor_seen_ = 0;   // the minor collection (Collector::atomic_trace_serial) that traced the chunks last
     // On the pending list (see live_head_) rather than the settled one.
     mutable bool gc_in_pending_ = false;
     void recompute_fast_gate() const {

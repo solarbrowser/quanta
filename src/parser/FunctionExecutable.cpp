@@ -54,7 +54,7 @@ bool ClosureTemplate::needs_own_context() const {
 // every single minor collection unconditionally -- see FunctionExecutable.h.
 // Eight bytes per decl site is negligible next to that.
 // Then by owner_realm_ (8 bytes): which realm's cells the chunks' feedback names.
-static_assert(sizeof(FunctionExecutable) == 184);  // (208 before the parameters were kept in the name pool: the size class went from 224 to 192)
+static_assert(sizeof(FunctionExecutable) == 192);  // (the size class it was in already at 184; gc_minor_seen_ fills it)
 #else
 static_assert(sizeof(FunctionExecutable) <= 256);
 #endif
@@ -285,6 +285,11 @@ void FunctionExecutable::trace_chunks_if_needed(Visitor& v) const {
 }
 
 void FunctionExecutable::trace_chunks_unconditional(Visitor& v) const {
+    // Every closure of this code asks: in one minor collection the first answer covers them all (the chunks are the code's, not the closure's).
+    if (const uint32_t serial = Collector::atomic_trace_serial()) {
+        if (gc_minor_seen_ == serial) return;
+        gc_minor_seen_ = serial;
+    }
     if (bytecode_chunk) bytecode_chunk->trace(v);
     if (suspendable_chunk) suspendable_chunk->trace(v);
     trace_parameter_chunks(parameter_objects(), v);

@@ -82,6 +82,7 @@ namespace Quanta {
 
 constinit thread_local bool Collector::major_in_progress_ = false;
 constinit thread_local uint64_t Collector::sweep_generation_ = 0;
+constinit thread_local uint32_t Collector::atomic_trace_serial_ = 0;
 int Collector::stress_mode_ = -1;  // -1: not resolved yet, reads as armed
 
 namespace {
@@ -1455,6 +1456,10 @@ void visit_retired_contexts(MarkVisitor& v) {
 
 void run_minor_collection() {
     ++Collector::sweep_generation_;
+    static thread_local uint32_t minors = 0;
+    if (++minors == 0) ++minors;
+    struct SerialScope { ~SerialScope() { Collector::atomic_trace_serial_ = 0; } } serial_scope;
+    Collector::atomic_trace_serial_ = Collector::major_in_progress() ? 0 : minors;
     static const bool verify = env_flag("QUANTA_GC_VERIFY");
     static const bool log = env_flag("QUANTA_GC_LOG");
     static const bool prof = env_flag("QUANTA_GC_PROFILE");
