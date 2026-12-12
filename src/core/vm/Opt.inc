@@ -302,8 +302,8 @@ constexpr uint32_t kNoPc = 0xFFFFFFFFu;
 // steps from now on) and loop-carried variables that turned out not to be numbers (kept tagged).
 struct Avoid {
     std::set<uint32_t> pcs;
-    // A chunk that keeps leaving its units: the speculations that fail by the dozen in such code (that a value is a number where nothing says so, that a
-    // global stays what it was, that int32 arithmetic stays in range) are not made again. Learning them site by site takes a rebuild each.
+    // A chunk that keeps leaving its units: the speculations that fail by the dozen in such code (above all that int32 arithmetic stays in range, and that
+    // a key is a number where nothing says so) are not made again. Learning them site by site takes a rebuild each.
     bool soft = false;
     uint32_t soft_fails = 0;
     std::set<uint32_t> nonarrow;                      // pcs of arithmetic (and loop headers) whose int32 speculation failed: kept as doubles
@@ -1195,8 +1195,6 @@ inline bool Builder::translate_fast(const Insn& in, bool& ended) {
         switch (op) {
         case Op::GetKeyed: if (!known(F().acc_var)) return false; break;
         case Op::SetKeyed: if (!ok_reg(reg(pc + 2)) || !known(reg(pc + 2))) return false; break;
-        case Op::LdaLookup: case Op::LdaLookupStar: return false;
-        case Op::TestStrictEq: case Op::TestStrictNe: if (!ok_reg(reg(pc + 1)) || !known(reg(pc + 1)) || !known(F().acc_var)) return false; break;
         default: break;
         }
     }
