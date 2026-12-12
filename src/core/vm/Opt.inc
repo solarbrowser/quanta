@@ -5238,6 +5238,8 @@ inline QUANTA_JIT_ABI uint64_t helper_rt_getkeyed(VM::Frame* f, uint64_t recv_bi
     if (array_index_key(key, index)) {
         if (dense_element_slot(recv, index, dense)) return std::bit_cast<uint64_t>(dense->get_element_unchecked(index));
         if (typed_element_slot(recv, index, typed)) return std::bit_cast<uint64_t>(typed->get_element_unchecked(index));
+        if (recv.is_string() && recv.as_string()->is_ascii() && index < recv.as_string()->str().size())
+            return std::bit_cast<uint64_t>(Value(String::single_char(static_cast<unsigned char>(recv.as_string()->str()[index]))));
     }
     return rt_run(f, d->pc, [&](Context& ctx) -> Value {
         if (recv.is_null() || recv.is_undefined()) {

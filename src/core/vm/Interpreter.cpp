@@ -9318,6 +9318,15 @@ QUANTA_HANDLER Value h_GetKeyedElement(HANDLER_PARAMS) {
             pc += 4;
             DISPATCH();
         }
+        // A character of a string of ASCII, inside it: the shared one-character string (the general path spelled the index out and parsed it back).
+        if (recv.is_string()) {
+            const String* text = recv.as_string();
+            if (text->is_ascii() && index < text->str().size()) {
+                acc = Value(String::single_char(static_cast<unsigned char>(text->str()[index])));
+                pc += 4;
+                DISPATCH();
+            }
+        }
     }
     if (!acc.is_finite_double()) note_odd_operand(*f.chunk, pc);
     [[clang::musttail]] return h_gen_GetKeyed(f, pc, acc, regs, code);
