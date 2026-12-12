@@ -322,17 +322,20 @@ struct Avoid {
     uint32_t soft_fails = 0;
     std::set<uint32_t> nonarrow;                      // pcs of arithmetic (and loop headers) whose int32 speculation failed: kept as doubles
     std::set<std::pair<uint32_t, uint32_t>> phis;     // (loop header pc, variable)
-    std::map<uint64_t, uint32_t> fails;               // site -> failures so far
     std::set<std::pair<const BytecodeChunk*, uint32_t>> no_inline;   // call sites (chunk, pc) that are not worth inlining
     std::set<std::pair<const BytecodeChunk*, uint32_t>> fallback;    // inlined call sites whose callee check failed: what matches none of the callees is called through the runtime
     std::set<std::pair<const BytecodeChunk*, uint32_t>> warm_in;      // blocks of inlined callees (chunk, first pc) that a unit left through its cold-block trap (in a native thunk): built as code the next time
     std::set<std::pair<const BytecodeChunk*, uint32_t>> generic_in;   // instructions of inlined callees (chunk, pc) whose speculation failed (in a native thunk): made through the interpreter's generic operation
+    std::set<std::pair<const BytecodeChunk*, uint32_t>> no_generic;   // ... and those the unit could not be built with that way: nothing to learn there again
     std::set<uint32_t> nohoist;                                      // pcs of loop headers whose hoisted checks failed before entering the loop: nothing is hoisted out of those
     bool fallback_all = false;                                       // one did: every inlined call of this chunk's units is built that way (the profile was too short for this chunk's callees)
-    uint32_t recompiles = 0;
-    uint32_t epoch_rebuilds = 0;                        // builds made again for a moved epoch (they do not use up the budget of those made for a failing site)
+    uint32_t epoch_rebuilds = 0;                        // builds made again for a moved epoch
 };
-inline std::map<const BytecodeChunk*, Avoid>& avoid_table() { static std::map<const BytecodeChunk*, Avoid> t; return t; }
+inline Avoid& deopt_feedback(const BytecodeChunk& chunk) {
+    BytecodeChunk::IcFeedback& ic = const_cast<BytecodeChunk&>(chunk).ensure_ic_feedback();
+    if (!ic.deopt) ic.deopt = std::make_shared<Avoid>();
+    return *static_cast<Avoid*>(ic.deopt.get());
+}
 
 // What an optimized unit's entry function returns.
 constexpr uint32_t kRtBinary = 0, kRtTypeof = 1, kRtGetNamed = 2, kRtSetNamed = 3, kRtGetSuper = 4, kRtGetKeyed = 5, kRtRegExp = 6;
@@ -346,11 +349,10 @@ struct Config {
     bool dump = false;         // QUANTA_OPT_DUMP: print the IR of every chunk an offer is made for
     std::string bin_dir;       // QUANTA_OPT_BIN=dir: the machine code of every unit is written to dir/unit_<n>.bin, one line per unit in dir/index.txt (tools/jit/disasm.py reads them)
     uint32_t max_insns = 4000;
-    uint32_t soft_after = 2, soft_bytes = 1000;   // QUANTA_OPT_SOFT_AFTER, _BYTES: rebuilds of a chunk of this size before its units are made cautious
     uint32_t stress = 0;              // QUANTA_OPT_DEOPT_STRESS=N: every Nth guard evaluation deoptimizes (testing)
     uint32_t skip = 0, limit = 0xFFFFFFFFu, seen = 0;   // QUANTA_OPT_SKIP / QUANTA_OPT_LIMIT: bisect which compiles are allowed
-    uint32_t avoid_after = 2;         // QUANTA_OPT_AVOID: failures of one guard before the next build leaves its instruction (or inlined call) to the interpreter
-    uint32_t max_recompiles = 12;     // QUANTA_OPT_RECOMPILES
+    uint32_t soft_after = 2, soft_bytes = 1000;   // QUANTA_OPT_SOFT_AFTER, _BYTES: rebuilds of a chunk of this size before its units are made cautious
+    uint32_t max_epoch_rebuilds = 48;  // QUANTA_OPT_EPOCH_REBUILDS: a chunk's units built again because a global epoch moved
     uint32_t max_deopts = 40;         // guard failures before a loop is given up on
     bool entry = true;                // QUANTA_OPT_ENTRY=0 turns the function-entry units off
     bool cold = false;                // QUANTA_OPT_COLD=1 prunes never-executed blocks (they deopt when reached: measured worse on RayTrace -18% and Splay -9%)
@@ -419,8 +421,6 @@ inline void config_init() {
         if (const char* e = std::getenv("QUANTA_OPT_LOG")) c.log = e[0] && e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_DUMP")) { c.dump = e[0] && e[0] != '0'; }
         if (const char* e = std::getenv("QUANTA_OPT_BIN")) { if (e[0]) c.bin_dir = e; }
-        if (const char* e = std::getenv("QUANTA_OPT_SOFT_AFTER")) c.soft_after = static_cast<uint32_t>(std::atoi(e));
-        if (const char* e = std::getenv("QUANTA_OPT_SOFT_BYTES")) c.soft_bytes = static_cast<uint32_t>(std::atoi(e));
         if (const char* e = std::getenv("QUANTA_OPT_MAXINSNS")) c.max_insns = static_cast<uint32_t>(std::atoi(e));
         if (const char* e = std::getenv("QUANTA_OPT_DEOPT_STRESS")) { c.stress = static_cast<uint32_t>(std::atoi(e)); c.max_deopts = 0x7FFFFFFF; }
         if (const char* e = std::getenv("QUANTA_OPT_SKIP")) c.skip = static_cast<uint32_t>(std::atoi(e));
@@ -446,8 +446,9 @@ inline void config_init() {
         if (const char* e = std::getenv("QUANTA_OPT_BUDGET_MB")) c.code_budget = static_cast<size_t>(std::atoi(e)) << 20;
         if (const char* e = std::getenv("QUANTA_OPT_MAXHELPERCALLS")) c.max_helper_calls = static_cast<uint32_t>(std::atoi(e));
         if (const char* e = std::getenv("QUANTA_OPT_MAXSTEPS")) c.max_step_percent = static_cast<uint32_t>(std::atoi(e));
-        if (const char* e = std::getenv("QUANTA_OPT_AVOID")) c.avoid_after = static_cast<uint32_t>(std::atoi(e));
-        if (const char* e = std::getenv("QUANTA_OPT_RECOMPILES")) c.max_recompiles = static_cast<uint32_t>(std::atoi(e));
+        if (const char* e = std::getenv("QUANTA_OPT_SOFT_AFTER")) c.soft_after = static_cast<uint32_t>(std::atoi(e));
+        if (const char* e = std::getenv("QUANTA_OPT_SOFT_BYTES")) c.soft_bytes = static_cast<uint32_t>(std::atoi(e));
+        if (const char* e = std::getenv("QUANTA_OPT_EPOCH_REBUILDS")) c.max_epoch_rebuilds = static_cast<uint32_t>(std::atoi(e));
         if (const char* e = std::getenv("QUANTA_OPT_TYPED")) c.typed = e[0] && e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_SMALLCALLEE")) c.small_callee = e[0] && e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_CALLENV")) c.callee_env = e[0] && e[0] != '0';
@@ -507,8 +508,7 @@ public:
     using Site = std::pair<const BytecodeChunk*, uint32_t>;
     // `no_inline`: call sites the caller has found not to be worth (or able to be) inlined, besides what the Avoid table says.
     explicit Builder(Graph& g, const std::set<Site>* no_inline = nullptr) : g_(g), no_inline_(no_inline) {
-        auto it = avoid_table().find(g.chunk);
-        if (it != avoid_table().end()) avoid_ = &it->second;
+        if (g.chunk->ic_feedback) avoid_ = static_cast<const Avoid*>(g.chunk->ic_feedback->deopt.get());
     }
 
     // Decodes, builds the CFG for the region reachable from `entry_pcs`, constructs SSA, picks

@@ -1037,6 +1037,8 @@ struct BytecodeChunk {
         // Type feedback: a byte per bytecode offset, set when that instruction's slow path met an operand that is not a number (the fast paths, which take numbers
         // only, record nothing and so cost nothing). The optimizing tier does not assume numbers where one is set.
         std::unique_ptr<uint8_t[]> odd_operands;
+        // What the optimizing tier's units of this chunk assumed and found not to hold (opt::Avoid); the next build reads it. Dies with the chunk.
+        std::shared_ptr<void> deopt;
         // The optimizing tier's function-entry hook: the chunk's bytes with the entry stop at the front, for the
         // frames that start through it.
         std::unique_ptr<uint8_t[]> entry_code;

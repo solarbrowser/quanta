@@ -3614,61 +3614,40 @@ int opt_unit_exit(Frame& f, const BytecodeChunk& chunk, JitCode* jc, long ui, ui
                 std::fprintf(stderr, "[opt]   %s: callee is %s (native=%d)\n", gkind, cv.is_function() ? (cv.as_function()->get_name().empty() ? "(anonymous)" : cv.as_function()->get_name().c_str()) : "not a function", cv.is_function() ? cv.as_function()->is_native() : -1);
             }
         }
-        // Learn from it: the second time a site fails, the next compile leaves it to the interpreter.
-        opt::Avoid& av = opt::avoid_table()[&chunk];
-        // (Counted per kind of guard: a second kind of guard failing at a site that was already learned from is learned from too.)
-        // (A thunk's unit has one root pc for every guard of its inlined callees: the site is the callee's own instruction, or the first failures of different guards would share one count.)
-        const uint32_t site_key_pc = inlined && g_native_by_chunk.count(&chunk) ? (raw_pc | (static_cast<uint32_t>(cu.inl_states[st].func) << 20)) : gpc;
-        const uint64_t site = (static_cast<uint64_t>(site_key_pc) << 32) | (static_cast<uint64_t>(static_cast<uint16_t>(evar + 1)) << 16) | (lg & 0xFFFFu);
-        if (opt::config().log) std::fprintf(stderr, "[opt]   learning: kind %s gpc %u (callee op %s): fails so far %u, recompiles %u of %u, epoch rebuilds %u, evar %d\n", gkind ? gkind : "?", gpc, inlined ? op_name(static_cast<Op>(cu.inl[cu.inl_states[st].func].chunk->code[cu.inl_states[st].pc])) : "-", av.fails.count(site) ? av.fails[site] : 0u, av.recompiles, opt::config().max_recompiles, av.epoch_rebuilds, evar);
-        // A thunk's callee guards are learned from at every failure, also those of the activations of a unit that is already dead (a recursive callee has many on the stack): the
-        // rebuild then starts from all that they met, not from one guard per rebuild.
-        const bool thunk_callee = inlined && !hoisted_fail && evar != -2 && gkind && g_native_by_chunk.count(&chunk) && std::strcmp(gkind, "CheckFn") && std::strcmp(gkind, "CallNative");
-        if (thunk_callee && !opt::config().stress && ++av.fails[site] >= opt::config().avoid_after && std::strcmp(gkind, "Trap")) av.generic_in.insert({cu.inl[cu.inl_states[st].func].chunk, cu.inl_states[st].pc});
-        if (thunk_callee && !std::strcmp(gkind, "Trap")) av.warm_in.insert({cu.inl[cu.inl_states[st].func].chunk, cu.inl_states[st].pc});
-        if (!opt::config().stress && hoisted_fail && av.recompiles < opt::config().max_recompiles) {
-            // A check taken out of a loop failed before the loop was entered: the next build leaves that loop's checks where they are.
-            ++av.recompiles;
-            // (Only the failures a cautious unit would not have had count towards making it one: a shape or a callee that changed says nothing of numbers.)
-            if (gkind && (!std::strcmp(gkind, "CheckNum") || !std::strcmp(gkind, "LoadLookup") || !std::strcmp(gkind, "CheckDense") || !std::strcmp(gkind, "CheckI32") || !std::strcmp(gkind, "AddI") ||
-                          !std::strcmp(gkind, "SubI") || !std::strcmp(gkind, "MulI")) && ++av.soft_fails >= opt::config().soft_after && chunk.code.size() >= opt::config().soft_bytes) av.soft = true;
-            av.nohoist.insert(raw_pc);
-            jc->opt_units[ui].entries.clear();
-            chunk.direct = nullptr;
-            refused.erase({&chunk, target});
-        } else if (!opt::config().stress && evar == -2 && av.epoch_rebuilds < 4 * opt::config().max_recompiles) {
-            // A global epoch moved: the next build reads the new one.
-            av.epoch_rebuilds++;
-            jc->opt_units[ui].entries.clear();
-            chunk.direct = nullptr;
-            refused.erase({&chunk, target});
-        } else if (!opt::config().stress && evar != -2 && (thunk_callee ? av.fails[site] == opt::config().avoid_after : ++av.fails[site] == opt::config().avoid_after) && av.recompiles < opt::config().max_recompiles) {
-            ++av.recompiles;
-            // (Only the failures a cautious unit would not have had count towards making it one: a shape or a callee that changed says nothing of numbers.)
-            if (gkind && (!std::strcmp(gkind, "CheckNum") || !std::strcmp(gkind, "LoadLookup") || !std::strcmp(gkind, "CheckDense") || !std::strcmp(gkind, "CheckI32") || !std::strcmp(gkind, "AddI") ||
-                          !std::strcmp(gkind, "SubI") || !std::strcmp(gkind, "MulI")) && ++av.soft_fails >= opt::config().soft_after && chunk.code.size() >= opt::config().soft_bytes) av.soft = true;
-            // An integer speculation that failed (a sum or a product that left the int32 range, a loop variable that was not an integer): the next build keeps that
-            // operation (or the variables entering that loop) as doubles instead of leaving the instruction to the interpreter.
-            const char* kind = gkind;
-            const bool int_guard = kind && (!std::strcmp(kind, "AddI") || !std::strcmp(kind, "SubI") || !std::strcmp(kind, "MulI") || !std::strcmp(kind, "CheckI32"));
-            // A callee that none of the inlined ones matched: the site stays inlined for those and calls the rest through the runtime (the next build), where it
-            // was left to the interpreter for good; only a site that failed pays for the join this makes (a number coming out of an inlined callee stays unboxed
-            // where it is the only way out).
-            const bool call_guard = kind && (!std::strcmp(kind, "CheckFn") || !std::strcmp(kind, "CallNative"));
-            const uint32_t state_pc = known ? std::get<0>(gs[st]) : f.pc;
-            if (call_guard && opt::config().fallback) {
-                const BytecodeChunk* sc = inlined ? cu.inl[cu.inl_states[st].func].chunk : &chunk;
-                av.fallback.insert({sc, inlined ? cu.inl_states[st].pc : state_pc});
-                av.fallback_all = true;
-            }
-            else if (inlined && g_native_by_chunk.count(&chunk)) {
-                // A thunk: its callee is the point of it. The instruction that failed (of the callee, or of one it inlined) is made through the interpreter's generic operation
-                // the next time, so the unit does not leave there again; the interpreter has taken the call on and has learned what the instruction meets.
-                if (std::strcmp(gkind, "Trap")) av.generic_in.insert({cu.inl[cu.inl_states[st].func].chunk, cu.inl_states[st].pc});
-            }
-            else if (inlined) av.no_inline.insert({&chunk, site_pc});
-            else if (int_guard) av.nonarrow.insert(gpc);
-            else if (evar >= 0) av.phis.insert({gpc, static_cast<uint32_t>(evar)}); else av.pcs.insert(gpc);
+        // Learn from it: what did not hold is written to the chunk's feedback, and the unit is made again only if that told the next build something it did not know.
+        opt::Avoid& av = opt::deopt_feedback(chunk);
+        const char* kind = gkind ? gkind : "";
+        // An integer speculation that failed (a sum or a product that left the int32 range, a loop variable that was not an integer): the next build keeps that
+        // operation (or the variables entering that loop) as doubles instead of leaving the instruction to the interpreter.
+        const bool int_guard = !std::strcmp(kind, "AddI") || !std::strcmp(kind, "SubI") || !std::strcmp(kind, "MulI") || !std::strcmp(kind, "CheckI32");
+        // A callee that none of the inlined ones matched: the site stays inlined for those and calls the rest through the runtime (the next build).
+        const bool call_guard = !std::strcmp(kind, "CheckFn") || !std::strcmp(kind, "CallNative");
+        const bool trap = !std::strcmp(kind, "Trap");
+        const BytecodeChunk* sc = inlined ? cu.inl[cu.inl_states[st].func].chunk : &chunk;
+        const uint32_t site_in_sc = inlined ? cu.inl_states[st].pc : (known ? std::get<0>(gs[st]) : f.pc);
+        bool learned = false;
+        if (opt::config().stress) {
+            // (Forced failures say nothing.)
+        } else if (hoisted_fail) {
+            learned = av.nohoist.insert(raw_pc).second;        // a check taken out of a loop failed before the loop was entered
+        } else if (evar == -2) {
+            learned = av.epoch_rebuilds++ < opt::config().max_epoch_rebuilds;      // a global epoch moved: the next build reads the new one
+        } else if (call_guard && opt::config().fallback) {
+            learned = av.fallback.insert({sc, site_in_sc}).second || !av.fallback_all;
+            av.fallback_all = true;
+        } else if (inlined && g_native_by_chunk.count(&chunk) && gkind && !call_guard) {
+            // A thunk: its callee is the point of it. The instruction that failed is made through the interpreter's generic operation the next time (a cold block that
+            // was entered is built as code), so the unit does not leave there again.
+            learned = trap ? av.warm_in.insert({sc, site_in_sc}).second : !av.no_generic.count({sc, site_in_sc}) && av.generic_in.insert({sc, site_in_sc}).second;
+        } else if (inlined) learned = av.no_inline.insert({&chunk, site_pc}).second;
+        else if (int_guard) learned = av.nonarrow.insert(gpc).second;
+        else if (evar >= 0) learned = av.phis.insert({gpc, static_cast<uint32_t>(evar)}).second;
+        else learned = av.pcs.insert(gpc).second;
+        // A chunk that keeps being wrong about numbers is made cautious. (Only failures a cautious unit would not have had count: a shape or a callee that changed says nothing of numbers.)
+        if (learned && (int_guard || !std::strcmp(kind, "CheckNum") || !std::strcmp(kind, "LoadLookup") || !std::strcmp(kind, "CheckDense")) &&
+            ++av.soft_fails >= opt::config().soft_after && chunk.code.size() >= opt::config().soft_bytes) av.soft = true;
+        if (opt::config().log) std::fprintf(stderr, "[opt]   learning: kind %s gpc %u: %s, epoch rebuilds %u, evar %d\n", gkind ? gkind : "?", gpc, learned ? "new" : "already known", av.epoch_rebuilds, evar);
+        if (learned) {
             jc->opt_units[ui].entries.clear();         // the unit is dead; the next offer compiles it again
             chunk.direct = nullptr;
             refused.erase({&chunk, target});
@@ -4362,8 +4341,9 @@ inline bool native_thunk_rebuild(Frame& caller, NativeThunk& t, Function* fn, co
     if (!compiled) {
         // An instruction that the interpreter's generic operations cannot do for it (the callee would need a step) stays as the feedback now says: the unit is built without what was
         // made generic.
-        auto& av = opt::avoid_table()[&ch];
+        auto& av = opt::deopt_feedback(ch);
         if (!av.generic_in.empty()) {
+            av.no_generic.insert(av.generic_in.begin(), av.generic_in.end());
             av.generic_in.clear();
             made = JitCode::OptUnit();
             ninfo.rt = made.rt.get();
