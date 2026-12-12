@@ -321,7 +321,7 @@ struct Avoid {
 inline std::map<const BytecodeChunk*, Avoid>& avoid_table() { static std::map<const BytecodeChunk*, Avoid> t; return t; }
 
 // What an optimized unit's entry function returns.
-constexpr uint32_t kRtBinary = 0, kRtTypeof = 1, kRtGetNamed = 2, kRtSetNamed = 3, kRtGetSuper = 4;
+constexpr uint32_t kRtBinary = 0, kRtTypeof = 1, kRtGetNamed = 2, kRtSetNamed = 3, kRtGetSuper = 4, kRtGetKeyed = 5;
 constexpr uint64_t kStatusFinished = 0, kStatusRethrow = 1, kStatusResume = 2, kStatusDeopt = 3;
 constexpr uint64_t kStatusThrew = 4;      // (a native unit) it finished with an exception pending in the context
 
@@ -351,7 +351,7 @@ struct Config {
     bool callee_env = true;           // QUANTA_OPT_CALLENV=0: an inlined callee's reads of enclosing variables are steps
     bool callee_envmode = true;       // QUANTA_OPT_ENVCALLEE=0: a callee that runs in an environment of its own is not inlined
     bool rt = true;                   // QUANTA_OPT_RT=0: what the tier cannot compile is stepped
-    uint32_t rt_mask = 127;            // QUANTA_OPT_RTMASK: which generic operations: 1 binary, 2 typeof, 4 get named, 8 set named
+    uint32_t rt_mask = 127;            // QUANTA_OPT_RTMASK: which generic operations: 1 binary, 2 typeof, 4 get named, 8 set named, 16 get keyed
     bool fast_enter = true;           // QUANTA_OPT_FASTENTER=0: the frame of a unit's callee is made by the general entry
     bool direct = true;               // QUANTA_OPT_DIRECT=0: a call from a unit goes through the interpreter's call path
     uint32_t callfn = 1;              // QUANTA_OPT_CALLFN: 0 a call the tier does not inline stays a step; 1 it is made from the unit; 2 only when feedback names JS functions it reaches
@@ -715,6 +715,8 @@ private:
     bool soft() const { return avoid_ && avoid_->soft; }
     const Avoid* avoid_ = nullptr;
     void step(const Insn& in, bool& ended);
+    // A keyed read the unit does not do itself, as a call of the generic operation: no registers to write back and read again, and an inlined callee has it too.
+    bool keyed_runtime(const Insn& in);
 
     void finalize();
     void complete_defs();
@@ -1141,6 +1143,24 @@ inline bool mixed_strict_ok(const BytecodeChunk& c) {
     if (c.needs_arguments || c.env_mode) return false;
     for (uint32_t at = 0; at < c.code.size(); at += 1 + static_cast<uint32_t>(op_operand_bytes(static_cast<Op>(c.code[at]))))
         if (mixed_strict_sensitive(static_cast<Op>(c.code[at]))) return false;
+    return true;
+}
+
+inline bool Builder::keyed_runtime(const Insn& in) {
+    if (static_cast<Op>(in.op) != Op::GetKeyed || !(config().rt_mask & 16)) return false;
+    const uint8_t* code = F().chunk->code.data();
+    const uint32_t pc = in.pc, rcv = F().var_base + code[pc + 1];
+    const uint32_t kfi = read_u16(code, pc + 2);
+    if (rcv >= F().acc_var || !F().chunk->ic_feedback || kfi >= F().chunk->ic_feedback->keyed_feedback.size()) return false;
+    BytecodeChunk::IcFeedback& ic = *F().chunk->ic_feedback;
+    auto d = std::make_unique<JitCode::OptUnit::RtDesc>();
+    d->owner = F().gbody ? F().gbody : (F().fnp ? F().fnp : (g_.frame ? g_.frame->owner : nullptr));
+    d->kf = ic.keyed(kfi);
+    d->pc = pc;
+    for (int32_t k = cf_; k > 0; k = g_.funcs[k].parent) d->pc = g_.funcs[k].call_pc;   // (an error is placed at the root's call)
+    JitCode::OptUnit::RtDesc* dp = d.get();
+    g_.rtdescs.push_back(std::move(d));
+    set(F().acc_var, emit(K::Rt, Rep::Tagged, tagged(value(rcv)), tagged(value(F().acc_var)), kRtGetKeyed, reinterpret_cast<uint64_t>(dp)));
     return true;
 }
 
@@ -2213,7 +2233,7 @@ inline bool Builder::translate_block(int32_t blk) {
     for (int32_t i = B0.first_insn; i <= B0.last_insn && !ended; i++) {
         const Insn in = F().insns[i];
         begin_op(in.pc);
-        if (!translate(in, ended)) {
+        if (!translate(in, ended) && !keyed_runtime(in)) {
             if (cf_ != 0) {
                 // A callee is only worth inlining when all of it is ours: there is no register bank to step it in.
                 if (config().log) std::fprintf(stderr, "[opt] callee step %s (env_mode=%d params=%zu locals=%zu hops=%u)\n", op_name(static_cast<Op>(in.op)), F().chunk->env_mode, F().chunk->env ? F().chunk->env->env_params.size() : 0, F().chunk->env ? F().chunk->env->env_locals.size() : 0, static_cast<Op>(in.op) == Op::LdaEnvSlotAt ? F().chunk->code[in.pc + 1] : 0u);
@@ -5207,9 +5227,39 @@ inline QUANTA_JIT_ABI uint64_t helper_rt_getsuper(VM::Frame* f, uint64_t thisv, 
         return super_get_on(ctx, home ? home->get_prototype() : nullptr, *d->name, &tv);
     });
 }
+// h_gen_GetKeyed as a function of values, in its order.
+inline QUANTA_JIT_ABI uint64_t helper_rt_getkeyed(VM::Frame* f, uint64_t recv_bits, uint64_t key_bits, uint64_t desc) noexcept {
+    const auto* d = reinterpret_cast<const JitCode::OptUnit::RtDesc*>(desc);
+    const Value recv = std::bit_cast<Value>(recv_bits), key = std::bit_cast<Value>(key_bits);
+    uint32_t index;
+    Object* dense;
+    TypedArrayBase* typed;
+    // (The plain element reads cannot throw or run script: answered without the runtime wrapper.)
+    if (array_index_key(key, index)) {
+        if (dense_element_slot(recv, index, dense)) return std::bit_cast<uint64_t>(dense->get_element_unchecked(index));
+        if (typed_element_slot(recv, index, typed)) return std::bit_cast<uint64_t>(typed->get_element_unchecked(index));
+    }
+    return rt_run(f, d->pc, [&](Context& ctx) -> Value {
+        if (recv.is_null() || recv.is_undefined()) {
+            std::string message = std::string("Cannot read properties of ") + (recv.is_null() ? "null" : "undefined");
+            if (key.is_string() || key.is_number()) message += " (reading '" + key.to_string() + "')";
+            ctx.throw_type_error(message);
+            return Value();
+        }
+        uint32_t i;
+        if (array_index_key(key, i)) {
+            if (Object* host = as_object_like(recv); host && is_host_object(host)) return host->get_element(i);
+        }
+        if (key.is_string()) return get_keyed(ctx, recv, key.as_string()->str(), d->kf);
+        if (key.is_symbol()) return get_keyed(ctx, recv, key.as_symbol()->property_key(), d->kf);
+        std::string name = key.to_property_key();
+        if (ctx.has_exception()) return Value();
+        return get_keyed(ctx, recv, name, d->kf);
+    });
+}
 inline const void* const kRtHelpers[] = {reinterpret_cast<const void*>(&helper_rt_binary), reinterpret_cast<const void*>(&helper_rt_typeof),
                                          reinterpret_cast<const void*>(&helper_rt_getnamed), reinterpret_cast<const void*>(&helper_rt_setnamed),
-                                         reinterpret_cast<const void*>(&helper_rt_getsuper)};
+                                         reinterpret_cast<const void*>(&helper_rt_getsuper), reinterpret_cast<const void*>(&helper_rt_getkeyed)};
 
 // An inlined `new`: the constructor's object, already of the shape its stores would give it. 0 when the constructor's
 // prototype or the fresh object's shape is not what the unit was built for (the caller deoptimizes to run the `new`).
