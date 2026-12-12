@@ -22,10 +22,7 @@ namespace Quanta {
 
 // A property key as a trap sees it: a symbol is the Symbol, not the string it is stored under.
 static Value trap_key(const std::string& key) {
-    if (key.find("Symbol.") == 0) {
-        if (Symbol* sym = Symbol::get_well_known(key)) return Value(sym);
-    }
-    if (key.find("@@sym:") == 0) {
+    if (Symbol::is_symbol_key(key)) {
         if (Symbol* sym = Symbol::find_by_property_key(key)) return Value(sym);
     }
     return Value(key);
@@ -113,13 +110,8 @@ static Value ordinary_get_with_receiver(Object* O, const std::string& key, Objec
 
 // Helper: create Value from internal property key string, restoring actual Symbol objects.
 static Value from_prop_key(const std::string& key) {
-    if (key.find("Symbol.") == 0) {
-        Symbol* sym = Symbol::get_well_known(key);
-        if (sym) return Value(sym);
-    }
-    if (key.find("@@sym:") == 0) {
-        Symbol* sym = Symbol::find_by_property_key(key);
-        if (sym) return Value(sym);
+    if (Symbol::is_symbol_key(key)) {
+        if (Symbol* sym = Symbol::find_by_property_key(key)) return Value(sym);
     }
     return Value(key);
 }
@@ -1333,9 +1325,8 @@ Value Reflect::reflect_own_keys(Context& ctx, std::span<const Value> args, Value
         // Proxy trap result order is spec-defined by the trap; preserve it as-is.
         uint32_t i = 0;
         for (const auto& key : keys) {
-            if (key.find("@@sym:") == 0 || key.find("Symbol.") == 0) {
+            if (Symbol::is_symbol_key(key)) {
                 Symbol* sym = Symbol::find_by_property_key(key);
-                if (!sym) sym = Symbol::get_well_known(key);
                 result_array->set_element(i++, sym ? Value(sym) : Value(key));
             } else {
                 result_array->set_element(i++, Value(key));
@@ -1350,7 +1341,7 @@ Value Reflect::reflect_own_keys(Context& ctx, std::span<const Value> args, Value
     for (const auto& key : keys) {
         // A well-known symbol's key is its own name rather than the "@@sym:"
         // form a user symbol gets, and it is no less a symbol for it.
-        if (key.find("@@sym:") == 0 || key.find("Symbol.") == 0) {
+        if (Symbol::is_symbol_key(key)) {
             symbol_keys.push_back(key);
             continue;
         }
@@ -1740,7 +1731,7 @@ void Reflect::setup_reflect(Context& ctx) {
     reflect_obj->set_property("defineProperty", Value(define_property_fn.release()), PropertyAttributes::BuiltinFunction);
 
     PropertyDescriptor reflect_tag_desc(Value(std::string("Reflect")), PropertyAttributes::Configurable);
-    reflect_obj->set_property_descriptor("Symbol.toStringTag", reflect_tag_desc);
+    reflect_obj->set_property_descriptor(Symbol::TO_STRING_TAG, reflect_tag_desc);
 
     ctx.register_built_in_object("Reflect", reflect_obj.release());
 }

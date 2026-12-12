@@ -829,13 +829,8 @@ void Function::trace_default(Visitor& v) {
 }
 
 static Value make_prop_key_value(const std::string& key) {
-    if (key.find("Symbol.") == 0) {
-        Symbol* sym = Symbol::get_well_known(key);
-        if (sym) return Value(sym);
-    }
-    if (key.find("@@sym:") == 0) {
-        Symbol* sym = Symbol::find_by_property_key(key);
-        if (sym) return Value(sym);
+    if (Symbol::is_symbol_key(key)) {
+        if (Symbol* sym = Symbol::find_by_property_key(key)) return Value(sym);
     }
     return Value(key);
 }
@@ -1485,19 +1480,19 @@ void note_watched_write(const Object* target, const std::string& key) {
             static const char* const kWatched[] = {
                 "exec", "flags", "hasIndices", "global", "ignoreCase",
                 "multiline", "dotAll", "unicode", "unicodeSets", "sticky",
-                "Symbol.match", "Symbol.matchAll", "Symbol.replace", "Symbol.search", "Symbol.split", "constructor",
+                "\xFF" "Symbol.match", "\xFF" "Symbol.matchAll", "\xFF" "Symbol.replace", "\xFF" "Symbol.search", "\xFF" "Symbol.split", "constructor",
             };
             for (const char* w : kWatched) {
                 if (key == w) { realm->regexp_proto_intact = false; break; }
             }
         }
         // %RegExp%[Symbol.species]: what split's SpeciesConstructor reads.
-        if (realm->regexp_proto_intact && realm->watched_regexp_ctor && target == realm->watched_regexp_ctor && key == "Symbol.species") realm->regexp_proto_intact = false;
+        if (realm->regexp_proto_intact && realm->watched_regexp_ctor && target == realm->watched_regexp_ctor && key == Symbol::SPECIES) realm->regexp_proto_intact = false;
         // Promise.prototype.constructor (species_constructor's first read) or
         // Promise[Symbol.species] (its second, an accessor call) redefined.
         if (realm->promise_species_intact &&
             ((target == realm->watched_promise_proto && key == "constructor") ||
-             (target == realm->watched_promise_ctor && key == "Symbol.species"))) {
+             (target == realm->watched_promise_ctor && key == Symbol::SPECIES))) {
             realm->promise_species_intact = false;
         }
     }
@@ -1505,13 +1500,13 @@ void note_watched_write(const Object* target, const std::string& key) {
 
 // Both checks lead with a length test so the common case costs a compare.
 inline void note_protector_write(const Object* target, const std::string& key) {
-    if (g_array_iterator_intact && key.size() == 15 && key[0] == 'S' && key == "Symbol.iterator") {
+    if (g_array_iterator_intact && key.size() == Symbol::ITERATOR.size() && key == Symbol::ITERATOR) {
         g_array_iterator_intact = false;
     }
     // Symbol.hasInstance written anywhere -- own a specific function
     // (per-instance shadowing) or Function.prototype itself.
-    if (g_has_instance_intact && key.size() == 18 && key[0] == 'S' &&
-        key == "Symbol.hasInstance") {
+    if (g_has_instance_intact && key.size() == Symbol::HAS_INSTANCE.size() &&
+        key == Symbol::HAS_INSTANCE) {
         g_has_instance_intact = false;
     }
     if (maybe_watched(target)) note_watched_write(target, key);
@@ -1563,7 +1558,7 @@ void Object::watch_regexp_prototype(Object* proto, Object* ctor) {
     if (ctor) watch_filter_add(ctor);
     realm.regexp_proto_intact = proto != nullptr;
     watch_filter_add(proto);
-    static const char* const kSymbols[5] = {"Symbol.match", "Symbol.matchAll", "Symbol.replace", "Symbol.search", "Symbol.split"};
+    static const char* const kSymbols[5] = {"\xFF" "Symbol.match", "\xFF" "Symbol.matchAll", "\xFF" "Symbol.replace", "\xFF" "Symbol.search", "\xFF" "Symbol.split"};
     for (int i = 0; i < 5; i++) {
         Object* m = nullptr;
         if (proto) {
@@ -2461,11 +2456,6 @@ bool Object::delete_element(uint32_t index) {
     return false;
 }
 
-// Symbol keys are stored as "Symbol.xxx" or "@@sym:N" -- see Symbol::to_property_key().
-static bool is_symbol_key(const std::string& key) {
-    return key.find("Symbol.") == 0 || key.find("@@sym:") == 0;
-}
-
 // Internal storage that must never surface as an own key: the "[[...]]"
 // names that stand in for spec internal slots, the qualified private-field
 // and brand slots, and symbol keys (which a for-in never reports).
@@ -2478,7 +2468,7 @@ static bool is_internal_own_key(const std::string& k) {
 
 static bool is_hidden_own_key(const std::string& k) {
     if (is_internal_own_key(k)) return true;
-    return is_symbol_key(k) || k.rfind("Symbol(", 0) == 0;
+    return Symbol::is_symbol_key(k) || k.rfind("Symbol(", 0) == 0;
 }
 
 bool Object::any_own_enumerable() const {
@@ -2534,7 +2524,7 @@ bool Object::for_in_dictionary_keys_fast(const RareExtras& extras, std::vector<s
     seen.reserve(order.size());
     for (const auto& [key, snapshot] : order) {
         const PropertyDescriptor* pd = d.find(key);
-        if (!pd || is_hidden_own_key(key) || key.rfind("Symbol.", 0) == 0 || key.rfind("@@sym:", 0) == 0 || is_array_index(key)) {
+        if (!pd || is_hidden_own_key(key) || Symbol::is_symbol_key(key) || is_array_index(key)) {
             out.resize(start);
             return false;
         }
@@ -2651,7 +2641,7 @@ std::vector<std::string> Object::get_own_property_keys_default() const {
         uint32_t idx;
         if (is_array_index(key, &idx)) {
             index_keys.push_back({idx, key});
-        } else if (is_symbol_key(key)) {
+        } else if (Symbol::is_symbol_key(key)) {
             symbol_keys.push_back(key);
         } else {
             string_keys.push_back(key);

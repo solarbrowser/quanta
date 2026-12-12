@@ -1711,7 +1711,7 @@ void register_global_builtins(Context& ctx) {
                             // Only string keys carry attributes; a symbol is
                             // skipped rather than read. Both spellings a symbol
                             // key takes here are symbols.
-                            if (k.rfind("Symbol.", 0) == 0 || k.rfind("@@sym:", 0) == 0) continue;
+                            if (Symbol::is_symbol_key(k)) continue;
                             PropertyDescriptor d =
                                 proxy->get_own_property_descriptor_trap(Value(k));
                             if (ctx.has_exception()) break;

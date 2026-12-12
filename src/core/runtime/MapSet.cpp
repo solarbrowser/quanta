@@ -673,7 +673,7 @@ void Map::setup_map_prototype(Context& ctx) {
         static_cast<PropertyAttributes>(PropertyAttributes::Writable | PropertyAttributes::Configurable));
 
     PropertyDescriptor map_tag_desc(Value(std::string("Map")), PropertyAttributes::Configurable);
-    map_prototype->set_property_descriptor("Symbol.toStringTag", map_tag_desc);
+    map_prototype->set_property_descriptor(Symbol::TO_STRING_TAG, map_tag_desc);
 
     Map::prototype_object() = map_prototype.get();
 
@@ -1474,7 +1474,7 @@ void Set::setup_set_prototype(Context& ctx) {
     set_prototype->set_property("isDisjointFrom", Value(isDisjointFrom_fn.release()), static_cast<PropertyAttributes>(PropertyAttributes::Writable | PropertyAttributes::Configurable));
 
     PropertyDescriptor set_tag_desc(Value(std::string("Set")), PropertyAttributes::Configurable);
-    set_prototype->set_property_descriptor("Symbol.toStringTag", set_tag_desc);
+    set_prototype->set_property_descriptor(Symbol::TO_STRING_TAG, set_tag_desc);
 
     Set::prototype_object() = set_prototype.get();
 

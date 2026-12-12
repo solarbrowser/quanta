@@ -566,10 +566,9 @@ class DeferredNamespaceObject : public CustomObjectBase {
 
     static bool is_symbol_like(const std::string& key) {
         // Per spec: Symbol keys and "then" do not trigger deferred evaluation.
-        // Symbol keys in this engine are stored as "@@sym:N" or "Symbol.xxx".
+        // A symbol's key: Symbol::is_symbol_key.
         if (key == "then") return true;
-        if (key.size() >= 5 && key.substr(0, 5) == "@@sym") return true;
-        if (key.size() >= 7 && key.substr(0, 7) == "Symbol.") return true;
+        if (Symbol::is_symbol_key(key)) return true;
         return false;
     }
 

@@ -996,7 +996,7 @@ bool ForInStatement::collect_keys(Context& ctx, Object* obj, std::vector<std::st
         }
         // Yield enumerable own keys not already blocked by a closer object
         for (const auto& k : all_own) {
-                if (k.find("@@sym:") == 0 || k.find("Symbol.") == 0 || k.find("Symbol(") == 0) continue;
+                if (Symbol::is_symbol_key(k) || k.find("Symbol(") == 0) continue;
             if (blocked.count(k)) continue; // shadowed by closer level
             // Check if this own key is enumerable
             PropertyDescriptor d = cur->get_property_descriptor(k);

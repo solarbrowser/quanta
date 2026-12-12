@@ -24,7 +24,7 @@ private:
     static constinit thread_local uint64_t next_id_;
     uint64_t id_;
     // to_property_key()'s answer, built once. id_ never changes once a
-    // Symbol exists, so "@@sym:" + the id is the same string for the rest
+    // Symbol exists, so the mark, "sym:" and the id are the same string for the rest
     // of the Symbol's life -- every further computed-key access naming this
     // Symbol (o[sym] read or write, defineProperty, ownKeys) was rebuilding
     // it via std::to_string from scratch. Empty means not built yet; a
@@ -42,6 +42,7 @@ private:
     static thread_local std::unordered_map<std::string, Symbol*> user_symbol_registry_;
 
     Symbol(const std::string& description);
+    static void add_well_known(const std::string& key);
 
 public:
     // GC cell protocol (see Object.h).
@@ -75,7 +76,7 @@ public:
 
     bool equals(const Symbol* other) const;
 
-    // Find a user-created symbol by its property key (e.g., "@@sym:5")
+    // Find a user-created symbol by its property key
     static Symbol* find_by_property_key(const std::string& key);
     
     static Value symbol_constructor(Context& ctx, std::span<const Value> args, Value receiver);
@@ -84,6 +85,10 @@ public:
     static Value symbol_to_string(Context& ctx, std::span<const Value> args, Value receiver);
     static Value symbol_value_of(Context& ctx, std::span<const Value> args, Value receiver);
     
+    // The first byte of every symbol's property key. No string a script makes has it (it is not UTF-8), so a string key never names what a symbol's does.
+    static constexpr char kKeyMark = '\xFF';
+    static bool is_symbol_key(std::string_view key) { return !key.empty() && key[0] == kKeyMark; }
+
     static const std::string ITERATOR;
     static const std::string ASYNC_ITERATOR;
     static const std::string MATCH;

@@ -650,7 +650,7 @@ void register_promise_builtins(Context& ctx) {
     promise_prototype->set_property("finally", Value(promise_finally.release()), PropertyAttributes::BuiltinFunction);
 
     PropertyDescriptor promise_tag_desc(Value(std::string("Promise")), PropertyAttributes::Configurable);
-    promise_prototype->set_property_descriptor("Symbol.toStringTag", promise_tag_desc);
+    promise_prototype->set_property_descriptor(Symbol::TO_STRING_TAG, promise_tag_desc);
 
     // ES6: Promise.prototype.constructor = Promise
     promise_prototype->set_property("constructor", Value(promise_constructor.get()),
@@ -1418,7 +1418,7 @@ void register_promise_builtins(Context& ctx) {
         promise_species_desc.set_getter(promise_species_getter.get());
         promise_species_desc.set_enumerable(false);
         promise_species_desc.set_configurable(true);
-        promise_constructor->set_property_descriptor("Symbol.species", promise_species_desc);
+        promise_constructor->set_property_descriptor(Symbol::SPECIES, promise_species_desc);
         promise_species_getter.release();
     }
 

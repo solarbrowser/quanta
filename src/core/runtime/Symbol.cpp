@@ -35,21 +35,21 @@ thread_local std::unordered_map<std::string, std::unique_ptr<Symbol>> Symbol::we
 thread_local std::unordered_map<std::string, std::unique_ptr<Symbol>> Symbol::global_registry_;
 thread_local std::unordered_map<std::string, Symbol*> Symbol::user_symbol_registry_;
 
-const std::string Symbol::ITERATOR = "Symbol.iterator";
-const std::string Symbol::ASYNC_ITERATOR = "Symbol.asyncIterator";
-const std::string Symbol::MATCH = "Symbol.match";
-const std::string Symbol::MATCH_ALL = "Symbol.matchAll";
-const std::string Symbol::REPLACE = "Symbol.replace";
-const std::string Symbol::SEARCH = "Symbol.search";
-const std::string Symbol::SPLIT = "Symbol.split";
-const std::string Symbol::HAS_INSTANCE = "Symbol.hasInstance";
-const std::string Symbol::IS_CONCAT_SPREADABLE = "Symbol.isConcatSpreadable";
-const std::string Symbol::SPECIES = "Symbol.species";
-const std::string Symbol::TO_PRIMITIVE = "Symbol.toPrimitive";
-const std::string Symbol::TO_STRING_TAG = "Symbol.toStringTag";
-const std::string Symbol::UNSCOPABLES = "Symbol.unscopables";
-const std::string Symbol::DISPOSE = "Symbol.dispose";
-const std::string Symbol::ASYNC_DISPOSE = "Symbol.asyncDispose";
+const std::string Symbol::ITERATOR = "\xFF" "Symbol.iterator";
+const std::string Symbol::ASYNC_ITERATOR = "\xFF" "Symbol.asyncIterator";
+const std::string Symbol::MATCH = "\xFF" "Symbol.match";
+const std::string Symbol::MATCH_ALL = "\xFF" "Symbol.matchAll";
+const std::string Symbol::REPLACE = "\xFF" "Symbol.replace";
+const std::string Symbol::SEARCH = "\xFF" "Symbol.search";
+const std::string Symbol::SPLIT = "\xFF" "Symbol.split";
+const std::string Symbol::HAS_INSTANCE = "\xFF" "Symbol.hasInstance";
+const std::string Symbol::IS_CONCAT_SPREADABLE = "\xFF" "Symbol.isConcatSpreadable";
+const std::string Symbol::SPECIES = "\xFF" "Symbol.species";
+const std::string Symbol::TO_PRIMITIVE = "\xFF" "Symbol.toPrimitive";
+const std::string Symbol::TO_STRING_TAG = "\xFF" "Symbol.toStringTag";
+const std::string Symbol::UNSCOPABLES = "\xFF" "Symbol.unscopables";
+const std::string Symbol::DISPOSE = "\xFF" "Symbol.dispose";
+const std::string Symbol::ASYNC_DISPOSE = "\xFF" "Symbol.asyncDispose";
 
 Symbol::Symbol(const std::string& description) : description_(description), id_(next_id_++) {}
 
@@ -58,7 +58,7 @@ std::unique_ptr<Symbol> Symbol::create(const std::string& description, bool has_
     sym->has_description_ = has_description;
     // Register user symbols for getOwnPropertySymbols lookup
     std::string key = sym->to_property_key();
-    if (key.find("@@sym:") == 0) {
+    if (key.starts_with("\xFF" "sym:")) {
         user_symbol_registry_[key] = sym.get();
     }
     return sym;
@@ -93,23 +93,31 @@ Symbol* Symbol::get_well_known(const std::string& name) {
     return nullptr;
 }
 
+// `key` is the mark and the name; the name alone is what the symbol calls itself.
+void Symbol::add_well_known(const std::string& key) {
+    std::unique_ptr<Symbol> symbol = create(key.substr(1));
+    user_symbol_registry_.erase(symbol->property_key_cache_);
+    symbol->property_key_cache_ = key;
+    well_known_symbols_[key] = std::move(symbol);
+}
+
 void Symbol::initialize_well_known_symbols() {
     if (!well_known_symbols_.empty()) return;
-    well_known_symbols_[ITERATOR] = create(ITERATOR);
-    well_known_symbols_[ASYNC_ITERATOR] = create(ASYNC_ITERATOR);
-    well_known_symbols_[MATCH] = create(MATCH);
-    well_known_symbols_[MATCH_ALL] = create(MATCH_ALL);
-    well_known_symbols_[REPLACE] = create(REPLACE);
-    well_known_symbols_[SEARCH] = create(SEARCH);
-    well_known_symbols_[SPLIT] = create(SPLIT);
-    well_known_symbols_[HAS_INSTANCE] = create(HAS_INSTANCE);
-    well_known_symbols_[IS_CONCAT_SPREADABLE] = create(IS_CONCAT_SPREADABLE);
-    well_known_symbols_[SPECIES] = create(SPECIES);
-    well_known_symbols_[TO_PRIMITIVE] = create(TO_PRIMITIVE);
-    well_known_symbols_[TO_STRING_TAG] = create(TO_STRING_TAG);
-    well_known_symbols_[UNSCOPABLES] = create(UNSCOPABLES);
-    well_known_symbols_[DISPOSE] = create(DISPOSE);
-    well_known_symbols_[ASYNC_DISPOSE] = create(ASYNC_DISPOSE);
+    add_well_known(ITERATOR);
+    add_well_known(ASYNC_ITERATOR);
+    add_well_known(MATCH);
+    add_well_known(MATCH_ALL);
+    add_well_known(REPLACE);
+    add_well_known(SEARCH);
+    add_well_known(SPLIT);
+    add_well_known(HAS_INSTANCE);
+    add_well_known(IS_CONCAT_SPREADABLE);
+    add_well_known(SPECIES);
+    add_well_known(TO_PRIMITIVE);
+    add_well_known(TO_STRING_TAG);
+    add_well_known(UNSCOPABLES);
+    add_well_known(DISPOSE);
+    add_well_known(ASYNC_DISPOSE);
 }
 
 std::string Symbol::to_string() const {
@@ -127,15 +135,11 @@ std::string Symbol::to_property_key() const {
 }
 
 const std::string& Symbol::property_key() const {
-    // Well-known symbols use their description as the key (e.g., "Symbol.iterator")
-    if (description_.starts_with("Symbol.")) {
-        return description_;
-    }
-    // User-created symbols use a unique key based on their ID, fixed for
+    // A well-known symbol's key was given to it (add_well_known). Any other uses a unique key based on their ID, fixed for
     // the Symbol's lifetime -- built once and reused for every further key
     // this Symbol names.
     if (property_key_cache_.empty()) {
-        property_key_cache_ = "@@sym:" + std::to_string(id_);
+        property_key_cache_ = "\xFF" "sym:" + std::to_string(id_);
     }
     return property_key_cache_;
 }

@@ -409,7 +409,7 @@ void register_math_builtins(Context& ctx) {
     math_object->set_property_descriptor("SQRT2", sqrt2_desc);
 
     PropertyDescriptor math_tag_desc(Value(std::string("Math")), PropertyAttributes::Configurable);
-    math_object->set_property_descriptor("Symbol.toStringTag", math_tag_desc);
+    math_object->set_property_descriptor(Symbol::TO_STRING_TAG, math_tag_desc);
 
     // ES2024: Math.f16round -- round to nearest-even IEEE 754 float16 value.
     auto math_f16round_fn = ObjectFactory::create_native_function("f16round",

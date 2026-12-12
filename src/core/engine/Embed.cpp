@@ -1148,7 +1148,7 @@ bool InstanceOf(Context& ctx, const Value& v, const Value& ctor) {
         ctx.throw_type_error("Right-hand side of 'instanceof' is not an object");
         return false;
     }
-    Value has_instance = rhs->get_property("Symbol.hasInstance");
+    Value has_instance = rhs->get_property(Symbol::HAS_INSTANCE);
     if (ctx.has_exception()) return false;
     if (has_instance.is_function()) {
         Value args[1] = {v};
@@ -1639,7 +1639,7 @@ std::vector<std::string> OwnKeys(Context& ctx, const Value& object) {
     // to_property_key), and the engine's own key list does not separate them.
     std::vector<std::string> keys = o->get_enumerable_keys();
     std::erase_if(keys, [](const std::string& k) {
-        return k.starts_with("@@sym:") || k.starts_with("Symbol.");
+        return Symbol::is_symbol_key(k);
     });
     return keys;
 }
@@ -1773,10 +1773,7 @@ Value value_of_cell(Object* o) {
 
 // The key a property is stored under, as the Value a script sees: a symbol's key string becomes the Symbol.
 Value key_value(const std::string& key) {
-    if (key.find("Symbol.") == 0) {
-        if (Symbol* sym = Symbol::get_well_known(key)) return Value(sym);
-    }
-    if (key.find("@@sym:") == 0) {
+    if (Symbol::is_symbol_key(key)) {
         if (Symbol* sym = Symbol::find_by_property_key(key)) return Value(sym);
     }
     return Value(key);
@@ -1933,10 +1930,10 @@ PropertyList InspectProperties(Context& ctx, const Value& value) {
     // Strings first, then symbols, as [[OwnPropertyKeys]] orders them.
     std::vector<std::string> ordered;
     for (const std::string& k : keys) {
-        if (k.find("@@sym:") != 0 && k.find("Symbol.") != 0) ordered.push_back(k);
+        if (!Symbol::is_symbol_key(k)) ordered.push_back(k);
     }
     for (const std::string& k : keys) {
-        if (k.find("@@sym:") == 0 || k.find("Symbol.") == 0) ordered.push_back(k);
+        if (Symbol::is_symbol_key(k)) ordered.push_back(k);
     }
     for (const std::string& key : ordered) {
         PropertyDescriptor d = object->get_property_descriptor(key);

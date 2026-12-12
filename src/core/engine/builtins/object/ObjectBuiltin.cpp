@@ -23,13 +23,8 @@
 namespace Quanta {
 
 static Value from_prop_key(const std::string& key) {
-    if (key.find("Symbol.") == 0) {
-        Symbol* sym = Symbol::get_well_known(key);
-        if (sym) return Value(sym);
-    }
-    if (key.find("@@sym:") == 0 || key.find("Symbol.") == 0) {
-        Symbol* sym = Symbol::find_by_property_key(key);
-        if (sym) return Value(sym);
+    if (Symbol::is_symbol_key(key)) {
+        if (Symbol* sym = Symbol::find_by_property_key(key)) return Value(sym);
     }
     return Value(key);
 }
@@ -162,11 +157,11 @@ Value object_prototype_to_string(Context& ctx, const Value& this_val) {
     if (tag_obj) {
         Value tag;
         if (tag_obj->get_type() == Object::ObjectType::Proxy) {
-            tag = tag_obj->get_property("Symbol.toStringTag");
+            tag = tag_obj->get_property(Symbol::TO_STRING_TAG);
         } else {
             Object* cur = tag_obj;
             while (cur) {
-                PropertyDescriptor d = cur->get_property_descriptor("Symbol.toStringTag");
+                PropertyDescriptor d = cur->get_property_descriptor(Symbol::TO_STRING_TAG);
                 if (d.is_accessor_descriptor()) {
                     if (d.has_getter()) {
                         Function* getter_fn = as_function(d.get_getter());
@@ -354,7 +349,7 @@ void register_object_builtins(Context& ctx) {
                 if (ctx.has_exception()) return Value();
                 // EnumerableOwnPropertyNames: for each String key, GetOwnProperty checks enumerability.
                 for (const auto& k : raw_keys) {
-                    if (k.find("@@sym:") == 0 || k.find("Symbol.") == 0) continue;
+                    if (Symbol::is_symbol_key(k)) continue;
                     PropertyDescriptor desc = proxy->get_own_property_descriptor_trap(from_prop_key(k));
                     if (ctx.has_exception()) return Value();
                     if ((desc.is_data_descriptor() || desc.is_accessor_descriptor()) && desc.is_enumerable()) {
@@ -364,7 +359,7 @@ void register_object_builtins(Context& ctx) {
             } else {
                 // Filter out symbol-keyed properties
                 for (const auto& k : obj->get_enumerable_keys()) {
-                    if (k.find("@@sym:") != 0 && k.find("Symbol.") != 0) {
+                    if (!Symbol::is_symbol_key(k)) {
                         filtered.push_back(k);
                     }
                 }
@@ -427,7 +422,7 @@ void register_object_builtins(Context& ctx) {
             uint32_t out_i = 0;
             for (const auto& key : own_keys) {
                 // Symbol keys are never included in values()/entries().
-                if (key.find("@@sym:") == 0 || key.find("Symbol.") == 0) continue;
+                if (Symbol::is_symbol_key(key)) continue;
 
                 // [[GetOwnPropertyDescriptor]] is re-checked per key, not snapshotted up
                 // front -- an earlier key's getter may delete or hide a later one.
@@ -504,7 +499,7 @@ void register_object_builtins(Context& ctx) {
             Engine::fixup_new_array_realm(result_array.get(), home_ctx);
             uint32_t out_i = 0;
             for (const auto& key : own_keys) {
-                if (key.find("@@sym:") == 0 || key.find("Symbol.") == 0) continue;
+                if (Symbol::is_symbol_key(key)) continue;
 
                 Value value;
                 if (is_proxy) {
@@ -823,7 +818,7 @@ void register_object_builtins(Context& ctx) {
                     if (!source_is_proxy) {
                         std::vector<std::string> string_keys, symbol_keys;
                         for (const std::string& k : all_keys) {
-                            if (k.find("@@sym:") == 0 || k.find("Symbol.") == 0) symbol_keys.push_back(k);
+                            if (Symbol::is_symbol_key(k)) symbol_keys.push_back(k);
                             else string_keys.push_back(k);
                         }
                         property_keys.insert(property_keys.end(), string_keys.begin(), string_keys.end());
@@ -1274,7 +1269,7 @@ void register_object_builtins(Context& ctx) {
             uint32_t result_index = 0;
             for (size_t i = 0; i < props.size(); i++) {
                 // Skip symbol-keyed properties
-                if (props[i].find("@@sym:") == 0 || props[i].find("Symbol.") == 0) continue;
+                if (Symbol::is_symbol_key(props[i])) continue;
                 result->set_element(result_index++, Value(props[i]));
             }
             result->set_property("length", Value(static_cast<double>(result_index)));
@@ -1299,7 +1294,7 @@ void register_object_builtins(Context& ctx) {
             }
             uint32_t idx = 0;
             for (const auto& key : props) {
-                if (key.find("@@sym:") == 0 || key.find("Symbol.") == 0) {
+                if (Symbol::is_symbol_key(key)) {
                     Symbol* sym = Symbol::find_by_property_key(key);
                     if (sym) {
                         result->set_element(idx++, Value(sym));

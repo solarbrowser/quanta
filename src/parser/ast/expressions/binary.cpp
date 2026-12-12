@@ -433,7 +433,7 @@ Value BinaryExpression::apply_operator(Context& ctx, Operator op, const Value& l
                 // Built once: the key is past what a std::string keeps inline,
                 // so spelling it here put a heap allocation on every
                 // `instanceof` before any of the work started.
-                static const std::string kHasInstance = "Symbol.hasInstance";
+                static const std::string kHasInstance = Symbol::HAS_INSTANCE;
                 Value hasInstance = rhs->get_property(kHasInstance);
                 if (!hasInstance.is_undefined() && hasInstance.is_function()) {
                     Value result = hasInstance.as_function()->call(ctx, {left_value}, right_value);

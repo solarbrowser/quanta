@@ -38,6 +38,7 @@ const std::string kBoundTargetKey = "__bound_target__";
 
 #if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
 #include <xmmintrin.h>
+#include "quanta/core/runtime/Symbol.h"
 #endif
 
 namespace Quanta {
@@ -393,7 +394,7 @@ std::unique_ptr<Object> Function::build_arguments_object(Context& fn_ctx, std::s
             if (arr_val.is_function()) {
                 Value arr_proto = arr_val.as_function()->get_property("prototype");
                 if (arr_proto.is_object()) {
-                    arr_iter_fn = arr_proto.as_object()->get_property("Symbol.iterator");
+                    arr_iter_fn = arr_proto.as_object()->get_property(Symbol::ITERATOR);
                 }
             }
         }
@@ -442,7 +443,7 @@ std::unique_ptr<Object> Function::build_arguments_object(Context& fn_ctx, std::s
         PropertyDescriptor iter_desc(arr_iter_fn,
             static_cast<PropertyAttributes>(PropertyAttributes::Writable | PropertyAttributes::Configurable));
         iter_desc.set_enumerable(false);
-        arguments_obj->set_property_descriptor("Symbol.iterator", iter_desc);
+        arguments_obj->set_property_descriptor(Symbol::ITERATOR, iter_desc);
     }
 
     // 10.4.4.7 CreateUnmappedArgumentsObject: 'callee' is the poison-pill

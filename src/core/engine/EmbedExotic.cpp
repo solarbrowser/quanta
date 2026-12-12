@@ -19,10 +19,7 @@ namespace {
 // ---- Keys and descriptors --------------------------------------------------------------
 
 Value key_value(const std::string& key) {
-    if (key.find("Symbol.") == 0) {
-        if (Symbol* sym = Symbol::get_well_known(key)) return Value(sym);
-    }
-    if (key.find("@@sym:") == 0) {
+    if (Symbol::is_symbol_key(key)) {
         if (Symbol* sym = Symbol::find_by_property_key(key)) return Value(sym);
     }
     return Value(key);
@@ -31,10 +28,6 @@ Value key_value(const std::string& key) {
 std::string key_string(const Value& key) {
     if (key.is_symbol()) return key.as_symbol()->to_property_key();
     return key.to_string();
-}
-
-bool is_symbol_key(const std::string& key) {
-    return key.rfind("@@sym:", 0) == 0 || key.rfind("Symbol.", 0) == 0;
 }
 
 bool array_index(const std::string& key, uint32_t& out) {
@@ -282,7 +275,7 @@ struct CrossOriginHost : DOMObject {
     // CrossOriginPropertyFallback: true with a descriptor for the few keys that read as undefined, otherwise a
     // SecurityError (and false).
     bool fallback(Context& caller, const std::string& key, PropertyDescriptor& out) {
-        if (key == "then" || key == "Symbol.toStringTag" || key == "Symbol.hasInstance" || key == "Symbol.isConcatSpreadable") {
+        if (key == "then" || key == Symbol::TO_STRING_TAG || key == Symbol::HAS_INSTANCE || key == Symbol::IS_CONCAT_SPREADABLE) {
             out = PropertyDescriptor(Value(), static_cast<PropertyAttributes>(PropertyAttributes::Configurable));
             return true;
         }
@@ -298,7 +291,7 @@ struct CrossOriginHost : DOMObject {
     // [[GetOwnProperty]] of a WindowProxy or a cross-origin object. False: none (an exception may be pending).
     static bool ExoticGetOwnProperty(Context& c, CrossOriginHost& self, const std::string& key, PropertyDescriptor& out) {
         uint32_t index;
-        if (self.is_window && !is_symbol_key(key) && array_index(key, index)) {
+        if (self.is_window && !Symbol::is_symbol_key(key) && array_index(key, index)) {
             if (std::optional<Value> child = self.child_at(index)) {
                 out = PropertyDescriptor(*child, static_cast<PropertyAttributes>(
                     PropertyAttributes::Enumerable | PropertyAttributes::Configurable));
@@ -310,7 +303,7 @@ struct CrossOriginHost : DOMObject {
         if (self.same_origin(c)) return self.real_own(key, out);
         if (self.cross_origin_own(c, key, out)) return true;
         if (c.has_exception()) return false;
-        if (self.is_window && self.hooks.childNamed && !is_symbol_key(key)) {
+        if (self.is_window && self.hooks.childNamed && !Symbol::is_symbol_key(key)) {
             if (std::optional<Value> child = self.hooks.childNamed(embed_realm(self.target_realm), key)) {
                 out = PropertyDescriptor(*child, static_cast<PropertyAttributes>(PropertyAttributes::Configurable));
                 return true;
@@ -324,7 +317,7 @@ struct CrossOriginHost : DOMObject {
             uint32_t index;
             // An index of a child window cannot be defined; one that is none is a property like any other (in Chrome
             // Object.defineProperty(window, 0, ...) works in a window with no frames, and a script that tests it relies on that).
-            if (self.is_window && !is_symbol_key(key) && array_index(key, index) && self.child_at(index)) return false;
+            if (self.is_window && !Symbol::is_symbol_key(key) && array_index(key, index) && self.child_at(index)) return false;
             if (!self.target) return self.ordinary_define_own_property(key, d);
             return self.target->set_property_descriptor(key, d);
         }
@@ -360,7 +353,7 @@ struct CrossOriginHost : DOMObject {
         Value me(self.self_object());
         if (self.same_origin(c)) {
             uint32_t index;
-            if (self.is_window && !is_symbol_key(key) && array_index(key, index)) {
+            if (self.is_window && !Symbol::is_symbol_key(key) && array_index(key, index)) {
                 if (std::optional<Value> child = self.child_at(index)) return *child;
             }
             if (!self.target) return self.ordinary_get(key);
@@ -381,7 +374,7 @@ struct CrossOriginHost : DOMObject {
         Value me(self.self_object());
         if (self.same_origin(c)) {
             uint32_t index;
-            if (self.is_window && !is_symbol_key(key) && array_index(key, index) && self.child_at(index)) return false;
+            if (self.is_window && !Symbol::is_symbol_key(key) && array_index(key, index) && self.child_at(index)) return false;
             // A setter anywhere in the chain gets the proxy; otherwise the data property is the window's own.
             if (self.target) {
                 for (Object* o = self.target; o; o = o->get_prototype()) {
@@ -414,7 +407,7 @@ struct CrossOriginHost : DOMObject {
     static bool ExoticDelete(Context& c, CrossOriginHost& self, const std::string& key) {
         if (self.same_origin(c)) {
             uint32_t index;
-            if (self.is_window && !is_symbol_key(key) && array_index(key, index) && self.child_at(index)) return false;
+            if (self.is_window && !Symbol::is_symbol_key(key) && array_index(key, index) && self.child_at(index)) return false;
             if (!self.target) return self.ordinary_delete(key);
             return self.target->delete_property(key);
         }
@@ -435,9 +428,9 @@ struct CrossOriginHost : DOMObject {
         }
         // CrossOriginOwnPropertyKeys
         for (const CrossOriginProperty& p : self.hooks.properties) keys.push_back(p.name);
-        keys.push_back("Symbol.toStringTag");
-        keys.push_back("Symbol.hasInstance");
-        keys.push_back("Symbol.isConcatSpreadable");
+        keys.push_back(Symbol::TO_STRING_TAG);
+        keys.push_back(Symbol::HAS_INSTANCE);
+        keys.push_back(Symbol::IS_CONCAT_SPREADABLE);
         return keys;
     }
 

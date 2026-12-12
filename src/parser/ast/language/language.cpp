@@ -36,7 +36,7 @@ extern thread_local bool g_empty_completion;
 
 // Spec SetFunctionName prefix: convert a property key to the "get key" / "set key" form.
 static std::string accessor_function_name(const std::string& prop_key, const std::string& prefix) {
-    if (prop_key.find("@@sym:") == 0 || prop_key.find("Symbol.") == 0) {
+    if (Symbol::is_symbol_key(prop_key)) {
         Symbol* sym = Symbol::find_by_property_key(prop_key);
         std::string desc = (sym && sym->get_has_description()) ? sym->get_description() : "";
         return prefix + (desc.empty() ? "" : "[" + desc + "]");
@@ -1186,7 +1186,7 @@ Value ClassDeclaration::define_class(Context& ctx) {
                         if (existing_deferred) *existing_deferred = desc;
                         else deferred_instance_methods.push_back({storage_name, desc});
                     } else {
-                        if (method_name.find("@@sym:") == 0 || method_name.find("Symbol.") == 0) {
+                        if (Symbol::is_symbol_key(method_name)) {
                             instance_method->set_name(accessor_function_name(method_name, ""));
                         }
                         Function* instance_method_raw = instance_method.release();
@@ -1619,7 +1619,7 @@ Value ClassDeclaration::define_class(Context& ctx) {
                         desc.set_configurable(true);
                         constructor_fn->set_property_descriptor(static_storage_name, desc);
                     } else {
-                        if (method_name.find("@@sym:") == 0 || method_name.find("Symbol.") == 0) {
+                        if (Symbol::is_symbol_key(method_name)) {
                             static_method->set_name(accessor_function_name(method_name, ""));
                         }
                         PropertyDescriptor method_desc(Value(static_method.release()),
@@ -3368,7 +3368,7 @@ Value perform_yield_delegate(Context& ctx, Value iterable) {
         bool handled = false;
         if (iterable.is_object() || iterable.is_function()) {
             Object* obj = iterable.is_object() ? iterable.as_object() : iterable.as_function();
-            Value sym_iter_fn = obj->get_property("Symbol.iterator");
+            Value sym_iter_fn = obj->get_property(Symbol::ITERATOR);
             if (sym_iter_fn.is_function()) {
                 Generator* saved_gen = Generator::get_current_generator();
                 Generator::set_current_generator(nullptr);
@@ -3451,7 +3451,7 @@ Value perform_yield_delegate(Context& ctx, Value iterable) {
     } else if (iterable.is_object() || iterable.is_function()) {
         Object* obj = iterable.is_object() ? iterable.as_object() : iterable.as_function();
 
-        Value sym_iter_fn = obj->get_property("Symbol.iterator");
+        Value sym_iter_fn = obj->get_property(Symbol::ITERATOR);
 
         if (sym_iter_fn.is_function()) {
             Generator* saved_gen = Generator::get_current_generator();

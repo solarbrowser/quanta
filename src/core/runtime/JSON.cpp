@@ -17,6 +17,7 @@
 #include <cmath>
 #include <limits>
 #include <algorithm>
+#include "quanta/core/runtime/Symbol.h"
 
 namespace Quanta {
 
@@ -1048,7 +1049,7 @@ std::string JSON::Stringifier::stringify_object(const Object* obj) {
             // Filter to only enumerable string keys via the proxy's getOwnPropertyDescriptor trap.
             std::vector<std::string> enumerable_keys;
             for (const auto& k : keys) {
-                if (k.find("@@sym:") == 0 || k.find("Symbol.") == 0) continue;
+                if (Symbol::is_symbol_key(k)) continue;
                 PropertyDescriptor desc = proxy->get_own_property_descriptor_trap(Value(k));
                 if (desc.is_data_descriptor() || desc.is_accessor_descriptor()) {
                     if (desc.is_enumerable()) enumerable_keys.push_back(k);
@@ -1080,7 +1081,7 @@ std::string JSON::Stringifier::stringify_object(const Object* obj) {
 
     for (const std::string& key : keys_to_process) {
         if (key.size() >= 2 && key[0] == '[' && key[1] == '[') continue;
-        if (key.find("@@sym:") == 0 || key.find("Symbol.") == 0) continue;
+        if (Symbol::is_symbol_key(key)) continue;
         if (Object::is_marker_key(key)) continue;
         // RegExp instances: hide implementation properties from JSON serialization
         if (is_regexp_obj && (key == "source" || key == "global" || key == "ignoreCase" ||

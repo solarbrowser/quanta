@@ -700,7 +700,7 @@ void register_typed_array_builtins(Context& ctx) {
         ta_abstract_species_desc.set_getter(ta_abstract_species_getter.release());
         ta_abstract_species_desc.set_enumerable(false);
         ta_abstract_species_desc.set_configurable(true);
-        typedarray_constructor->set_property_descriptor("Symbol.species", ta_abstract_species_desc);
+        typedarray_constructor->set_property_descriptor(Symbol::SPECIES, ta_abstract_species_desc);
     }
 
     auto typedarray_prototype = ObjectFactory::create_object();
@@ -1582,7 +1582,7 @@ void register_typed_array_builtins(Context& ctx) {
     {
         Value values_fn = typedarray_proto_ptr->get_property("values");
         PropertyDescriptor sym_iter_desc(values_fn, static_cast<PropertyAttributes>(PropertyAttributes::Writable | PropertyAttributes::Configurable));
-        typedarray_proto_ptr->set_property_descriptor("Symbol.iterator", sym_iter_desc);
+        typedarray_proto_ptr->set_property_descriptor(Symbol::ITERATOR, sym_iter_desc);
     }
 
     auto ta_subarray_fn = ObjectFactory::create_native_function("subarray",
@@ -2142,7 +2142,7 @@ void register_typed_array_builtins(Context& ctx) {
             static_cast<PropertyAttributes>(PropertyAttributes::Writable | PropertyAttributes::Configurable)));
 
     PropertyDescriptor dataview_tag_desc(Value(std::string("DataView")), PropertyAttributes::Configurable);
-    dataview_prototype->set_property_descriptor("Symbol.toStringTag", dataview_tag_desc);
+    dataview_prototype->set_property_descriptor(Symbol::TO_STRING_TAG, dataview_tag_desc);
 
     // Accessor properties on DataView.prototype: buffer, byteLength, byteOffset
     auto dv_check = [](Context& ctx, const Value& receiver) -> DataView* {

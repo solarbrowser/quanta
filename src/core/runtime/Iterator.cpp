@@ -210,7 +210,7 @@ void Iterator::setup_iterator_prototype(Context& ctx) {
                 }
                 PropertyDescriptor d(args.empty() ? Value() : args[0],
                     static_cast<PropertyAttributes>(PropertyAttributes::Writable | PropertyAttributes::Enumerable | PropertyAttributes::Configurable));
-                self->set_property_descriptor("Symbol.toStringTag", d);
+                self->set_property_descriptor(Symbol::TO_STRING_TAG, d);
                 return Value();
             }, 1);
         PropertyDescriptor tag_desc;

@@ -368,7 +368,7 @@ static bool regexp_has_shortcut_override(Object* r) {
     static const char* const kNames[] = {
         "exec", "flags", "hasIndices", "global", "ignoreCase",
         "multiline", "dotAll", "unicode", "unicodeSets", "sticky",
-        "Symbol.match", "Symbol.matchAll", "Symbol.replace", "Symbol.search", "Symbol.split", "constructor",
+        "\xFF" "Symbol.match", "\xFF" "Symbol.matchAll", "\xFF" "Symbol.replace", "\xFF" "Symbol.search", "\xFF" "Symbol.split", "constructor",
     };
     for (const char* n : kNames) {
         if (r->has_own_property(n)) return true;
@@ -379,7 +379,7 @@ static bool regexp_has_shortcut_override(Object* r) {
 
 // `obj[Symbol.<name>]` as a String method reads it: for a pattern whose prototype is the engine's, with none of the watched entries shadowed anywhere reachable, the
 // method is the one the prototype was armed with (no lookup by name); anything else is read as before. `which`: 0 match, 1 matchAll, 2 replace, 3 search, 4 split.
-Value regexp_symbol_method(Object* obj, int which, const char* key) {
+Value regexp_symbol_method(Object* obj, int which, const std::string& key) {
     if (Object::regexp_proto_protector_intact() && obj->get_prototype() == Object::watched_regexp_prototype() && !regexp_has_shortcut_override(obj)) {
         if (Object* m = Object::watched_regexp_symbol_method(which)) return Value(static_cast<Function*>(static_cast<Object*>(m)));
     }
@@ -563,7 +563,7 @@ void register_regexp_builtins(Context& ctx) {
             if (!args.empty() && (args[0].is_object() || args[0].is_function())) {
                 Object* pat_obj = args[0].is_object() ? args[0].as_object() : args[0].as_function();
                 // IsRegExp: check Symbol.match (fires get trap on Proxy)
-                Value sym_match = pat_obj->get_property("Symbol.match");
+                Value sym_match = pat_obj->get_property(Symbol::MATCH);
                 if (!sym_match.is_undefined()) {
                     pattern_is_regexp = sym_match.to_boolean();
                 } else {
@@ -950,7 +950,7 @@ void register_regexp_builtins(Context& ctx) {
             if (flags_v.is_object() || flags_v.is_function()) {
                 // ToPrimitive(flags, "string")
                 Object* fobj = flags_v.is_object() ? flags_v.as_object() : static_cast<Object*>(flags_v.as_function());
-                Value tp = fobj->get_property(std::string("Symbol.toPrimitive"));
+                Value tp = fobj->get_property(Symbol::TO_PRIMITIVE);
                 if (ctx.has_exception()) return Value();
                 if (tp.is_function()) {
                     Value r = tp.as_function()->call(ctx, {Value(std::string("string"))}, flags_v);
@@ -1030,7 +1030,7 @@ void register_regexp_builtins(Context& ctx) {
             result_array->set_length(static_cast<uint32_t>(match_count));
             return Value(result_array.release());
         }, 1);
-    regexp_prototype->set_property("Symbol.match", Value(regexp_sym_match.release()), PropertyAttributes::BuiltinFunction);
+    regexp_prototype->set_property(Symbol::MATCH, Value(regexp_sym_match.release()), PropertyAttributes::BuiltinFunction);
 
     auto regexp_sym_replace = ObjectFactory::create_native_function("[Symbol.replace]",
         [](Context& ctx, std::span<const Value> args, Value receiver) -> Value {
@@ -1420,7 +1420,7 @@ void register_regexp_builtins(Context& ctx) {
                 result += utf16_to_wtf8(str16.data() + last_end, str16.size() - last_end);
             return Value(result);
         }, 2);
-    regexp_prototype->set_property("Symbol.replace", Value(regexp_sym_replace.release()), PropertyAttributes::BuiltinFunction);
+    regexp_prototype->set_property(Symbol::REPLACE, Value(regexp_sym_replace.release()), PropertyAttributes::BuiltinFunction);
 
     auto regexp_sym_search = ObjectFactory::create_native_function("[Symbol.search]",
         [](Context& ctx, std::span<const Value> args, Value receiver) -> Value {
@@ -1484,7 +1484,7 @@ void register_regexp_builtins(Context& ctx) {
             }
             return Value(-1.0);
         }, 1);
-    regexp_prototype->set_property("Symbol.search", Value(regexp_sym_search.release()), PropertyAttributes::BuiltinFunction);
+    regexp_prototype->set_property(Symbol::SEARCH, Value(regexp_sym_search.release()), PropertyAttributes::BuiltinFunction);
 
     auto regexp_sym_split = ObjectFactory::create_native_function("[Symbol.split]",
         [](Context& ctx, std::span<const Value> args, Value receiver) -> Value {
@@ -1686,7 +1686,7 @@ void register_regexp_builtins(Context& ctx) {
             result->set_length(length_a);
             return Value(result.release());
         }, 2);
-    regexp_prototype->set_property("Symbol.split", Value(regexp_sym_split.release()), PropertyAttributes::BuiltinFunction);
+    regexp_prototype->set_property(Symbol::SPLIT, Value(regexp_sym_split.release()), PropertyAttributes::BuiltinFunction);
 
     // %RegExpStringIteratorPrototype%: shared prototype for RegExp.prototype[Symbol.matchAll] results.
     // Per-instance state lives in "[[RegExpStringIterator*]]" own properties (checked by has_own_property
@@ -1864,7 +1864,7 @@ void register_regexp_builtins(Context& ctx) {
                 return Value(iterator.release());
             }, 1);
         Symbol* matchAll_sym = Symbol::get_well_known(Symbol::MATCH_ALL);
-        regexp_prototype->set_property(matchAll_sym ? matchAll_sym->to_property_key() : std::string("Symbol.matchAll"),
+        regexp_prototype->set_property(matchAll_sym ? matchAll_sym->to_property_key() : Symbol::MATCH_ALL,
             Value(regexp_sym_matchAll.release()), PropertyAttributes::BuiltinFunction);
     }
 

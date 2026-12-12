@@ -11,6 +11,7 @@
 #include <unordered_set>
 #include "quanta/core/engine/Context.h"
 #include "quanta/core/engine/Realm.h"
+#include "quanta/core/runtime/Symbol.h"
 
 namespace Quanta {
 
@@ -111,7 +112,7 @@ void DOMObject::NoteWrite(const Value& stored) {
 namespace {
 
 bool is_symbol_key(const std::string& key) {
-    return key.rfind("@@sym:", 0) == 0 || key.rfind("Symbol.", 0) == 0;
+    return Symbol::is_symbol_key(key);
 }
 
 // A canonical array index: "0", "7", "4294967294"; not "01", "-1", "1.5", "4294967295".

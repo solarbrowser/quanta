@@ -197,7 +197,7 @@ std::string Value::to_property_key() const {
         Context& ctx = *Object::current_context_;
         Object* obj = is_function() ? static_cast<Object*>(as_function()) : as_object();
         // @@toPrimitive takes priority with hint "string"
-        Value toPrim_fn = obj->get_property("Symbol.toPrimitive");
+        Value toPrim_fn = obj->get_property(Symbol::TO_PRIMITIVE);
         if (!ctx.has_exception() && toPrim_fn.is_function()) {
             Value prim = toPrim_fn.as_function()->call(ctx, {Value(std::string("string"))}, Value(obj));
             if (!ctx.has_exception()) {

@@ -10,6 +10,7 @@
 #include "quanta/core/runtime/Object.h"
 #include "quanta/core/runtime/JSON.h"
 #include "quanta/parser/AST.h"
+#include "quanta/core/runtime/Symbol.h"
 
 namespace Quanta {
 
@@ -103,7 +104,7 @@ void register_json_builtins(Context& ctx) {
         PropertyAttributes::BuiltinFunction);
 
     PropertyDescriptor json_tag_desc(Value(std::string("JSON")), PropertyAttributes::Configurable);
-    json_object->set_property_descriptor("Symbol.toStringTag", json_tag_desc);
+    json_object->set_property_descriptor(Symbol::TO_STRING_TAG, json_tag_desc);
 
     ctx.register_built_in_object("JSON", json_object.release());
 }

@@ -1042,7 +1042,7 @@ void register_array_builtins(Context& ctx, Object* function_prototype) {
     species_desc.set_getter(species_getter.release());
     species_desc.set_enumerable(false);
     species_desc.set_configurable(true);
-    array_constructor->set_property_descriptor("Symbol.species", species_desc);
+    array_constructor->set_property_descriptor(Symbol::SPECIES, species_desc);
 
     auto array_prototype = ObjectFactory::create_array();
 
@@ -2108,7 +2108,7 @@ void register_array_builtins(Context& ctx, Object* function_prototype) {
             if (!result) { ctx.throw_type_error("Species constructor did not return an object"); return Value(); }
 
             auto is_spreadable = [&ctx](Object* obj) -> bool {
-                Value sv = obj->get_property("Symbol.isConcatSpreadable");
+                Value sv = obj->get_property(Symbol::IS_CONCAT_SPREADABLE);
                 if (ctx.has_exception()) return false;
                 if (!sv.is_undefined()) return sv.to_boolean();
                 Object* target = obj;
@@ -3294,7 +3294,7 @@ void register_array_builtins(Context& ctx, Object* function_prototype) {
             }
             return Value(iterator.release());
         }, 0);
-    array_proto_ptr->set_property("Symbol.iterator", Value(array_iterator_fn.release()), PropertyAttributes::BuiltinFunction);
+    array_proto_ptr->set_property(Symbol::ITERATOR, Value(array_iterator_fn.release()), PropertyAttributes::BuiltinFunction);
 
     Symbol* unscopables_symbol = Symbol::get_well_known(Symbol::UNSCOPABLES);
     if (unscopables_symbol) {
@@ -3317,7 +3317,7 @@ void register_array_builtins(Context& ctx, Object* function_prototype) {
         unscopables_obj->set_property("toSpliced", Value(true));
         unscopables_obj->set_property("values", Value(true));
         PropertyDescriptor unscopables_desc(Value(unscopables_obj.release()), PropertyAttributes::Configurable);
-        array_proto_ptr->set_property_descriptor(unscopables_symbol->get_description(), unscopables_desc);
+        array_proto_ptr->set_property_descriptor(unscopables_symbol->to_property_key(), unscopables_desc);
     }
 
     array_constructor->set_property("prototype", Value(array_prototype.release()), PropertyAttributes::None);

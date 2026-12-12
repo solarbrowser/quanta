@@ -13,6 +13,7 @@
 #include <cmath>
 #include <memory>
 #include <vector>
+#include "quanta/core/runtime/Symbol.h"
 
 namespace Quanta {
 
