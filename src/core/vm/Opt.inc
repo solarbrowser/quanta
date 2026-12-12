@@ -1189,6 +1189,15 @@ inline bool Builder::translate_fast(const Insn& in, bool& ended) {
         return true;
     };
 
+    // Where the interpreter has met something that is not a number, a number is not assumed: the instruction is made through the generic operation from the start.
+    static const bool use_types = !std::getenv("QUANTA_OPT_TYPES") || std::getenv("QUANTA_OPT_TYPES")[0] != '0';
+    if (use_types && F().chunk->saw_odd_operand(pc)) {
+        switch (op) {
+        case Op::Add: case Op::Sub: case Op::Mul: case Op::Div: case Op::Mod: case Op::BitAnd: case Op::BitOr: case Op::BitXor: case Op::Shl: case Op::Sar: case Op::Shr:
+        case Op::TestLt: case Op::TestGt: case Op::TestLe: case Op::TestGe: case Op::TestStrictEq: case Op::TestStrictNe: case Op::Inc: case Op::Dec: case Op::GetKeyed: case Op::SetKeyed: return false;
+        default: break;
+        }
+    }
     if (soft() && cf_ == 0 && avoided(pc)) return false;   // (also a site with a plain form, which speculates like the one that failed)
     if (soft()) {
         auto known = [&](uint32_t var) { return g_.n[resolve(value(var))].rep == Rep::F64; };

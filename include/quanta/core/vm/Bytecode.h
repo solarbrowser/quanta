@@ -1031,6 +1031,9 @@ struct BytecodeChunk {
             const void* ids[kMaxTargets] = {};
         };
         std::vector<CallSite> call_sites;
+        // Type feedback: a byte per bytecode offset, set when that instruction's slow path met an operand that is not a number (the fast paths, which take numbers
+        // only, record nothing and so cost nothing). The optimizing tier does not assume numbers where one is set.
+        std::unique_ptr<uint8_t[]> odd_operands;
         // The optimizing tier's function-entry hook: the chunk's bytes with the entry stop at the front, for the
         // frames that start through it.
         std::unique_ptr<uint8_t[]> entry_code;
@@ -1050,6 +1053,7 @@ struct BytecodeChunk {
         }
     };
     IcFeedback& ensure_ic_feedback() { if (!ic_feedback) ic_feedback = std::make_unique<IcFeedback>(); return *ic_feedback; }
+    bool saw_odd_operand(uint32_t pc) const { return ic_feedback && ic_feedback->odd_operands && pc < code.size() && ic_feedback->odd_operands[pc]; }
     // Per-name outer-variable cache for LdaLookup/StaLookup: a resolved
     // stable binding pointer is only valid for the one captured-environment
     // chain it was resolved against, so this chunk-level vector is only used

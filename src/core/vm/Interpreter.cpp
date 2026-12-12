@@ -3640,6 +3640,12 @@ QUANTA_HANDLER Value h_JumpIf(HANDLER_PARAMS) {
 // dispatching to a handler whose first act is to test the tag of a boolean
 // this one just built. The jump is still its own instruction -- another path
 // can land on it -- and is only skipped by the path that falls into it.
+[[gnu::noinline]] void note_odd_operand(const BytecodeChunk& chunk, uint32_t pc) {
+    auto& ic = const_cast<BytecodeChunk&>(chunk).ensure_ic_feedback();
+    if (!ic.odd_operands) ic.odd_operands = std::make_unique<uint8_t[]>(chunk.code.size());
+    ic.odd_operands[pc] = 1;
+}
+
 #define BRANCH_AFTER_COMPARE(truth)                                                   \
     do {                                                                              \
         const bool truth_ = (truth);                                                  \
@@ -3665,6 +3671,7 @@ QUANTA_HANDLER Value h_JumpIf(HANDLER_PARAMS) {
         Context& ctx = *f.ctx;                                              \
         uint32_t& instr_pc = f.instr_pc;                                   \
         instr_pc = pc;                                                     \
+        note_odd_operand(chunk, pc);                                       \
         acc = binary_slow(ctx, binop, regs[code[pc + 1]], acc);        \
         pc += 2;                                                           \
         CHECK_EXC_TAIL();                                                  \
@@ -3686,6 +3693,7 @@ QUANTA_HANDLER Value h_JumpIf(HANDLER_PARAMS) {
         Context& ctx = *f.ctx;                                              \
         uint32_t& instr_pc = f.instr_pc;                                   \
         instr_pc = pc;                                                     \
+        note_odd_operand(chunk, pc);                                       \
         acc = binary_slow(ctx, binop, regs[code[pc + 1]], acc);        \
         pc += 2;                                                           \
         CHECK_EXC_TAIL();                                                  \
@@ -3773,6 +3781,7 @@ LOOSE_EQUALITY_HANDLER(h_TestNe, BinOp::NOT_EQUAL, false)
         Context& ctx = *f.ctx;                                             \
         uint32_t& instr_pc = f.instr_pc;                                   \
         instr_pc = pc;                                                     \
+        note_odd_operand(chunk, pc);                                       \
         acc = binary_slow(ctx, binop, regs[code[pc + 1]], acc);        \
         pc += 2;                                                           \
         CHECK_EXC_TAIL();                                                  \
@@ -3812,6 +3821,7 @@ inline bool to_int32_by_cast(double d, int32_t& out) {
         Context& ctx = *f.ctx;                                              \
         uint32_t& instr_pc = f.instr_pc;                                   \
         instr_pc = pc;                                                     \
+        note_odd_operand(chunk, pc);                                       \
         acc = binary_slow(ctx, binop, regs[code[pc + 1]], acc);        \
         pc += 2;                                                           \
         CHECK_EXC_TAIL();                                                  \
@@ -3860,6 +3870,7 @@ static Value step_numeric(Context& ctx, const Value& acc, double delta) {
         Context& ctx = *f.ctx;                                              \
         uint32_t& instr_pc = f.instr_pc;                                   \
         instr_pc = pc;                                                     \
+        note_odd_operand(chunk, pc);                                       \
         acc = step_numeric(ctx, acc, (delta));                             \
         pc += 1;                                                           \
         CHECK_EXC_TAIL();                                                  \
@@ -9267,6 +9278,7 @@ QUANTA_HANDLER Value h_GetKeyedElement(HANDLER_PARAMS) {
             DISPATCH();
         }
     }
+    if (!acc.is_finite_double()) note_odd_operand(*f.chunk, pc);
     [[clang::musttail]] return h_gen_GetKeyed(f, pc, acc, regs, code);
 }
 
