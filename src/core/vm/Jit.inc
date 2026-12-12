@@ -4352,9 +4352,13 @@ inline bool native_thunk_rebuild(Frame& caller, NativeThunk& t, Function* fn, co
         // An instruction that the interpreter's generic operations cannot do for it (the callee would need a step) stays as the feedback now says: the unit is built without what was
         // made generic.
         auto& av = opt::deopt_feedback(ch);
-        // With nothing else to change, the unit built without it would be the one whose guard just failed: the thunk is given up and its calls are made the ordinary way.
-        av.no_generic.insert(av.generic_in.begin(), av.generic_in.end());
-        av.generic_in.clear();
+        if (!av.generic_in.empty()) {
+            av.no_generic.insert(av.generic_in.begin(), av.generic_in.end());
+            av.generic_in.clear();
+            made = JitCode::OptUnit();
+            ninfo.rt = made.rt.get();
+            compiled = opt::compile(ch, 0, &peek, made, &ninfo);
+        }
     }
     opt::config().inl = saved_inl;
     opt::config().sta_lookup = saved_sta;
