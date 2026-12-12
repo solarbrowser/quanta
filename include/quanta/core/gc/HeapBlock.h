@@ -237,6 +237,11 @@ private:
 public:
     static constexpr size_t kHeaderSize  = (sizeof(Header) + kCellAlign - 1) & ~(kCellAlign - 1);
     static constexpr size_t kPayloadSize = kBlockSize - kHeaderSize;
+    // Where the optimizing tier's inline barrier filter finds what test_mark reads (the header is the block's only member, at its start).
+    static constexpr size_t jit_magic_offset() { return offsetof(Header, cell_size_magic); }
+    static constexpr size_t jit_capacity_offset() { return offsetof(Header, capacity); }
+    static constexpr size_t jit_mark_word_offset() { return offsetof(Header, bm) + offsetof(Header::Bits, mark); }
+    static constexpr size_t jit_bits_stride() { return sizeof(Header::Bits); }
 
 private:
     char*  payload_start()            { return reinterpret_cast<char*>(this) + kHeaderSize; }
