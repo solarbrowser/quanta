@@ -884,7 +884,10 @@ void register_global_builtins(Context& ctx) {
 
                     // Transfer to survivor pool so closures created inside can
                     // safely reference this context after eval returns
-                    if (engine) engine->add_survivor_context(eval_ctx_ptr.release());
+                    // Kept only where something can still reach it (a closure made inside captures it, or its scope), by the test a call's context is put to:
+                    // a page that evals in a loop left a context behind each time, walked by every collection after.
+                    const auto reachable = [](const Context& c) { return c.exposed_to_escape() || (c.get_owned_env() && c.get_owned_env()->is_escaped()); };
+                    if (engine && reachable(*eval_ctx_ptr)) engine->add_survivor_context(eval_ctx_ptr.release());
 
                     if (has_exc) {
                         ctx.throw_exception(exception);
@@ -1054,7 +1057,7 @@ void register_global_builtins(Context& ctx) {
                     Value exc2 = has_exc2 ? eval_ctx.get_exception() : Value();
                     if (has_exc2) eval_ctx.clear_exception();
 
-                    if (engine) engine->add_survivor_context(eval_ctx_ptr2.release());
+                    if (engine && (eval_ctx_ptr2->exposed_to_escape() || (eval_ctx_ptr2->get_owned_env() && eval_ctx_ptr2->get_owned_env()->is_escaped()))) engine->add_survivor_context(eval_ctx_ptr2.release());
 
                     if (has_exc2) {
                         ctx.throw_exception(exc2);
