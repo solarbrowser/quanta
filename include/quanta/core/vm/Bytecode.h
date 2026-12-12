@@ -897,6 +897,9 @@ struct KeyedFeedback {
     // An indexed access at this site has read or written the elements of an ordinary object, or of an array that has holes (plain_element_slot / plain_element_store): the
     // optimizing tier compiles it for that.
     bool plain_elems = false;
+    // An indexed access at this site met a receiver that is not a dense array. The optimizing tier assumes a dense array where neither this nor
+    // plain_elems nor elem_kind says otherwise.
+    bool other_receiver = false;
 
     // SetKeyed-only: mirrors FeedbackBody::TransitionEntry (caches adding a
     // brand-new own property, keyed by the shape BEFORE the add, the

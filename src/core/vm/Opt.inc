@@ -656,28 +656,13 @@ private:
         hops--;
         return true;
     }
-    // Whether the register `rcv` is to be taken for a dense array at an indexed access. A loop's entry frame shows what
-    // the registers hold; a function entry (and an inlined callee) has no such frame, so it assumes an array and lets a
-    // site that proves otherwise deoptimize into the interpreter, which then keeps that site.
-    std::vector<std::pair<int32_t, Value>> lookup_peek_;      // the value a LoadLookup's cache holds as the unit is built (a node, the value)
-    bool dense_array_receiver(uint32_t rcv) {
-        if (cf_ == 0 && g_.frame && !g_.fn_entry) {
-            // A receiver the unit read from a property (this.table[i]) leaves nothing in the entry frame: the register still holds
-            // whatever an earlier statement put there. The guard on the array decides. One read from an environment slot is
-            // left to the frame: arrays held that way are mostly filled by the loop, and compiling their element accesses lost
-            // time to the guard's deopts.
-            const int32_t dn = value(rcv);
-            const K def = g_.n[dn].op;
-            if (def == K::LoadSlot || def == K::LoadPoly || def == K::LoadHolder) return true;
-            // A global or a module variable: what its cache holds now is what the register would have held, and the guard decides at run time.
-            if (def == K::LoadLookup) {
-                for (const auto& [id, pv] : lookup_peek_)
-                    if (id == dn) return pv.is_object() && pv.as_object()->is_verified_dense_array();
-            }
-            const Value& pv = g_.frame->regs[rcv];
-            return pv.is_object() && pv.as_object()->is_verified_dense_array();
-        }
-        return true;
+    // What the interpreter met at the site, never what a register holds as the unit is built: a dense array unless it recorded something else.
+    bool dense_array_receiver(uint32_t fb_pc) const {
+        const BytecodeChunk::IcFeedback* ic = F().chunk->ic_feedback.get();
+        if (!ic) return true;
+        const uint32_t kfi = read_u16(F().chunk->code.data(), fb_pc);
+        const KeyedFeedback* kf = kfi < ic->keyed_feedback.size() ? ic->keyed_feedback[kfi].get() : nullptr;
+        return !kf || !(kf->plain_elems || kf->other_receiver);
     }
     void begin_op(uint32_t pc) { cur_pc_ = pc; state_valid_ = false; }
     // A check of one of the global epochs. Its state is a copy marked edge_var -2: failing it only means the world
@@ -1564,17 +1549,6 @@ inline bool Builder::translate_fast(const Insn& in, bool& ended) {
         const BytecodeChunk::LookupCacheEntry& e = *ep;
         const int32_t v = guarded(K::LoadLookup, Rep::Tagged, -1, -1, form | (root ? 0x100u : 0u) | (refresh ? 0x200u : 0u),
                                   root ? static_cast<uint64_t>(nidx) * JitLookupLayout::kSize : reinterpret_cast<uint64_t>(&e));
-        if (root && ep->shadow_epoch == cur_epoch) {
-            if (const Value* sp = ep->slot()) lookup_peek_.push_back({v, *sp});
-            else if (const PropertyDescriptor* dd = ep->dict_desc()) {
-                Object* bo = ep->env ? ep->env->get_binding_object() : nullptr;
-                if (bo && !bo->get_shape() && ep->descriptor_epoch == Object::descriptor_epoch() && dd->is_data_descriptor()) lookup_peek_.push_back({v, dd->get_value()});
-            } else if (ep->obj_shape()) {
-                Object* bo = ep->env ? ep->env->get_binding_object() : nullptr;
-                if (bo && bo->get_shape() == ep->obj_shape() && ep->descriptor_epoch == Object::descriptor_epoch())
-                    if (const Value* sp = bo->get_shape_slot_unchecked(ep->obj_slot_index)) lookup_peek_.push_back({v, *sp});
-            }
-        }
         // The name (an interned pointer): what an entry that went stale is checked again with at run time (a root's is checked through the frame), and what tells
         // the loop pass which stores in a loop can reach this binding.
         g_.n[v].imm2 = reinterpret_cast<uint64_t>(F().chunk->names[nidx]);
@@ -1842,7 +1816,7 @@ inline bool Builder::translate_fast(const Insn& in, bool& ended) {
             set(acc(), guarded(K::LoadTyped, Rep::F64, obj, idx, static_cast<uint32_t>(kind)));
             return true;
         }
-        if (!dense_array_receiver(rcv) || (plain_site && (cf_ == 0 ? avoided(pc) : generic_here))) {
+        if (!dense_array_receiver(pc + 2) || (plain_site && (cf_ == 0 ? avoided(pc) : generic_here))) {
             // (What was a step: not a dense array just now, and the interpreter has met the plain-element road at this site.)
             if (plain_keyed(pc + 2) && object_value(value(rcv)) && numeric_value(value(acc()))) {
                 const int32_t idx = guarded(K::ToIndex, Rep::I32, num(value(acc())));
@@ -1881,7 +1855,7 @@ inline bool Builder::translate_fast(const Insn& in, bool& ended) {
             guarded(K::StoreTyped, Rep::None, obj, idx, static_cast<uint32_t>(kind), 0, val);
             return true;
         }
-        if (!dense_array_receiver(rcv) || (plain_site && (cf_ == 0 ? avoided(pc) : generic_here))) {
+        if (!dense_array_receiver(pc + 3) || (plain_site && (cf_ == 0 ? avoided(pc) : generic_here))) {
             if (config().log && !(plain_keyed(pc + 3) && object_value(value(rcv)) && numeric_value(value(kreg)))) std::fprintf(stderr, "[opt] SetKeyed pc %u: not dense; plain feedback %d, receiver object %d (node %s), key numeric %d\n", in.pc, int(plain_keyed(pc + 3)), int(object_value(value(rcv))), kname(g_.n[resolve(value(rcv))].op), int(numeric_value(value(kreg))));
             if (plain_keyed(pc + 3) && !F().mixed_strict && object_value(value(rcv)) && numeric_value(value(kreg))) {
                 const int32_t idx = guarded(K::ToIndex, Rep::I32, num(value(kreg)));

@@ -9260,6 +9260,13 @@ QUANTA_HANDLER Value h_GetKeyedElement(HANDLER_PARAMS);
     ic->keyed(fb)->plain_elems = true;
 }
 
+[[gnu::noinline]] void note_other_receiver(const Frame& f, uint32_t fb, const Value& recv) {
+    if (recv.is_object() && recv.as_object()->is_verified_dense_array()) return;
+    auto* ic = f.chunk->ic_feedback.get();
+    if (!ic || fb >= ic->keyed_feedback.size()) return;
+    ic->keyed(fb)->other_receiver = true;
+}
+
 // Indexing an array whose density is already known, or a plain typed array, is
 // a bounds check and a load, and this handler is kept to exactly that: it calls
 // nothing, so the compiler gives it no frame to build and tear down around the
@@ -9322,6 +9329,7 @@ QUANTA_HANDLER Value h_GetKeyedElement(HANDLER_PARAMS) {
         if (recv.is_string()) {
             const String* text = recv.as_string();
             if (text->is_ascii() && index < text->str().size()) {
+                note_other_receiver(f, read_u16(code, pc + 2), recv);
                 acc = Value(String::single_char(static_cast<unsigned char>(text->str()[index])));
                 pc += 4;
                 DISPATCH();
@@ -9329,6 +9337,7 @@ QUANTA_HANDLER Value h_GetKeyedElement(HANDLER_PARAMS) {
         }
     }
     if (!acc.is_finite_double()) note_odd_operand(*f.chunk, pc);
+    else note_other_receiver(f, read_u16(code, pc + 2), regs[code[pc + 1]]);
     [[clang::musttail]] return h_gen_GetKeyed(f, pc, acc, regs, code);
 }
 
@@ -9387,6 +9396,7 @@ QUANTA_HANDLER Value h_SetKeyedElement(HANDLER_PARAMS) {
             }
         }
     }
+    if (regs[code[pc + 2]].is_finite_double()) note_other_receiver(f, read_u16(code, pc + 3), regs[code[pc + 1]]);
     [[clang::musttail]] return h_gen_SetKeyed(f, pc, acc, regs, code);
 }
 
