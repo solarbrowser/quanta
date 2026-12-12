@@ -480,7 +480,10 @@ void Task::Run() {
             fn();
         } else {
             std::vector<Value> args(impl->args.begin(), impl->args.end());
-            Call(ctx, impl->callback.Get(), Undefined(), Args(args.data(), args.size()));
+            // A timer's handler is called on the global object (a native function handed to setTimeout needs
+            // it: called on undefined it throws where a browser's does not).
+            const Value self = ctx.get_this_value();
+            Call(ctx, impl->callback.Get(), self, Args(args.data(), args.size()));
         }
         Quanta::set_timer_nesting_level(saved);
         if (ctx.has_exception()) {
