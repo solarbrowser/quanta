@@ -430,8 +430,24 @@ void register_function_builtins(Context& ctx) {
             auto bound_function = ObjectFactory::create_native_function_with_new_target(bound_name,
                 [target_func, bound_this, bound_args, self_ptr](Context& ctx, std::span<const Value> call_args, Value this_value,
                                                                  bool is_construct, Value new_tgt) -> Value {
-                    std::vector<Value> final_args = bound_args;
-                    final_args.insert(final_args.end(), call_args.begin(), call_args.end());
+                    // The bound arguments ahead of the call's. Nothing to copy when there are none, and no block of its own for a few (the stack is scanned, so what
+                    // lies there is held); this runs at every call of a bound function.
+                    constexpr size_t kOnStack = 8;
+                    Value stacked[kOnStack];
+                    std::vector<Value> spilled;
+                    std::span<const Value> final_args = call_args;
+                    if (!bound_args.empty()) {
+                        const size_t total = bound_args.size() + call_args.size();
+                        if (total <= kOnStack) {
+                            std::copy(bound_args.begin(), bound_args.end(), stacked);
+                            std::copy(call_args.begin(), call_args.end(), stacked + bound_args.size());
+                            final_args = std::span<const Value>(stacked, total);
+                        } else {
+                            spilled = bound_args;
+                            spilled.insert(spilled.end(), call_args.begin(), call_args.end());
+                            final_args = spilled;
+                        }
+                    }
 
                     if (is_construct) {
                         Object* new_tgt_raw = new_tgt.is_function()
@@ -443,9 +459,10 @@ void register_function_builtins(Context& ctx) {
                         if (new_tgt_raw && new_tgt_raw == static_cast<Object*>(*self_ptr)) {
                             ctx.set_new_target(Value(static_cast<Object*>(target_func)));
                         }
-                        return target_func->construct(ctx, final_args);
+                        return target_func->construct(ctx, std::vector<Value>(final_args.begin(), final_args.end()));
                     } else {
-                        return target_func->call(ctx, final_args, bound_this);
+                        if (target_func->fast_callable()) return target_func->call_fast_gate(ctx, final_args, bound_this);
+                        return target_func->call(ctx, std::vector<Value>(final_args.begin(), final_args.end()), bound_this);
                     }
                 }, bound_arity);
             *self_ptr = bound_function.get();

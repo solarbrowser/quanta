@@ -7844,7 +7844,15 @@ QUANTA_HANDLER Value h_gen_CallViaFunctionApply(HANDLER_PARAMS) {
                                         // X.apply(t, arguments) with `arguments` elided: the frame's own
                                         // argument list is exactly what CreateListFromArrayLike would
                                         // have read off the object, so no object is built.
-                                        acc = target.as_function()->call_register_args(ctx, f.args, regs[args_start]);
+                                        // (A plain function is entered stackless, as `.call` enters it: its arguments stay where this frame has them,
+                                        // and this frame outlives it.)
+                                        Function* tf = target.as_function();
+                                        if (LIKELY(f.inline_ok && tf->fast_callable() && tf->get_executable()->bytecode_chunk->inline_state != kInlineNever)) {
+                                            Frame* callee_frame;
+                                            if (inline_call_enter(f, tf, f.args.data(), static_cast<uint32_t>(f.args.size()), regs[args_start], pc, callee_frame))
+                                                [[clang::musttail]] return kHandlers[callee_frame->code[0]](*callee_frame, 0, Value(), callee_frame->regs, callee_frame->code);
+                                        }
+                                        acc = tf->call_register_args(ctx, f.args, regs[args_start]);
                                         handled = true;
                                         break;
                                     }
