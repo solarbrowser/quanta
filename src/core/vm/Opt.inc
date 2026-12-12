@@ -5856,6 +5856,16 @@ private:
     void emit_box_inline(Reg d, Xmm s);      // d = boxed(s), using RCX
     // After a store of `val` into the object `o`: tells the collector unless the value cannot hold a cell.
     void emit_barrier_check(int32_t val_node, Reg o, Reg v);
+    // Whether `obj` is the array a K::NewArray of this unit made with room for an element at `index`.
+    bool fresh_literal(int32_t obj, uint32_t index) const {
+        for (int32_t x = obj; x >= 0;) {
+            const Node& nd = g_.n[x];
+            if (nd.op == K::NewArray) return index < nd.aux;
+            if (nd.op != K::CheckObj && nd.op != K::ToTagged) return false;
+            x = nd.a;
+        }
+        return false;
+    }
     void emit_barrier_filter(Reg o, Reg v, Label& back);
     // The same for a store into the environment whose address is in RAX.
     void emit_env_barrier_check(int32_t val_node, Reg v);
@@ -7222,6 +7232,21 @@ inline void Emitter::emit_node(int32_t id) {
         Label& dl = deopt_label(n.state);
         const Reg o = use_g(n.a, RAX);
         const Reg v = use_g(n.b, RDX);
+        if (fresh_literal(n.a, n.aux)) {
+            // The array this unit has just made, with room for all its elements and seen by nobody yet: nothing to ask but that the elements run
+            // unbroken to here (a literal with a gap leaves).
+            a_.mov(RAX, o);
+            a_.shl_imm(RAX, 16);
+            a_.shr_imm(RAX, 16);
+            a_.mov_load(RCX, mem(RAX, static_cast<int32_t>(JitObjectLayout::butterfly())));
+            const Mem length = mem(RCX, -static_cast<int32_t>(JitObjectLayout::kExtrasBack) + static_cast<int32_t>(JitObjectLayout::kElementsLengthOff));
+            a_.cmp32_mem_imm(length, static_cast<int32_t>(n.aux));
+            a_.jcc(CC_NE, dl);
+            a_.mov_store(mem(RCX, -static_cast<int32_t>((JitObjectLayout::kElementBase + n.aux) * sizeof(Value))), v);
+            a_.mov_store32_imm(length, n.aux + 1);
+            emit_barrier_check(n.b, RAX, v);
+            return;
+        }
         int32_t bytes;
         save_live(bytes, &cur_ls_);
         a_.push(o);
