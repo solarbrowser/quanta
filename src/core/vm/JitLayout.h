@@ -235,6 +235,7 @@ struct JitCode {
         // the function the access is made for, and the root's pc a throw is reported at.
         struct RtDesc {
             const std::string* name = nullptr; FeedbackSlot* slot = nullptr; Function* owner = nullptr; uint32_t pc = 0; bool is_length = false; bool is_prototype = false; KeyedFeedback* kf = nullptr;
+            const std::string* flags = nullptr;      // (a regular expression literal: name is its pattern)
             // The property-adding store this site did last (helper_rt_setnamed): the shape it started from and ended in, the prototype and the epoch it was valid under.
             Shape* t_from = nullptr; Shape* t_to = nullptr; Object* t_proto = nullptr; uint64_t t_epoch = 0; uint8_t t_type = 0;
         };

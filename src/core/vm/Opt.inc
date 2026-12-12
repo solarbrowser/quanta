@@ -335,7 +335,7 @@ struct Avoid {
 inline std::map<const BytecodeChunk*, Avoid>& avoid_table() { static std::map<const BytecodeChunk*, Avoid> t; return t; }
 
 // What an optimized unit's entry function returns.
-constexpr uint32_t kRtBinary = 0, kRtTypeof = 1, kRtGetNamed = 2, kRtSetNamed = 3, kRtGetSuper = 4, kRtGetKeyed = 5;
+constexpr uint32_t kRtBinary = 0, kRtTypeof = 1, kRtGetNamed = 2, kRtSetNamed = 3, kRtGetSuper = 4, kRtGetKeyed = 5, kRtRegExp = 6;
 constexpr uint64_t kStatusFinished = 0, kStatusRethrow = 1, kStatusResume = 2, kStatusDeopt = 3;
 constexpr uint64_t kStatusThrew = 4;      // (a native unit) it finished with an exception pending in the context
 
@@ -719,8 +719,9 @@ private:
     bool soft() const { return avoid_ && avoid_->soft; }
     const Avoid* avoid_ = nullptr;
     void step(const Insn& in, bool& ended);
-    // A keyed read the unit does not do itself, as a call of the generic operation: no registers to write back and read again, and an inlined callee has it too.
-    bool keyed_runtime(const Insn& in);
+    // What the unit does not do itself and an inlined callee can still have, as a call of the generic operation: a keyed read, a regular expression literal.
+    // No registers to write back and read again.
+    bool runtime_op(const Insn& in);
 
     void finalize();
     void complete_defs();
@@ -821,6 +822,16 @@ inline Effects op_effects(Op op, const uint8_t* code, uint32_t pc, uint32_t acc,
     case Op::DefineOwn: R(pc + 1); e.rd(acc); break;
     case Op::DefineElement: R(pc + 1); R(pc + 2); e.rd(acc); break;
     case Op::CheckLookupResolvable: e.wr(acc); break;
+    case Op::CreateRegExp: case Op::LdaNewTarget: case Op::LdaArgLength: e.wr(acc); break;
+    case Op::SetFunctionNameIfUnnamed: e.rd(acc); break;
+    case Op::ToPropertyKeyStrict: case Op::LdaArgAt: e.rd(acc); e.wr(acc); break;
+    case Op::FinalizeStaticProperty: case Op::IteratorClose: case Op::ObjectSpreadInto: R(pc + 1); e.rd(acc); break;
+    case Op::FinalizeComputedProperty: case Op::FinalizeComputedAccessor: R(pc + 1); R(pc + 2); R(pc + 3); e.rd(acc); break;
+    case Op::SaveEnv: case Op::PopEnvSave: case Op::DeclareFunction: break;
+    case Op::ForInKeyPresent: R(pc + 1); R(pc + 2); R(pc + 3); e.wr(acc); break;
+    case Op::SpreadInto: R(pc + 1); R(pc + 2); e.rd(acc); W(pc + 2); break;
+    case Op::DeleteKeyed: R(pc + 1); e.rd(acc); e.wr(acc); break;
+    case Op::DeleteNamed: R(pc + 1); e.wr(acc); break;
     case Op::GetSuper: e.wr(acc); break;
     case Op::StaLookupChecked: R(pc + 1); e.rd(acc); break;
     case Op::Call: {
@@ -1078,32 +1089,52 @@ inline void Builder::step(const Insn& in, bool& ended) {
     const int pos = branch_offset_pos(op);
     // An instruction whose registers are all known (op_effects) is a light step: only what it reads is written back,
     // and the other values stay in the unit's registers across it; what it writes is read from the bank afterwards.
+    // One that may leave the unit's road (a branch, or an exception in a chunk with try regions) writes back what it writes
+    // too, so that the bank is right whichever way it goes, and in a try region it keeps the state to write back the rest of.
+    const uint32_t next_pc = in.pc + in.len;
+    const int64_t target_pc = pos >= 0 ? static_cast<int64_t>(in.pc) + in.len + i16(in.pc + pos) : -1;
     Effects eff;
     bool light = false;
-    if (config().light && cf_ == 0 && !F().no_light && !F().handlers && pos < 0 && op != Op::Throw && op != Op::Return) {
+    if (config().light && cf_ == 0 && !F().no_light && op != Op::Throw && op != Op::Return) {
         eff = op_effects(op, F().chunk->code.data(), in.pc, F().nregs, F().nregs);
         light = !eff.read_all;
     }
+    // (A handler that starts where the instruction goes on anyway cannot be told apart from it by the pc.)
+    if (light && F().handlers)
+        for (const HandlerEntry& h : *F().chunk->handlers)
+            if (h.handler_pc == next_pc || static_cast<int64_t>(h.handler_pc) == target_pc) light = false;
+    int32_t leave_state = -1;
     if (light) {
-        for (uint8_t k = 0; k < eff.nr; k++) {
-            const uint32_t v = eff.r[k];
+        auto write_back = [&](uint32_t v) {
             const int32_t d = resolve(read_var(v, cb_));
-            if (d == kMem || is_own_load(v, d)) continue;
+            if (d == kMem || is_own_load(v, d)) return;
             const int32_t t = tagged(d);
             if (v == g_.acc_var) emit(K::StoreAcc, Rep::None, t);
             else emit(K::StoreReg, Rep::None, t, -1, v);
+        };
+        for (uint8_t k = 0; k < eff.nr; k++) write_back(eff.r[k]);
+        if (pos >= 0 || F().handlers)
+            for (uint8_t k = 0; k < eff.nw; k++) write_back(eff.w[k]);
+        if (F().handlers) {
+            State st = g_.states[snapshot()];
+            auto replaced = [&](const std::pair<uint32_t, int32_t>& def) {
+                if (def.first == g_.acc_var) return true;      // (the handler finds the exception there)
+                for (uint8_t k = 0; k < eff.nw; k++) if (eff.w[k] == def.first) return true;
+                return false;
+            };
+            st.defs.erase(std::remove_if(st.defs.begin(), st.defs.end(), replaced), st.defs.end());
+            g_.states.push_back(std::move(st));
+            leave_state = static_cast<int32_t>(g_.states.size() - 1);
         }
     } else {
         flush_all(in.pc);       // what the interpreter may still read at this instruction
     }
-    const int64_t target_pc = pos >= 0 ? static_cast<int64_t>(in.pc) + in.len + i16(in.pc + pos) : -1;
     const int32_t s = emit(K::Step, Rep::I32, -1, -1, in.pc, pos >= 0 ? static_cast<uint64_t>(target_pc) : kNoPc);
     g_.n[s].light = light;
     if (light) {
         for (uint8_t k = 0; k < eff.nw; k++) { write_var(eff.w[k], cb_, kMem); memver_[eff.w[k]]++; }
         state_valid_ = false;
     }
-    const uint32_t next_pc = in.pc + in.len;
     Block& B = g_.b[cb_];
     if (op == Op::Throw) {
         // Nothing falls out of this: the step always leaves.
@@ -1113,6 +1144,7 @@ inline void Builder::step(const Insn& in, bool& ended) {
         return;
     }
     if (pos >= 0) {
+        if (leave_state >= 0) g_.n[emit(K::StepExit, Rep::None, s, -1, static_cast<uint32_t>(target_pc) + 1, next_pc)].state = leave_state;
         B.term.kind = T::StepBranch;
         B.term.cond = s;
         B.term.tpc = static_cast<uint32_t>(target_pc);
@@ -1122,7 +1154,8 @@ inline void Builder::step(const Insn& in, bool& ended) {
         ended = true;
         return;
     }
-    emit(K::StepExit, Rep::None, s, -1, 0, next_pc);
+    const int32_t leave = emit(K::StepExit, Rep::None, s, -1, 0, next_pc);
+    g_.n[leave].state = leave_state;
 }
 
 // ===========================================================================
@@ -1151,7 +1184,20 @@ inline bool mixed_strict_ok(const BytecodeChunk& c) {
     return true;
 }
 
-inline bool Builder::keyed_runtime(const Insn& in) {
+inline bool Builder::runtime_op(const Insn& in) {
+    if (static_cast<Op>(in.op) == Op::CreateRegExp) {
+        const uint8_t* code = F().chunk->code.data();
+        const uint32_t pat = read_u16(code, in.pc + 1), flg = read_u16(code, in.pc + 3);
+        if (cf_ == 0 || !config().rt || pat >= F().chunk->names.size() || flg >= F().chunk->names.size()) return false;   // (the root steps it: the same work)
+        auto d = std::make_unique<JitCode::OptUnit::RtDesc>();
+        d->name = F().chunk->names[pat];
+        d->flags = F().chunk->names[flg];
+        for (int32_t k = cf_; k > 0; k = g_.funcs[k].parent) d->pc = g_.funcs[k].call_pc;
+        JitCode::OptUnit::RtDesc* dp = d.get();
+        g_.rtdescs.push_back(std::move(d));
+        set(F().acc_var, runtime(-1, -1, kRtRegExp, reinterpret_cast<uint64_t>(dp)));
+        return true;
+    }
     if (static_cast<Op>(in.op) != Op::GetKeyed || !(config().rt_mask & 16)) return false;
     const uint8_t* code = F().chunk->code.data();
     const uint32_t pc = in.pc, rcv = F().var_base + code[pc + 1];
@@ -2227,7 +2273,7 @@ inline bool Builder::translate_block(int32_t blk) {
     for (int32_t i = B0.first_insn; i <= B0.last_insn && !ended; i++) {
         const Insn in = F().insns[i];
         begin_op(in.pc);
-        if (!translate(in, ended) && !keyed_runtime(in)) {
+        if (!translate(in, ended) && !runtime_op(in)) {
             if (cf_ != 0) {
                 // A callee is only worth inlining when all of it is ours: there is no register bank to step it in.
                 if (config().log) std::fprintf(stderr, "[opt] callee step %s (env_mode=%d params=%zu locals=%zu hops=%u)\n", op_name(static_cast<Op>(in.op)), F().chunk->env_mode, F().chunk->env ? F().chunk->env->env_params.size() : 0, F().chunk->env ? F().chunk->env->env_locals.size() : 0, static_cast<Op>(in.op) == Op::LdaEnvSlotAt ? F().chunk->code[in.pc + 1] : 0u);
@@ -5251,9 +5297,15 @@ inline QUANTA_JIT_ABI uint64_t helper_rt_getkeyed(VM::Frame* f, uint64_t recv_bi
         return get_keyed(ctx, recv, name, d->kf);
     });
 }
+inline QUANTA_JIT_ABI uint64_t helper_rt_regexp(VM::Frame* f, uint64_t, uint64_t, uint64_t desc) noexcept {
+    const auto* d = reinterpret_cast<const JitCode::OptUnit::RtDesc*>(desc);
+    return rt_run(f, d->pc, [&](Context& ctx) { return create_regexp_literal(ctx, *d->name, *d->flags); });
+}
+
 inline const void* const kRtHelpers[] = {reinterpret_cast<const void*>(&helper_rt_binary), reinterpret_cast<const void*>(&helper_rt_typeof),
                                          reinterpret_cast<const void*>(&helper_rt_getnamed), reinterpret_cast<const void*>(&helper_rt_setnamed),
-                                         reinterpret_cast<const void*>(&helper_rt_getsuper), reinterpret_cast<const void*>(&helper_rt_getkeyed)};
+                                         reinterpret_cast<const void*>(&helper_rt_getsuper), reinterpret_cast<const void*>(&helper_rt_getkeyed),
+                                         reinterpret_cast<const void*>(&helper_rt_regexp)};
 
 // An inlined `new`: the constructor's object, already of the shape its stores would give it. 0 when the constructor's
 // prototype or the fresh object's shape is not what the unit was built for (the caller deoptimizes to run the `new`).
@@ -6041,7 +6093,7 @@ inline bool Emitter::allocate() {
     }
     for (int32_t blk : order_)
         for (int32_t id : g_.b[blk].nodes)
-            if (!g_.n[id].dead && (g_.n[id].op == K::CallNative || g_.n[id].op == K::CallFn || g_.n[id].op == K::Rt) && native_args_ < 0) { native_args_ = nslots_; nslots_ += kCallFnAreaSlots; }
+            if (!g_.n[id].dead && (g_.n[id].op == K::CallNative || g_.n[id].op == K::CallFn || g_.n[id].op == K::Rt || (g_.n[id].op == K::StepExit && g_.n[id].state >= 0)) && native_args_ < 0) { native_args_ = nslots_; nslots_ += kCallFnAreaSlots; }
     if (native_) {
         // [Frame][CallInfo][env_saves 64][resolved_envs 8][bank]: the frame of a call made through the native entry.
         if (nslots_ & 1) nslots_++;
@@ -6465,7 +6517,7 @@ inline void Emitter::emit_node(int32_t id) {
     const Node& n = g_.n[id];
     cur_kind_ = kname(n.op);
     cur_op_ = n.op;
-    if (n.state >= 0 && config().stress) stress_guard(n.state);
+    if (n.state >= 0 && config().stress && n.op != K::StepExit) stress_guard(n.state);   // (a StepExit's state is for after its step: nothing to do over)
     switch (n.op) {
     case K::ConstTagged: case K::ConstF64: case K::ConstBool: case K::ConstI32: case K::Phi:
         return;
@@ -7595,10 +7647,23 @@ inline void Emitter::emit_node(int32_t id) {
         }
         Label& cold = new_label();
         a_.cmp32_imm(s, static_cast<int32_t>(n.imm));
-        a_.jcc(CC_NE, cold);
-        cold_.push_back([this, s, &cold]() {
+        if (n.aux) {      // (a branch: the other pc it goes on at, plus one)
+            Label& on = new_label();
+            a_.jcc(CC_E, on);
+            a_.cmp32_imm(s, static_cast<int32_t>(n.aux - 1));
+            a_.jcc(CC_NE, cold);
+            a_.bind(on);
+        } else a_.jcc(CC_NE, cold);
+        cold_.push_back([this, s, state = n.state, &cold]() {
             a_.bind(cold);
             a_.mov32(RAX, s);
+            if (state >= 0) {
+                // (The write back uses the scratch registers, so the step's answer waits in the frame's spare slot.)
+                const Mem keep = mem(RSP, native_args_ * 8);
+                a_.mov_store(keep, RAX);
+                emit_state_flush(g_.states[state]);
+                a_.mov_load(RAX, keep);
+            }
             a_.jmp(step_exit_);
         });
         return;
