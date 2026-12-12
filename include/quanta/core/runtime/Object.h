@@ -7,6 +7,7 @@
 #ifndef QUANTA_OBJECT_H
 #define QUANTA_OBJECT_H
 
+#include "quanta/core/runtime/AtomTable.h"
 #include "quanta/core/runtime/Value.h"
 #include "quanta/core/runtime/Shape.h"
 #include "quanta/core/runtime/SmallMapPool.h"
@@ -1322,9 +1323,8 @@ public:
     // the pointer within the same call, never caches it across calls, so
     // swapping the allocator carries none of the pointer-caching risk
     // Environment::slots_ had to be checked for.
-    using OverflowMap = std::unordered_map<std::string, PropertyDescriptor, std::hash<std::string>,
-                                            std::equal_to<std::string>,
-                                            SmallMapAllocator<std::pair<const std::string, PropertyDescriptor>>>;
+    using OverflowMap = std::unordered_map<String*, PropertyDescriptor, AtomHash, AtomEqual,
+                                            SmallMapAllocator<std::pair<String* const, PropertyDescriptor>>>;
 
     // A summary of the keys present, one bit each. Two thirds of the lookups
     // this map is asked to do are for a key it does not hold, and answering
@@ -1343,10 +1343,10 @@ public:
     PropertyDescriptor* find(const std::string& key) {
         if (!(key_bits_ & key_bit(key))) return nullptr;
         for (size_t i = 0; i < inline_count_; i++) {
-            if (*inline_[i].key == key) return &inline_[i].desc;
+            if (inline_[i].key->str() == key) return &inline_[i].desc;
         }
         if (overflow_) {
-            auto it = overflow_->find(key);
+            auto it = overflow_->find(std::string_view(key));
             if (it != overflow_->end()) return &it->second;
         }
         return nullptr;
@@ -1375,7 +1375,7 @@ public:
         if (PropertyDescriptor* existing = find(key)) return *existing;
         key_bits_ |= key_bit(key);
         if (!overflow_ && inline_count_ < kInlineCapacity) {
-            inline_[inline_count_].key = Shape::intern(key);
+            inline_[inline_count_].key = AtomTable::intern(key);
             return inline_[inline_count_++].desc;
         }
         if (!overflow_) {
@@ -1383,11 +1383,11 @@ public:
             // fall through to insert the new key there too.
             overflow_ = std::make_unique<OverflowMap>();
             for (size_t i = 0; i < inline_count_; i++) {
-                (*overflow_)[*inline_[i].key] = inline_[i].desc;
+                (*overflow_)[inline_[i].key] = inline_[i].desc;
             }
             inline_count_ = 0;
         }
-        return (*overflow_)[key];
+        return (*overflow_)[AtomTable::intern(key)];
     }
 
     // erase leaves the bit set. The summary is allowed to claim a key that is
@@ -1395,7 +1395,7 @@ public:
     // one that is present.
     bool erase(const std::string& key) {
         for (size_t i = 0; i < inline_count_; i++) {
-            if (*inline_[i].key == key) {
+            if (inline_[i].key->str() == key) {
                 // Swap-with-last to compact -- relocates the last entry's
                 // address if it isn't the one being erased.
                 inline_[i] = std::move(inline_[inline_count_ - 1]);
@@ -1403,7 +1403,13 @@ public:
                 return true;
             }
         }
-        if (overflow_) return overflow_->erase(key) > 0;
+        if (overflow_) {
+            auto it = overflow_->find(std::string_view(key));
+            if (it != overflow_->end()) {
+                overflow_->erase(it);
+                return true;
+            }
+        }
         return false;
     }
 
@@ -1414,15 +1420,15 @@ public:
     bool find_if(const std::function<bool(const std::string&, const PropertyDescriptor&)>& pred,
                  std::string* out_key) const {
         for (size_t i = 0; i < inline_count_; i++) {
-            if (pred(*inline_[i].key, inline_[i].desc)) {
-                if (out_key) *out_key = *inline_[i].key;
+            if (pred(inline_[i].key->str(), inline_[i].desc)) {
+                if (out_key) *out_key = inline_[i].key->str();
                 return true;
             }
         }
         if (overflow_) {
             for (const auto& kv : *overflow_) {
-                if (pred(kv.first, kv.second)) {
-                    if (out_key) *out_key = kv.first;
+                if (pred(kv.first->str(), kv.second)) {
+                    if (out_key) *out_key = kv.first->str();
                     return true;
                 }
             }
@@ -1438,26 +1444,23 @@ public:
     // Plain accessors for Object::trace's GC-hot loop -- a direct span +
     // overflow-map walk, no lambda/callback indirection in that path.
     size_t inline_size() const { return inline_count_; }
-    const std::string& inline_key(size_t i) const { return *inline_[i].key; }
+    const std::string& inline_key(size_t i) const { return inline_[i].key->str(); }
+    String* inline_atom(size_t i) const { return inline_[i].key; }
     const PropertyDescriptor& inline_value(size_t i) const { return inline_[i].desc; }
     const OverflowMap* overflow() const { return overflow_.get(); }
     // Only an overflow node has an address that survives other keys coming and
     // going; an inline entry is relocated by a neighbour's erase.
     const PropertyDescriptor* find_stable(const std::string& key) const {
         if (!overflow_) return nullptr;
-        auto it = overflow_->find(key);
+        auto it = overflow_->find(std::string_view(key));
         return it == overflow_->end() ? nullptr : &it->second;
     }
 
 private:
-    // The key is interned (Shape::intern, the pool Shape/Context/Environment
-    // already share), so an entry carries an 8-byte pointer instead of a
-    // 32-byte std::string. find()/erase() still take a plain, possibly
-    // uninterned key and compare against the pointee by value -- interning on
-    // a lookup would cost more than the compare it replaces. Only insertion
-    // interns. Same split Shape::SlotMap uses.
+    // A key is an atom: one cell however many maps have it, traced by the object that owns this map (Object::trace_extras, after the barrier
+    // ensure_descriptors makes). find()/erase() take a plain text, which need not be an atom, and compare by content.
     struct Entry {
-        const std::string* key = nullptr;
+        String* key = nullptr;
         PropertyDescriptor desc;
     };
     std::array<Entry, kInlineCapacity> inline_;
@@ -1542,7 +1545,7 @@ struct RareExtras {
     // chronological order wrong; the clock (shape_->slot_count() at
     // insertion time, or next_order_snapshot once fully dictionary-mode)
     // lets get_own_property_keys interleave the two correctly.
-    std::vector<std::pair<std::string, uint32_t>> extra_property_order;
+    std::vector<std::pair<String*, uint32_t>> extra_property_order;     // atoms, traced with the object
     uint32_t next_order_snapshot = 0;
     // Engine bookkeeping a builtin parked on this object -- see
     // Object::set_internal_slot. Deliberately outside the property table

@@ -1956,7 +1956,8 @@ Value Function::get_property(const std::string& key) const {
     if (key == "length") {
         auto* d = descriptors();
         if (d && d->count("length")) {
-            PropertyDescriptor desc = (*d)["length"];
+            const PropertyDescriptor* stored = d->find("length");
+            PropertyDescriptor desc = stored ? *stored : PropertyDescriptor();
             if (desc.is_data_descriptor()) return desc.get_value();
             if (desc.is_accessor_descriptor()) {
                 Object* getter = desc.get_getter();

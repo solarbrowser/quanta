@@ -153,6 +153,7 @@ void Object::trace_extras(Visitor& v) {
     if (auto* so = extras->sparse_overflow.get()) {
         for (const auto& entry : *so) v.visit(entry.second);
     }
+    for (const auto& entry : extras->extra_property_order) v.visit_string(entry.first);
     for (const PrivateEntry& p : extras->private_fields) v.visit(p.value);
     if (auto* in = extras->internals.get()) {
         for (int i = 0; i < in->count; i++) v.visit(in->slots[i].value);
@@ -162,6 +163,7 @@ void Object::trace_extras(Visitor& v) {
     }
     if (auto* d = extras->descriptors.get()) {
         for (size_t i = 0; i < d->inline_size(); i++) {
+            v.visit_string(d->inline_atom(i));
             const PropertyDescriptor& desc = d->inline_value(i);
             if (desc.has_value()) v.visit(desc.get_value());
             v.visit_object(desc.get_getter());
@@ -169,6 +171,7 @@ void Object::trace_extras(Visitor& v) {
         }
         if (const auto* ov = d->overflow()) {
             for (const auto& entry : *ov) {
+                v.visit_string(entry.first);
                 const PropertyDescriptor& desc = entry.second;
                 if (desc.has_value()) v.visit(desc.get_value());
                 v.visit_object(desc.get_getter());
@@ -251,6 +254,8 @@ HybridDescriptorMap& Object::ensure_descriptors() {
     // Over-invalidating on a call that turns out not to insert is free next to
     // how rare defining a descriptor is.
     bump_descriptor_epoch();
+    // The caller may add a key, an atom this object will have to be traced for.
+    Collector::write_barrier(this);
     RareExtras& e = ensure_extras();
     if (!e.descriptors) e.descriptors = std::make_unique<HybridDescriptorMap>();
     // Set on every call, not just the one that creates the map: clearing an
@@ -289,14 +294,15 @@ void Object::delete_internal_slot(const std::string& key) {
 void Object::push_extra_property_order(const std::string& key) {
     RareExtras& e = ensure_extras();
     uint32_t snapshot = shape_ ? shape_->slot_count() : e.next_order_snapshot++;
-    e.extra_property_order.push_back({key, snapshot});
+    Collector::write_barrier(this);
+    e.extra_property_order.push_back({AtomTable::intern(key), snapshot});
 }
 void Object::erase_extra_property_order(const std::string& key) {
     RareExtras* e = peek_extras();
     if (!e) return;
     auto& order = e->extra_property_order;
     order.erase(std::remove_if(order.begin(), order.end(),
-        [&](const auto& p) { return p.first == key; }), order.end());
+        [&](const auto& p) { return p.first->str() == key; }), order.end());
 }
 
 bool Object::note_descriptor_value_cached(const std::string& key) {
@@ -442,7 +448,7 @@ void Object::migrate_to_dictionary_mode() {
     // current slot_count(), which would collapse them all to one snapshot).
     RareExtras& extras = ensure_extras();
     for (const auto& prop : shape_->properties_in_order()) {
-        extras.extra_property_order.push_back({*prop.key, prop.slot_index});
+        extras.extra_property_order.push_back({AtomTable::intern(*prop.key), prop.slot_index});
     }
     extras.next_order_snapshot = shape_->slot_count();
     // Leftover butterfly shape-slot capacity is left allocated (not shrunk,
@@ -2524,7 +2530,8 @@ bool Object::for_in_dictionary_keys_fast(const RareExtras& extras, std::vector<s
     // each, unless an entry repeats -- which the descriptor addresses, sorted, would show.
     std::vector<const PropertyDescriptor*> seen;
     seen.reserve(order.size());
-    for (const auto& [key, snapshot] : order) {
+    for (const auto& [atom, snapshot] : order) {
+        const std::string& key = atom->str();
         const PropertyDescriptor* pd = d.find(key);
         if (!pd || is_hidden_own_key(key) || Symbol::is_symbol_key(key) || is_array_index(key)) {
             out.resize(start);
@@ -2585,10 +2592,11 @@ void Object::collect_named_keys_in_order(std::vector<std::string>& raw_keys) con
         // Raw insertion order isn't always clock order: migration appends a
         // batch of migrated keys with possibly lower snapshots after
         // entries already present. Stable-sort a copy to restore it.
-        std::vector<std::pair<std::string, uint32_t>> sorted_extras = extras->extra_property_order;
+        std::vector<std::pair<String*, uint32_t>> sorted_extras = extras->extra_property_order;
         std::stable_sort(sorted_extras.begin(), sorted_extras.end(),
             [](const auto& a, const auto& b) { return a.second < b.second; });
-        for (const auto& [key, snapshot] : sorted_extras) {
+        for (const auto& [atom, snapshot] : sorted_extras) {
+            const std::string& key = atom->str();
             emit_shape_before(snapshot);
             uint32_t so_index;
             bool present = (so && is_array_index(key, &so_index) && so->count(so_index) > 0) || (d && d->count(key) > 0);

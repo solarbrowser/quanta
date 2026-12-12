@@ -33,6 +33,10 @@ int main() {
     std::unique_ptr<Embed::Runtime> rt = Embed::Runtime::Create();
     if (!rt) return 1;
 
+    // The engine's own objects are keyed by atoms too: counts are taken against what a new Runtime holds.
+    rt->CollectGarbage();
+    const size_t engine = AtomTable::size();
+
     CHECK(AtomTable::intern("length") == AtomTable::intern("length"));
     CHECK(AtomTable::find("length") != nullptr);
     CHECK(AtomTable::find("never made") == nullptr);
@@ -69,7 +73,7 @@ int main() {
     scrub_stack();
     rt->CollectGarbage();
     rt->CollectGarbage();
-    CHECK(AtomTable::size() < 100);
+    CHECK(AtomTable::size() < engine + 100);
 
     std::printf("atom-test: %d failure(s), %zu atoms left\n", g_failures, AtomTable::size());
     return g_failures ? 1 : 0;

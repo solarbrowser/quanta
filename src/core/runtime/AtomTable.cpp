@@ -6,6 +6,7 @@
 #include "quanta/core/runtime/AtomTable.h"
 
 #include <string>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
@@ -16,28 +17,19 @@
 namespace Quanta {
 namespace {
 
-struct AtomHash {
-    using is_transparent = void;
-    size_t operator()(const String* s) const noexcept { return s->hash(); }
-    size_t operator()(std::string_view text) const noexcept { return std::hash<std::string_view>{}(text); }
-};
-struct AtomEqual {
-    using is_transparent = void;
-    bool operator()(const String* a, const String* b) const noexcept { return a == b; }
-    bool operator()(const String* a, std::string_view b) const noexcept { return std::string_view(a->str()) == b; }
-    bool operator()(std::string_view a, const String* b) const noexcept { return (*this)(b, a); }
-};
-
 struct Table {
     std::unordered_set<String*, AtomHash, AtomEqual> all;
     // Made since the last collection: the only ones a minor can free.
     std::vector<String*> young;
 };
 
-Table& table() {
-    static thread_local Table t;
+// A table per heap: a thread can have several (one per Isolate), and an atom of one must not come to key an object of another, which would
+// outlive it. A retired heap's table empties itself, its last collection finding nothing marked.
+std::unordered_map<const Heap*, Table>& tables() {
+    static thread_local std::unordered_map<const Heap*, Table> t;
     return t;
 }
+Table& table() { return tables()[Heap::active_or_null()]; }
 
 }  // namespace
 
@@ -69,15 +61,16 @@ String* AtomTable::intern(std::string_view text) {
 size_t AtomTable::size() { return table().all.size(); }
 
 void AtomTable::prune(bool minor) {
-    Table& t = table();
-    if (minor) {
-        for (String* atom : t.young)
-            if (!Heap::survives_sweep(atom)) t.all.erase(atom);
-    } else {
-        for (auto it = t.all.begin(); it != t.all.end();)
-            it = Heap::survives_sweep(*it) ? std::next(it) : t.all.erase(it);
+    for (auto& [heap, t] : tables()) {
+        if (minor) {
+            for (String* atom : t.young)
+                if (!Heap::survives_sweep(atom)) t.all.erase(atom);
+        } else {
+            for (auto it = t.all.begin(); it != t.all.end();)
+                it = Heap::survives_sweep(*it) ? std::next(it) : t.all.erase(it);
+        }
+        t.young.clear();
     }
-    t.young.clear();
 }
 
 }  // namespace Quanta
