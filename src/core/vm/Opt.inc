@@ -327,6 +327,7 @@ struct Avoid {
     std::set<std::pair<const BytecodeChunk*, uint32_t>> warm_in;      // blocks of inlined callees (chunk, first pc) that a unit left through its cold-block trap (in a native thunk): built as code the next time
     std::set<std::pair<const BytecodeChunk*, uint32_t>> generic_in;   // instructions of inlined callees (chunk, pc) whose speculation failed (in a native thunk): made through the interpreter's generic operation
     std::set<std::pair<const BytecodeChunk*, uint32_t>> no_generic;   // ... and those the unit could not be built with that way: nothing to learn there again
+    std::set<std::pair<const BytecodeChunk*, uint32_t>> nonarrow_in;  // arithmetic of inlined callees (chunk, pc) whose int32 speculation failed: the call stays inlined
     std::set<uint32_t> nohoist;                                      // pcs of loop headers whose hoisted checks failed before entering the loop: nothing is hoisted out of those
     bool fallback_all = false;                                       // one did: every inlined call of this chunk's units is built that way (the profile was too short for this chunk's callees)
     uint32_t epoch_rebuilds = 0;                        // builds made again for a moved epoch
@@ -720,6 +721,11 @@ private:
     bool generic_op(const Insn& in);
     bool avoided(uint32_t pc) const { return avoid_ && avoid_->pcs.count(pc); }
     bool soft() const { return avoid_ && avoid_->soft; }
+    // Whether the arithmetic at `pc` of the function being translated has left the int32 range before.
+    bool kept_double(uint32_t pc) const {
+        if (!avoid_) return false;
+        return cf_ == 0 ? avoid_->nonarrow.count(pc) != 0 : !avoid_->nonarrow_in.empty() && avoid_->nonarrow_in.count({g_.funcs[cf_].chunk, pc});
+    }
     const Avoid* avoid_ = nullptr;
     void step(const Insn& in, bool& ended);
     // What the unit does not do itself and an inlined callee can still have, as a call of the generic operation: a keyed read, a regular expression literal.
@@ -1375,7 +1381,7 @@ inline bool Builder::translate_fast(const Insn& in, bool& ended) {
         const K k = op == Op::Add ? K::AddF : op == Op::Sub ? K::SubF : op == Op::Mul ? K::MulF : op == Op::Mod ? K::ModF : K::DivF;
         // Add, subtract and multiply carry the frame state of this instruction: narrow_integers may turn them into int32 operations that leave the unit when the
         // result leaves the int32 range (the state is dropped from those that stay doubles). aux: the pc, which the avoid table is asked about.
-        if (config().int32 && !soft() && (k == K::AddF || k == K::SubF || k == K::MulF) && !(cf_ == 0 && avoid_ && avoid_->nonarrow.count(in.pc))) {
+        if (config().int32 && !soft() && (k == K::AddF || k == K::SubF || k == K::MulF) && !kept_double(in.pc)) {
             set(acc(), guarded(k, Rep::F64, a, b, in.pc));
             return true;
         }
@@ -1468,7 +1474,7 @@ inline bool Builder::translate_fast(const Insn& in, bool& ended) {
         if (!numeric_value(value(acc()))) return false;
         const int32_t a = num(value(acc()));
         const int32_t one = const_of(Value(1.0));
-        if (config().int32 && !soft() && !(cf_ == 0 && avoid_ && avoid_->nonarrow.count(in.pc))) {
+        if (config().int32 && !soft() && !kept_double(in.pc)) {
             set(acc(), guarded(op == Op::Inc ? K::AddF : K::SubF, Rep::F64, a, one, in.pc));      // (see Add)
             return true;
         }
@@ -4094,6 +4100,7 @@ inline void Builder::narrow_integers() {
         if (nd.op != K::CheckNum || nd.state < 0) return false;
         const State& st = g_.states[nd.state];
         if (st.func == 0 && avoid_ && avoid_->nonarrow.count(st.pc)) return false;
+        if (st.func != 0 && avoid_ && avoid_->nonarrow_in.count({g_.funcs[st.func].chunk, st.pc})) return false;
         // (Only where an arithmetic operation sits between the number and the bit operation: a number that is only ever masked or shifted is converted as it is.)
         std::vector<int32_t> stack;
         std::vector<uint8_t> seen(nn, 0);

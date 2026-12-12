@@ -3653,7 +3653,8 @@ int opt_unit_exit(Frame& f, const BytecodeChunk& chunk, JitCode* jc, long ui, ui
             // A thunk: its callee is the point of it. The instruction that failed is made through the interpreter's generic operation the next time (a cold block that
             // was entered is built as code), so the unit does not leave there again.
             learned = trap ? av.warm_in.insert({sc, site_in_sc}).second : !av.no_generic.count({sc, site_in_sc}) && av.generic_in.insert({sc, site_in_sc}).second;
-        } else if (inlined) learned = av.no_inline.insert({&chunk, site_pc}).second;
+        } else if (inlined && int_guard) learned = av.nonarrow_in.insert({sc, site_in_sc}).second;      // (the callee is no worse to inline for it)
+        else if (inlined) learned = av.no_inline.insert({&chunk, site_pc}).second;
         else if (int_guard) learned = av.nonarrow.insert(gpc).second;
         else if (evar >= 0) learned = av.phis.insert({gpc, static_cast<uint32_t>(evar)}).second;
         else learned = av.pcs.insert(gpc).second;
