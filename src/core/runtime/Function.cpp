@@ -1036,7 +1036,8 @@ Value Function::call_default_impl(Context& ctx, std::span<const Value> args, Val
             // variable_environment_->create_binding, so this is that same
             // call with the middleman removed, not a different path.
             if (slots.home_object) {
-                call_env->create_binding("__home_object__", Value(slots.home_object), false);
+                static const std::string* const k_home_object = Shape::intern("__home_object__");
+                call_env->create_binding_interned(k_home_object, Value(slots.home_object), false, true);   // deletable, as create_binding made it
             }
 
             Value actual_this = this_value;
@@ -1152,7 +1153,8 @@ Value Function::call_default_impl(Context& ctx, std::span<const Value> args, Val
             // nested inside, whose own frame has no home object of its own
             // and walks the chain to find this one instead.
             if (slots.home_object) {
-                env_ctx.create_binding("__home_object__", Value(slots.home_object), false);
+                static const std::string* const k_home_object = Shape::intern("__home_object__");
+                call_env->create_binding_interned(k_home_object, Value(slots.home_object), false, true);   // deletable, as create_binding made it
             }
             // __super__/__super_is_static__/__super_is_null__ back a super(...)
             // CALL, which only Op::SuperCall performs and which the parser
@@ -1174,7 +1176,7 @@ Value Function::call_default_impl(Context& ctx, std::span<const Value> args, Val
                 env_ctx.set_this_binding(actual_this.is_object() ? actual_this.as_object()
                                                                  : actual_this.as_function());
             }
-            env_ctx.create_binding("this", actual_this, true);
+            env_ctx.set_this_value(actual_this);   // what create_binding("this", ...) does
 
             Context* prev_context = Object::current_context_;
             Object::current_context_ = &env_ctx;
@@ -1228,7 +1230,7 @@ Value Function::call_default_impl(Context& ctx, std::span<const Value> args, Val
                 env_ctx.set_this_binding(this_value.as_object());
                 env_ctx.set_this_needs_super(true);
                 env_ctx.set_super_called(false);
-                env_ctx.create_binding("this", this_value, true);
+                env_ctx.set_this_value(this_value);   // what create_binding("this", ...) does
                 // The order the general path binds them in: the compiler laid the environment's slots out for it.
                 static const std::string* const k_home_object = Shape::intern("__home_object__");
                 static const std::string* const k_super = Shape::intern("__super__");
