@@ -4464,7 +4464,17 @@ std::unique_ptr<Object> create_object_with_slots(uint32_t slots) {
 }
 
 std::unique_ptr<Object> create_array_with_room(uint32_t capacity) {
-    if (capacity == 0 || capacity > kInlineArrayMax) return create_array(0);
+    // (An array with nothing in it yet has room for four, as one made by the constructor does, and in its cell: a block of its own was a second allocation and
+    // made the cell one the sweep has to destroy.)
+    if (capacity == 0) capacity = 4;
+    if (capacity > kInlineArrayMax) {
+        // One block of the size asked for, not four elements first and another after.
+        auto array = std::unique_ptr<Object>(::new (Object::operator new(sizeof(Object), Object::PureTag{})) Object(Object::ObjectType::Array, Object::StorageAdoptedTag{}));
+        array->reserve_elements(capacity);
+        array->set_length(0);
+        if (Object* array_proto = get_array_prototype()) array->initialize_prototype_of_new(array_proto);
+        return array;
+    }
     void* cell = Object::operator new(sizeof(Object), Object::inline_array_bytes(capacity), Object::PureTag{});
     Object* array = ::new (cell) Object(Object::ObjectType::Array, Object::StorageAdoptedTag{});
     array->adopt_inline_array_butterfly(sizeof(Object), capacity);
@@ -4592,23 +4602,8 @@ std::unique_ptr<Object> create_object(Object* prototype) {
 }
 
 std::unique_ptr<Object> create_array(uint32_t length) {
-    std::unique_ptr<Object> array;
-
-    array = std::unique_ptr<Object>(::new (Object::operator new(sizeof(Object), Object::PureTag{})) Object(Object::ObjectType::Array));
-
-    if (!array) {
-        return nullptr;
-    }
-
-    array->set_length(length);
-
-    if (Object* array_proto = get_array_prototype()) {
-        // The array is made here and returned; nothing has seen its chain, so
-        // the prototype cache has nothing to retire. Every array literal took
-        // this path.
-        array->initialize_prototype_of_new(array_proto);
-    }
-
+    std::unique_ptr<Object> array = create_array_with_room(4);
+    if (array && length) array->set_length(length);
     return array;
 }
 
