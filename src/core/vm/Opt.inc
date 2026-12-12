@@ -224,10 +224,24 @@ struct Func {
     std::vector<PolySite> polys;
 };
 
+enum class EntryType : uint8_t { Unknown, Other, Number, Int32 };
+
 struct Graph {
     bool root_handlers = false;               // the root chunk has try regions (see Func::handlers)
     const BytecodeChunk* chunk = nullptr;     // the root's
-    const Frame* frame = nullptr;         // the activation the compile was triggered from, for peeking at register contents
+    const Frame* frame = nullptr;         // the activation the compile was triggered from
+    // What its registers, and last its accumulator, held when the compile was asked for. The builder types the unit's entry by this and never reads the live ones.
+    std::vector<EntryType> entry_types;
+    void snapshot_entry(const Frame& f) {
+        auto type = [](const Value& v) {
+            if (!v.is_number()) return EntryType::Other;
+            const double d = v.as_number();
+            return d >= -2147483648.0 && d <= 2147483647.0 && d == std::floor(d) && !(d == 0 && std::signbit(d)) ? EntryType::Int32 : EntryType::Number;
+        };
+        entry_types.clear();
+        for (uint32_t r = 0; r < chunk->register_count; r++) entry_types.push_back(type(f.regs[r]));
+        entry_types.push_back(type(f.acc));
+    }
     uint32_t entry_pc = 0;                // the requested entry (the one the frame is positioned at)
     uint32_t nvars = 0, acc_var = 0;          // all variables; the root's accumulator
     std::vector<Func> funcs;
@@ -710,15 +724,16 @@ private:
     void remove_trivial_phis();
     void remove_dead_phis();
     void select_representations();
-    // What a register read at the entry of the unit holds now: a loop's entry frame, or -- for a whole function -- the call's arguments, read before anything
-    // in the first block wrote them. Null where nothing is known (the speculation that follows it is checked by the unit).
-    const Value* entry_reg_value(const Node& on) const {
-        if (!g_.frame || (on.op != K::LoadReg && on.op != K::LoadAcc)) return nullptr;
+    // The type of what a register read at the entry of the unit held: a loop's entry frame, or -- for a whole function -- the call's arguments, read before anything
+    // in the first block wrote them. Unknown where nothing is (the speculation that follows it is checked by the unit).
+    EntryType entry_type(const Node& on) const {
+        if (g_.entry_types.empty() || (on.op != K::LoadReg && on.op != K::LoadAcc)) return EntryType::Unknown;
         const Block& B = g_.b[on.blk];
         if (g_.fn_entry) {
-            if (on.op != K::LoadReg || B.synthetic || B.start_pc != 0 || on.aux >= 256) return nullptr;
-        } else if (!B.synthetic || B.osr_pc != static_cast<int32_t>(g_.entry_pc)) return nullptr;
-        return on.op == K::LoadAcc ? &g_.frame->acc : &g_.frame->regs[on.aux];
+            if (on.op != K::LoadReg || B.synthetic || B.start_pc != 0 || on.aux >= 256) return EntryType::Unknown;
+        } else if (!B.synthetic || B.osr_pc != static_cast<int32_t>(g_.entry_pc)) return EntryType::Unknown;
+        const size_t at = on.op == K::LoadAcc ? g_.entry_types.size() - 1 : on.aux;
+        return at < g_.entry_types.size() ? g_.entry_types[at] : EntryType::Unknown;
     }
     void narrow_integers();
     void compute_ranges();
@@ -3655,8 +3670,8 @@ inline void Builder::select_representations() {
     // A value reloaded from the register bank after a step could be anything; speculating on it makes a
     // guard that fails every other iteration, so such a phi stays tagged and its uses check for themselves.
     auto entry_is_number = [&](const Node& on) {
-        const Value* v = entry_reg_value(on);
-        if (v) return v->is_number();
+        const EntryType t = entry_type(on);
+        if (t != EntryType::Unknown) return t == EntryType::Number || t == EntryType::Int32;
         // Another way into a function's unit (the loop's own entry, for a frame the interpreter is in): the check on that edge decides.
         return g_.fn_entry && on.op == K::LoadReg && g_.b[on.blk].synthetic;
     };
@@ -3994,16 +4009,14 @@ inline void Builder::narrow_integers() {
         double d = dbl(nd.imm);
         return d >= -2147483648.0 && d <= 2147483647.0 && d == std::floor(d) && !(d == 0 && std::signbit(d));
     };
-    // The entry of a loop: the value the register has now is the one the first iteration starts with.
+    // The entry of a loop: the value the register had is the one the first iteration starts with.
     auto entry_int = [&](const Node& nd) {
         if (nd.op != K::CheckNum) return false;
         if (avoid_ && avoid_->nonarrow.count(g_.entry_pc)) return false;
         const Node& src = g_.n[resolve(nd.a)];
-        const Value* v = entry_reg_value(src);
-        if (!v && g_.fn_entry && src.op == K::LoadReg && g_.b[src.blk].synthetic && nd.state >= 0 && !(avoid_ && avoid_->nonarrow.count(g_.states[nd.state].pc))) return true;
-        if (!v || !v->is_number()) return false;
-        const double d = v->as_number();
-        return d >= -2147483648.0 && d <= 2147483647.0 && d == std::floor(d) && !(d == 0 && std::signbit(d));
+        const EntryType t = entry_type(src);
+        if (t == EntryType::Unknown && g_.fn_entry && src.op == K::LoadReg && g_.b[src.blk].synthetic && nd.state >= 0 && !(avoid_ && avoid_->nonarrow.count(g_.states[nd.state].pc))) return true;
+        return t == EntryType::Int32;
     };
     // A number that is only ever used where an integer is wanted -- it reaches a bit operation through sums, differences and products (the digits of a big number,
     // the halves of a word) -- is read as an int32 where it comes from. A value that turns out not to be one leaves the unit, and the second time that
@@ -8918,6 +8931,7 @@ inline bool compile(const BytecodeChunk& chunk, uint32_t pc, const Frame* peek, 
         gp = std::make_unique<Graph>();
         gp->chunk = &chunk;
         gp->frame = peek;
+        if (peek) gp->snapshot_entry(*peek);
         gp->entry_pc = pc;
         gp->fn_entry = pc == 0;
         gp->native_thunk = native != nullptr;
