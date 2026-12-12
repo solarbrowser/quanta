@@ -702,6 +702,11 @@ private:
         return id;
     }
 
+    // A runtime call, which can throw: in a chunk with try regions it keeps the state to write back, so that the handler finds the registers.
+    int32_t runtime(int32_t a, int32_t b, uint32_t which, uint64_t imm) {
+        return g_.root_handlers ? guarded(K::Rt, Rep::Tagged, a, b, which, imm) : emit(K::Rt, Rep::Tagged, a, b, which, imm);
+    }
+
     void flush_all(int32_t live_pc = -1);
     bool setup_func(int32_t fi, size_t max_insns);
     size_t total_insns_ = 0;
@@ -1160,14 +1165,14 @@ inline bool Builder::keyed_runtime(const Insn& in) {
     for (int32_t k = cf_; k > 0; k = g_.funcs[k].parent) d->pc = g_.funcs[k].call_pc;   // (an error is placed at the root's call)
     JitCode::OptUnit::RtDesc* dp = d.get();
     g_.rtdescs.push_back(std::move(d));
-    set(F().acc_var, emit(K::Rt, Rep::Tagged, tagged(value(rcv)), tagged(value(F().acc_var)), kRtGetKeyed, reinterpret_cast<uint64_t>(dp)));
+    set(F().acc_var, runtime(tagged(value(rcv)), tagged(value(F().acc_var)), kRtGetKeyed, reinterpret_cast<uint64_t>(dp)));
     return true;
 }
 
 inline bool Builder::translate(const Insn& in, bool& ended) {
     if (F().mixed_strict && mixed_strict_sensitive(static_cast<Op>(in.op))) return false;
     if (translate_fast(in, ended)) return true;
-    return config().rt && !g_.root_handlers && generic_op(in);
+    return config().rt && generic_op(in);
 }
 
 inline bool Builder::translate_fast(const Insn& in, bool& ended) {
@@ -2430,13 +2435,13 @@ inline bool Builder::generic_op(const Insn& in) {
         const uint32_t r = reg(pc + 1);
         if (!ok_reg(r)) return false;
         const int32_t l = tagged(value(r)), rr = tagged(value(acc()));
-        set(acc(), emit(K::Rt, Rep::Tagged, l, rr, kRtBinary, (static_cast<uint64_t>(root_pc) << 8) | static_cast<uint64_t>(bop)));
+        set(acc(), runtime(l, rr, kRtBinary, (static_cast<uint64_t>(root_pc) << 8) | static_cast<uint64_t>(bop)));
         return true;
     }
     switch (op) {
     case Op::TypeOf:
         if (!(config().rt_mask & 2)) return false;
-        set(acc(), emit(K::Rt, Rep::Tagged, tagged(value(acc())), -1, kRtTypeof, 0));
+        set(acc(), runtime(tagged(value(acc())), -1, kRtTypeof, 0));
         return true;
     case Op::GetNamed: case Op::GetNamedStar: {
         if (!(config().rt_mask & 4)) return false;
@@ -2453,7 +2458,7 @@ inline bool Builder::generic_op(const Insn& in) {
         d->is_prototype = *d->name == "prototype";
         JitCode::OptUnit::RtDesc* dp = d.get();
         g_.rtdescs.push_back(std::move(d));
-        const int32_t v = emit(K::Rt, Rep::Tagged, tagged(value(rcv)), -1, kRtGetNamed, reinterpret_cast<uint64_t>(dp));
+        const int32_t v = runtime(tagged(value(rcv)), -1, kRtGetNamed, reinterpret_cast<uint64_t>(dp));
         set(acc(), v);
         if (fused) set(dst, v);
         return true;
@@ -2471,7 +2476,7 @@ inline bool Builder::generic_op(const Insn& in) {
         g_.rtdescs.push_back(std::move(d));
         // The home object is read from the running function, not the one the unit was built for: closures of one method (an object
         // literal made in a loop) share the unit, each with its own home object.
-        set(acc(), emit(K::Rt, Rep::Tagged, tagged(value(static_cast<uint32_t>(F().this_var))), tagged(value(static_cast<uint32_t>(F().fn_var))), kRtGetSuper, reinterpret_cast<uint64_t>(dp)));
+        set(acc(), runtime(tagged(value(static_cast<uint32_t>(F().this_var))), tagged(value(static_cast<uint32_t>(F().fn_var))), kRtGetSuper, reinterpret_cast<uint64_t>(dp)));
         return true;
     }
     case Op::SetNamed: {
@@ -2485,7 +2490,7 @@ inline bool Builder::generic_op(const Insn& in) {
         d->pc = root_pc;
         JitCode::OptUnit::RtDesc* dp = d.get();
         g_.rtdescs.push_back(std::move(d));
-        emit(K::Rt, Rep::Tagged, tagged(value(rcv)), tagged(value(acc())), kRtSetNamed, reinterpret_cast<uint64_t>(dp));
+        runtime(tagged(value(rcv)), tagged(value(acc())), kRtSetNamed, reinterpret_cast<uint64_t>(dp));
         return true;
     }
     default:
@@ -5804,6 +5809,7 @@ private:
     void emit_env_barrier_check(int32_t val_node, Reg v);
     void emit_deopt_stub(int32_t state);
     void emit_state_flush(const State& st);
+    void emit_rt_exits(int32_t state);
     // The registers a call into C++ has to keep: all the caller-saved ones the unit uses (a cold path, or anything that does not say), or the ones whose values live across the
     // node being emitted (cur_ls_: not the operands the node ends, not its result, but what a deoptimization after it still reads).
     struct LiveSet { uint32_t gm = 0, xm = 0; bool valid = false; bool callee_saved = false; };
@@ -6291,6 +6297,35 @@ inline void Emitter::emit_state_flush(const State& st) {
             a_.mov_store(mem(rb, static_cast<int32_t>(v * sizeof(Value))), val);
         }
     }
+}
+
+// The exits of a K::Rt call whose result says it threw (all ones) or that a C++ exception is pending (all ones minus one). With a state (a chunk with try
+// regions) the registers go back to the frame first, and the handler of the region the call is in is found here.
+inline void Emitter::emit_rt_exits(int32_t state) {
+    Label& threw = new_label();
+    Label& rethrow = new_label();
+    a_.cmp_imm(RAX, -1);
+    a_.jcc(CC_E, threw);
+    a_.cmp_imm(RAX, -2);
+    a_.jcc(CC_E, rethrow);
+    cold_.push_back([this, state, &threw, &rethrow]() {
+        const bool handled = g_.root_handlers && state >= 0;
+        a_.bind(threw);
+        if (handled) {
+            const State& st = g_.states[state];
+            uint32_t pc = st.pc;
+            for (int32_t k = st.func; k > 0; k = g_.funcs[k].parent) pc = g_.funcs[k].call_pc;
+            emit_state_flush(st);
+            a_.mov(abi::A0, RBX);
+            a_.mov_imm32(abi::A1, pc);
+            call_c(reinterpret_cast<const void*>(&helper_throw_resume));
+        } else a_.mov_imm32(RAX, static_cast<uint32_t>(kStepFinished));
+        a_.jmp(step_exit_);
+        a_.bind(rethrow);
+        if (handled) emit_state_flush(g_.states[state]);
+        a_.mov_imm32(RAX, static_cast<uint32_t>(kStepRethrow));
+        a_.jmp(step_exit_);
+    });
 }
 
 inline void Emitter::emit_deopt_stub(int32_t state) {
@@ -6976,26 +7011,7 @@ inline void Emitter::emit_node(int32_t id) {
         a_.mov_imm64(abi::A3, n.imm);
         call_c(kRtHelpers[n.aux]);
         restore_live(bytes, &cur_ls_);
-        a_.cmp_imm(RAX, -1);
-        {
-            Label& threw = new_label();
-            a_.jcc(CC_E, threw);
-            cold_.push_back([this, &threw]() {
-                a_.bind(threw);
-                a_.mov_imm32(RAX, static_cast<uint32_t>(kStepFinished));
-                a_.jmp(step_exit_);
-            });
-        }
-        a_.cmp_imm(RAX, -2);
-        {
-            Label& rethrow = new_label();
-            a_.jcc(CC_E, rethrow);
-            cold_.push_back([this, &rethrow]() {
-                a_.bind(rethrow);
-                a_.mov_imm32(RAX, static_cast<uint32_t>(kStepRethrow));
-                a_.jmp(step_exit_);
-            });
-        }
+        emit_rt_exits(n.state);
         const Reg d = def_g(id, RAX);
         if (d != RAX) a_.mov(d, RAX);
         commit_g(id, d);
