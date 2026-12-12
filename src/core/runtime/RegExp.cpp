@@ -8,6 +8,7 @@
 #if defined(__SSE2__)
 #include <emmintrin.h>
 #endif
+#include "quanta/core/runtime/ShapeCaches.h"
 #include "quanta/core/runtime/RegExp.h"
 #include "quanta/core/runtime/String.h"
 #include "quanta/core/runtime/RegExpBacktrack.h"
@@ -3292,6 +3293,7 @@ Value RegExp::exec(const std::string& str, const String* cell, const std::u16str
     static thread_local Shape* mr_from_shape = nullptr;
     static thread_local Shape* mr_after_index = nullptr;
     static thread_local Shape* mr_after_input = nullptr;
+    static thread_local const bool registered = ShapeCaches::on_forget([] { mr_from_shape = mr_after_index = mr_after_input = nullptr; });
     Value index_val(static_cast<double>(match_start));
     Value input_val = cell ? Value(const_cast<String*>(cell)) : Value(str);
     if (result->get_shape() == mr_from_shape && mr_after_index && mr_after_input) {
@@ -3351,6 +3353,7 @@ Value RegExp::exec(const std::string& str, const String* cell, const std::u16str
     // index/input above; the key transitions to the identical shape whether
     // groups_val ends up an object or undefined.
     static thread_local Shape* mr_after_groups = nullptr;
+    static thread_local const bool groups_registered = ShapeCaches::on_forget([] { mr_after_groups = nullptr; });
     if (result->get_shape() == mr_after_input && mr_after_groups) {
         result->add_shape_property_cached("groups", groups_val, mr_after_groups);
     } else {

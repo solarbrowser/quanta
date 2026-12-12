@@ -4,6 +4,7 @@
  * file, You can obtain one at http://mozilla.org/MPL/2.0/.
  */
 
+#include "quanta/core/runtime/ShapeCaches.h"
 #include "quanta/core/engine/HostHooks.h"
 #include "JitLayout.h"
 // The baseline JIT (Jit.inc, included further down) needs these at file scope.
@@ -742,6 +743,7 @@ inline bool typed_length_ok(Object* obj) {
     Shape* shape = obj->get_shape();
     Object* proto = obj->get_prototype_raw();
     TypedLengthCache& c = g_typed_length;
+    static thread_local const bool registered = ShapeCaches::on_forget([] { g_typed_length = TypedLengthCache{}; });
     if (c.shape == shape && c.proto == proto && c.proto_epoch == Object::proto_epoch() && c.desc_epoch == Object::descriptor_epoch()) return c.ok;
     bool ok = false;
     if (shape && shape->find_slot(std::string("length")) < 0) {
@@ -838,6 +840,7 @@ inline size_t mega_hash(const void* a, const void* b, const void* c, size_t mask
 }
 
 inline MegaEntry& mega_entry(const Shape* shape, const std::string* name, const Object* proto) {
+    static thread_local const bool registered = ShapeCaches::on_forget([] { for (MegaEntry& e : g_mega) e = MegaEntry{}; });
     return g_mega[mega_hash(shape, name, proto, kMegaEntries - 1)];
 }
 
@@ -6292,6 +6295,7 @@ struct ForInKeyCache {
 
 ForInKeyCache& for_in_key_cache() {
     static thread_local ForInKeyCache cache;
+    static thread_local const bool registered = ShapeCaches::on_forget([] { for (size_t i = 0; i < kForInCacheSlots; i++) { cache.shapes[i] = nullptr; cache.arrays[i] = Value(); } });
     return cache;
 }
 

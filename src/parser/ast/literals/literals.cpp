@@ -4,6 +4,7 @@
  * file, You can obtain one at http://mozilla.org/MPL/2.0/.
  */
 
+#include "quanta/core/runtime/ShapeCaches.h"
 #include "quanta/parser/AST.h"
 #include "quanta/core/engine/Context.h"
 #include "quanta/core/engine/Engine.h"
@@ -65,6 +66,7 @@ static thread_local uint32_t spread_memo_n = 0;
 static void spread_fast_copy(Object* target, const std::string* const* names, const Value* vals,
                              uint32_t n, Shape* src_shape) {
     Shape* target_from = target->get_shape();
+    static thread_local const bool registered = ShapeCaches::on_forget([] { spread_src_shape = spread_target_from = nullptr; spread_memo_n = 0; });
     if (src_shape == spread_src_shape && target_from == spread_target_from && spread_memo_n == n) {
         for (uint32_t i = 0; i < n; i++) {
             target->add_shape_property_cached(*names[i], vals[i], spread_target_after[i]);

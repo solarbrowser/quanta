@@ -6,6 +6,7 @@
 
 #include <unordered_set>
 #include <span>
+#include "quanta/core/runtime/ShapeCaches.h"
 #include "quanta/core/runtime/Object.h"
 #include "quanta/parser/NamePool.h"
 #include <new>
@@ -2873,6 +2874,7 @@ void Object::init_regexp_last_index(const Value& value) {
     // later ones skip the hashed lookup of the key and the building of its name.
     static thread_local Shape* from = nullptr;
     static thread_local Shape* after = nullptr;
+    static thread_local const bool registered = ShapeCaches::on_forget([] { from = after = nullptr; });
     if (from && after && shape_ == from) {
         add_shape_property_cached("lastIndex", value, after);
         return;

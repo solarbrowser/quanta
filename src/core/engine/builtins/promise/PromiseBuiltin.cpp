@@ -3,6 +3,7 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/.
  */
+#include "quanta/core/runtime/ShapeCaches.h"
 #include "quanta/core/engine/builtins/PromiseBuiltin.h"
 #include <span>
 #include "quanta/core/engine/builtins/ObjectBuiltin.h"
@@ -495,6 +496,7 @@ void register_promise_builtins(Context& ctx) {
                 static thread_local Shape* wrap_h_shape = nullptr;       // base + [[Handler]]
                 static thread_local Shape* wrap_h_child_shape = nullptr; // + [[Child]]
                 static thread_local Shape* wrap_child_shape = nullptr;   // base + [[Child]] (no handler)
+                static thread_local const bool registered = ShapeCaches::on_forget([] { wrap_base_shape = wrap_h_shape = wrap_h_child_shape = wrap_child_shape = nullptr; });
                 Value child_val(static_cast<Object*>(fast_child));
                 auto set_handler_child = [&](Object* w, Function* handler) {
                     Shape* s = w->get_shape();

@@ -4,6 +4,7 @@
  * file, You can obtain one at http://mozilla.org/MPL/2.0/.
  */
 
+#include "quanta/core/runtime/ShapeCaches.h"
 #include "quanta/core/runtime/Iterator.h"
 #include "quanta/core/engine/Engine.h"
 #include "quanta/core/gc/Collector.h"
@@ -292,6 +293,7 @@ Value Iterator::create_iterator_result(const Value& value, bool done, Context* r
     static thread_local Shape* from_shape = nullptr;
     static thread_local Shape* after_value = nullptr;
     static thread_local Shape* after_done = nullptr;
+    static thread_local const bool registered = ShapeCaches::on_forget([] { from_shape = after_value = after_done = nullptr; });
     // CreateIterResultObject makes these outright (CreateDataProperty), which
     // is not what an assignment does: [[Set]] walks the prototype chain, so a
     // `value` or `done` accessor anywhere above ran instead and the result came

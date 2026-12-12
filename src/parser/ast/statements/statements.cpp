@@ -4,6 +4,7 @@
  * file, You can obtain one at http://mozilla.org/MPL/2.0/.
  */
 
+#include "quanta/core/runtime/ShapeCaches.h"
 #include "quanta/core/gc/FiberRegistry.h"
 #include "quanta/core/engine/builtins/ObjectBuiltin.h"
 #include <span>
@@ -1219,6 +1220,7 @@ bool ForOfStatement::iterator_step(Context& ctx, const Value& iterator, Value& n
     static thread_local Shape* memo_shape = nullptr;
     static thread_local uint32_t memo_done_slot = 0;
     static thread_local uint32_t memo_value_slot = 0;
+    static thread_local const bool registered = ShapeCaches::on_forget([] { memo_shape = nullptr; });
     Shape* result_shape = result_obj->get_shape();
     if (result_shape && result_shape == memo_shape &&
         !result_obj->has_any_descriptor_override()) {

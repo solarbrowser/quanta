@@ -5,6 +5,7 @@
  */
 
 #include <type_traits>
+#include "quanta/core/runtime/ShapeCaches.h"
 #include "quanta/core/gc/Collector.h"
 #include "quanta/core/gc/FiberRegistry.h"
 #include "quanta/core/runtime/AtomTable.h"
@@ -1803,6 +1804,7 @@ void finish_major_cycle(MarkVisitor& v) {
     // is marked and whatever was not is gone, and either way the edges it
     // recorded have been accounted for by the mark that just finished.
     remembered_values().clear();
+    ShapeCaches::forget_all();
     auto fm2 = std::chrono::steady_clock::now();
     auto fm3 = std::chrono::steady_clock::now();
 

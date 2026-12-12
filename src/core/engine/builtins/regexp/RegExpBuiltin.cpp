@@ -3,6 +3,7 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/.
  */
+#include "quanta/core/runtime/ShapeCaches.h"
 #include "quanta/core/engine/builtins/RegExpBuiltin.h"
 #include <span>
 #include "quanta/core/engine/Context.h"
@@ -177,6 +178,7 @@ static Context* regexp_realm_hint(Object* r) {
 static thread_local Shape* g_last_index_shape = nullptr;
 static thread_local int32_t g_last_index_slot = -1;
 static int32_t last_index_slot_of(Shape* s) {
+    static thread_local const bool registered = ShapeCaches::on_forget([] { g_last_index_shape = nullptr; g_last_index_slot = -1; });
     if (s == g_last_index_shape) return g_last_index_slot;
     int32_t idx = s->find_slot("lastIndex");
     if (idx >= 0 && s->is_accessor_slot("lastIndex")) idx = -1;
@@ -363,6 +365,7 @@ bool regexp_builtin_test(Context& ctx, Object* r, const std::string& str, bool& 
 // too, not a false miss.
 static thread_local Shape* g_regexp_no_override_shape = nullptr;
 static bool regexp_has_shortcut_override(Object* r) {
+    static thread_local const bool registered = ShapeCaches::on_forget([] { g_regexp_no_override_shape = nullptr; });
     Shape* s = r->get_shape();
     if (s && s == g_regexp_no_override_shape) return false;
     static const char* const kNames[] = {
@@ -401,6 +404,7 @@ static bool match_result_fast_fields(Object* m, Value& idx_v, Value& grps_v) {
     static thread_local Shape* memo_shape = nullptr;
     static thread_local uint32_t memo_idx_slot = 0;
     static thread_local uint32_t memo_groups_slot = 0;
+    static thread_local const bool registered = ShapeCaches::on_forget([] { memo_shape = nullptr; });
     if (m->get_type() != Object::ObjectType::Array || m->has_any_descriptor_override()) return false;
     Shape* s = m->get_shape();
     if (!s) return false;
