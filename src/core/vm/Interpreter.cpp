@@ -3273,6 +3273,27 @@ template <bool NoteCall = true>
     return inline_call_enter_p<NoteCall>(&f, *f.ctx, fn, argv, argc, this_value, return_pc, out, existing, rebuild);
 }
 
+// Enters a call whose arguments lie nowhere that outlives the instruction (a spread's, an apply's array): they are put on the side stack under the callee's
+// registers, where the collector sees them, and go with its frame. False, with nothing done, when the callee is not one to enter so.
+[[gnu::noinline]] bool inline_call_enter_copied(Frame& f, Function* fn, const Value* argv, uint32_t argc, const Value& this_value, uint32_t return_pc,
+                                                Frame*& out) {
+    if (!f.inline_ok || !fn->fast_callable() || fn->get_executable()->bytecode_chunk->inline_state == kInlineNever) return false;
+    InlineArena& arena = g_arena;
+    if (UNLIKELY(!arena.values) && !inline_arena_init()) return false;
+    const uint32_t words = (argc + 1) & ~1u;      // (the bank above is written sixteen bytes at a time: the stack stays on that)
+    if (UNLIKELY(arena.top + words > arena.limit)) return false;
+    Value* kept = arena.top;
+    for (uint32_t i = 0; i < argc; i++) kept[i] = argv[i];
+    if (argc & 1) kept[argc] = Value();
+    arena.top += words;
+    if (!inline_call_enter(f, fn, kept, argc, this_value, return_pc, out)) {
+        arena.top -= words;
+        return false;
+    }
+    out->value_words += words;
+    return true;
+}
+
 }  // namespace
 
 #define DISPATCH() [[clang::musttail]] return kHandlers[code[pc]](f, pc, acc, regs, code)
@@ -7867,6 +7888,19 @@ QUANTA_HANDLER Value h_gen_CallViaFunctionApply(HANDLER_PARAMS) {
                                     // an argArray longer than this falls back
                                     // to one, same as before.
                                     constexpr uint32_t kInlineApplyArgs = 8;
+                                    // A short ordinary array of real elements is read without running anything, and a plain function takes it
+                                    // without nesting. (Its own block: nothing in it has a destructor for the tail call to skip.)
+                                    if (args_array.is_object() && args_array.as_object()->get_type() == Object::ObjectType::Array) {
+                                        const Object* source = args_array.as_object();
+                                        const uint32_t count = source->element_count();
+                                        if (count <= kInlineApplyArgs && source->has_only_dense_elements()) {
+                                            Value copied[kInlineApplyArgs];
+                                            for (uint32_t i = 0; i < count; i++) copied[i] = source->get_element_unchecked(i);
+                                            Frame* callee_frame;
+                                            if (inline_call_enter_copied(f, target.as_function(), copied, count, this_arg, pc, callee_frame))
+                                                [[clang::musttail]] return kHandlers[callee_frame->code[0]](*callee_frame, 0, Value(), callee_frame->regs, callee_frame->code);
+                                        }
+                                    }
                                     Value stack_args[kInlineApplyArgs];
                                     uint32_t inline_count = 0;
                                     std::vector<Value> heap_args;
@@ -8111,6 +8145,9 @@ QUANTA_HANDLER Value h_gen_CallSpread(HANDLER_PARAMS) {
                 if (try_spread_small_array(regs[args_reg], stack_args, kInlineSpreadArgs, inline_count)) {
                     std::span<const Value> call_args(stack_args, inline_count);
                     if (callee.is_function()) {
+                        Frame* callee_frame;
+                        if (inline_call_enter_copied(f, callee.as_function(), stack_args, inline_count, regs[this_reg], pc, callee_frame))
+                            [[clang::musttail]] return kHandlers[callee_frame->code[0]](*callee_frame, 0, Value(), callee_frame->regs, callee_frame->code);
                         acc = callee.as_function()->call_register_args(ctx, call_args, regs[this_reg]);
                     } else if (callee.is_object() &&
                                callee.as_object()->get_type() == Object::ObjectType::Proxy) {
