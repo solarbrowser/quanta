@@ -1532,7 +1532,7 @@ inline bool Builder::translate_fast(const Insn& in, bool& ended) {
         // name found on the global object, the same for every closure of the chunk) tells instead: the unit fills the closure's entry from it as it runs.
         // A site nobody has run yet (or one whose entry is from before the last change of the bindings) gets the form that reads the entry as it is when
         // the unit runs: it leaves once, the interpreter fills the entry, and from then on the unit has it.
-        bool refresh = root && F().chunk->uses_lookup_cache;
+        bool refresh = root;   // (an entry that is stale when the unit runs is filled again rather than left at)
         uint32_t form = 3;
         if (ep->shadow_epoch == cur_epoch && (ep->dict_desc() || ep->obj_shape() || ep->slot())) {
             form = ep->dict_desc() ? 2 : ep->obj_shape() ? 1 : 0;
@@ -5488,11 +5488,15 @@ inline QUANTA_JIT_ABI uint64_t helper_new_array(uint64_t n, Context* ctx) noexce
 inline QUANTA_JIT_ABI uint64_t helper_lookup_refresh(VM::Frame* f, uint64_t byte_off) noexcept {
     const size_t idx = static_cast<size_t>(byte_off / JitLookupLayout::kSize);
     const BytecodeChunk& chunk = *f->chunk;
-    if (!chunk.uses_lookup_cache || idx >= chunk.lookup_cache.size()) return 0;
-    const auto& shared = chunk.lookup_cache.data()[idx];
-    if (shared.shadow_epoch != Environment::binding_shadow_epoch() || !(shared.dict_desc() || shared.obj_shape())) return 0;
-    f->lookup_cache_data[idx] = shared;
-    return 1;
+    if (idx >= chunk.lookup_cache.size()) return 0;
+    if (chunk.uses_lookup_cache) {
+        const auto& shared = chunk.lookup_cache.data()[idx];
+        if (shared.shadow_epoch == Environment::binding_shadow_epoch() && (shared.dict_desc() || shared.obj_shape())) {
+            f->lookup_cache_data[idx] = shared;
+            return 1;
+        }
+    }
+    return refill_global_entry(*f, static_cast<uint32_t>(idx)) ? 1 : 0;
 }
 // A global's lookup entry whose descriptor epoch has moved (some descriptor was defined somewhere since it was learned): checked again the way the interpreter
 // would look the name up -- the binding is still a plain data property in the same place -- and given the current epoch. 1 when the entry is good again.

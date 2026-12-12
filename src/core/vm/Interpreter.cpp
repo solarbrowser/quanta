@@ -5137,6 +5137,38 @@ bool revalidate_global_entry(Frame& f, uint32_t idx) {
     if (idx >= chunk.names.size()) return false;
     return revalidate_entry(*chunk.names[idx], f.lookup_cache_data[idx]);
 }
+// A frame's entry for a name of the global object, made again for a unit that found it empty or from before the last change of the bindings (every eval that
+// declares something retires them all). Only where nothing has to run to know the answer: no `with` on the way and no binding of the name closer than the global
+// object's. False leaves the lookup to the interpreter.
+bool refill_global_entry(Frame& f, uint32_t idx) {
+    const BytecodeChunk& chunk = *f.chunk;
+    if (idx >= chunk.names.size() || idx >= chunk.lookup_cache.size() || !f.lookup_cache_data) return false;
+    const std::string* key = chunk.names[idx];
+    if (frame_is_in_tdz_interned(f, key)) return false;
+    for (Environment* env = frame_lexical_env(f); env; env = env->get_outer()) {
+        if (env->is_with_environment()) return false;
+        if (env->get_type() != Environment::Type::Object) {
+            if (env->has_own_binding_interned(key)) return false;
+            continue;
+        }
+        if (env->get_outer()) return false;
+        uint32_t slot = 0;
+        bool writable = false;
+        BytecodeChunk::LookupCacheEntry made;
+        if (env->cacheable_object_binding(*key, slot, &writable)) {
+            made = BytecodeChunk::LookupCacheEntry::make_shape(env, env->get_binding_object()->get_shape(), Object::descriptor_epoch(), slot, writable, Environment::binding_shadow_epoch());
+        } else if (const PropertyDescriptor* dd = env->cacheable_object_dictionary_binding(*key, &writable)) {
+            made = BytecodeChunk::LookupCacheEntry::make_dict(env, dd, Object::descriptor_epoch(), writable, Environment::binding_shadow_epoch());
+        } else {
+            return false;
+        }
+        env->mark_referenced();
+        f.lookup_cache_data[idx] = made;
+        if (chunk.uses_lookup_cache) chunk.lookup_cache.data()[idx] = made;
+        return true;
+    }
+    return false;
+}
 
 template <bool Fused>
 QUANTA_HANDLER Value h_LdaLookupFast(HANDLER_PARAMS) {
