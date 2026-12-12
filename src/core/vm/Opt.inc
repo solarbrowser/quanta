@@ -330,6 +330,9 @@ struct Avoid {
     std::set<uint32_t> nohoist;                                      // pcs of loop headers whose hoisted checks failed before entering the loop: nothing is hoisted out of those
     bool fallback_all = false;                                       // one did: every inlined call of this chunk's units is built that way (the profile was too short for this chunk's callees)
     uint32_t epoch_rebuilds = 0;                        // builds made again for a moved epoch
+    // A chunk that has had units die waits a little longer for each before the next is made: `wait` offers are turned away (the interpreter goes on
+    // and meets more of what the next build will guess at).
+    uint32_t deaths = 0, wait = 0;
 };
 inline Avoid& deopt_feedback(const BytecodeChunk& chunk) {
     BytecodeChunk::IcFeedback& ic = const_cast<BytecodeChunk&>(chunk).ensure_ic_feedback();
@@ -348,7 +351,7 @@ struct Config {
     bool log = false;          // QUANTA_OPT_LOG
     bool dump = false;         // QUANTA_OPT_DUMP: print the IR of every chunk an offer is made for
     std::string bin_dir;       // QUANTA_OPT_BIN=dir: the machine code of every unit is written to dir/unit_<n>.bin, one line per unit in dir/index.txt (tools/jit/disasm.py reads them)
-    uint32_t max_insns = 4000;
+    uint32_t max_insns = 65536;
     uint32_t stress = 0;              // QUANTA_OPT_DEOPT_STRESS=N: every Nth guard evaluation deoptimizes (testing)
     uint32_t skip = 0, limit = 0xFFFFFFFFu, seen = 0;   // QUANTA_OPT_SKIP / QUANTA_OPT_LIMIT: bisect which compiles are allowed
     uint32_t soft_after = 2, soft_bytes = 1000;   // QUANTA_OPT_SOFT_AFTER, _BYTES: rebuilds of a chunk of this size before its units are made cautious

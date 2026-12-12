@@ -3496,6 +3496,10 @@ int opt_osr(Frame& f, uint32_t target, const Value& acc) {
             chunk.inline_state |= kInlineRecordCalls;
             return 2;
         }
+        if (chunk.ic_feedback && chunk.ic_feedback->deopt) {
+            opt::Avoid& av = opt::deopt_feedback(chunk);
+            if (av.wait) { av.wait--; return 2; }
+        }
         JitCode::OptUnit made;
         const bool compiled = opt::compile(chunk, target, &f, made);
         if (chunk.opt_entry != 1) chunk.inline_state &= ~kInlineRecordCalls;       // the profile has been used (a function-entry profile is still running)
@@ -3658,9 +3662,16 @@ int opt_unit_exit(Frame& f, const BytecodeChunk& chunk, JitCode* jc, long ui, ui
             ++av.soft_fails >= opt::config().soft_after && chunk.code.size() >= opt::config().soft_bytes) av.soft = true;
         if (opt::config().log) std::fprintf(stderr, "[opt]   learning: kind %s gpc %u: %s, epoch rebuilds %u, evar %d\n", gkind ? gkind : "?", gpc, learned ? "new" : "already known", av.epoch_rebuilds, evar);
         if (learned) {
-            jc->opt_units[ui].entries.clear();         // the unit is dead; the next offer compiles it again
+            av.wait = av.deaths++;
+            jc->opt_units[ui].entries.clear();         // the unit is dead; a later offer compiles it again
             chunk.direct = nullptr;
             refused.erase({&chunk, target});
+            // A whole function's unit is not made again at the next call: the function goes back to being watched, so that the interpreter has met more
+            // of what the unit guessed at (a large one has many paths that had never run) and one build reads it all.
+            if (target == 0 && chunk.opt_entry == 3) {
+                chunk.opt_entry = 1;
+                chunk.opt_calls = 0;
+            }
         } else if (jc->opt_units[ui].entries.empty()) {
             // A unit that was given up on or replaced while it still ran (a recursive function has many activations of it on the stack, and each one deoptimizes when it
             // reaches its guard): what it does now says nothing of the unit that is built next.
