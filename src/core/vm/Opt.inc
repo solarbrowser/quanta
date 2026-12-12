@@ -5056,18 +5056,21 @@ inline QUANTA_JIT_ABI uint64_t helper_call_fn(VM::Frame* f, uint64_t fn_bits, ui
                 if (!native_thunk_rebuild(*f, *it->second, fn, th, args, argc)) { it->second->closed = true; { nstate = 2; const_cast<BytecodeChunk*>(nc0)->native_off |= is_new ? 2 : 1; } }
             } else if (it->second && it->second->ok) {
                 if (JitCallIC* ic = reinterpret_cast<JitCallIC*>(argv[kCallFnIcSlot])) {
+                    // Only an empty way is filled (a retired thunk empties the ones that named it). A site with more callees than ways keeps the first ones: replacing
+                    // in turn missed at every call of a site that goes round its callees, and each replacement left a record behind in the thunk, without end.
                     bool have = false;
-                    for (int w = 0; w < JitCallIC::kWays; w++) if (ic->fn_bits[w] == fn_bits) have = true;
+                    for (int k = 0; k < JitCallIC::kWays; k++) if (ic->fn_bits[k] == fn_bits) have = true;
+                    int w = 0;
+                    while (w < JitCallIC::kWays && ic->fn_bits[w] != 0) w++;
                     // A cache way names its function by its bits, so the thunk keeps that function alive (the bits of a function that was freed must not become another function's: its next owner would be
                     // run by this unit). The thunk of a code shared by closures holds up to 64 of them; more go through the helper.
-                    if (!have) {
+                    if (!have && w < JitCallIC::kWays) {
                         bool held = false;
                         for (const Value& h : it->second->held) if (std::bit_cast<uint64_t>(h) == fn_bits) { held = true; break; }
                         if (!held && it->second->held.size() < 64) { it->second->held.push_back(fv); held = true; }
                         have = !held;
                     }
-                    if (!have) {
-                        const int w = ic->next++ % JitCallIC::kWays;
+                    if (!have && w < JitCallIC::kWays) {
                         ic->entry[w] = reinterpret_cast<void*>(it->second->slim);
                         ic->fn_bits[w] = fn_bits;
                         it->second->ics.push_back({ic, w});

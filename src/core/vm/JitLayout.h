@@ -137,7 +137,6 @@ struct JitCallIC {
     uint64_t fn_bits[kWays] = {};     // the callees it has found a native entry for (the Values' bits; 0 for none)
     void* entry[kWays] = {};
     uint32_t any = 0;                 // nonzero once a way is bound: a site that never found a native entry skips the compares
-    uint8_t next = 0;                 // the way the next one goes to
 };
 
 // A call site of generated code (Jit.inc: emit_call) that has met a function it can enter directly: the function's bits (compared by the generated code) and what the
