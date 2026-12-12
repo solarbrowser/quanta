@@ -1188,6 +1188,7 @@ inline bool Builder::translate_fast(const Insn& in, bool& ended) {
         return true;
     };
 
+    if (soft() && cf_ == 0 && avoided(pc)) return false;   // (also a site with a plain form, which speculates like the one that failed)
     if (soft()) {
         auto known = [&](uint32_t var) { return g_.n[resolve(value(var))].rep == Rep::F64; };
         switch (op) {
@@ -3979,6 +3980,7 @@ inline void Builder::hoist_invariants() {
 // A value is taken for an int32 when it is a constant that is one, the result of an integer operation, a phi all of whose inputs are, or -- on the entry of a loop -- a
 // register that holds one right now; anything else (a division, a value loaded from an object or an array, a function's parameter) stays a double.
 inline void Builder::narrow_integers() {
+    if (soft()) return;   // (its overflow checks are speculation too)
 #ifdef QUANTA_JIT_ARCH_A64
     return;
 #else
