@@ -1230,8 +1230,11 @@ void register_string_builtins(Context& ctx) {
                 return Value(-1.0);
             }
 
-            std::string search = obj_to_string(ctx, args[0]);
+            // (A string is read where it is: only something else has to be turned into one.)
+            std::string converted;
+            if (!args[0].is_string()) converted = obj_to_string(ctx, args[0]);
             if (ctx.has_exception()) return Value();
+            const std::string& search = args[0].is_string() ? args[0].as_string()->str() : converted;
             size_t start = 0;
             if (args.size() > 1 && !args[1].is_undefined()) {
                 if (args[1].is_symbol() || args[1].is_bigint()) {
@@ -2101,6 +2104,11 @@ void register_string_builtins(Context& ctx) {
             // Every argument is coerced first, in order: the surrogate pairing
             // below needs to look at the next unit, and coercing it twice would
             // run a valueOf twice, which is observable.
+            // One character below 128 is a cell every such string shares.
+            if (args.size() == 1 && args[0].is_number()) {
+                const uint32_t unit = static_cast<uint32_t>(args[0].to_number()) & 0xFFFF;
+                if (unit < 0x80) return Value(String::single_char(static_cast<unsigned char>(unit)));
+            }
             std::vector<uint32_t> units;
             units.reserve(args.size());
             for (const auto& arg : args) {

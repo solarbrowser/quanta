@@ -4919,6 +4919,7 @@ inline bool env_direct_allowed(Function* fn) {
     static const long limit = [] { const char* e = std::getenv("QUANTA_OPT_ENVDIRECT_LIMIT"); return e ? std::atol(e) : -1l; }();
     static long n = 0;
     static const long only = [] { const char* e = std::getenv("QUANTA_OPT_ENVDIRECT_ONLY"); return e ? std::atol(e) : -1l; }();
+    if (__builtin_expect(limit < 0 && only < 0, 1)) return true;
     if (only >= 0) { n++; if (n == only && std::getenv("QUANTA_OPT_ENVDIRECT_LOG")) std::fprintf(stderr, "[envdirect] only call #%ld of \"%s\"\n", n, fn->get_name().c_str()); return n == only; }
     if (limit < 0) return true;
     if (n >= limit) return false;
