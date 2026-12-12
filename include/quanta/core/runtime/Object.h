@@ -951,6 +951,9 @@ public:
     // non-ordinary object -- so a false is never a claim that the key is
     // absent, only that this shortcut cannot serve it.
     bool try_read_own_data_slot(const std::string& key, Value& out) const;
+    // For an ordinary object and a plain name (not an index, not a private one): 1 with the value when `key` is an own data property,
+    // 0 when it has no own property of that name at all. -1 for anything else (an accessor, an object of another kind): the general lookup's.
+    int read_plain_own(const std::string& key, Value& out) const;
     // try_read_own_data_slot's slot index, for a caller that wants to cache it.
     // `writable`, when asked for, says whether a plain data write through the
     // slot is allowed: false for a property defined non-writable.

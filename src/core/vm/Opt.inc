@@ -201,6 +201,7 @@ struct Func {
     bool ctor = false;                   // a constructor run for `new`: private to the new object, so a deoptimization leaves through the `new` itself
     int32_t plan = -1;                   // its entry in Graph::ctors
     bool sloppy_this = false;            // reads a sloppy `this`: only an object may reach it as it is
+    bool mixed_strict = false;           // runs in the other strictness than the unit's context: what would ask the context which (a store the runtime makes) is not compiled
     Function* fnp = nullptr;             // the function itself
     bool by_identity = false;            // the callee is recognized by the function, not its executable (its caches belong to it)
     BytecodeChunk::LookupCacheEntry* lookup = nullptr;   // the name cache its instructions use (the root's is the frame's)
@@ -316,7 +317,7 @@ struct Avoid {
 inline std::map<const BytecodeChunk*, Avoid>& avoid_table() { static std::map<const BytecodeChunk*, Avoid> t; return t; }
 
 // What an optimized unit's entry function returns.
-constexpr uint32_t kRtBinary = 0, kRtTypeof = 1, kRtGetNamed = 2, kRtSetNamed = 3;
+constexpr uint32_t kRtBinary = 0, kRtTypeof = 1, kRtGetNamed = 2, kRtSetNamed = 3, kRtGetSuper = 4;
 constexpr uint64_t kStatusFinished = 0, kStatusRethrow = 1, kStatusResume = 2, kStatusDeopt = 3;
 constexpr uint64_t kStatusThrew = 4;      // (a native unit) it finished with an exception pending in the context
 
@@ -365,6 +366,7 @@ struct Config {
     bool set_transition_rt = true;    // QUANTA_OPT_SETRT=0: a store site that adds and overwrites is compiled on its first entry
     bool leaf = true;                 // QUANTA_OPT_LEAF=0: a unit that only reads is entered like any other
     bool gctor = true;                // QUANTA_OPT_GCTOR=0: a constructor of no plan is not inlined
+    bool mixed_strict = true;         // QUANTA_OPT_MIXSTRICT=0: a callee of the other strictness (a class method called from sloppy code) is not inlined
     uint32_t deopt_ratio = 16;        // QUANTA_OPT_DEOPT_RATIO=n: a unit is given up on once it has left more than max_deopts times AND more than one run in n
     uint32_t poly_insns = 100;        // QUANTA_OPT_POLYINSNS=n: all the callees of one polymorphic site together (a monomorphic one is not held to it)
     uint32_t inline_depth = 4;
@@ -448,6 +450,7 @@ inline void config_init() {
         if (const char* e = std::getenv("QUANTA_OPT_FALLBACK")) { c.fallback = e[0] && e[0] != '0'; c.fallback_every = e[0] == '2'; }
         if (const char* e = std::getenv("QUANTA_OPT_PROTOPOLY")) c.proto_poly = e[0] && e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_SETRT")) c.set_transition_rt = e[0] && e[0] != '0';
+        if (const char* e = std::getenv("QUANTA_OPT_MIXSTRICT")) c.mixed_strict = e[0] && e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_LEAF")) c.leaf = e[0] && e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_DEOPT_RATIO")) c.deopt_ratio = static_cast<uint32_t>(std::atoi(e));
         if (const char* e = std::getenv("QUANTA_OPT_GCTOR")) c.gctor = e[0] && e[0] != '0';
@@ -784,6 +787,7 @@ inline Effects op_effects(Op op, const uint8_t* code, uint32_t pc, uint32_t acc,
     case Op::DefineOwn: R(pc + 1); e.rd(acc); break;
     case Op::DefineElement: R(pc + 1); R(pc + 2); e.rd(acc); break;
     case Op::CheckLookupResolvable: e.wr(acc); break;
+    case Op::GetSuper: e.wr(acc); break;
     case Op::StaLookupChecked: R(pc + 1); e.rd(acc); break;
     case Op::Call: {
         R(pc + 1);
@@ -1093,7 +1097,28 @@ inline void Builder::step(const Insn& in, bool& ended) {
 
 // What the tier cannot compile to machine code it still does not have to step: the interpreter's own generic operations
 // (rt_*) are called with the operands as values, so the unit keeps what it knows about its variables.
+// What a body run in the other strictness than the unit's context may not have compiled: the instructions whose runtime road asks the context whether a failed
+// store throws (a binding by name or in an environment: a read-only one, an unresolvable one; a delete; a store into a super or private name).
+inline bool mixed_strict_sensitive(Op op) {
+    switch (op) {
+    case Op::StaEnv: case Op::StaEnvSlot: case Op::StaEnvSlotAt: case Op::StaLookup: case Op::StaLookupChecked: case Op::CheckLookupResolvable:
+    case Op::DeleteNamed: case Op::DeleteKeyed: case Op::DeleteLookup: case Op::SetSuper: case Op::SetSuperKeyed: case Op::SetPrivate: case Op::SetPrivateWide:
+        return true;
+    default:
+        return false;
+    }
+}
+// A callee of the other strictness is inlined only when none of its instructions is one of those (the stores by name and element it has are compiled as guarded
+// ones, or it is not inlined after all: see translate).
+inline bool mixed_strict_ok(const BytecodeChunk& c) {
+    if (c.needs_arguments || c.env_mode) return false;
+    for (uint32_t at = 0; at < c.code.size(); at += 1 + static_cast<uint32_t>(op_operand_bytes(static_cast<Op>(c.code[at]))))
+        if (mixed_strict_sensitive(static_cast<Op>(c.code[at]))) return false;
+    return true;
+}
+
 inline bool Builder::translate(const Insn& in, bool& ended) {
+    if (F().mixed_strict && mixed_strict_sensitive(static_cast<Op>(in.op))) return false;
     if (translate_fast(in, ended)) return true;
     return config().rt && !g_.root_handlers && generic_op(in);
 }
@@ -1789,7 +1814,7 @@ inline bool Builder::translate_fast(const Insn& in, bool& ended) {
         }
         if (!dense_array_receiver(rcv) || (plain_site && (cf_ == 0 ? avoided(pc) : generic_here))) {
             if (config().log && !(plain_keyed(pc + 3) && object_value(value(rcv)) && numeric_value(value(kreg)))) std::fprintf(stderr, "[opt] SetKeyed pc %u: not dense; plain feedback %d, receiver object %d (node %s), key numeric %d\n", in.pc, int(plain_keyed(pc + 3)), int(object_value(value(rcv))), kname(g_.n[resolve(value(rcv))].op), int(numeric_value(value(kreg))));
-            if (plain_keyed(pc + 3) && object_value(value(rcv)) && numeric_value(value(kreg))) {
+            if (plain_keyed(pc + 3) && !F().mixed_strict && object_value(value(rcv)) && numeric_value(value(kreg))) {
                 const int32_t idx = guarded(K::ToIndex, Rep::I32, num(value(kreg)));
                 const int32_t obj = guarded(K::CheckObj, Rep::Ptr, tagged(value(rcv)));
                 guarded(K::CheckPlainElems, Rep::None, obj);
@@ -2261,12 +2286,14 @@ inline bool Builder::inline_targets(int32_t fi, const Insn& in, std::vector<Func
             if (v & kInlineNever) return no(7);
             if (!(v & (kInlineOk | kInlineLeaf))) v = inline_classify(*exe, c, fn);
             if (v & kInlineNever || !(v & (kInlineOk | kInlineLeaf))) return no(8);
+            // A method reading super.x (its home object's prototype, the frame's `this`) is inlined as itself: each closure has its own home object.
+            if (c.uses_super && (c.super_via_ctx || !fn->class_slots().home_object || fn->is_arrow() || fn->is_class_constructor())) return no(8);
             if (v & kInlineEnv) {
                 // An environment-mode callee the unit can make the environment of itself: seedable by index, a few bindings.
                 if (!config().callee_envmode || g_.native_thunk || !fn->fast_env_callable() || !c.env || !c.env->env_seed_ok || !c.env->env_keys_ready || c.env->env_seed_plan.size() > 24 || c.env_params_tdz) return no(8);
             }
             const bool strict = (v & kInlineLeaf) ? (fn->is_strict() || exe->fast_strict) : (v & kInlineStrict) != 0;
-            if (!(v & kInlineLeaf) && g_.frame->ctx->is_strict_mode() != strict) return no(9);
+            if (!(v & kInlineLeaf) && g_.frame->ctx->is_strict_mode() != strict && !(config().mixed_strict && mixed_strict_ok(c))) return no(9);
             // A sloppy body that reads `this` boxes a primitive receiver: only a method call can promise an object.
             if (!strict && c.uses_this && static_cast<Op>(in.op) != Op::CallResolved && static_cast<Op>(in.op) != Op::CallViaFunctionCall) return no(10);
             // `fn.call(...)` is the call of fn only while `call` is still Function.prototype.call (the unit checks that again: the epochs and fn's shape).
@@ -2373,8 +2400,24 @@ inline bool Builder::generic_op(const Insn& in) {
         if (fused) set(dst, v);
         return true;
     }
+    case Op::GetSuper: {
+        // `super.name` in an inlined method: read from the prototype of the method's home object, with the method's `this` as the receiver of a getter.
+        if (!(config().rt_mask & 4) || cf_ == 0 || !F().fnp || F().gctor || F().ctor || !F().fnp->class_slots().home_object || F().this_var < 0 || F().fn_var < 0) return false;
+        const uint32_t nidx = read_u16(code, pc + 1);
+        if (nidx >= F().chunk->names.size()) return false;
+        auto d = std::make_unique<JitCode::OptUnit::RtDesc>();
+        d->name = F().chunk->names[nidx];
+        d->owner = F().fnp;
+        d->pc = root_pc;
+        JitCode::OptUnit::RtDesc* dp = d.get();
+        g_.rtdescs.push_back(std::move(d));
+        // The home object is read from the running function, not the one the unit was built for: closures of one method (an object
+        // literal made in a loop) share the unit, each with its own home object.
+        set(acc(), emit(K::Rt, Rep::Tagged, tagged(value(static_cast<uint32_t>(F().this_var))), tagged(value(static_cast<uint32_t>(F().fn_var))), kRtGetSuper, reinterpret_cast<uint64_t>(dp)));
+        return true;
+    }
     case Op::SetNamed: {
-        if (!(config().rt_mask & 8) || F().ctor) return false;
+        if (!(config().rt_mask & 8) || F().ctor || F().mixed_strict) return false;
         const uint32_t rcv = reg(pc + 1), nidx = read_u16(code, pc + 2), fbi = read_u16(code, pc + 4);
         if (!ok_reg(rcv) || nidx >= F().chunk->names.size() || fbi >= F().chunk->feedback.size()) return false;
         auto d = std::make_unique<JitCode::OptUnit::RtDesc>();
@@ -2816,13 +2859,14 @@ inline int32_t Builder::make_instance(int32_t fi, const Insn& call, Function* ta
     f.leaf = leaf;
     f.exe = exe;
     f.fnp = target;          // what the call site is checked against: the forwarder itself, not the method it forwards to
-    f.by_identity = c.uses_lookup_cache || plan.inner;
+    f.by_identity = c.uses_lookup_cache || plan.inner || c.uses_super;
     f.lookup = c.lookup_cache.data();
     if (c.uses_lookup_cache) {
         PrivateFeedback* unused = nullptr;
         inline_instance_caches(c, body, f.lookup, unused);
     }
     f.sloppy_this = !strict && c.uses_this && !is_ctor;
+    f.mixed_strict = !leaf && strict != g_.frame->ctx->is_strict_mode();
     f.gctor = generic;
     f.gbody = generic && plan.inner ? body : nullptr;
     if (generic) {
@@ -2881,7 +2925,7 @@ inline int32_t Builder::make_instance(int32_t fi, const Insn& call, Function* ta
         for (int32_t k = ci; k > 0; k = g_.funcs[k].parent) { words += inline_frame_words(g_.funcs[k].nregs); depth++; }
         g_.inl_words = std::max(g_.inl_words, words);
         g_.inl_depth = std::max(g_.inl_depth, depth);
-        g_.inl_strict = strict;
+        g_.inl_strict = g_.frame->ctx->is_strict_mode();     // (each rebuilt frame sets its own strictness, as a stackless call does)
     }
     g_.inl_count++;
     return ci;
@@ -5083,8 +5127,19 @@ inline QUANTA_JIT_ABI uint64_t helper_rt_setnamed(VM::Frame* f, uint64_t recv, u
     const bool rooted = d->owner && (d->owner != f->owner || f->feedback_rooted);
     return rt_run(f, d->pc, [&](Context& ctx) { VM::set_named(ctx, std::bit_cast<Value>(recv), *d->name, std::bit_cast<Value>(val), d->slot, d->owner, rooted); return Value(); });
 }
+// super.name in an inlined method (its frame would have run Op::GetSuper with the method's home object and `this`).
+inline QUANTA_JIT_ABI uint64_t helper_rt_getsuper(VM::Frame* f, uint64_t thisv, uint64_t fnv, uint64_t desc) noexcept {
+    const auto* d = reinterpret_cast<const JitCode::OptUnit::RtDesc*>(desc);
+    const Value tv = std::bit_cast<Value>(thisv);
+    const Value fv = std::bit_cast<Value>(fnv);
+    return rt_run(f, d->pc, [&](Context& ctx) {
+        Object* home = fv.is_function() ? fv.as_function()->class_slots().home_object : nullptr;
+        return super_get_on(ctx, home ? home->get_prototype() : nullptr, *d->name, &tv);
+    });
+}
 inline const void* const kRtHelpers[] = {reinterpret_cast<const void*>(&helper_rt_binary), reinterpret_cast<const void*>(&helper_rt_typeof),
-                                         reinterpret_cast<const void*>(&helper_rt_getnamed), reinterpret_cast<const void*>(&helper_rt_setnamed)};
+                                         reinterpret_cast<const void*>(&helper_rt_getnamed), reinterpret_cast<const void*>(&helper_rt_setnamed),
+                                         reinterpret_cast<const void*>(&helper_rt_getsuper)};
 
 // An inlined `new`: the constructor's object, already of the shape its stores would give it. 0 when the constructor's
 // prototype or the fresh object's shape is not what the unit was built for (the caller deoptimizes to run the `new`).

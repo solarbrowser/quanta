@@ -575,7 +575,11 @@ Value Function::call_gated(Context& ctx, std::span<const Value> args, Value this
     const bool callee_strict = is_strict_ || exe.fast_strict;
     // An arrow has no `this` of its own -- the one it was created with stands in for the receiver -- and no
     // new.target unless it captured one; with neither of those in play it is called like any other function.
-    if (UNLIKELY_NATIVE(exe.fast_uses_super || ctx.this_needs_super() || ctx.is_strict_mode() != callee_strict ||
+    // (A method that reads super only through its home object and the frame's `this` -- super.x, super[k] -- runs here too: see super_frame_ok.)
+    if (UNLIKELY_NATIVE((exe.fast_uses_super && !(class_slots().home_object && !is_arrow_ && !is_class_constructor_ && exe.fast_no_closures &&
+                                                   !exe.bytecode_chunk->super_via_ctx && !exe.bytecode_chunk->has_nested_closures &&
+                                                   !exe.bytecode_chunk->needs_own_context)) ||
+                        ctx.this_needs_super() ||
                         (is_arrow_ ? has_internal_slot(kArrowNewTargetKey)
                                    : (exe.fast_uses_this && !callee_strict &&
                                       !this_value.is_object() && !this_value.is_function())))) {
@@ -592,6 +596,12 @@ Value Function::call_gated(Context& ctx, std::span<const Value> args, Value this
     call_info.variable_environment_ = outer_env;
     Context* prev_context = Object::current_context_;
     Object::current_context_ = &ctx;
+    // A callee of the other strictness (a class method called from sloppy code) runs with the context's flag switched, and the caller's is put back after it.
+    struct StrictSwap {
+        Context& c; bool saved; bool on;
+        ~StrictSwap() { if (on) c.set_strict_mode(saved); }
+    } swap{ctx, ctx.is_strict_mode(), ctx.is_strict_mode() != callee_strict};
+    if (UNLIKELY_NATIVE(swap.on)) ctx.set_strict_mode(callee_strict);
     Value vm_result = VM::run_register_call(*exe.bytecode_chunk, ctx, args, &this_value, this, &call_info);
     Object::current_context_ = prev_context;
     if (ctx.has_exception()) return Value();

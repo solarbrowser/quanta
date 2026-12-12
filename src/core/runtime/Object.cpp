@@ -190,6 +190,17 @@ const Value* Object::find_shape_slot(const std::string& key) const {
     return slot >= 0 ? shape_slot_ptr(static_cast<uint32_t>(slot)) : nullptr;
 }
 
+int Object::read_plain_own(const std::string& key, Value& out) const {
+    // (has_own_property_default's three places, for the names it can answer for: a private or index name is the general lookup's.)
+    if (get_type() != ObjectType::Ordinary || key.empty() || key[0] == '#') return -1;
+    uint32_t index;
+    if (is_array_index(key, &index)) return -1;
+    if (try_read_own_data_slot(key, out)) return 1;
+    if (has_shape_slot(key)) return -1;
+    if (auto* d = descriptors(); d && d->find(key)) return -1;
+    return 0;
+}
+
 bool Object::has_shape_slot(const std::string& key) const {
     return shape_ && shape_->find_slot(key) >= 0;
 }
