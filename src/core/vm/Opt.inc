@@ -305,6 +305,7 @@ struct Avoid {
     // A chunk that keeps leaving its units: the speculations that fail by the dozen in such code (that a value is a number where nothing says so, that a
     // global stays what it was, that int32 arithmetic stays in range) are not made again. Learning them site by site takes a rebuild each.
     bool soft = false;
+    uint32_t soft_fails = 0;
     std::set<uint32_t> nonarrow;                      // pcs of arithmetic (and loop headers) whose int32 speculation failed: kept as doubles
     std::set<std::pair<uint32_t, uint32_t>> phis;     // (loop header pc, variable)
     std::map<uint64_t, uint32_t> fails;               // site -> failures so far
