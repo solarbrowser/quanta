@@ -49,7 +49,8 @@ class String {
     // rounds up to the 80-byte heap class. Packed into one byte together they
     // fit in the padding utf16_len_'s alignment leaves, so a string cell is
     // 64 again -- and a rope's cons nodes are strings too.
-    bool interned_       : 1 = false;
+    bool interned_       : 1 = false;      // an AtomTable atom
+    friend class AtomTable;
     // "not flat": the bytes have to be collected from below. is_tail_ then
     // says which of the two link layouts this is.
     mutable bool is_cons_ : 1 = false;
@@ -302,7 +303,6 @@ public:
     [[nodiscard]] String concat(const String& other) const;
     [[nodiscard]] String substring(size_t start, size_t length = std::string::npos) const;
 
-    static String intern(const std::string& str);
 };
 
 size_t utf16_length(const std::string& utf8);

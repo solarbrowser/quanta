@@ -212,12 +212,6 @@ String String::substring(size_t start, size_t length) const {
     return String(str().substr(start, length));
 }
 
-String String::intern(const std::string& s) {
-    String result(s);
-    result.interned_ = true;
-    return result;
-}
-
 void String::calculate_hash() const noexcept {
     hash_ = std::hash<std::string>{}(data_);
 }

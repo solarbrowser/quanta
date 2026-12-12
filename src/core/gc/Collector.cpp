@@ -7,6 +7,7 @@
 #include <type_traits>
 #include "quanta/core/gc/Collector.h"
 #include "quanta/core/gc/FiberRegistry.h"
+#include "quanta/core/runtime/AtomTable.h"
 #include "quanta/core/runtime/RegExp.h"
 #include "quanta/core/gc/Heap.h"
 #include "quanta/core/gc/Visitor.h"
@@ -1298,6 +1299,7 @@ size_t run_sweep(bool minor) {
     static const bool poison = env_flag("QUANTA_GC_POISON");
     // Host objects that asked to hear of their death, and weak handles to what died, before any
     // destructor of this collection runs: every cell is still intact.
+    AtomTable::prune(minor);
     if (DOMObject::finalization_pending()) {
         DOMObject::clear_dead_weak_handles();
         DOMObject::finalize_dead(dead);
@@ -2060,6 +2062,10 @@ void Collector::write_barrier_slow(const void* cell) {
     // open), so a later mutation can re-arm this path again within the
     // same cycle.
     if (Collector::major_in_progress_) mark_visitor().push_remembered(p);
+}
+
+void Collector::shade_string(String* s) {
+    if (Collector::major_in_progress_) mark_visitor().visit_string(s);
 }
 
 void Collector::write_barrier_value(const void* cell, const Value& value) {

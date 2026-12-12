@@ -254,7 +254,7 @@ LIBQUANTA = $(BUILD_DIR)/libquanta.a
 CONSOLE_MAIN = console.cpp
 
 # Main targets
-.PHONY: all clean clean-all debug release asan setup-deps heap-test shape-test lib embed-test icu-data
+.PHONY: all clean clean-all debug release asan setup-deps heap-test shape-test atom-test lib embed-test icu-data
 
 # Bare `make` builds release directly (no separate opt-in step needed).
 .DEFAULT_GOAL := release
@@ -353,6 +353,12 @@ $(EMBED_OVERRIDE): $(MIMALLOC_OVERRIDE_OBJ)
 
 # Acceptance tests for the embedding surface, linked against the archive the
 # way an embedder would.
+atom-test: lib
+	@$(MKDIR_P) $(BIN_DIR)
+	@echo "[TEST] Building atom-test..."
+	@$(CXX) $(CXXFLAGS) $(INCLUDES) -o $(BIN_DIR)/atom-test tests/gc/atom_test.cpp $(EMBED_LIB) $(LIBS)
+	@$(BIN_DIR)/atom-test
+
 embed-test: lib
 	@$(MKDIR_P) $(BIN_DIR)
 	@echo "[TEST] Building embed-test..."

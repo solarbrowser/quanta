@@ -20,6 +20,7 @@ class Context;
 class Environment;
 class Visitor;
 class Value;
+class String;
 
 // Per-thread mark(-sweep) collector. Runs only at interpreter safepoints,
 // never inside allocation -- a half-constructed cell (vtable not yet
@@ -130,6 +131,8 @@ public:
     // True between a major cycle's first slice and its last (quiescence).
     // No minor collection runs while true.
     static bool major_in_progress() { return major_in_progress_; }
+    // For a weak table that hands a string out during an incremental mark: marks it for that cycle.
+    static void shade_string(String* s);
     // A number for the minor collection that is running, different for each, and 0 outside one. Nothing runs script or writes feedback while a minor traces, so
     // what has been traced once in it need not be traced again (a major's slices have the program between them, and get 0).
     static uint32_t atomic_trace_serial() { return atomic_trace_serial_; }
