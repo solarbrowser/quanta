@@ -338,7 +338,7 @@ inline Avoid& deopt_feedback(const BytecodeChunk& chunk) {
 }
 
 // What an optimized unit's entry function returns.
-constexpr uint32_t kRtBinary = 0, kRtTypeof = 1, kRtGetNamed = 2, kRtSetNamed = 3, kRtGetSuper = 4, kRtGetKeyed = 5, kRtRegExp = 6;
+constexpr uint32_t kRtBinary = 0, kRtTypeof = 1, kRtGetNamed = 2, kRtSetNamed = 3, kRtGetSuper = 4, kRtGetKeyed = 5, kRtRegExp = 6, kRtNewObject = 7;
 constexpr uint64_t kStatusFinished = 0, kStatusRethrow = 1, kStatusResume = 2, kStatusDeopt = 3;
 constexpr uint64_t kStatusThrew = 4;      // (a native unit) it finished with an exception pending in the context
 
@@ -1277,6 +1277,12 @@ inline bool Builder::translate_fast(const Insn& in, bool& ended) {
         case Op::SetKeyed: if (!ok_reg(reg(pc + 2)) || !known(reg(pc + 2))) return false; break;
         default: break;
         }
+    }
+
+    // An object literal the interpreter keeps no template for (an empty one, above all): made by the call, with nothing of the frame written back.
+    if (op == Op::CreateObject && config().rt) {
+        set(acc(), runtime(-1, -1, kRtNewObject, read_u16(code, pc + 1)));
+        return true;
     }
 
     switch (op) {
@@ -5302,10 +5308,23 @@ inline QUANTA_JIT_ABI uint64_t helper_rt_regexp(VM::Frame* f, uint64_t, uint64_t
     return rt_run(f, d->pc, [&](Context& ctx) { return create_regexp_literal(ctx, *d->name, *d->flags); });
 }
 
+// Op::CreateObject, as the interpreter's handler does it.
+inline QUANTA_JIT_ABI uint64_t helper_rt_newobject(VM::Frame* f, uint64_t, uint64_t, uint64_t slot_hint) noexcept {
+    Object* obj;
+    if (slot_hint <= 4) {
+        obj = ObjectFactory::create_object_with_slots(static_cast<uint32_t>((slot_hint + 1) & ~1ull)).release();
+    } else {
+        obj = ObjectFactory::create_object().release();
+        obj->reserve_property_slots(static_cast<uint32_t>(slot_hint));
+    }
+    Engine::fixup_new_object_realm(obj, f->ctx);
+    return std::bit_cast<uint64_t>(Value(obj));
+}
+
 inline const void* const kRtHelpers[] = {reinterpret_cast<const void*>(&helper_rt_binary), reinterpret_cast<const void*>(&helper_rt_typeof),
                                          reinterpret_cast<const void*>(&helper_rt_getnamed), reinterpret_cast<const void*>(&helper_rt_setnamed),
                                          reinterpret_cast<const void*>(&helper_rt_getsuper), reinterpret_cast<const void*>(&helper_rt_getkeyed),
-                                         reinterpret_cast<const void*>(&helper_rt_regexp)};
+                                         reinterpret_cast<const void*>(&helper_rt_regexp), reinterpret_cast<const void*>(&helper_rt_newobject)};
 
 // An inlined `new`: the constructor's object, already of the shape its stores would give it. 0 when the constructor's
 // prototype or the fresh object's shape is not what the unit was built for (the caller deoptimizes to run the `new`).
