@@ -122,13 +122,12 @@ namespace {
 // The mutator is stopped for as long as a slice of marking runs (the slice is run by the mutator's own thread, at a safepoint), so what the tracers read does not change
 // under them; what they share is the mark bits (set with an atomic or) and the work. A helper traces the cells whose trace only reads their own storage and names other
 // cells (ordinary objects, arrays, strings): any other cell (a function, a map, a host object...) is marked by the helper that reaches it and handed back to the collecting
-// thread, which traces it itself, since its trace may reach contexts and environments, which are not cells and have no mark bit to be shared.
+// thread, which traces it itself, since its trace may reach contexts, which are not cells and have no mark bit to be shared.
 class ParMarker final : public Visitor {
 public:
     std::vector<Heap::ProbeResult> local;     // cells marked, to be traced
     std::vector<Heap::ProbeResult> deferred;  // cells marked, to be traced by the collecting thread
     std::vector<Context*> contexts;
-    std::vector<Environment*> environments;
     std::vector<WeakMap*> weak_maps;
     std::vector<WeakSet*> weak_sets;
     std::vector<WeakRef*> weak_refs;
@@ -144,7 +143,7 @@ public:
     }
 
     void reset() {
-        local.clear(); deferred.clear(); contexts.clear(); environments.clear();
+        local.clear(); deferred.clear(); contexts.clear();
         weak_maps.clear(); weak_sets.clear(); weak_refs.clear(); registries.clear();
         marked = 0;
         ring_head = ring_tail = ring_count = 0;
@@ -176,8 +175,15 @@ public:
     void visit_symbol(Symbol* s) override { leaf(s, CellKind::Symbol); }
     void visit_bigint(BigInt* b) override { leaf(b, CellKind::BigInt); }
     void visit_context(Context* ctx) override { if (ctx) contexts.push_back(ctx); }
-    void visit_environment(Environment* env) override { if (env) environments.push_back(env); }
-    [[gnu::always_inline]] void edge_environment(Environment* env) { if (env) environments.push_back(env); }
+    void visit_environment(Environment* env) override { edge_environment(env); }
+    // An environment is a cell like an object: the helper that reaches it first marks it and traces it itself (they were all handed to the collecting thread, which
+    // marked them one by one after the round, and what they led to waited for another).
+    [[gnu::always_inline]] void edge_environment(Environment* env) {
+        Heap::ProbeResult r = Heap::mark_exact_par(env, CellKind::Environment);
+        if (!r.cell) return;
+        marked++;
+        local.push_back(r);
+    }
     void visit_weak_map(WeakMap* w) override { if (w) weak_maps.push_back(w); }
     void visit_weak_set(WeakSet* w) override { if (w) weak_sets.push_back(w); }
     void visit_weak_ref(WeakRef* w) override { if (w) weak_refs.push_back(w); }
@@ -321,7 +327,7 @@ public:
         finish_trim();   // (one that was begun at the end of the last major, and nothing has marked since)
         bool big = shared_.capacity() > kWorthTrimming;
         for (auto& m : markers_) big = big || m->local.capacity() > kWorthTrimming || m->deferred.capacity() > kWorthTrimming ||
-                                       m->contexts.capacity() > kWorthTrimming || m->environments.capacity() > kWorthTrimming;
+                                       m->contexts.capacity() > kWorthTrimming;
         if (!big) return;
         {
             std::lock_guard<std::mutex> lock(m_);
@@ -470,7 +476,7 @@ private:
                 list.swap(fresh);
             }
         };
-        shed(me.local, 16384); shed(me.deferred, 4096); shed(me.contexts, 0); shed(me.environments, 0);
+        shed(me.local, 16384); shed(me.deferred, 4096); shed(me.contexts, 0);
         if (collect) mi_collect(true);
     }
 
@@ -764,7 +770,6 @@ public:
             marked_cells += m->marked;
             for (const Heap::ProbeResult& p : m->deferred) trace_cell(p);
             for (Context* c : m->contexts) visit_context(c);
-            for (Environment* e : m->environments) visit_environment(e);
             for (WeakMap* w : m->weak_maps) visit_weak_map(w);
             for (WeakSet* w : m->weak_sets) visit_weak_set(w);
             for (WeakRef* w : m->weak_refs) visit_weak_ref(w);
