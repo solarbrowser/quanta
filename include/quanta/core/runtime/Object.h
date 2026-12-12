@@ -1115,8 +1115,8 @@ private:
     // forms allocate (and the specific sub-member) on first use, matching
     // the old `if (!sparse_overflow_) sparse_overflow_ =
     // std::make_unique<...>();` pattern.
-    std::unordered_map<std::string, Value>* sparse_overflow() const;
-    std::unordered_map<std::string, Value>& ensure_sparse_overflow();
+    std::unordered_map<uint32_t, Value>* sparse_overflow() const;     // keyed by array index
+    std::unordered_map<uint32_t, Value>& ensure_sparse_overflow();
     std::unordered_set<uint32_t>* deleted_elements() const;
     std::unordered_set<uint32_t>& ensure_deleted_elements();
     HybridDescriptorMap* descriptors() const;
@@ -1532,7 +1532,7 @@ struct PrivateEntry {
 };
 
 struct RareExtras {
-    std::unique_ptr<std::unordered_map<std::string, Value>> sparse_overflow;
+    std::unique_ptr<std::unordered_map<uint32_t, Value>> sparse_overflow;
     std::vector<PrivateEntry> private_fields;
     std::unique_ptr<std::unordered_set<uint32_t>> deleted_elements;
     std::unique_ptr<HybridDescriptorMap> descriptors;

@@ -221,14 +221,14 @@ RareExtras& Object::ensure_extras() {
     return *e.extras;
 }
 
-std::unordered_map<std::string, Value>* Object::sparse_overflow() const {
+std::unordered_map<uint32_t, Value>* Object::sparse_overflow() const {
     RareExtras* e = peek_extras();
     return e ? e->sparse_overflow.get() : nullptr;
 }
-std::unordered_map<std::string, Value>& Object::ensure_sparse_overflow() {
+std::unordered_map<uint32_t, Value>& Object::ensure_sparse_overflow() {
     invalidate_dense();
     RareExtras& e = ensure_extras();
-    if (!e.sparse_overflow) e.sparse_overflow = std::make_unique<std::unordered_map<std::string, Value>>();
+    if (!e.sparse_overflow) e.sparse_overflow = std::make_unique<std::unordered_map<uint32_t, Value>>();
     return *e.sparse_overflow;
 }
 std::unordered_set<uint32_t>* Object::deleted_elements() const {
@@ -1074,7 +1074,7 @@ bool Object::has_own_property_default(const std::string& key) const {
         }
         // Not in elements_ (or a hole there) -- may still live in sparse_overflow_.
         auto* so = sparse_overflow();
-        return so && so->count(key) > 0;
+        return so && so->count(index) > 0;
     }
 
     return has_shape_slot(key);
@@ -1330,7 +1330,7 @@ Value Object::get_own_property(const std::string& key) const {
             return (*element_ptr(index));
         }
         if (auto* so = sparse_overflow()) {
-            auto it = so->find(key);
+            auto it = so->find(index);
             if (it != so->end()) return it->second;
         }
         return Value();
@@ -1396,8 +1396,11 @@ Value Object::get_own_property(const std::string& key) const {
     // Overflow-stored own properties (has_own_property already reports them;
     // the array-index path above checks sparse_overflow_ too).
     if (auto* so = sparse_overflow()) {
-        auto it = so->find(key);
-        if (it != so->end()) return it->second;
+        uint32_t overflow_index;
+        if (is_array_index(key, &overflow_index)) {
+            auto it = so->find(overflow_index);
+            if (it != so->end()) return it->second;
+        }
     }
 
     return Value();
@@ -1705,15 +1708,15 @@ bool Object::set_array_length_coerced(uint32_t new_length) {
             }
         }
         resize_elements(new_length);
-        if (auto* so = sparse_overflow()) {
-            auto it = so->begin();
-            while (it != so->end()) {
-                uint32_t idx;
-                if (is_array_index(it->first, &idx) && idx >= new_length) {
-                    it = so->erase(it);
-                } else {
-                    ++it;
-                }
+    }
+    // (Elements far past the others are kept by number, outside the elements: the new length may cut them off while every element stays.)
+    if (auto* so = sparse_overflow()) {
+        for (auto it = so->begin(); it != so->end();) {
+            if (it->first >= new_length) {
+                erase_extra_property_order(std::to_string(it->first));
+                it = so->erase(it);
+            } else {
+                ++it;
             }
         }
     }
@@ -2037,7 +2040,7 @@ void Object::remove_own_property(const std::string& key) {
     uint32_t index;
     if (is_array_index(key, &index)) {
         if (auto* so = sparse_overflow()) {
-            so->erase(key);
+            so->erase(index);
             erase_extra_property_order(key);
         }
         return;
@@ -2101,7 +2104,7 @@ bool Object::delete_property_default(const std::string& key) {
         }
         // An index past the elements (an object used as a map by a big number, a chunk id) lives in the sparse overflow.
         if (auto* so = sparse_overflow()) {
-            if (so->erase(key) > 0) {
+            if (so->erase(index) > 0) {
                 erase_extra_property_order(key);
                 deleted = true;
             }
@@ -2259,18 +2262,17 @@ Value Object::get_element(uint32_t index) const {
     // For non-Arguments/TypedArray (includes Array holes/out-of-bounds): check
     // data descriptors, overflow, and walk the prototype chain.
     if (get_type() != ObjectType::Arguments && get_type() != ObjectType::TypedArray) {
-        std::string key = std::to_string(index);
         if (auto* d = descriptors()) {
-            auto* it = d->find(key);
+            auto* it = d->find(std::to_string(index));
             if (it && it->is_data_descriptor())
                 return it->get_value();
         }
         if (auto* so = sparse_overflow()) {
-            auto it = so->find(key);
+            auto it = so->find(index);
             if (it != so->end()) return it->second;
         }
         Object* proto = get_prototype();
-        return proto ? proto->get_property(key) : Value();
+        return proto ? proto->get_property(std::to_string(index)) : Value();
     }
     return Value();
 }
@@ -2588,7 +2590,8 @@ void Object::collect_named_keys_in_order(std::vector<std::string>& raw_keys) con
             [](const auto& a, const auto& b) { return a.second < b.second; });
         for (const auto& [key, snapshot] : sorted_extras) {
             emit_shape_before(snapshot);
-            bool present = (so && so->count(key) > 0) || (d && d->count(key) > 0);
+            uint32_t so_index;
+            bool present = (so && is_array_index(key, &so_index) && so->count(so_index) > 0) || (d && d->count(key) > 0);
             if (!present) continue;
             if (emitted.insert(key).second) raw_keys.push_back(key);
         }
@@ -4161,8 +4164,8 @@ bool Object::store_in_overflow(const std::string& key, const Value& value) {
     uint32_t index;
     if (is_array_index(key, &index)) {
         auto& overflow = ensure_sparse_overflow();
-        bool is_new_property = overflow.find(key) == overflow.end();
-        overflow[key] = value;
+        bool is_new_property = overflow.find(index) == overflow.end();
+        overflow[index] = value;
         if (is_new_property) {
             push_extra_property_order(key);
         }
