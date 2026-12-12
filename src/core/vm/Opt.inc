@@ -212,6 +212,7 @@ struct Func {
     bool leaf = false;                   // a body whose guards can deoptimize to the call itself: it has done nothing yet
     int32_t entry_state = -1;            // that state
     uint32_t params = 0;
+    uint32_t argc = 0;                   // how many arguments the call passes (what `arguments.length` is here)
     std::vector<std::pair<uint32_t, Function*>> cand;   // call pc -> what the feedback says it calls (and the tier may inline)
     std::vector<std::pair<uint32_t, int32_t>> sites;          // call pc -> the inlined instance
     struct PolySite {                                         // a call with several callees, told apart by identity checks
@@ -342,7 +343,7 @@ inline Avoid& deopt_feedback(const BytecodeChunk& chunk) {
 }
 
 // What an optimized unit's entry function returns.
-constexpr uint32_t kRtBinary = 0, kRtTypeof = 1, kRtGetNamed = 2, kRtSetNamed = 3, kRtGetSuper = 4, kRtGetKeyed = 5, kRtRegExp = 6, kRtNewObject = 7;
+constexpr uint32_t kRtBinary = 0, kRtTypeof = 1, kRtGetNamed = 2, kRtSetNamed = 3, kRtGetSuper = 4, kRtGetKeyed = 5, kRtRegExp = 6, kRtNewObject = 7, kRtArgLength = 8;
 constexpr uint64_t kStatusFinished = 0, kStatusRethrow = 1, kStatusResume = 2, kStatusDeopt = 3;
 constexpr uint64_t kStatusThrew = 4;      // (a native unit) it finished with an exception pending in the context
 
@@ -1286,6 +1287,12 @@ inline bool Builder::translate_fast(const Insn& in, bool& ended) {
         case Op::SetKeyed: if (!ok_reg(reg(pc + 2)) || !known(reg(pc + 2))) return false; break;
         default: break;
         }
+    }
+
+    // `arguments.length` where no arguments object is made: an inlined call's count is in its code; the root's is what its frame was given.
+    if (op == Op::LdaArgLength && config().rt) {
+        set(acc(), cf_ != 0 ? const_of(Value(static_cast<double>(F().argc))) : runtime(-1, -1, kRtArgLength, 0));
+        return true;
     }
 
     // An object literal the interpreter keeps no template for (an empty one, above all): made by the call, with nothing of the frame written back.
@@ -3219,6 +3226,7 @@ inline bool Builder::inline_define(const Insn& in, int32_t ci, int32_t fv_in, bo
     }
     if (C.sloppy_this) guarded(K::CheckObj, Rep::Ptr, thisv, -1, 4);      // (an object or a function: a method of a constructor's own statics is called on it)
     const int32_t undef = const_of(Value());
+    g_.funcs[ci].argc = argc;
     const uint32_t copy = std::min<uint32_t>(C.params, argc);
     for (uint32_t i = 0; i < C.nregs; i++) set(C.var_base + i, i < copy ? value(start + i) : undef);
     set(C.acc_var, undef);
@@ -5334,10 +5342,14 @@ inline QUANTA_JIT_ABI uint64_t helper_rt_newobject(VM::Frame* f, uint64_t, uint6
     return std::bit_cast<uint64_t>(Value(obj));
 }
 
+inline QUANTA_JIT_ABI uint64_t helper_rt_arglength(VM::Frame* f, uint64_t, uint64_t, uint64_t) noexcept {
+    return std::bit_cast<uint64_t>(Value(static_cast<double>(f->args.size())));
+}
+
 inline const void* const kRtHelpers[] = {reinterpret_cast<const void*>(&helper_rt_binary), reinterpret_cast<const void*>(&helper_rt_typeof),
                                          reinterpret_cast<const void*>(&helper_rt_getnamed), reinterpret_cast<const void*>(&helper_rt_setnamed),
                                          reinterpret_cast<const void*>(&helper_rt_getsuper), reinterpret_cast<const void*>(&helper_rt_getkeyed),
-                                         reinterpret_cast<const void*>(&helper_rt_regexp), reinterpret_cast<const void*>(&helper_rt_newobject)};
+                                         reinterpret_cast<const void*>(&helper_rt_regexp), reinterpret_cast<const void*>(&helper_rt_newobject), reinterpret_cast<const void*>(&helper_rt_arglength)};
 
 // An inlined `new`: the constructor's object, already of the shape its stores would give it. 0 when the constructor's
 // prototype or the fresh object's shape is not what the unit was built for (the caller deoptimizes to run the `new`).
