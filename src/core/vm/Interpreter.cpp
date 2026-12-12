@@ -3155,6 +3155,12 @@ template <bool NoteCall = true>
         verdict = inline_classify(exe, chunk, fn);
         if (!(verdict & kInlineOk)) return false;
     }
+    // A stackless frame runs on the caller's context, so a function of another realm (a frame's, a worker's sibling) takes the general path, which changes
+    // realms. A second realm in the thread is no reason for the calls within one to take it too.
+    if (UNLIKELY(Engine::multi_engine())) {
+        const Context* made_in = fn->get_closure_context();
+        if (!made_in || made_in->realm() != ctx.realm()) return false;
+    }
     if (UNLIKELY(verdict & kInlineEnv))
         return inline_call_enter_env(fp, ctx, fn, exe, chunk, argv, argc, this_value, return_pc, out, verdict, existing, rebuild);
     // (A body that reads super does it through the function's home object: a closure of the chunk that has none is the general path's.)
@@ -11473,7 +11479,7 @@ template <bool Fast>
     // Calls this activation makes may be stackless ones unless the baseline JIT is the one driving
     // it (see "Stackless calls" above). The guard gives back any such frame still running if the
     // activation is left by an exception that is not handled here.
-    frame.inline_ok = !(chunk.jit && chunk.jit->entry) && inline_calls_enabled() && !g_track_positions && !Engine::multi_engine();
+    frame.inline_ok = !(chunk.jit && chunk.jit->entry) && inline_calls_enabled() && !g_track_positions;
     struct InlineUnwind {
         Frame& f;
         ~InlineUnwind() { if (UNLIKELY(f.active != nullptr)) while (f.active) inline_frame_pop(*f.active); }
@@ -11557,7 +11563,7 @@ template <bool Fast>
 
 // See the declaration above run_dispatch's neighbours (before Jit.inc).
 bool native_call_stackless(Context& ctx, Function* fn, const Value& this_value, const Value* argv, uint32_t argc, Value& out) {
-    if (UNLIKELY(!inline_calls_enabled() || g_track_positions || Engine::multi_engine() || Function::is_borrowed_ctx(&ctx))) return false;
+    if (UNLIKELY(!inline_calls_enabled() || g_track_positions || Function::is_borrowed_ctx(&ctx))) return false;
     if (UNLIKELY(!fn->fast_callable() && !fn->maybe_env_callable())) return false;
     Frame* root = nullptr;
     if (!inline_call_enter_p<false>(nullptr, ctx, fn, argv, argc, this_value, 0, root)) return false;
