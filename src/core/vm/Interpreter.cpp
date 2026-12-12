@@ -11479,7 +11479,7 @@ template <bool Fast>
     // Calls this activation makes may be stackless ones unless the baseline JIT is the one driving
     // it (see "Stackless calls" above). The guard gives back any such frame still running if the
     // activation is left by an exception that is not handled here.
-    frame.inline_ok = !(chunk.jit && chunk.jit->entry) && inline_calls_enabled() && !g_track_positions;
+    frame.inline_ok = !(chunk.jit && chunk.jit->entry && !chunk.jit->disabled) && inline_calls_enabled() && !g_track_positions;   // (code switched off is interpreted like none)
     struct InlineUnwind {
         Frame& f;
         ~InlineUnwind() { if (UNLIKELY(f.active != nullptr)) while (f.active) inline_frame_pop(*f.active); }
@@ -11581,7 +11581,7 @@ bool native_call_stackless(Context& ctx, Function* fn, const Value& this_value, 
     frame.pc = 0;
     frame.acc = Value();
     frame.instr_pc = 0;
-    frame.inline_ok = !(frame.chunk->jit && frame.chunk->jit->entry);
+    frame.inline_ok = !(frame.chunk->jit && frame.chunk->jit->entry && !frame.chunk->jit->disabled);
     Frame* run_target = &frame;
     bool first = true;
     for (;;) {
