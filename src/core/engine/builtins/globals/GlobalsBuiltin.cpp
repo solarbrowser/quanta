@@ -17,6 +17,7 @@
 #include "quanta/lexer/Lexer.h"
 #include "quanta/parser/Parser.h"
 #include "quanta/parser/AST.h"
+#include "quanta/parser/ScriptUnit.h"
 #include <cmath>
 #include <cstdint>
 #include <vector>
@@ -751,7 +752,13 @@ void register_global_builtins(Context& ctx) {
                 }
                 Parser parser(std::move(tokens), parse_opts);
                 parser.set_source(code);
-                auto program = parser.parse_program();
+                // Owned by a unit, as a script's tree is: a function declared in the code outlives this call and
+                // its toString() is cut out of the unit's source (without one it answers [native code]).
+                auto program_unit = parser.parse_program_unit(nullptr);
+                Program* program = static_cast<Program*>(program_unit->root());
+                // The code belongs to the script that asked: left unnamed, its functions took the file of whatever
+                // ran last in the global context, which may be one the embedder hides.
+                program_unit->set_filename(CallStack::instance().script_filename());
 
                 if (parser.has_errors()) {
                     auto& errors = parser.get_errors();
@@ -825,7 +832,7 @@ void register_global_builtins(Context& ctx) {
                     // IMPORTANT: heap-allocate and add to survivor pool so that functions
                     // created inside eval can safely hold a pointer to this context after
                     // eval returns (stack-allocated context would be a dangling pointer).
-                    auto var_names = collect_var_names(program.get());
+                    auto var_names = collect_var_names(program);
 
                     // Context's `parent` drives builtins_root_/global_object_ (see
                     // Context::Context) -- indirect eval must inherit these from its
@@ -887,7 +894,7 @@ void register_global_builtins(Context& ctx) {
                     return result;
                 } else {
                     // Non-strict eval: run in calling context's scope chain
-                    auto var_names = collect_var_names(program.get());
+                    auto var_names = collect_var_names(program);
 
                     // Indirect eval runs in global scope, so block-scope walk between
                     // lex_env and var_env does not apply; only direct eval checks calling context.
@@ -1024,7 +1031,7 @@ void register_global_builtins(Context& ctx) {
                     auto* eval_lex_env = Environment::create(
                         Environment::Type::Declarative, outer_env, 0, 7);
 
-                    for (const auto& lname : collect_lex_names(program.get())) {
+                    for (const auto& lname : collect_lex_names(program)) {
                         eval_lex_env->create_uninitialized_binding(lname);
                     }
 

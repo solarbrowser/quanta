@@ -6,6 +6,7 @@
 
 #include "quanta/core/vm/Interpreter.h"
 #include "quanta/core/engine/Engine.h"
+#include "quanta/core/engine/HostHooks.h"
 #include <span>
 #include "quanta/core/gc/Collector.h"
 #include "quanta/core/gc/Heap.h"
@@ -546,6 +547,9 @@ void Engine::add_survivor_context(Context* ctx) {
 
 void Engine::run_event_loop_to_completion(Context& ctx) {
     Collector::safepoint();
+    // Under a host, a script run while another is on the stack (one that a script inserted) leaves the jobs
+    // to the checkpoint that comes when the stack is empty.
+    if (config_.host_drives_event_loop && !HostHooks::js_stack_empty()) return;
     if (ctx.has_pending_microtasks()) {
         ctx.drain_microtasks();
     }

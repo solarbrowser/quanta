@@ -135,6 +135,8 @@ public:
     
     std::string current_function() const;
     std::string current_filename() const;
+    // The script whose function is running nearest the top: not a native one's, nor one that is hidden from stack traces.
+    std::string script_filename() const;
     Position current_position() const;
     
     bool check_stack_overflow();

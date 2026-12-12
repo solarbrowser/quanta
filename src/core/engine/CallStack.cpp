@@ -294,6 +294,15 @@ std::string CallStack::current_filename() const {
     return (f && !f->empty()) ? *f : "<unknown>";
 }
 
+std::string CallStack::script_filename() const {
+    for (size_t i = depth_; i-- > 0;) {
+        if (!frames_[i].function_ptr || frames_[i].function_ptr->is_native()) continue;
+        const std::string* f = frames_[i].file();
+        if (f && !f->empty() && !is_hidden_script(*f)) return *f;
+    }
+    return "eval";
+}
+
 Position CallStack::current_position() const {
     if (depth_ == 0) {
         return Position();
