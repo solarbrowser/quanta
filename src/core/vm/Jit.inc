@@ -3632,6 +3632,16 @@ int opt_unit_exit(Frame& f, const BytecodeChunk& chunk, JitCode* jc, long ui, ui
             learned = av.nohoist.insert(raw_pc).second;        // a check taken out of a loop failed before the loop was entered
         } else if (evar == -2) {
             learned = av.epoch_rebuilds++ < opt::config().max_epoch_rebuilds;      // a global epoch moved: the next build reads the new one
+        } else if (!std::strcmp(kind, "CheckPlainElems")) {
+            // The site's own feedback is what chose that road: it is told there.
+            const uint8_t* code = sc->code.data();
+            const uint32_t at = site_in_sc + (static_cast<Op>(code[site_in_sc]) == Op::GetKeyed ? 2 : 3);
+            BytecodeChunk::IcFeedback* ic = sc->ic_feedback.get();
+            if (ic && at + 1 < sc->code.size() && read_u16(code, at) < ic->keyed_feedback.size()) {
+                KeyedFeedback* kf = ic->keyed(read_u16(code, at));
+                learned = !kf->plain_failed;
+                kf->plain_failed = true;
+            }
         } else if (call_guard && opt::config().fallback) {
             learned = av.fallback.insert({sc, site_in_sc}).second || !av.fallback_all;
             av.fallback_all = true;
@@ -4342,13 +4352,9 @@ inline bool native_thunk_rebuild(Frame& caller, NativeThunk& t, Function* fn, co
         // An instruction that the interpreter's generic operations cannot do for it (the callee would need a step) stays as the feedback now says: the unit is built without what was
         // made generic.
         auto& av = opt::deopt_feedback(ch);
-        if (!av.generic_in.empty()) {
-            av.no_generic.insert(av.generic_in.begin(), av.generic_in.end());
-            av.generic_in.clear();
-            made = JitCode::OptUnit();
-            ninfo.rt = made.rt.get();
-            compiled = opt::compile(ch, 0, &peek, made, &ninfo);
-        }
+        // With nothing else to change, the unit built without it would be the one whose guard just failed: the thunk is given up and its calls are made the ordinary way.
+        av.no_generic.insert(av.generic_in.begin(), av.generic_in.end());
+        av.generic_in.clear();
     }
     opt::config().inl = saved_inl;
     opt::config().sta_lookup = saved_sta;

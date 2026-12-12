@@ -2552,7 +2552,7 @@ inline bool Builder::plain_keyed(uint32_t fb_pc) const {
     const auto* ic = F().chunk->ic_feedback.get();
     if (!ic) return false;
     const uint32_t fbi = read_u16(F().chunk->code.data(), fb_pc);
-    return fbi < ic->keyed_feedback.size() && ic->keyed_feedback[fbi] && ic->keyed_feedback[fbi]->plain_elems && ic->keyed_feedback[fbi]->elem_kind == 0;
+    return fbi < ic->keyed_feedback.size() && ic->keyed_feedback[fbi] && ic->keyed_feedback[fbi]->plain_elems && !ic->keyed_feedback[fbi]->plain_failed && ic->keyed_feedback[fbi]->elem_kind == 0;
 }
 
 inline int Builder::typed_kind(uint32_t fb_pc) const {

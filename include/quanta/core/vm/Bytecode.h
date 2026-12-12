@@ -900,6 +900,8 @@ struct KeyedFeedback {
     // An indexed access at this site met a receiver that is not a dense array. The optimizing tier assumes a dense array where neither this nor
     // plain_elems nor elem_kind says otherwise.
     bool other_receiver = false;
+    // A unit's guard for the plain-element road failed here: the next build does not take it.
+    bool plain_failed = false;
 
     // SetKeyed-only: mirrors FeedbackBody::TransitionEntry (caches adding a
     // brand-new own property, keyed by the shape BEFORE the add, the
