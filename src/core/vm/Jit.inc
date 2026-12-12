@@ -4608,6 +4608,8 @@ int osr_try(Frame& f, uint32_t target_pc, const Value& acc) {
         if (r == 1) return 1;
         if (r == 2) { f.osr_budget = g_osr_budget_init; return 2; }
         if (r == 3) { f.osr_budget = g_osr_budget_init; return 3; }
+        // Turned down for the code budget only: asked again later. A loop that runs for seconds in one activation has no other chance.
+        if (r == 0 && jit::opt::g_budget_pending) { jit::opt::g_budget_pending = false; f.osr_budget = g_osr_budget_init * 16; return 0; }
     }
 #endif
     if (const int r = jit::osr(f, target_pc, acc)) {
