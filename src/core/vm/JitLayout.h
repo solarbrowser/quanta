@@ -92,7 +92,21 @@ struct JitIC {
 };
 
 // The part of a JitCode the generated code itself reads, addressed from r14.
+// Where the values a unit's deoptimizations write back to the frame are, kept as data: a stub that only said which state it is, and one routine per unit
+// that saves the registers, replaced a copy of the write-back in machine code for every state (four fifths of the code the tier made).
+struct DeoptTable {
+    enum Where : uint8_t { Gpr, Xmm, Stack, Const };                    // index: into the saved registers, the spill slots, or `constants`
+    enum Rep : uint8_t { Tagged, F64, I32, Bool };
+    struct Slot { uint16_t var; uint16_t index; Where where; Rep rep; };
+    struct State { uint32_t pc = 0, first = 0, count = 0; };
+    std::vector<State> states;                                          // by deoptimization state id (those without a stub are empty)
+    std::vector<Slot> slots;
+    std::vector<uint64_t> constants;
+    uint32_t acc_var = 0;                                               // a var below it is a register, above it an inlined callee's
+};
+
 struct JitRt {
+    const DeoptTable* deopt = nullptr;
     int32_t sp_counter = 0;            // back-edges left until the next GC safepoint
     uint32_t table_len = 0;
     const uint32_t* table = nullptr;   // bytecode pc -> offset of its native code (0 = none)
@@ -233,6 +247,7 @@ struct JitCode {
         std::vector<std::unique_ptr<NativeDesc>> natives;
         // A property access the unit makes through the interpreter's generic path (K::Rt): the name, the site's feedback,
         // the function the access is made for, and the root's pc a throw is reported at.
+        std::unique_ptr<DeoptTable> deopt;
         struct RtDesc {
             const std::string* name = nullptr; FeedbackSlot* slot = nullptr; Function* owner = nullptr; uint32_t pc = 0; bool is_length = false; bool is_prototype = false; KeyedFeedback* kf = nullptr;
             const std::string* flags = nullptr;      // (a regular expression literal: name is its pattern)

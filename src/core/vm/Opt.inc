@@ -5775,6 +5775,33 @@ struct FrameOff {
 #pragma clang diagnostic pop
 #endif
 
+// The registers a unit's deoptimization routine saves, in this order, below its frame: the allocator's general ones, then its xmm ones.
+constexpr uint32_t kDeoptGprs = 9, kDeoptXmms = 12, kDeoptArea = (kDeoptGprs + kDeoptXmms + 1) / 2 * 2;
+
+// A deoptimization: the values the interpreter's frame is to hold, read from where the unit had them and written back.
+inline QUANTA_JIT_ABI uint64_t helper_deopt(VM::Frame* f, JitRt* rt, const uint64_t* saved, uint64_t state) noexcept {
+    const DeoptTable& t = *rt->deopt;
+    const DeoptTable::State& s = t.states[state];
+    const uint64_t* stack = saved + kDeoptArea;
+    for (const DeoptTable::Slot *d = t.slots.data() + s.first, *end = d + s.count; d != end; ++d) {
+        const uint64_t raw = d->where == DeoptTable::Gpr ? saved[d->index] : d->where == DeoptTable::Xmm ? saved[kDeoptGprs + d->index]
+                           : d->where == DeoptTable::Stack ? stack[d->index] : t.constants[d->index];
+        Value v;
+        switch (d->rep) {
+        case DeoptTable::F64: v = Value(std::bit_cast<double>(raw)); break;
+        case DeoptTable::I32: v = Value(static_cast<double>(static_cast<int32_t>(static_cast<uint32_t>(raw)))); break;
+        case DeoptTable::Bool: v = Value((raw & 1) != 0); break;
+        case DeoptTable::Tagged: v = std::bit_cast<Value>(raw); break;
+        }
+        if (d->var == t.acc_var) f->acc = v;
+        else if (d->var > t.acc_var) rt->inl_scratch[d->var - t.acc_var - 1] = std::bit_cast<uint64_t>(v);      // (its frame does not exist yet)
+        else f->regs[d->var] = v;
+    }
+    rt->last_deopt = static_cast<uint32_t>(state);
+    f->pc = s.pc;
+    return kStatusDeopt;
+}
+
 class Emitter {
 public:
     explicit Emitter(Graph& g) : g_(g) {}
@@ -5889,6 +5916,12 @@ private:
     // The same for a store into the environment whose address is in RAX.
     void emit_env_barrier_check(int32_t val_node, Reg v);
     void emit_deopt_stub(int32_t state);
+    void emit_deopt_routine();
+    std::unique_ptr<DeoptTable> deopt_table_ = std::make_unique<DeoptTable>();
+    Label deopt_routine_;
+public:
+    std::unique_ptr<DeoptTable> take_deopt_table() { return std::move(deopt_table_); }
+private:
     void emit_state_flush(const State& st);
     void emit_rt_exits(int32_t state);
     // The registers a call into C++ has to keep: all the caller-saved ones the unit uses (a cold path, or anything that does not say), or the ones whose values live across the
@@ -6409,12 +6442,55 @@ inline void Emitter::emit_rt_exits(int32_t state) {
     });
 }
 
+// A state's way out: its values are noted in the unit's table and the code only says which state it is.
 inline void Emitter::emit_deopt_stub(int32_t state) {
     const State& st = g_.states[state];
-    emit_state_flush(st);
-    a_.mov_store32_imm(mem(R14, static_cast<int32_t>(offsetof(JitRt, last_deopt))), static_cast<uint32_t>(state));
-    a_.mov_store32_imm(mem(RBX, static_cast<int32_t>(kOffPc)), st.pc);
-    a_.mov_imm32(RAX, kStatusDeopt);
+    DeoptTable& t = *deopt_table_;
+    if (t.states.size() <= static_cast<size_t>(state)) t.states.resize(state + 1);
+    t.acc_var = g_.acc_var;
+    t.states[state] = {st.pc, static_cast<uint32_t>(t.slots.size()), static_cast<uint32_t>(st.defs.size())};
+    for (auto& [v, d] : st.defs) {
+        const Node& nd = g_.n[d];
+        DeoptTable::Slot slot{static_cast<uint16_t>(v), 0, DeoptTable::Const,
+                              nd.rep == Rep::F64 ? DeoptTable::F64 : nd.rep == Rep::I32 ? DeoptTable::I32 : nd.rep == Rep::Bool ? DeoptTable::Bool : DeoptTable::Tagged};
+        const bool constant = nd.rep == Rep::F64 ? nd.op == K::ConstF64 : nd.op == K::ConstTagged || nd.op == K::ConstBool || nd.op == K::ConstI32;
+        size_t index = 0;
+        if (constant) {
+            index = t.constants.size();
+            t.constants.push_back(nd.imm);
+        } else if (const Loc& l = loc_[d]; l.kind == kGpr) {
+            slot.where = DeoptTable::Gpr;
+            while (index < kDeoptGprs && kGprPool[index] != l.reg) index++;
+            if (index == kDeoptGprs) why_ = "deoptimization value in a register it does not save";
+        } else if (l.kind == kXmm) {
+            slot.where = DeoptTable::Xmm;
+            index = l.reg - kXmmFirst;
+        } else if (l.kind == kStack) {
+            slot.where = DeoptTable::Stack;
+            index = static_cast<size_t>(l.slot);
+        } else why_ = "deoptimization value without a location";
+        if (index > 0xFFFF || v > 0xFFFF) why_ = "deoptimization state too large";
+        slot.index = static_cast<uint16_t>(index);
+        t.slots.push_back(slot);
+    }
+    a_.mov_imm32(RAX, static_cast<uint32_t>(state));
+    a_.jmp(deopt_routine_);
+}
+
+// The unit's one deoptimization routine (the state's id in eax).
+inline void Emitter::emit_deopt_routine() {
+    static_assert(sizeof(kGprPool) / sizeof(kGprPool[0]) == kDeoptGprs && kXmmLast - kXmmFirst + 1 == kDeoptXmms);
+    constexpr int32_t bytes = kDeoptArea * 8;
+    a_.bind(deopt_routine_);
+    a_.sub_imm(RSP, bytes);
+    for (uint32_t i = 0; i < kDeoptGprs; i++) a_.mov_store(mem(RSP, static_cast<int32_t>(i * 8)), kGprPool[i]);
+    for (uint32_t i = 0; i < kDeoptXmms; i++) a_.movsd_store(mem(RSP, static_cast<int32_t>((kDeoptGprs + i) * 8)), static_cast<Xmm>(kXmmFirst + i));
+    a_.mov(abi::A3, RAX);
+    a_.mov(abi::A0, RBX);
+    a_.mov(abi::A1, R14);
+    a_.lea(abi::A2, mem(RSP, 0));
+    call_c(reinterpret_cast<const void*>(&helper_deopt));
+    a_.add_imm(RSP, bytes);
     a_.jmp(epilogue_);
 }
 
@@ -8869,6 +8945,7 @@ inline bool Emitter::emit(std::vector<uint8_t>& out, std::vector<std::pair<uint3
         a_.bind(*state_label_[s]);
         emit_deopt_stub(static_cast<int32_t>(s));
     }
+    emit_deopt_routine();
     if (why_) return false;
     mark("native entry");
     if (native_) emit_native_entry();
@@ -9091,6 +9168,8 @@ inline bool compile(const BytecodeChunk& chunk, uint32_t pc, const Frame* peek, 
     if (!alloc_exec(bytes, mem, size, start)) return false;
     g_cfg.opt_live_bytes += size;
     g_cfg.opt_made_bytes += size;
+    unit.deopt = em.take_deopt_table();
+    unit.rt->deopt = unit.deopt.get();
     unit.mem = mem;
     unit.mem_size = size;
     unit.code_bytes = bytes.size();
