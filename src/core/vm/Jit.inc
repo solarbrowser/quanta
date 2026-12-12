@@ -3628,7 +3628,7 @@ int opt_unit_exit(Frame& f, const BytecodeChunk& chunk, JitCode* jc, long ui, ui
         if (thunk_callee && !std::strcmp(gkind, "Trap")) av.warm_in.insert({cu.inl[cu.inl_states[st].func].chunk, cu.inl_states[st].pc});
         if (!opt::config().stress && hoisted_fail && av.recompiles < opt::config().max_recompiles) {
             // A check taken out of a loop failed before the loop was entered: the next build leaves that loop's checks where they are.
-            av.recompiles++;
+            if (++av.recompiles >= opt::config().soft_after && chunk.code.size() >= opt::config().soft_bytes) av.soft = true;
             av.nohoist.insert(raw_pc);
             jc->opt_units[ui].entries.clear();
             chunk.direct = nullptr;
@@ -3640,7 +3640,7 @@ int opt_unit_exit(Frame& f, const BytecodeChunk& chunk, JitCode* jc, long ui, ui
             chunk.direct = nullptr;
             refused.erase({&chunk, target});
         } else if (!opt::config().stress && evar != -2 && (thunk_callee ? av.fails[site] == opt::config().avoid_after : ++av.fails[site] == opt::config().avoid_after) && av.recompiles < opt::config().max_recompiles) {
-            av.recompiles++;
+            if (++av.recompiles >= opt::config().soft_after && chunk.code.size() >= opt::config().soft_bytes) av.soft = true;
             // An integer speculation that failed (a sum or a product that left the int32 range, a loop variable that was not an integer): the next build keeps that
             // operation (or the variables entering that loop) as doubles instead of leaving the instruction to the interpreter.
             const char* kind = gkind;

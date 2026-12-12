@@ -302,6 +302,9 @@ constexpr uint32_t kNoPc = 0xFFFFFFFFu;
 // steps from now on) and loop-carried variables that turned out not to be numbers (kept tagged).
 struct Avoid {
     std::set<uint32_t> pcs;
+    // A chunk that keeps leaving its units: the speculations that fail by the dozen in such code (that a value is a number where nothing says so, that a
+    // global stays what it was, that int32 arithmetic stays in range) are not made again. Learning them site by site takes a rebuild each.
+    bool soft = false;
     std::set<uint32_t> nonarrow;                      // pcs of arithmetic (and loop headers) whose int32 speculation failed: kept as doubles
     std::set<std::pair<uint32_t, uint32_t>> phis;     // (loop header pc, variable)
     std::map<uint64_t, uint32_t> fails;               // site -> failures so far
@@ -328,6 +331,7 @@ struct Config {
     bool dump = false;         // QUANTA_OPT_DUMP: print the IR of every chunk an offer is made for
     std::string bin_dir;       // QUANTA_OPT_BIN=dir: the machine code of every unit is written to dir/unit_<n>.bin, one line per unit in dir/index.txt (tools/jit/disasm.py reads them)
     uint32_t max_insns = 4000;
+    uint32_t soft_after = 2, soft_bytes = 1000;   // QUANTA_OPT_SOFT_AFTER, _BYTES: rebuilds of a chunk of this size before its units are made cautious
     uint32_t stress = 0;              // QUANTA_OPT_DEOPT_STRESS=N: every Nth guard evaluation deoptimizes (testing)
     uint32_t skip = 0, limit = 0xFFFFFFFFu, seen = 0;   // QUANTA_OPT_SKIP / QUANTA_OPT_LIMIT: bisect which compiles are allowed
     uint32_t avoid_after = 2;         // QUANTA_OPT_AVOID: failures of one guard before the next build leaves its instruction (or inlined call) to the interpreter
@@ -400,6 +404,8 @@ inline void config_init() {
         if (const char* e = std::getenv("QUANTA_OPT_LOG")) c.log = e[0] && e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_DUMP")) { c.dump = e[0] && e[0] != '0'; }
         if (const char* e = std::getenv("QUANTA_OPT_BIN")) { if (e[0]) c.bin_dir = e; }
+        if (const char* e = std::getenv("QUANTA_OPT_SOFT_AFTER")) c.soft_after = static_cast<uint32_t>(std::atoi(e));
+        if (const char* e = std::getenv("QUANTA_OPT_SOFT_BYTES")) c.soft_bytes = static_cast<uint32_t>(std::atoi(e));
         if (const char* e = std::getenv("QUANTA_OPT_MAXINSNS")) c.max_insns = static_cast<uint32_t>(std::atoi(e));
         if (const char* e = std::getenv("QUANTA_OPT_DEOPT_STRESS")) { c.stress = static_cast<uint32_t>(std::atoi(e)); c.max_deopts = 0x7FFFFFFF; }
         if (const char* e = std::getenv("QUANTA_OPT_SKIP")) c.skip = static_cast<uint32_t>(std::atoi(e));
@@ -705,6 +711,7 @@ private:
     bool translate_fast(const Insn& in, bool& ended);
     bool generic_op(const Insn& in);
     bool avoided(uint32_t pc) const { return avoid_ && avoid_->pcs.count(pc); }
+    bool soft() const { return avoid_ && avoid_->soft; }
     const Avoid* avoid_ = nullptr;
     void step(const Insn& in, bool& ended);
 
@@ -1181,6 +1188,17 @@ inline bool Builder::translate_fast(const Insn& in, bool& ended) {
         return true;
     };
 
+    if (soft()) {
+        auto known = [&](uint32_t var) { return g_.n[resolve(value(var))].rep == Rep::F64; };
+        switch (op) {
+        case Op::GetKeyed: if (!known(F().acc_var)) return false; break;
+        case Op::SetKeyed: if (!ok_reg(reg(pc + 2)) || !known(reg(pc + 2))) return false; break;
+        case Op::LdaLookup: case Op::LdaLookupStar: return false;
+        case Op::TestStrictEq: case Op::TestStrictNe: if (!ok_reg(reg(pc + 1)) || !known(reg(pc + 1)) || !known(F().acc_var)) return false; break;
+        default: break;
+        }
+    }
+
     switch (op) {
     case Op::LdaConst: {
         const uint32_t k = u16(pc + 1);
@@ -1268,7 +1286,7 @@ inline bool Builder::translate_fast(const Insn& in, bool& ended) {
         const K k = op == Op::Add ? K::AddF : op == Op::Sub ? K::SubF : op == Op::Mul ? K::MulF : op == Op::Mod ? K::ModF : K::DivF;
         // Add, subtract and multiply carry the frame state of this instruction: narrow_integers may turn them into int32 operations that leave the unit when the
         // result leaves the int32 range (the state is dropped from those that stay doubles). aux: the pc, which the avoid table is asked about.
-        if (config().int32 && (k == K::AddF || k == K::SubF || k == K::MulF) && !(cf_ == 0 && avoid_ && avoid_->nonarrow.count(in.pc))) {
+        if (config().int32 && !soft() && (k == K::AddF || k == K::SubF || k == K::MulF) && !(cf_ == 0 && avoid_ && avoid_->nonarrow.count(in.pc))) {
             set(acc(), guarded(k, Rep::F64, a, b, in.pc));
             return true;
         }
@@ -1361,7 +1379,7 @@ inline bool Builder::translate_fast(const Insn& in, bool& ended) {
         if (!numeric_value(value(acc()))) return false;
         const int32_t a = num(value(acc()));
         const int32_t one = const_of(Value(1.0));
-        if (config().int32 && !(cf_ == 0 && avoid_ && avoid_->nonarrow.count(in.pc))) {
+        if (config().int32 && !soft() && !(cf_ == 0 && avoid_ && avoid_->nonarrow.count(in.pc))) {
             set(acc(), guarded(op == Op::Inc ? K::AddF : K::SubF, Rep::F64, a, one, in.pc));      // (see Add)
             return true;
         }
@@ -3513,7 +3531,7 @@ inline void Builder::finalize() {
             for (int32_t id : g_.b[blk].nodes)
                 if (g_.n[id].op == K::Step) std::fprintf(stderr, "[opt] step %s at pc %u\n", op_name(static_cast<Op>(F().chunk->code[g_.n[id].aux])), g_.n[id].aux);
     }
-    if (insns && steps * 100 > static_cast<size_t>(config().max_step_percent) * insns) fail("too many steps");
+    if (insns && !soft() && steps * 100 > static_cast<size_t>(config().max_step_percent) * insns) fail("too many steps");
     {
         // A call the unit makes without inlining it goes through a helper that runs the callee in a nested interpreter loop,
         // where the interpreter alone would have entered it without one. A region with many of them (a large dispatcher)
