@@ -575,7 +575,11 @@ Value Function::call_gated(Context& ctx, std::span<const Value> args, Value this
     const bool callee_strict = is_strict_ || exe.fast_strict;
     // An arrow has no `this` of its own -- the one it was created with stands in for the receiver -- and no
     // new.target unless it captured one; with neither of those in play it is called like any other function.
-    if (UNLIKELY_NATIVE(exe.fast_uses_super || ctx.this_needs_super() || ctx.is_strict_mode() != callee_strict ||
+    // (A method that reads super only through its home object and the frame's `this` -- super.x, super[k] -- runs here too: see super_frame_ok.)
+    if (UNLIKELY_NATIVE((exe.fast_uses_super && !(class_slots().home_object && !is_arrow_ && !is_class_constructor_ && exe.fast_no_closures &&
+                                                   !exe.bytecode_chunk->super_via_ctx && !exe.bytecode_chunk->has_nested_closures &&
+                                                   !exe.bytecode_chunk->needs_own_context)) ||
+                        ctx.this_needs_super() ||
                         (is_arrow_ ? has_internal_slot(kArrowNewTargetKey)
                                    : (exe.fast_uses_this && !callee_strict &&
                                       !this_value.is_object() && !this_value.is_function())))) {
@@ -592,6 +596,12 @@ Value Function::call_gated(Context& ctx, std::span<const Value> args, Value this
     call_info.variable_environment_ = outer_env;
     Context* prev_context = Object::current_context_;
     Object::current_context_ = &ctx;
+    // A callee of the other strictness (a class method called from sloppy code) runs with the context's flag switched, and the caller's is put back after it.
+    struct StrictSwap {
+        Context& c; bool saved; bool on;
+        ~StrictSwap() { if (on) c.set_strict_mode(saved); }
+    } swap{ctx, ctx.is_strict_mode(), ctx.is_strict_mode() != callee_strict};
+    if (UNLIKELY_NATIVE(swap.on)) ctx.set_strict_mode(callee_strict);
     Value vm_result = VM::run_register_call(*exe.bytecode_chunk, ctx, args, &this_value, this, &call_info);
     Object::current_context_ = prev_context;
     if (ctx.has_exception()) return Value();
@@ -1026,7 +1036,8 @@ Value Function::call_default_impl(Context& ctx, std::span<const Value> args, Val
             // variable_environment_->create_binding, so this is that same
             // call with the middleman removed, not a different path.
             if (slots.home_object) {
-                call_env->create_binding("__home_object__", Value(slots.home_object), false);
+                static const std::string* const k_home_object = Shape::intern("__home_object__");
+                call_env->create_binding_interned(k_home_object, Value(slots.home_object), false, true);   // deletable, as create_binding made it
             }
 
             Value actual_this = this_value;
@@ -1142,7 +1153,8 @@ Value Function::call_default_impl(Context& ctx, std::span<const Value> args, Val
             // nested inside, whose own frame has no home object of its own
             // and walks the chain to find this one instead.
             if (slots.home_object) {
-                env_ctx.create_binding("__home_object__", Value(slots.home_object), false);
+                static const std::string* const k_home_object = Shape::intern("__home_object__");
+                call_env->create_binding_interned(k_home_object, Value(slots.home_object), false, true);   // deletable, as create_binding made it
             }
             // __super__/__super_is_static__/__super_is_null__ back a super(...)
             // CALL, which only Op::SuperCall performs and which the parser
@@ -1164,7 +1176,7 @@ Value Function::call_default_impl(Context& ctx, std::span<const Value> args, Val
                 env_ctx.set_this_binding(actual_this.is_object() ? actual_this.as_object()
                                                                  : actual_this.as_function());
             }
-            env_ctx.create_binding("this", actual_this, true);
+            env_ctx.set_this_value(actual_this);   // what create_binding("this", ...) does
 
             Context* prev_context = Object::current_context_;
             Object::current_context_ = &env_ctx;
@@ -1218,7 +1230,7 @@ Value Function::call_default_impl(Context& ctx, std::span<const Value> args, Val
                 env_ctx.set_this_binding(this_value.as_object());
                 env_ctx.set_this_needs_super(true);
                 env_ctx.set_super_called(false);
-                env_ctx.create_binding("this", this_value, true);
+                env_ctx.set_this_value(this_value);   // what create_binding("this", ...) does
                 // The order the general path binds them in: the compiler laid the environment's slots out for it.
                 static const std::string* const k_home_object = Shape::intern("__home_object__");
                 static const std::string* const k_super = Shape::intern("__super__");
@@ -2313,6 +2325,14 @@ Value Function::construct(Context& ctx, std::span<const Value> args) {
     return construct_general(ctx, args);
 }
 
+// A default constructor whose body is the empty block the compiler makes for a class without one (make_default_class_constructor_executable). The tree-walking
+// class definition puts its field initialisers into that body instead, so the body is looked at, not assumed.
+bool Function::has_empty_default_body() const {
+    if (!executable_ || executable_->body_is_deferred()) return false;
+    const ASTNode* body = executable_->ensure_body();
+    return body && body->get_type() == ASTNode::Type::BLOCK_STATEMENT && static_cast<const BlockStatement*>(body)->statement_count() == 0;
+}
+
 [[gnu::noinline]] Value Function::construct_general(Context& ctx, std::span<const Value> args) {
     // The prototype is resolved before the object exists, so nothing runs
     // between allocating it and giving it one -- which is what lets the
@@ -2472,9 +2492,17 @@ Value Function::construct(Context& ctx, std::span<const Value> args) {
 
     ctx.set_last_super_override(nullptr);
     ctx.set_last_super_override_needs_reparent(false);
-    ctx.set_pending_construct_call(true);
-    Value result = call_register_args(ctx, args, this_value);
-    bool super_was_called = ctx.was_super_called();
+    Value result;
+    bool super_was_called;
+    if (default_ctor && has_empty_default_body()) {
+        // `constructor() {}` as the compiler synthesises it: nothing to run. Calling it still built a context, an environment and a walk of an empty tree (more than
+        // the base class's whole construction), and a call that runs nothing can neither throw nor call super().
+        super_was_called = ctx.was_super_called();
+    } else {
+        ctx.set_pending_construct_call(true);
+        result = call_register_args(ctx, args, this_value);
+        super_was_called = ctx.was_super_called();
+    }
     ctx.set_in_constructor_call(false);
     ctx.set_new_target(old_new_target);
 

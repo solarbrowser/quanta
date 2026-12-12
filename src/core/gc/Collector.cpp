@@ -106,6 +106,8 @@ constinit thread_local size_t g_par_deferred_type[48] = {};
 constinit thread_local uint64_t g_env_ns = 0, g_ctx_ns = 0, g_env_n = 0, g_ctx_n = 0;
 const bool g_trace_all_envs = std::getenv("QUANTA_GC_TRACE_ALL_ENVS") != nullptr;
 const bool g_prof_cost = std::getenv("QUANTA_GC_PROFILE_COST") != nullptr;
+const bool g_par_always = std::getenv("QUANTA_GC_PAR_ALWAYS") != nullptr;
+const size_t g_par_min_expected = std::getenv("QUANTA_GC_PAR_MIN") ? static_cast<size_t>(std::atoll(std::getenv("QUANTA_GC_PAR_MIN"))) : 30000;
 
 } // anonymous namespace
 
@@ -703,9 +705,17 @@ public:
     }
 
     void drain() {  // full, uninterruptible drain to quiescence
+        if (!par_helpers()) {   // (marking on this thread alone: nothing to ask between cells)
+            while (step()) {}
+            return;
+        }
+        // Whether to wake the helpers is asked every kParCheckStride cells, not before each one: the work it looks for builds up over many cells, and the question
+        // was a visible share of a mark that traces millions of them.
         for (;;) {
             if (should_parallelize() && !parallel_busy_) parallel_round(false, ParallelMarkPool::Clock::time_point());
-            if (!step()) break;
+            bool more = true;
+            for (int k = 0; k < kParCheckStride && (more = step()); ++k) {}
+            if (!more) break;
         }
     }
 
@@ -713,16 +723,19 @@ public:
     // The list of gray cells is a stack, and a depth-first walk of a tree keeps it short whatever the tree's size, so how much is left cannot be read from its length: it is
     // guessed from what the last cycle of the same kind marked, and a few cells are enough to start the helpers from (they take the bottom of each other's lists).
     static constexpr size_t kParallelMinWork = 4096;
-    static constexpr size_t kParallelMinExpected = 30000;
+    static constexpr int kParCheckStride = 32;
+    // Asked often while marking (every kParCheckStride cells), so it reads no function-local statics (each a guard test) and asks the pool for its helpers only once.
     bool should_parallelize() const {
         const size_t have = gray_.size() + pf_count_;
         // QUANTA_GC_PAR_ALWAYS=1: whenever there are two cells to trace, for testing the helpers on small heaps.
-        static const bool always = std::getenv("QUANTA_GC_PAR_ALWAYS") != nullptr;
-        if (have < (always ? 2u : 8u)) return false;
-        if (ParallelMarkPool::instance().helpers() == 0) return false;
-        if (always) return true;
-        static const size_t min_expected = std::getenv("QUANTA_GC_PAR_MIN") ? static_cast<size_t>(std::atoll(std::getenv("QUANTA_GC_PAR_MIN"))) : kParallelMinExpected;
-        return have >= kParallelMinWork || (Collector::major_in_progress_ ? g_expect_major : g_expect_minor) >= min_expected;
+        if (have < (g_par_always ? 2u : 8u)) return false;
+        if (!par_helpers()) return false;
+        if (g_par_always) return true;
+        return have >= kParallelMinWork || (Collector::major_in_progress_ ? g_expect_major : g_expect_minor) >= g_par_min_expected;
+    }
+    static bool par_helpers() {
+        static const bool any = ParallelMarkPool::instance().helpers() > 0;
+        return any;
     }
 
     // Traces the gray cells (and those waiting in the prefetch ring) on the helpers and this thread, until they are all traced or `deadline` has come. What the helpers
@@ -1834,6 +1847,7 @@ void finish_major_cycle(MarkVisitor& v) {
                      g_last_cycle.verify_violations);
     }
 
+    if (Collector::major_in_progress_) Collector::majors_open_.fetch_sub(1, std::memory_order_relaxed);
     Collector::major_in_progress_ = false;
 }
 
@@ -1873,6 +1887,7 @@ Collector::SliceResult run_major_slice(std::chrono::microseconds budget) {
         // stale at the same instant and is re-set by this cycle's own tracing.
         if (++g_major_epoch == 0) ++g_major_epoch;
         Collector::major_in_progress_ = true;
+        Collector::majors_open_.fetch_add(1, std::memory_order_relaxed);
         g_major_cycle_start = std::chrono::steady_clock::now();
         g_major_slice_count = 0;
         cycle_opened = true;
@@ -1991,14 +2006,19 @@ Collector::SliceResult Collector::mark_step(std::chrono::microseconds budget) {
     // stride, which costs at most a stride's worth of overrun.
     constexpr int kDeadlineStride = 128;
     int until_check = kDeadlineStride;
+    int until_par = 0;   // (see drain(): the helpers are asked about every kParCheckStride cells)
     for (;;) {
-        if (v.should_parallelize() && !v.parallel_busy_) {
-            v.parallel_round(true, deadline);
-            if (std::chrono::steady_clock::now() >= deadline) {
-                v.drain_contexts_and_environments();
-                return SliceResult::Continuing;
+        if (--until_par <= 0) {
+            until_par = MarkVisitor::kParCheckStride;
+            if (v.should_parallelize() && !v.parallel_busy_) {
+                v.parallel_round(true, deadline);
+                if (std::chrono::steady_clock::now() >= deadline) {
+                    v.drain_contexts_and_environments();
+                    return SliceResult::Continuing;
+                }
+                until_par = 0;
+                continue;
             }
-            continue;
         }
         if (!v.step()) break;
         if (--until_check > 0) continue;
@@ -2048,6 +2068,11 @@ void Collector::write_barrier_value(const void* cell, const Value& value) {
     // young cell from the roots.
     Heap::ProbeResult p = Heap::exact_cell_base(cell);
     if (!p.cell || !Heap::test_mark(p)) return;
+    // An old object stored into an old container (the nodes of a tree that is rearranged): a minor never traces a marked cell, so the edge is nothing it needs, and
+    // recording it only grows the list the next minor walks. Not while a major is open: its marks are still being set.
+    if (!Collector::major_in_progress_ && !Heap::any_large_cell().load(std::memory_order_relaxed)) {
+        if (Object* o = value.as_object_or_null(); o && HeapBlock::from_cell(o)->test_mark(o)) return;
+    }
     // Old container, so the edge has to survive to the next minor. Record the
     // edge rather than the container: handing back the container makes the
     // minor walk every element it holds to find the one that changed, which

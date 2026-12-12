@@ -1248,6 +1248,10 @@ struct BytecodeChunk {
     // super calls, which read `this` from the Context rather than the frame.
     // Only these make a call write the Context's this_value.
     bool uses_super : 1 = false;
+    // The part of uses_super that reads or writes through the Context rather than the frame: a super store (its receiver is the
+    // Context's `this`) and a super call. A chunk without it reads super through its own function's home object and its frame's
+    // `this`, which a stackless frame has as well as the general call's (see super_frame_ok).
+    bool super_via_ctx : 1 = false;
     // Set by emit() when any opcode that can call await_value goes into the
     // code: Op::Await itself, Op::AsyncIteratorNextOrJump/AsyncIteratorClose
     // (for-await-of's own per-iteration await, a different opcode entirely

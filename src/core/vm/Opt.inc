@@ -201,6 +201,7 @@ struct Func {
     bool ctor = false;                   // a constructor run for `new`: private to the new object, so a deoptimization leaves through the `new` itself
     int32_t plan = -1;                   // its entry in Graph::ctors
     bool sloppy_this = false;            // reads a sloppy `this`: only an object may reach it as it is
+    bool mixed_strict = false;           // runs in the other strictness than the unit's context: what would ask the context which (a store the runtime makes) is not compiled
     Function* fnp = nullptr;             // the function itself
     bool by_identity = false;            // the callee is recognized by the function, not its executable (its caches belong to it)
     BytecodeChunk::LookupCacheEntry* lookup = nullptr;   // the name cache its instructions use (the root's is the frame's)
@@ -316,7 +317,7 @@ struct Avoid {
 inline std::map<const BytecodeChunk*, Avoid>& avoid_table() { static std::map<const BytecodeChunk*, Avoid> t; return t; }
 
 // What an optimized unit's entry function returns.
-constexpr uint32_t kRtBinary = 0, kRtTypeof = 1, kRtGetNamed = 2, kRtSetNamed = 3;
+constexpr uint32_t kRtBinary = 0, kRtTypeof = 1, kRtGetNamed = 2, kRtSetNamed = 3, kRtGetSuper = 4;
 constexpr uint64_t kStatusFinished = 0, kStatusRethrow = 1, kStatusResume = 2, kStatusDeopt = 3;
 constexpr uint64_t kStatusThrew = 4;      // (a native unit) it finished with an exception pending in the context
 
@@ -365,6 +366,7 @@ struct Config {
     bool set_transition_rt = true;    // QUANTA_OPT_SETRT=0: a store site that adds and overwrites is compiled on its first entry
     bool leaf = true;                 // QUANTA_OPT_LEAF=0: a unit that only reads is entered like any other
     bool gctor = true;                // QUANTA_OPT_GCTOR=0: a constructor of no plan is not inlined
+    bool mixed_strict = true;         // QUANTA_OPT_MIXSTRICT=0: a callee of the other strictness (a class method called from sloppy code) is not inlined
     uint32_t deopt_ratio = 16;        // QUANTA_OPT_DEOPT_RATIO=n: a unit is given up on once it has left more than max_deopts times AND more than one run in n
     uint32_t poly_insns = 100;        // QUANTA_OPT_POLYINSNS=n: all the callees of one polymorphic site together (a monomorphic one is not held to it)
     uint32_t inline_depth = 4;
@@ -448,6 +450,7 @@ inline void config_init() {
         if (const char* e = std::getenv("QUANTA_OPT_FALLBACK")) { c.fallback = e[0] && e[0] != '0'; c.fallback_every = e[0] == '2'; }
         if (const char* e = std::getenv("QUANTA_OPT_PROTOPOLY")) c.proto_poly = e[0] && e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_SETRT")) c.set_transition_rt = e[0] && e[0] != '0';
+        if (const char* e = std::getenv("QUANTA_OPT_MIXSTRICT")) c.mixed_strict = e[0] && e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_LEAF")) c.leaf = e[0] && e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_DEOPT_RATIO")) c.deopt_ratio = static_cast<uint32_t>(std::atoi(e));
         if (const char* e = std::getenv("QUANTA_OPT_GCTOR")) c.gctor = e[0] && e[0] != '0';
@@ -784,6 +787,7 @@ inline Effects op_effects(Op op, const uint8_t* code, uint32_t pc, uint32_t acc,
     case Op::DefineOwn: R(pc + 1); e.rd(acc); break;
     case Op::DefineElement: R(pc + 1); R(pc + 2); e.rd(acc); break;
     case Op::CheckLookupResolvable: e.wr(acc); break;
+    case Op::GetSuper: e.wr(acc); break;
     case Op::StaLookupChecked: R(pc + 1); e.rd(acc); break;
     case Op::Call: {
         R(pc + 1);
@@ -1093,7 +1097,28 @@ inline void Builder::step(const Insn& in, bool& ended) {
 
 // What the tier cannot compile to machine code it still does not have to step: the interpreter's own generic operations
 // (rt_*) are called with the operands as values, so the unit keeps what it knows about its variables.
+// What a body run in the other strictness than the unit's context may not have compiled: the instructions whose runtime road asks the context whether a failed
+// store throws (a binding by name or in an environment: a read-only one, an unresolvable one; a delete; a store into a super or private name).
+inline bool mixed_strict_sensitive(Op op) {
+    switch (op) {
+    case Op::StaEnv: case Op::StaEnvSlot: case Op::StaEnvSlotAt: case Op::StaLookup: case Op::StaLookupChecked: case Op::CheckLookupResolvable:
+    case Op::DeleteNamed: case Op::DeleteKeyed: case Op::DeleteLookup: case Op::SetSuper: case Op::SetSuperKeyed: case Op::SetPrivate: case Op::SetPrivateWide:
+        return true;
+    default:
+        return false;
+    }
+}
+// A callee of the other strictness is inlined only when none of its instructions is one of those (the stores by name and element it has are compiled as guarded
+// ones, or it is not inlined after all: see translate).
+inline bool mixed_strict_ok(const BytecodeChunk& c) {
+    if (c.needs_arguments || c.env_mode) return false;
+    for (uint32_t at = 0; at < c.code.size(); at += 1 + static_cast<uint32_t>(op_operand_bytes(static_cast<Op>(c.code[at]))))
+        if (mixed_strict_sensitive(static_cast<Op>(c.code[at]))) return false;
+    return true;
+}
+
 inline bool Builder::translate(const Insn& in, bool& ended) {
+    if (F().mixed_strict && mixed_strict_sensitive(static_cast<Op>(in.op))) return false;
     if (translate_fast(in, ended)) return true;
     return config().rt && !g_.root_handlers && generic_op(in);
 }
@@ -1484,7 +1509,9 @@ inline bool Builder::translate_fast(const Insn& in, bool& ended) {
                     if (const Value* sp = bo->get_shape_slot_unchecked(ep->obj_slot_index)) lookup_peek_.push_back({v, *sp});
             }
         }
-        if (!root) g_.n[v].imm2 = reinterpret_cast<uint64_t>(F().chunk->names[nidx]);      // (an entry that went stale is checked again at run time, as a root's is)
+        // The name (an interned pointer): what an entry that went stale is checked again with at run time (a root's is checked through the frame), and what tells
+        // the loop pass which stores in a loop can reach this binding.
+        g_.n[v].imm2 = reinterpret_cast<uint64_t>(F().chunk->names[nidx]);
         set(acc(), v);
         if (fused) set(dst, v);
         return true;
@@ -1492,7 +1519,9 @@ inline bool Builder::translate_fast(const Insn& in, bool& ended) {
     case Op::CheckLookupResolvable: case Op::StaLookup: case Op::StaLookupChecked: {
         // An assignment to a name that is not a local: the check that it resolves (before the right side runs) and the store, through the same cache entry LdaLookup reads.
         // An entry that is not good when the code runs leaves (before anything is done) and the interpreter's own handler does the whole thing.
-        if (!config().sta_lookup) return false;
+        // Off (the default) still compiles the store in the unit's own function: what lost with it on was an
+        // inlined callee that assigns a global (it got inlined, where as a step it refuses the inline).
+        if (!config().sta_lookup && cf_ != 0) return false;
         const bool checked = op == Op::StaLookupChecked;
         const uint32_t nidx = u16(pc + (checked ? 2 : 1));
         if (nidx >= F().chunk->names.size() || nidx >= F().chunk->lookup_cache.size()) return false;
@@ -1513,7 +1542,8 @@ inline bool Builder::translate_fast(const Insn& in, bool& ended) {
             return true;
         }
         const int32_t val = tagged(value(acc()));
-        guarded(K::StoreLookup, Rep::None, val, -1, laux, limm);
+        const int32_t st = guarded(K::StoreLookup, Rep::None, val, -1, laux, limm);
+        if (st >= 0) g_.n[st].imm2 = reinterpret_cast<uint64_t>(F().chunk->names[nidx]);     // (see LdaLookup)
         return true;
     }
     case Op::GetNamed: case Op::GetNamedStar: {
@@ -1787,7 +1817,7 @@ inline bool Builder::translate_fast(const Insn& in, bool& ended) {
         }
         if (!dense_array_receiver(rcv) || (plain_site && (cf_ == 0 ? avoided(pc) : generic_here))) {
             if (config().log && !(plain_keyed(pc + 3) && object_value(value(rcv)) && numeric_value(value(kreg)))) std::fprintf(stderr, "[opt] SetKeyed pc %u: not dense; plain feedback %d, receiver object %d (node %s), key numeric %d\n", in.pc, int(plain_keyed(pc + 3)), int(object_value(value(rcv))), kname(g_.n[resolve(value(rcv))].op), int(numeric_value(value(kreg))));
-            if (plain_keyed(pc + 3) && object_value(value(rcv)) && numeric_value(value(kreg))) {
+            if (plain_keyed(pc + 3) && !F().mixed_strict && object_value(value(rcv)) && numeric_value(value(kreg))) {
                 const int32_t idx = guarded(K::ToIndex, Rep::I32, num(value(kreg)));
                 const int32_t obj = guarded(K::CheckObj, Rep::Ptr, tagged(value(rcv)));
                 guarded(K::CheckPlainElems, Rep::None, obj);
@@ -2246,10 +2276,12 @@ inline bool Builder::inline_targets(int32_t fi, const Insn& in, std::vector<Func
             if (construct) {
                 Graph::CtorPlan plan;
                 uint32_t n = 0;
-                const bool sc = fn->stackless_constructible() && !fn->is_class_constructor();
+                const bool sc = fn->stackless_constructible() && (!fn->is_class_constructor() || fn->plain_class_ctor());
                 const bool ok = sc && ctor_plan(fn, plan, n, false);
+                // A class with literal fields: its object is made with them (helper_new_object), and its body inlined as a function's.
+                const bool gsc = sc || (fn->stackless_constructible() && fn->const_fields_class());
                 if (config().log) std::fprintf(stderr, "[opt] new at pc %u: constructible=%d plan=%d (%s, plan.inner %s)\n", in.pc, sc, ok, fn->get_name().c_str(), plan.inner ? plan.inner->get_name().c_str() : "-");
-                if (!ok && !(sc && ctor_generic_ok(fn, n))) return no(6);
+                if (!ok && !(gsc && ctor_generic_ok(fn, n))) return no(6);
                 out.push_back(fn);
                 continue;
             }
@@ -2257,12 +2289,14 @@ inline bool Builder::inline_targets(int32_t fi, const Insn& in, std::vector<Func
             if (v & kInlineNever) return no(7);
             if (!(v & (kInlineOk | kInlineLeaf))) v = inline_classify(*exe, c, fn);
             if (v & kInlineNever || !(v & (kInlineOk | kInlineLeaf))) return no(8);
+            // A method reading super.x (its home object's prototype, the frame's `this`) is inlined as itself: each closure has its own home object.
+            if (c.uses_super && (c.super_via_ctx || !fn->class_slots().home_object || fn->is_arrow() || fn->is_class_constructor())) return no(8);
             if (v & kInlineEnv) {
                 // An environment-mode callee the unit can make the environment of itself: seedable by index, a few bindings.
                 if (!config().callee_envmode || g_.native_thunk || !fn->fast_env_callable() || !c.env || !c.env->env_seed_ok || !c.env->env_keys_ready || c.env->env_seed_plan.size() > 24 || c.env_params_tdz) return no(8);
             }
             const bool strict = (v & kInlineLeaf) ? (fn->is_strict() || exe->fast_strict) : (v & kInlineStrict) != 0;
-            if (!(v & kInlineLeaf) && g_.frame->ctx->is_strict_mode() != strict) return no(9);
+            if (!(v & kInlineLeaf) && g_.frame->ctx->is_strict_mode() != strict && !(config().mixed_strict && mixed_strict_ok(c))) return no(9);
             // A sloppy body that reads `this` boxes a primitive receiver: only a method call can promise an object.
             if (!strict && c.uses_this && static_cast<Op>(in.op) != Op::CallResolved && static_cast<Op>(in.op) != Op::CallViaFunctionCall) return no(10);
             // `fn.call(...)` is the call of fn only while `call` is still Function.prototype.call (the unit checks that again: the epochs and fn's shape).
@@ -2369,8 +2403,24 @@ inline bool Builder::generic_op(const Insn& in) {
         if (fused) set(dst, v);
         return true;
     }
+    case Op::GetSuper: {
+        // `super.name` in an inlined method: read from the prototype of the method's home object, with the method's `this` as the receiver of a getter.
+        if (!(config().rt_mask & 4) || cf_ == 0 || !F().fnp || F().gctor || F().ctor || !F().fnp->class_slots().home_object || F().this_var < 0 || F().fn_var < 0) return false;
+        const uint32_t nidx = read_u16(code, pc + 1);
+        if (nidx >= F().chunk->names.size()) return false;
+        auto d = std::make_unique<JitCode::OptUnit::RtDesc>();
+        d->name = F().chunk->names[nidx];
+        d->owner = F().fnp;
+        d->pc = root_pc;
+        JitCode::OptUnit::RtDesc* dp = d.get();
+        g_.rtdescs.push_back(std::move(d));
+        // The home object is read from the running function, not the one the unit was built for: closures of one method (an object
+        // literal made in a loop) share the unit, each with its own home object.
+        set(acc(), emit(K::Rt, Rep::Tagged, tagged(value(static_cast<uint32_t>(F().this_var))), tagged(value(static_cast<uint32_t>(F().fn_var))), kRtGetSuper, reinterpret_cast<uint64_t>(dp)));
+        return true;
+    }
     case Op::SetNamed: {
-        if (!(config().rt_mask & 8) || F().ctor) return false;
+        if (!(config().rt_mask & 8) || F().ctor || F().mixed_strict) return false;
         const uint32_t rcv = reg(pc + 1), nidx = read_u16(code, pc + 2), fbi = read_u16(code, pc + 4);
         if (!ok_reg(rcv) || nidx >= F().chunk->names.size() || fbi >= F().chunk->feedback.size()) return false;
         auto d = std::make_unique<JitCode::OptUnit::RtDesc>();
@@ -2628,7 +2678,7 @@ inline bool apply_forwarder(const BytecodeChunk& c, uint32_t& name_index) {
 // read new.target or use super, and returns nothing (the object is the result). The object is made plain; the body's stores are ordinary ones.
 inline bool Builder::ctor_generic_ok(Function* fn, uint32_t& insns, Graph::CtorPlan* out) {
     auto gfail = [&](int w) { if (config().log) std::fprintf(stderr, "[opt] generic ctor refused: %d\n", w); return false; };
-    if (!config().gctor || !g_.frame || fn->is_class_constructor() || fn->is_arrow()) return gfail(1);
+    if (!config().gctor || !g_.frame || (fn->is_class_constructor() && !fn->plain_class_ctor() && !fn->const_fields_class()) || fn->is_arrow()) return gfail(1);
     const Value pv = fn->constructor_prototype();
     Object* proto = pv.is_function() ? static_cast<Object*>(pv.as_function()) : pv.is_object() ? pv.as_object() : nullptr;
     if (!proto) return gfail(2);
@@ -2775,7 +2825,7 @@ inline int32_t Builder::make_instance(int32_t fi, const Insn& call, Function* ta
     uint32_t n = 0;
     Graph::CtorPlan plan;
     bool generic = false;
-    if (is_ctor && !ctor_plan(target, plan, n, true)) {
+    if (is_ctor && (target->is_class_constructor() && target->field_initializers() ? true : !ctor_plan(target, plan, n, true))) {
         plan = Graph::CtorPlan();
         if (!ctor_generic_ok(target, n, &plan)) return -1;
         generic = true;
@@ -2812,13 +2862,14 @@ inline int32_t Builder::make_instance(int32_t fi, const Insn& call, Function* ta
     f.leaf = leaf;
     f.exe = exe;
     f.fnp = target;          // what the call site is checked against: the forwarder itself, not the method it forwards to
-    f.by_identity = c.uses_lookup_cache || plan.inner;
+    f.by_identity = c.uses_lookup_cache || plan.inner || c.uses_super;
     f.lookup = c.lookup_cache.data();
     if (c.uses_lookup_cache) {
         PrivateFeedback* unused = nullptr;
         inline_instance_caches(c, body, f.lookup, unused);
     }
     f.sloppy_this = !strict && c.uses_this && !is_ctor;
+    f.mixed_strict = !leaf && strict != g_.frame->ctx->is_strict_mode();
     f.gctor = generic;
     f.gbody = generic && plan.inner ? body : nullptr;
     if (generic) {
@@ -2877,7 +2928,7 @@ inline int32_t Builder::make_instance(int32_t fi, const Insn& call, Function* ta
         for (int32_t k = ci; k > 0; k = g_.funcs[k].parent) { words += inline_frame_words(g_.funcs[k].nregs); depth++; }
         g_.inl_words = std::max(g_.inl_words, words);
         g_.inl_depth = std::max(g_.inl_depth, depth);
-        g_.inl_strict = strict;
+        g_.inl_strict = g_.frame->ctx->is_strict_mode();     // (each rebuilt frame sets its own strictness, as a stackless call does)
     }
     g_.inl_count++;
     return ci;
@@ -3691,6 +3742,10 @@ inline void Builder::hoist_invariants() {
         if (avoid_ && avoid_->nohoist.count(g_.b[H].start_pc)) continue;
         // Nothing may run script, and nothing may store a variable, in the loop.
         bool opaque = false, env_store = false, reg_store = false, slot_store = false, elem_store = false;
+        // For a global on an object (forms 1 and 2): the names the loop assigns, and whether anything else in it can write a named property (a store to an object's
+        // slot, a store or a load through a name the unit resolves at run time) -- with none of that, a global the loop does not assign is the same every turn.
+        std::vector<uint64_t> lookup_names;
+        bool named_store = false;
         for (int32_t b : L.body) {
             if (g_.b[b].term.kind == T::StepBranch) opaque = true;
             for (int32_t id : g_.b[b].nodes) {
@@ -3699,8 +3754,9 @@ inline void Builder::hoist_invariants() {
                 switch (nd.op) {
                 case K::Step: case K::StepExit: case K::CallNative: case K::CallFn: case K::Rt: case K::FrameOp: case K::LoadElemPlain: case K::StoreElemPlain: case K::NewLiteral: case K::NewObject: case K::NewArray: case K::NewArrayConst: opaque = true; break;
                 case K::StoreEnv: env_store = true; break;
-                case K::StoreLookup: env_store = true; slot_store = true; break;
-                case K::StoreSlot: case K::StoreTrans: slot_store = true; break;
+                case K::StoreLookup: env_store = true; slot_store = true; if (nd.imm2) lookup_names.push_back(nd.imm2); else named_store = true; break;
+                case K::StoreSlot: case K::StoreTrans: slot_store = true; named_store = true; break;
+                case K::StoreEnvName: case K::InitEnvName: case K::LoadEnvName: case K::IterElem: case K::Trap: named_store = true; break;
                 case K::StoreElem: case K::StoreTyped: case K::DefineElem: elem_store = true; break;
                 case K::StoreReg: case K::StoreAcc: reg_store = true; break;
                 default: break;
@@ -3814,7 +3870,12 @@ inline void Builder::hoist_invariants() {
                     cls = 4; break;
                 case K::LoadReg: movable = !reg_store; cls = 4; break;
                 case K::LoadThis: movable = true; guard = true; cls = 4; break;
-                case K::LoadLookup: movable = !env_store && !slot_store; cls = 4; break;      // (a global or a module variable: nothing in the loop writes an object's property or an environment's slot)
+                case K::LoadLookup:
+                    // (a global or a module variable: nothing in the loop writes an object's property or an environment's slot)
+                    movable = !env_store && !slot_store;
+                    if (!movable && ((nd.aux & 3) == 1 || (nd.aux & 3) == 2) && nd.imm2 && !named_store &&
+                        std::find(lookup_names.begin(), lookup_names.end(), nd.imm2) == lookup_names.end()) movable = true;
+                    cls = 4; break;
                 case K::I32ToF64: case K::U32ToF64: case K::AddF: case K::SubF: case K::MulF: case K::DivF: case K::NegF: case K::AndI: case K::OrI: case K::XorI: case K::ShlI: case K::SarI:
                 case K::ShrI: case K::NotI: movable = true; cls = 8; break;
                 default: movable = false; break;
@@ -4485,13 +4546,14 @@ inline void Builder::cse() {
     };
     std::unordered_map<Key, int32_t, KeyHash> table;
     uint64_t next_epoch = 1;
-    std::vector<uint64_t> end_epoch(nb, 0), end_bepoch(nb, 0), end_gepoch(nb, 0);
-    auto kind_of = [](const Node& nd) {   // 0 not shared, 1 pure, 2 memory-dependent, 3 binding-dependent, 4 guard (shape, density, prototype)
+    std::vector<uint64_t> end_epoch(nb, 0), end_bepoch(nb, 0), end_gepoch(nb, 0), end_oepoch(nb, 0);
+    auto kind_of = [](const Node& nd) {   // 0 not shared, 1 pure, 2 memory-dependent, 3 binding-dependent, 4 guard (shape, density, prototype), 5 global on an object
         const K op = nd.op;
         // A variable held in an environment slot (form 0) changes only by an assignment to it, which is a store to the
         // environment or something that runs script; a global that lives on an object (forms 1 and 2) can be written like any
-        // property, so it is read as memory.
-        if (op == K::LoadLookup) return (nd.aux & 3) == 0 ? 3 : 0;
+        // property -- by a store to a named slot, by an assignment to a name, by what runs script -- so it has an epoch of its own (5) that those move, and not the
+        // stores to elements (of an array or a typed array) a loop over globals is full of, which never reach a named property.
+        if (op == K::LoadLookup) return (nd.aux & 3) == 0 ? 3 : 5;
         switch (op) {
         case K::ConstTagged: case K::ConstF64: case K::ConstBool: case K::ConstI32:
         case K::CheckNum: case K::BoxF64: case K::BoxBool: case K::ToI32: case K::I32ToF64: case K::U32ToF64:
@@ -4520,6 +4582,11 @@ inline void Builder::cse() {
     auto breaks_guards = [](K op) {   // what can change an object's shape, density or prototype
         return op == K::Step || op == K::CallNative || op == K::CallFn || op == K::Rt || op == K::FrameOp || op == K::LoadElemPlain || op == K::StoreElemPlain;
     };
+    auto breaks_globals = [](K op) {   // what can write a named property of the global object or its descriptor
+        return op == K::Step || op == K::StoreSlot || op == K::StoreTrans || op == K::StoreElemPlain || op == K::StoreEnv || op == K::StoreLookup ||
+               op == K::CallNative || op == K::CallFn || op == K::Rt || op == K::FrameOp || op == K::LoadElemPlain ||
+               op == K::StoreEnvName || op == K::InitEnvName || op == K::LoadEnvName || op == K::IterElem || op == K::Trap;
+    };
     auto breaks_memory = [](K op) {
         return op == K::Step || op == K::StoreSlot || op == K::StoreTrans || op == K::StoreElem || op == K::StoreElemPlain || op == K::StoreEnv || op == K::StoreLookup || op == K::StoreReg || op == K::StoreAcc ||
                op == K::CallNative || op == K::CallFn || op == K::Rt || op == K::FrameOp || op == K::LoadElemPlain || op == K::StoreTyped || op == K::DefineElem;
@@ -4531,8 +4598,9 @@ inline void Builder::cse() {
         uint64_t epoch = next_epoch++;
         uint64_t bepoch = next_epoch++;
         uint64_t gepoch = next_epoch++;
+        uint64_t oepoch = next_epoch++;
         const Block& B = g_.b[blk];
-        if (B.preds.size() == 1 && idom[blk] == B.preds[0]) { epoch = end_epoch[B.preds[0]]; bepoch = end_bepoch[B.preds[0]]; gepoch = end_gepoch[B.preds[0]]; }
+        if (B.preds.size() == 1 && idom[blk] == B.preds[0]) { epoch = end_epoch[B.preds[0]]; bepoch = end_bepoch[B.preds[0]]; gepoch = end_gepoch[B.preds[0]]; oepoch = end_oepoch[B.preds[0]]; }
         stack.push_back({blk, 0, {}});
         Frame2& fr = stack.back();
         for (int32_t id : g_.b[blk].nodes) {
@@ -4541,7 +4609,7 @@ inline void Builder::cse() {
             nd.a = resolve(nd.a); nd.b = resolve(nd.b); nd.c = resolve(nd.c);
             const int kind = kind_of(nd);
             if (kind) {
-                Key k{nd.op, nd.a, nd.b, nd.c, nd.aux, nd.imm, kind == 2 ? epoch : kind == 3 ? bepoch : kind == 4 ? gepoch : 0};
+                Key k{nd.op, nd.a, nd.b, nd.c, nd.aux, nd.imm, kind == 2 ? epoch : kind == 3 ? bepoch : kind == 4 ? gepoch : kind == 5 ? oepoch : 0};
                 auto it = table.find(k);
                 // A dense array is also dense enough for a store.
                 if (nd.op == K::CheckDenseSt && it == table.end()) it = table.find(Key{K::CheckDense, nd.a, nd.b, nd.c, nd.aux, nd.imm, gepoch});
@@ -4555,8 +4623,10 @@ inline void Builder::cse() {
             if (breaks_memory(nd.op)) epoch = next_epoch++;
             if (breaks_bindings(nd.op)) bepoch = next_epoch++;
             if (breaks_guards(nd.op)) gepoch = next_epoch++;
+            if (breaks_globals(nd.op)) oepoch = next_epoch++;
         }
         end_epoch[blk] = epoch;
+        end_oepoch[blk] = oepoch;
         end_bepoch[blk] = bepoch;
         end_gepoch[blk] = gepoch;
     };
@@ -5079,8 +5149,19 @@ inline QUANTA_JIT_ABI uint64_t helper_rt_setnamed(VM::Frame* f, uint64_t recv, u
     const bool rooted = d->owner && (d->owner != f->owner || f->feedback_rooted);
     return rt_run(f, d->pc, [&](Context& ctx) { VM::set_named(ctx, std::bit_cast<Value>(recv), *d->name, std::bit_cast<Value>(val), d->slot, d->owner, rooted); return Value(); });
 }
+// super.name in an inlined method (its frame would have run Op::GetSuper with the method's home object and `this`).
+inline QUANTA_JIT_ABI uint64_t helper_rt_getsuper(VM::Frame* f, uint64_t thisv, uint64_t fnv, uint64_t desc) noexcept {
+    const auto* d = reinterpret_cast<const JitCode::OptUnit::RtDesc*>(desc);
+    const Value tv = std::bit_cast<Value>(thisv);
+    const Value fv = std::bit_cast<Value>(fnv);
+    return rt_run(f, d->pc, [&](Context& ctx) {
+        Object* home = fv.is_function() ? fv.as_function()->class_slots().home_object : nullptr;
+        return super_get_on(ctx, home ? home->get_prototype() : nullptr, *d->name, &tv);
+    });
+}
 inline const void* const kRtHelpers[] = {reinterpret_cast<const void*>(&helper_rt_binary), reinterpret_cast<const void*>(&helper_rt_typeof),
-                                         reinterpret_cast<const void*>(&helper_rt_getnamed), reinterpret_cast<const void*>(&helper_rt_setnamed)};
+                                         reinterpret_cast<const void*>(&helper_rt_getnamed), reinterpret_cast<const void*>(&helper_rt_setnamed),
+                                         reinterpret_cast<const void*>(&helper_rt_getsuper)};
 
 // An inlined `new`: the constructor's object, already of the shape its stores would give it. 0 when the constructor's
 // prototype or the fresh object's shape is not what the unit was built for (the caller deoptimizes to run the `new`).
@@ -5094,7 +5175,15 @@ inline const void* const kRtHelpers[] = {reinterpret_cast<const void*>(&helper_r
         // A constructor of no plan: the object the interpreter's `new` makes, to be given its properties by the body.
         if (!proto) return 0;
         Object* self = fn->new_construct_object(proto);
-        if (d) {
+        bool cell_fields = false;
+        if (fn->field_initializers()) {
+            // A class's literal fields come on before its body (ctor_generic_ok takes no other kind of class with fields).
+            if (!fn->const_fields_class() || !fn->init_const_fields_fast(self)) return 0;
+            Object* fields = fn->field_initializers();
+            for (uint32_t i = 1; i < static_cast<uint32_t>(fields->get_length()); i += 3)
+                { const Value fv2 = fields->get_element_unchecked(i); if (!(fv2.is_number() || fv2.is_boolean() || fv2.is_nullish())) cell_fields = true; }
+        }
+        if (d && !cell_fields) {
             const size_t n = self->inline_cell_bytes(sizeof(d->tmpl));
             if (n && n % 8 == 0) {
                 auto* wd = const_cast<JitCode::OptUnit::NewDesc*>(d);
@@ -5597,6 +5686,7 @@ private:
     void emit_box_inline(Reg d, Xmm s);      // d = boxed(s), using RCX
     // After a store of `val` into the object `o`: tells the collector unless the value cannot hold a cell.
     void emit_barrier_check(int32_t val_node, Reg o, Reg v);
+    void emit_barrier_filter(Reg o, Reg v, Label& back);
     // The same for a store into the environment whose address is in RAX.
     void emit_env_barrier_check(int32_t val_node, Reg v);
     void emit_deopt_stub(int32_t state);
@@ -5952,13 +6042,17 @@ inline void Emitter::emit_barrier_check(int32_t val_node, Reg o, Reg v) {
     }
     Label& cold = new_label();
     Label& back = new_label();
+    // Only a value that can hold a cell (string, symbol, bigint, object, function -- tags 4 to 9 under the quiet NaN) asks the collector: a double, undefined,
+    // null, a boolean or an infinity holds nothing to record, and a store of one is most of what a constructor or a list update does.
     a_.mov(RCX, v);
-    a_.shr_imm(RCX, 52);
-    a_.cmp32_imm(RCX, 0x7FF);
-    a_.jcc(CC_E, cold);       // everything but a finite double asks the collector
+    a_.shr_imm(RCX, 48);
+    a_.sub32_imm(RCX, 0x7FF4);
+    a_.cmp32_imm(RCX, 5);
+    a_.jcc(CC_BE, cold);
     a_.bind(back);
     cold_.push_back([this, o, v, &cold, &back]() {
         a_.bind(cold);
+        emit_barrier_filter(o, v, back);
         int32_t bytes;
         save_live(bytes);
         a_.push(o);
@@ -5969,6 +6063,52 @@ inline void Emitter::emit_barrier_check(int32_t val_node, Reg o, Reg v) {
         restore_live(bytes);
         a_.jmp(back);
     });
+}
+
+// helper_barrier_value's own filter, without the call: no major cycle open on any thread, no large cell about, and the container not marked (a cell no cycle has
+// kept, the usual store into an object made a moment ago) means there is nothing to record, and the code goes back to `back`. Anything else falls through to the
+// call, which looks again. RCX and R11 are free here; a third register (RAX or RDX, whichever holds neither operand) is kept on the stack around it.
+inline void Emitter::emit_barrier_filter(Reg o, Reg v, Label& back) {
+    Reg t;
+    if (o != RAX && v != RAX) t = RAX;
+    else if (o != RDX && v != RDX) t = RDX;
+    else return;
+    Label& call = new_label();
+    Label& skip = new_label();
+    a_.mov_imm64(R11, reinterpret_cast<uint64_t>(&Heap::any_large_cell()));
+    a_.cmp8_mem_imm(mem(R11), 0);
+    a_.jcc(CC_NE, call);
+    a_.mov_imm64(R11, reinterpret_cast<uint64_t>(Collector::majors_open_addr()));
+    a_.cmp32_mem_imm(mem(R11), 0);
+    a_.jcc(CC_NE, call);
+    a_.push(t);
+    a_.mov(R11, o);
+    a_.and_imm(R11, static_cast<int32_t>(~static_cast<int64_t>(HeapBlock::kBlockSize - 1)));
+    a_.mov(RCX, o);
+    a_.sub(RCX, R11);
+    a_.cmp_imm(RCX, static_cast<int32_t>(HeapBlock::kHeaderSize));
+    a_.jcc(CC_B, skip);                                       // below the payload: not a cell test_mark knows
+    a_.sub_imm(RCX, static_cast<int32_t>(HeapBlock::kHeaderSize));
+    a_.mov_load32(t, mem(R11, static_cast<int32_t>(HeapBlock::jit_magic_offset())));
+    a_.imul64(RCX, t);
+    a_.mov(t, RCX);
+    a_.shr_imm(t, 32);                                        // the slot index
+    a_.cmp32_load(t, mem(R11, static_cast<int32_t>(HeapBlock::jit_capacity_offset())));
+    a_.jcc(CC_AE, skip);
+    a_.mov(RCX, t);
+    a_.shr_imm(RCX, 6);
+    static_assert(HeapBlock::jit_bits_stride() == 16, "the mark words are 16 bytes apart");
+    a_.shl_imm(RCX, 4);
+    a_.add(RCX, R11);
+    a_.mov_load(RCX, mem(RCX, static_cast<int32_t>(HeapBlock::jit_mark_word_offset())));
+    a_.bt(RCX, t);                                            // bt masks the index to the word's 64 bits
+    a_.pop(t);
+    a_.jcc(CC_B, call);                                       // marked: the full barrier
+    a_.jmp(back);
+    a_.bind(skip);
+    a_.pop(t);
+    a_.jmp(back);
+    a_.bind(call);
 }
 
 inline void Emitter::emit_env_barrier_check(int32_t val_node, Reg v) {
@@ -5982,9 +6122,10 @@ inline void Emitter::emit_env_barrier_check(int32_t val_node, Reg v) {
     Label& cold = new_label();
     Label& back = new_label();
     a_.mov(RCX, v);
-    a_.shr_imm(RCX, 52);
-    a_.cmp32_imm(RCX, 0x7FF);
-    a_.jcc(CC_E, cold);
+    a_.shr_imm(RCX, 48);
+    a_.sub32_imm(RCX, 0x7FF4);
+    a_.cmp32_imm(RCX, 5);
+    a_.jcc(CC_BE, cold);
     a_.bind(back);
     cold_.push_back([this, v, &cold, &back]() {
         a_.bind(cold);
@@ -7635,6 +7776,72 @@ inline void Emitter::emit_node(int32_t id) {
         if (store) {
             a_.cmp8_mem_imm(mem(RCX, static_cast<int32_t>(JitLookupLayout::writable())), 0);
             a_.jcc(CC_E, dl);
+            // The store made here for a value that holds no cell (a number, a boolean, undefined): what the helper does for it, without the call. A value that may hold
+            // a cell, and any entry that does not pass a check, goes to the helper (which records the cell for the collector).
+            Label& slow = new_label();
+            Label& not_slot = new_label();
+            const Node& vn = g_.n[n.a];
+            bool no_cell = vn.op == K::BoxF64 || vn.op == K::BoxBool;
+            if (vn.op == K::ConstTagged) {
+                Value c;
+                std::memcpy(&c, &vn.imm, 8);
+                no_cell = c.is_undefined() || c.is_null() || c.is_number() || c.is_boolean();
+            }
+            if (!no_cell) {
+                a_.mov(RAX, v);
+                a_.shr_imm(RAX, 48);
+                a_.sub32_imm(RAX, 0x7FF4);
+                a_.cmp32_imm(RAX, 5);
+                a_.jcc(CC_BE, slow);
+            }
+            a_.cmp8_mem_imm(mem(RCX, static_cast<int32_t>(JitLookupLayout::kind())), JitLookupLayout::kSlot);
+            a_.jcc(CC_NE, not_slot);
+            a_.mov_load(RAX, mem(RCX, static_cast<int32_t>(JitLookupLayout::slot())));
+            a_.mov_store(mem(RAX), v);
+            a_.jmp(done);
+            a_.bind(not_slot);
+            const auto& flags = JitObjectLayout::descriptor_flags();
+            // The binding object, which both object forms need, still without a shape (a dictionary global) or with the entry's shape.
+            a_.mov_load(R11, mem(RCX, static_cast<int32_t>(JitLookupLayout::env())));
+            a_.mov_load(R11, mem(R11, static_cast<int32_t>(JitEnvLayout::binding_object())));
+            a_.test(R11, R11);
+            a_.jcc(CC_E, slow);
+            a_.mov_imm64(RAX, reinterpret_cast<uint64_t>(JitObjectLayout::descriptor_epoch_addr()));
+            a_.mov_load(RAX, mem(RAX));
+            a_.cmp_load(RAX, mem(RCX, static_cast<int32_t>(JitLookupLayout::descriptor_epoch())));
+            a_.jcc(CC_NE, slow);
+            a_.mov_load(RAX, mem(R11, static_cast<int32_t>(JitObjectLayout::shape())));
+            a_.shr_imm(RAX, 5);
+            a_.shl_imm(RAX, 5);
+            Label& shape_form = new_label();
+            if (flags.byte != SIZE_MAX) {
+                a_.cmp8_mem_imm(mem(RCX, static_cast<int32_t>(JitLookupLayout::kind())), JitLookupLayout::kDict);
+                a_.jcc(CC_NE, shape_form);
+                a_.test(RAX, RAX);
+                a_.jcc(CC_NE, slow);                     // it must still have no shape
+                a_.mov_load(RAX, mem(RCX, static_cast<int32_t>(JitLookupLayout::dict_desc())));
+                a_.cmp8_mem_imm(mem(RAX, static_cast<int32_t>(JitObjectLayout::descriptor_type())), 0);
+                a_.jcc(CC_NE, slow);                     // a data descriptor
+                a_.test8_mem_imm(mem(RAX, static_cast<int32_t>(JitObjectLayout::descriptor_attributes())), static_cast<uint8_t>(PropertyAttributes::Writable));
+                a_.jcc(CC_E, slow);                      // that is writable
+                a_.movzx8_load(R11, mem(RAX, static_cast<int32_t>(flags.byte)));
+                a_.and32_imm(R11, flags.has_value | flags.cached);
+                a_.cmp32_imm(R11, flags.has_value);
+                a_.jcc(CC_NE, slow);                     // that holds a value no cache has copied
+                a_.mov_store(mem(RAX, static_cast<int32_t>(JitObjectLayout::descriptor_value())), v);
+                a_.jmp(done);
+            }
+            a_.bind(shape_form);
+            a_.cmp8_mem_imm(mem(RCX, static_cast<int32_t>(JitLookupLayout::kind())), JitLookupLayout::kShape);
+            a_.jcc(CC_NE, slow);
+            a_.cmp_load(RAX, mem(RCX, static_cast<int32_t>(JitLookupLayout::obj_shape())));
+            a_.jcc(CC_NE, slow);
+            a_.mov_load32(RAX, mem(RCX, static_cast<int32_t>(JitLookupLayout::obj_slot_index())));
+            a_.and_imm(RAX, 0xFFFF);                     // the kind and the flag lie after the index
+            a_.mov_load(R11, mem(R11, static_cast<int32_t>(JitObjectLayout::butterfly())));
+            a_.mov_store(mem_idx(R11, RAX, 8, 0), v);
+            a_.jmp(done);
+            a_.bind(slow);
         } else {
             a_.cmp8_mem_imm(mem(RCX, static_cast<int32_t>(JitLookupLayout::kind())), JitLookupLayout::kSlot);
             a_.jcc(CC_E, done);

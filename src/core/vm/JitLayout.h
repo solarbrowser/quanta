@@ -21,6 +21,8 @@
 #include "quanta/core/runtime/TypedArray.h"
 #include "quanta/core/vm/Bytecode.h"
 #include <cstddef>
+#include <cstring>
+#include <new>
 #include <memory>
 #include <tuple>
 #include <cstdint>
@@ -281,6 +283,35 @@ struct JitObjectLayout {
     static size_t butterfly() { return offsetof(Object, butterfly_); } // Value* to shape slot 0
     static size_t descriptor_type() { return offsetof(PropertyDescriptor, type_); }       // 0: a data descriptor
     static size_t descriptor_value() { return offsetof(PropertyDescriptor, value_); }
+    static size_t descriptor_attributes() { return offsetof(PropertyDescriptor, attributes_); }
+    // Where the bit fields of a descriptor sit, found once by setting each one on a blank descriptor (the layout of bit fields is the compiler's): the byte that holds
+    // has_value_ and value_cached_, with the mask of each. The byte is SIZE_MAX when the two do not share one, and the store a unit makes to a dictionary global then goes
+    // through the helper.
+    struct DescriptorFlags { size_t byte; uint8_t has_value; uint8_t cached; };
+    static const DescriptorFlags& descriptor_flags() {
+        static const DescriptorFlags f = [] {
+            alignas(PropertyDescriptor) unsigned char a[sizeof(PropertyDescriptor)];
+            alignas(PropertyDescriptor) unsigned char b[sizeof(PropertyDescriptor)];
+            alignas(PropertyDescriptor) unsigned char c[sizeof(PropertyDescriptor)];
+            std::memset(a, 0, sizeof a); std::memset(b, 0, sizeof b); std::memset(c, 0, sizeof c);
+            new (a) PropertyDescriptor();
+            auto* pb = new (b) PropertyDescriptor();
+            auto* pc = new (c) PropertyDescriptor();
+            pb->has_value_ = !reinterpret_cast<PropertyDescriptor*>(a)->has_value_;
+            pc->value_cached_ = true;
+            DescriptorFlags r{SIZE_MAX, 0, 0};
+            size_t hb = SIZE_MAX, cb = SIZE_MAX;
+            uint8_t hm = 0, cm = 0;
+            for (size_t i = 0; i < sizeof(PropertyDescriptor); ++i) {
+                if (a[i] != b[i]) { if (hb != SIZE_MAX || __builtin_popcount(a[i] ^ b[i]) != 1) return r; hb = i; hm = static_cast<uint8_t>(a[i] ^ b[i]); }
+                if (a[i] != c[i]) { if (cb != SIZE_MAX || __builtin_popcount(a[i] ^ c[i]) != 1) return r; cb = i; cm = static_cast<uint8_t>(a[i] ^ c[i]); }
+            }
+            if (hb == SIZE_MAX || hb != cb || reinterpret_cast<PropertyDescriptor*>(c)->value_cached_ != true) return r;
+            r.byte = hb; r.has_value = hm; r.cached = cm;
+            return r;
+        }();
+        return f;
+    }
     static size_t function_closure_environment() { return offsetof(Function, closure_environment_); }
     static size_t function_executable() { return offsetof(Function, executable_); }   // FunctionExecutable* (the ref holds only it)
     static constexpr uint64_t kHasDescriptors = Object::kHasDescriptors;

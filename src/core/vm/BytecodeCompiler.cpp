@@ -7883,7 +7883,9 @@ void BytecodeCompiler::emit(Op op) {
         op == Op::ResolveSuperBase || op == Op::SuperCall || op == Op::SuperCallSpread) {
         chunk_->uses_this = true;
         if (op != Op::LdaThis) chunk_->uses_super = true;
+        if (op == Op::SetSuper || op == Op::SuperCall || op == Op::SuperCallSpread) chunk_->super_via_ctx = true;
     }
+    if (op == Op::SetSuperKeyed || op == Op::ThrowSuperDelete) chunk_->super_via_ctx = true;
     if (op == Op::Await || op == Op::AsyncIteratorNextOrJump ||
         op == Op::AsyncIteratorClose || op == Op::DisposeScope) {
         chunk_->has_await = true;

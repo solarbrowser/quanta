@@ -1091,6 +1091,20 @@ Value get_named(Context& ctx, const Value& receiver, const std::string& name,
         return obj->get_property(name);
     }
 
+    // An own data property of a dictionary-mode ordinary object, read where it is (the store's counterpart in set_named).
+    if (obj->get_type() == Object::ObjectType::Ordinary && !obj->get_shape() && !name.empty() && !(name[0] >= '0' && name[0] <= '9') && name[0] != '#') {
+        const PropertyDescriptor* pd = obj->find_descriptor_override(name);
+        if (pd && pd->is_data_descriptor()) return pd->get_value();
+        // Not an own property of a dictionary (one of the map's own keys, a descriptor map always exists there): with
+        // an ordinary chain that does not name it either, the read is undefined -- `(counts[w] | 0) + 1` on a new word.
+        if (!pd && obj->has_any_descriptor_override()) {
+            bool absent = true;
+            for (Object* p = obj->get_prototype(); p; p = p->get_prototype()) {
+                if (p->get_type() != Object::ObjectType::Ordinary || p->has_own_property(name)) { absent = false; break; }
+            }
+            if (absent) return Value();
+        }
+    }
     if (!fb_slot) {
         Value remembered;
         if (chain_probe(obj, name, remembered)) return remembered;
@@ -1571,6 +1585,17 @@ void set_named(Context& ctx, const Value& receiver, const std::string& name,
         if (ctx.has_exception()) return;
         if (!ok && ctx.is_strict_mode()) ctx.throw_type_error(strict_store_failure(obj, name));
         return;
+    }
+    // An own writable data property of a dictionary-mode ordinary object (one used as a hash map: `counts[word] = ...`): the
+    // value is written where it lives. The general path asked the descriptor map for the same key five times on the way.
+    // A descriptor some cache holds the value of (value_cached) and an index name are left to it.
+    if (obj->get_type() == Object::ObjectType::Ordinary && !obj->get_shape() && !name.empty() && !(name[0] >= '0' && name[0] <= '9') && name[0] != '#') {
+        PropertyDescriptor* pd = obj->find_descriptor_override(name);
+        if (pd && pd->is_data_descriptor() && pd->is_writable() && !pd->value_cached()) {
+            pd->set_value(value);
+            return;
+        }
+        if (!pd && obj->try_add_dictionary_data(name, value)) return;
     }
     bool ordinary_recv = plain_receiver(obj);
     // Same epoch-trusting fast path as get_named's own -- skips
@@ -2908,6 +2933,12 @@ static bool arrow_env_ok(Function* fn) {
     return !fn->has_own_property("__contains_eval__") && !fn->has_own_property("__in_cfi__");
 }
 
+// A method that reads super only through its own home object and its frame's `this` (super.x, super[k], not a super store or call), makes no closure
+// that could reach for super through the environment, and is no class constructor or arrow: its frame need not be the general call's.
+inline bool super_frame_ok(const FunctionExecutable& exe, const BytecodeChunk& chunk, const Function* fn) {
+    return !chunk.super_via_ctx && exe.fast_no_closures && !chunk.has_nested_closures && !chunk.needs_own_context && !fn->is_arrow() && !fn->is_class_constructor();
+}
+
 [[gnu::noinline]] uint8_t inline_classify(const FunctionExecutable& exe, const BytecodeChunk& chunk, Function* fn, bool baseline_compiled = false) {
     // Decided by the body alone, so it does not wait for the JIT: a leaf is answered without ever
     // running, which means nothing ever moves its jit_state off "not seen yet".
@@ -2927,7 +2958,7 @@ static bool arrow_env_ok(Function* fn) {
     uint8_t v = kInlineNever;
     const bool declined = chunk.jit_state == 2 || undecided_loop || baseline_compiled || chunk.bl_compiled;      // (a chunk the baseline compiler has: the verdict is what a direct call of it needs)
     if (declined && !chunk.env_mode && chunk.register_count <= kInlineMaxRegs &&
-        !exe.fast_uses_super && !exe.fast_leaf) {
+        (!exe.fast_uses_super || super_frame_ok(exe, chunk, fn)) && !exe.fast_leaf) {
         v = kInlineOk | (strict ? kInlineStrict : 0) | (exe.fast_uses_this ? kInlineWantsThis : 0);
     } else if (declined && chunk.env_mode && chunk.env && chunk.register_count <= kInlineMaxRegs &&
                exe.fast_env_gate && (exe.fast_no_closures || exe.fast_shared_ctx) && (!fn->is_arrow() || arrow_env_ok(fn)) &&
@@ -3126,6 +3157,8 @@ template <bool NoteCall = true>
     }
     if (UNLIKELY(verdict & kInlineEnv))
         return inline_call_enter_env(fp, ctx, fn, exe, chunk, argv, argc, this_value, return_pc, out, verdict, existing, rebuild);
+    // (A body that reads super does it through the function's home object: a closure of the chunk that has none is the general path's.)
+    if (UNLIKELY(exe.fast_uses_super) && !fn->class_slots().home_object) return false;
     const bool offer_loops = UNLIKELY(verdict & kInlineHasOpt);
     // An arrow reads the `this` it was created with, not the receiver, and has a new.target only if it captured one;
     // one that is inside a constructor still waiting for super() is the general path's.
@@ -7445,7 +7478,7 @@ static int decode_ctor_leaf(const BytecodeChunk& c, CtorLeafStore* out) {
     CtorLeafStore st[kCtorLeafMax];
     int n;
     if (UNLIKELY(chunk.ctor_leaf == 0)) {
-        n = (fn->is_class_constructor() || fn->is_arrow() || exe->owner_realm() != g_current_realm) ? -1 : decode_ctor_leaf(chunk, st);
+        n = ((fn->is_class_constructor() && !fn->plain_class_ctor()) || fn->is_arrow() || exe->owner_realm() != g_current_realm) ? -1 : decode_ctor_leaf(chunk, st);
         if (n < 0) { chunk.ctor_leaf = 2; return false; }
         chunk.ctor_leaf = 1;
     } else {

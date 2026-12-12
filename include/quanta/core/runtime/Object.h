@@ -882,6 +882,7 @@ public:
     // Own enumerable keys of a plain object in insertion order, or false when
     // this object is not one of the shapes this can answer for.
     bool for_in_own_keys_fast(std::vector<std::string>& out) const;
+    bool for_in_dictionary_keys_fast(const RareExtras& extras, std::vector<std::string>& out) const;
     // Whether `k` is one of the names the property table carries but no
     // enumeration may surface: an internal "[[...]]" slot, a private field or
     // brand, or a symbol key.
@@ -950,6 +951,9 @@ public:
     // non-ordinary object -- so a false is never a claim that the key is
     // absent, only that this shortcut cannot serve it.
     bool try_read_own_data_slot(const std::string& key, Value& out) const;
+    // For an ordinary object and a plain name (not an index, not a private one): 1 with the value when `key` is an own data property,
+    // 0 when it has no own property of that name at all. -1 for anything else (an accessor, an object of another kind): the general lookup's.
+    int read_plain_own(const std::string& key, Value& out) const;
     // try_read_own_data_slot's slot index, for a caller that wants to cache it.
     // `writable`, when asked for, says whether a plain data write through the
     // slot is allowed: false for a property defined non-writable.
@@ -961,6 +965,9 @@ public:
     // get_property_descriptor() back to back re-scans the same map for the
     // same key with no mutation in between.
     PropertyDescriptor* find_descriptor_override(const std::string& key) const;
+    // A new plain data property on a dictionary-mode ordinary object that nothing on its (ordinary) prototype chain names: added
+    // the way an assignment would add it, with one lookup per object. False, with nothing done, for anything else.
+    bool try_add_dictionary_data(const std::string& key, const Value& value);
     // The value a property keeps in a shape slot, or null. For a reader that took
     // a descriptor straight from the map: when the property has a slot the slot's
     // value is the current one, and the descriptor's copy may be behind.
@@ -1348,6 +1355,9 @@ public:
         return const_cast<HybridDescriptorMap*>(this)->find(key);
     }
     bool count(const std::string& key) const { return find(key) != nullptr; }
+    // Whether inserting a new key leaves every present entry where it is: true unless the insert is the one that spills the
+    // inline entries into the overflow map (an overflow node never moves, and an inline insert appends).
+    bool insert_keeps_addresses() const { return overflow_ || inline_count_ < kInlineCapacity; }
 
     // Asked once per prototype per for-in, where the answer for every
     // built-in prototype is "no" -- so it must not allocate or build keys.
@@ -1792,6 +1802,11 @@ public:
         std::vector<PrivateKey> field_keys;
         uint32_t private_field_count = 0;
         bool field_keys_ready = false;
+        // A class whose fields are all public and written with a literal: the shapes an instance goes through,
+        // learned from the first one built (from the shape it had then), so the next ones skip the keyed lookups.
+        int8_t const_fields_state = 0;      // 0 not learned yet, 1 learned, -1 not such a class
+        Shape* const_fields_from = nullptr;
+        std::vector<Shape*> const_fields_to;
         std::string pm_brand_slot;
         bool is_default_ctor = false;
         bool super_is_null = false;         // `extends null`: derived, but super() cannot succeed
@@ -2130,6 +2145,8 @@ public:
     // Runs them against a freshly built instance: spec 7.3.32 DefineField, so
     // an own property each time, never a set through the prototype.
     void initialize_instance_fields(Context& ctx, Object* instance) const;
+    bool init_const_fields_fast(Object* instance) const;
+    void learn_const_fields(Shape* from, std::vector<Shape*>&& to) const;
     // InitializeInstanceElements for a base class: its private-method brand and
     // its fields, put on an object that already exists. [[Construct]] does this
     // for the class it builds; a base class run as some derived class's super
@@ -2147,6 +2164,7 @@ public:
     Object* private_brands() const { return class_slots().private_brands; }
     const std::string& pm_brand_slot() const { return class_slots().pm_brand_slot; }
     bool is_default_ctor() const { return class_slots().is_default_ctor; }
+    bool has_empty_default_body() const;
     bool super_is_null() const { return class_slots().super_is_null; }
     bool is_static_method() const { return class_slots().is_static_method; }
     // Derived in the spec sense: `extends <anything>`, `extends null` included.
@@ -2269,6 +2287,13 @@ public:
     bool stackless_constructible() const {
         return is_constructor_ && !is_native_ && executable_ && executable_->fast_gate &&
                get_function_kind() == FunctionKind::Plain && !is_derived_ctor() && !is_default_ctor();
+    }
+    // A base class constructor with no fields and no private methods: its `new` is the `new` of a strict function
+    // (InitializeInstanceElements has nothing to do), so the fast roads that take a plain constructor take it too.
+    bool plain_class_ctor() const { return is_class_constructor() && !is_derived_ctor() && pm_brand_slot().empty() && !field_initializers(); }
+    // A base class constructor whose fields are all public literals, with the shapes they give an instance learned (init_const_fields_fast).
+    bool const_fields_class() const {
+        return is_class_constructor() && !is_derived_ctor() && pm_brand_slot().empty() && field_initializers() && class_slots().const_fields_state == 1;
     }
     Object* new_construct_object(Object* pending_proto);
     Value construct_general(Context& ctx, std::span<const Value> args);

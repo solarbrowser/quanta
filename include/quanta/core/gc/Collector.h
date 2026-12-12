@@ -9,6 +9,7 @@
 
 #include "quanta/core/gc/Heap.h"
 #include "quanta/core/vm/FixedArray.h"
+#include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <vector>
@@ -63,6 +64,9 @@ public:
     // True between an incremental major cycle's first slice and its last;
     // read directly by safepoint() above and by the barriers in Collector.cpp.
     static constinit thread_local bool major_in_progress_;
+    // How many threads have a major cycle open: what the optimizing tier's inline barrier filter reads, since it cannot reach a thread-local flag. More than the
+    // running thread's own state (another thread's cycle counts too), so it only sends a store to the full barrier, which asks the thread-local flag again.
+    static inline std::atomic<uint32_t> majors_open_{0};
 
     // Counts the points at which cells may be freed: the start of every minor
     // collection, of every major's sweep, and of a heap's teardown. A cache that
@@ -126,6 +130,7 @@ public:
     // True between a major cycle's first slice and its last (quiescence).
     // No minor collection runs while true.
     static bool major_in_progress() { return major_in_progress_; }
+    static const std::atomic<uint32_t>* majors_open_addr() { return &majors_open_; }
 
     // The collector's own major-generation counter (bumped, skipping 0, each
     // time a new major cycle opens). 0 is permanently reserved and never

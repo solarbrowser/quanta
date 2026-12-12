@@ -133,7 +133,11 @@ public:
     void clear_remembered_atomic(const void* p) {
         const size_t idx = slot_index(p);
         if (idx == SIZE_MAX) return;
-        __atomic_fetch_and(&h_.remembered_bitmap[idx / 64], ~(1ULL << (idx % 64)), __ATOMIC_RELAXED);
+        // Read first: nearly every cell a major marks was never remembered, and a locked read-modify-write of the word for each
+        // one (the parallel markers all doing it, on the same header lines) cost more than the marking around it.
+        const uint64_t bit = 1ULL << (idx % 64);
+        if (!(__atomic_load_n(&h_.remembered_bitmap[idx / 64], __ATOMIC_RELAXED) & bit)) return;
+        __atomic_fetch_and(&h_.remembered_bitmap[idx / 64], ~bit, __ATOMIC_RELAXED);
     }
 
     bool test_mark(const void* p) const {
@@ -151,7 +155,9 @@ public:
     void clear_remembered(const void* p) {
         const size_t idx = slot_index(p);
         if (idx == SIZE_MAX) return;
-        h_.remembered_bitmap[idx / 64] &= ~(1ULL << (idx % 64));
+        uint64_t& w = h_.remembered_bitmap[idx / 64];
+        const uint64_t bit = 1ULL << (idx % 64);
+        if (w & bit) w &= ~bit;   // only written when set: the line stays clean for the many cells never remembered
     }
 
     // fn(cell_base, marked) for every allocated cell in this block.
@@ -231,6 +237,11 @@ private:
 public:
     static constexpr size_t kHeaderSize  = (sizeof(Header) + kCellAlign - 1) & ~(kCellAlign - 1);
     static constexpr size_t kPayloadSize = kBlockSize - kHeaderSize;
+    // Where the optimizing tier's inline barrier filter finds what test_mark reads (the header is the block's only member, at its start).
+    static constexpr size_t jit_magic_offset() { return offsetof(Header, cell_size_magic); }
+    static constexpr size_t jit_capacity_offset() { return offsetof(Header, capacity); }
+    static constexpr size_t jit_mark_word_offset() { return offsetof(Header, bm) + offsetof(Header::Bits, mark); }
+    static constexpr size_t jit_bits_stride() { return sizeof(Header::Bits); }
 
 private:
     char*  payload_start()            { return reinterpret_cast<char*>(this) + kHeaderSize; }
