@@ -462,6 +462,25 @@ inline void config_init() {
 }
 
 
+// A property of one object that a unit reads as a constant (a method of String.prototype, of a builtin namespace) is the unit's while the descriptor epoch stands. The epoch moves for any object's new descriptor, anywhere, so when it
+// has moved the property itself is looked at: the same function still there means the unit goes on (and the cell takes the new epoch). Cells live as long as
+// the thread: a unit that is dropped leaves its few words behind.
+struct HeldPropertyGuard { uint64_t epoch; Object* holder; const std::string* key; uint64_t bits; };
+inline HeldPropertyGuard* make_held_property_guard(uint64_t epoch, Object* holder, const std::string* key, const Value& value) {
+    static thread_local std::deque<HeldPropertyGuard> cells;
+    cells.push_back({epoch, holder, key, std::bit_cast<uint64_t>(value)});
+    return &cells.back();
+}
+inline QUANTA_JIT_ABI uint64_t helper_held_property(HeldPropertyGuard* guard) noexcept {
+    // Marked as held again, as the interpreter's cache marks it: only a marked value moves the epoch when it is assigned, and one assigned since it was
+    // first held is not to be held at all.
+    if (!guard->holder->note_descriptor_value_cached(*guard->key)) return 0;
+    const PropertyDescriptor d = guard->holder->get_property_descriptor(*guard->key);
+    if (!d.is_data_descriptor() || std::bit_cast<uint64_t>(d.get_value()) != guard->bits) return 0;
+    guard->epoch = Object::descriptor_epoch();
+    return 1;
+}
+
 class Builder {
 public:
     using Site = std::pair<const BytecodeChunk*, uint32_t>;
@@ -1624,7 +1643,7 @@ inline bool Builder::translate_fast(const Insn& in, bool& ended) {
             uint64_t rbits;
             std::memcpy(&rbits, &rv, 8);
             guarded(K::CheckBits, Rep::None, tagged(value(rcv)), -1, 0, rbits);
-            epoch_guard(1, fb.own_desc_epoch());
+            epoch_guard(2, reinterpret_cast<uint64_t>(make_held_property_guard(fb.own_desc_epoch(), r, F().chunk->names[u16(pc + 2)], fb.own_desc_value())));
             const int32_t v = const_of(fb.own_desc_value());
             set(acc(), v);
             if (fused) set(dst, v);
@@ -1635,7 +1654,7 @@ inline bool Builder::translate_fast(const Insn& in, bool& ended) {
             fb.prim_proto() == Context::primitive_prototype(Context::PrimitiveKind::String) && fb.prim_desc_epoch() == Object::descriptor_epoch()) {
             if (!object_value(value(rcv))) return false;
             guarded(K::CheckObj, Rep::Ptr, tagged(value(rcv)), -1, 2);
-            epoch_guard(1, fb.prim_desc_epoch());
+            epoch_guard(2, reinterpret_cast<uint64_t>(make_held_property_guard(fb.prim_desc_epoch(), fb.prim_proto(), F().chunk->names[u16(pc + 2)], fb.prim_value())));
             const int32_t v = const_of(fb.prim_value());
             set(acc(), v);
             if (fused) set(dst, v);
@@ -7980,6 +7999,31 @@ inline void Emitter::emit_node(int32_t id) {
     }
     case K::CheckEpoch: {
         Label& dl = deopt_label(n.state);
+        if (n.aux == 2) {
+            auto* guard = reinterpret_cast<HeldPropertyGuard*>(n.imm);
+            Label& moved = new_label();
+            Label& back = new_label();
+            a_.mov_imm64(RCX, reinterpret_cast<uint64_t>(JitObjectLayout::descriptor_epoch_addr()));
+            a_.mov_load(RCX, mem(RCX));
+            a_.mov_imm64(RDX, reinterpret_cast<uint64_t>(&guard->epoch));
+            a_.mov_load(RDX, mem(RDX));
+            a_.cmp(RCX, RDX);
+            a_.jcc(CC_NE, moved);
+            a_.bind(back);
+            Label* out = &dl;
+            cold_.push_back([this, guard, out, &moved, &back]() {
+                a_.bind(moved);
+                int32_t bytes;
+                save_live(bytes);
+                a_.mov_imm64(abi::A0, reinterpret_cast<uint64_t>(guard));
+                call_c(reinterpret_cast<const void*>(&helper_held_property));
+                restore_live(bytes);
+                a_.test(RAX, RAX);
+                a_.jcc(CC_E, *out);
+                a_.jmp(back);
+            });
+            return;
+        }
         a_.mov_imm64(RCX, reinterpret_cast<uint64_t>(n.aux ? JitObjectLayout::descriptor_epoch_addr() : JitObjectLayout::proto_epoch_addr()));
         a_.mov_load(RCX, mem(RCX));
         a_.mov_imm64(RDX, n.imm);
