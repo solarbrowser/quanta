@@ -2942,6 +2942,18 @@ struct NativeThunk {
 inline thread_local std::unordered_map<const BytecodeChunk*, NativeThunk*> g_native_by_chunk;
 inline thread_local std::unordered_map<uint64_t, std::unique_ptr<NativeThunk>> g_native_thunks;
 inline NativeThunk* native_thunk_make(Frame& caller, Function* fn, const Value& this_value, const Value* argv, uint32_t argc, bool construct);
+// A thunk roots the functions it stands on. Those of a heap being retired are dead, and so is the thunk: nothing can call it again.
+inline void forget_thunks_of(const Heap* heap) noexcept {
+    for (auto it = g_native_thunks.begin(); it != g_native_thunks.end();) {
+        NativeThunk* nt = it->second.get();
+        bool dying = false;
+        if (nt) for (const Value& v : nt->held) if (v.is_function() && HeapBlock::from_cell(static_cast<const Object*>(v.as_function()))->heap() == heap) { dying = true; break; }
+        if (!dying) { ++it; continue; }
+        for (auto& [ic, way] : nt->ics) ic->fn_bits[way] = 0;
+        std::erase_if(g_native_by_chunk, [nt](const auto& entry) { return entry.second == nt; });
+        it = g_native_thunks.erase(it);
+    }
+}
 inline QUANTA_JIT_ABI uint64_t native_exit(Frame* f, uint64_t status, JitRt* rt) noexcept;
 inline bool native_thunk_rebuild(Frame& caller, NativeThunk& t, Function* fn, const Value& this_value, const Value* argv, uint32_t argc);
 bool opt_reclaim();

@@ -43,6 +43,8 @@ public:
 
     Heap();
     ~Heap();
+    // Collector::retire_heap has been run on it: everything in it is dead.
+    [[nodiscard]] bool retired() const { return retired_; }
 
     Heap(const Heap&) = delete;
     Heap& operator=(const Heap&) = delete;
@@ -84,11 +86,16 @@ public:
     // Value bits -> live cell base, or nullptr. Interior pointers resolve
     // for block cells; large cells match on their payload range.
     static ProbeResult probe_word(uint64_t word);
-    // While a heap is being retired (Collector::retire_heap) a stale word that
+    // From the moment a heap is being retired (Collector::retire_heap) a stale word that
     // resolves into it is not a root: its owner is gone, and tracing what it
     // names would follow pointers into contexts that were freed with it. Only
-    // the precise roots still reach it.
-    static void set_retiring(Heap* heap) { retiring_ = heap; }
+    // the precise roots still reach it. For good, not for that collection alone: the
+    // cells stay where they are, and a word left on the stack can name one at any
+    // later collection of another heap.
+    static void set_retiring(Heap* heap) {
+        retiring_ = heap;
+        if (heap) { heap->retired_ = true; any_retired_ = true; }
+    }
     // True while a heap is being retired: everything in it is dying, so nothing may keep it alive.
     static bool is_retiring() { return retiring_ != nullptr; }
 
@@ -312,6 +319,8 @@ private:
 
     static constinit thread_local Heap* active_;
     static constinit thread_local Heap* retiring_;
+    static constinit thread_local bool any_retired_;
+    bool retired_ = false;
     static constinit thread_local bool gc_requested_;
     static constinit thread_local size_t bytes_since_major_;
     static constinit thread_local size_t live_after_major_;

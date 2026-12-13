@@ -28,6 +28,7 @@
 #include "quanta/core/runtime/Generator.h"
 #include "quanta/core/modules/ModuleLoader.h"
 #include "quanta/parser/FunctionExecutable.h"
+#include "quanta/core/vm/Bytecode.h"
 #include "quanta/core/runtime/MapSet.h"
 #include "quanta/core/runtime/Promise.h"
 #include "quanta/core/runtime/ProxyReflect.h"
@@ -1990,6 +1991,7 @@ std::chrono::microseconds next_slice_budget() {
 void Collector::retire_heap(Heap* heap) {
     ++sweep_generation_;
     Heap::set_retiring(heap);
+    jit_forget_heap(heap);
     collect();
     Heap::set_retiring(nullptr);
 }

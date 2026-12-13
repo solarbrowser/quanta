@@ -12468,6 +12468,8 @@ void jit_forget_cells(JitCode* code) noexcept {
     for (JitIC& ic : code->ics) ic = JitIC{};
 }
 
+void jit_forget_heap(const Heap* heap) noexcept { VM::jit::forget_thunks_of(heap); }
+
 void jit_trace(const JitCode* code, Visitor& v) {
     for (const JitIC& ic : code->ics) {
         if (ic.kind == JitIC::Empty || ic.kind == JitIC::Own) continue;
@@ -12477,11 +12479,14 @@ void jit_trace(const JitCode* code, Visitor& v) {
     }
     // The optimizing tier's property accesses through the runtime learn into the feedback of the function they were compiled in, an inlined callee's included: the unit keeps
     // those functions alive (and so the executables that hold the feedback, which is traced through them).
+    // (Code compiled in a runtime that has been torn down stays where it is and never runs again; the functions it names are dead with their heap, and
+    // tracing one would follow it into the contexts freed with that runtime.)
+    auto keep = [&v](Object* fn) { if (fn && !HeapBlock::from_cell(fn)->heap()->retired()) v.visit_object(fn); };
     for (const auto& unit : code->opt_units)
         for (const auto& desc : unit.rtdescs)
-            if (desc->owner) v.visit_object(static_cast<Object*>(desc->owner));
+            if (desc->owner) keep(static_cast<Object*>(desc->owner));
     for (const auto& unit : code->opt_units)
-        for (Function* fn : unit.inl_keep) v.visit_object(reinterpret_cast<Object*>(fn));
+        for (Function* fn : unit.inl_keep) keep(reinterpret_cast<Object*>(fn));
 }
 }
 
