@@ -203,6 +203,7 @@ struct Func {
     Function* gbody = nullptr;           // (a forwarding constructor) the method whose body is inlined
     bool gctor = false;                  // a constructor of no plan: the object is made plain and the body is inlined as a function's
     bool ctor = false;                   // a constructor run for `new`: private to the new object, so a deoptimization leaves through the `new` itself
+    bool derived = false;                // ... of a derived class: its super() is a call site too
     int32_t plan = -1;                   // its entry in Graph::ctors
     bool sloppy_this = false;            // reads a sloppy `this`: only an object may reach it as it is
     bool mixed_strict = false;           // runs in the other strictness than the unit's context: what would ask the context which (a store the runtime makes) is not compiled
@@ -254,6 +255,9 @@ struct Graph {
     std::vector<Block> b;
     struct CtorPlan {
         std::vector<std::pair<uint32_t, uint32_t>> stores;
+        // A derived class constructor: the stores of the body its super() runs, which is inlined into it on the same object.
+        const BytecodeChunk* parent_chunk = nullptr;
+        std::vector<std::pair<uint32_t, uint32_t>> parent_stores;
         uint64_t proto_epoch = 0;
         JitCode::OptUnit::NewDesc* desc = nullptr;
         // A constructor that only forwards to `this.<name>.apply(this, arguments)` (Prototype.js's Class.create):
@@ -1859,7 +1863,8 @@ inline bool Builder::translate_fast(const Insn& in, bool& ended) {
             // `this.name = value` in an inlined constructor: the object already has its final shape.
             uint32_t slot = 0;
             bool found = false;
-            for (auto& [spc, sslot] : g_.ctors[F().plan].stores) if (spc == pc) { slot = sslot; found = true; }
+            const Graph::CtorPlan& cp = g_.ctors[F().plan];
+            for (auto& [spc, sslot] : F().chunk == cp.parent_chunk ? cp.parent_stores : cp.stores) if (spc == pc) { slot = sslot; found = true; }
             if (!found || resolve(value(rcv)) != resolve(value(static_cast<uint32_t>(F().this_var)))) return false;
             const int32_t obj = guarded(K::CheckObj, Rep::Ptr, tagged(value(rcv)));
             const int32_t val = tagged(value(acc()));
@@ -2112,6 +2117,17 @@ inline bool Builder::translate_fast(const Insn& in, bool& ended) {
     }
     case Op::CallViaFunctionCallWide:
         return call_via(in);
+    case Op::SuperCall: {
+        const int32_t callee = site_of(cf_, pc);
+        if (callee < 0) return false;
+        if (!inline_enter(in, callee, ended)) {
+            if (!g_.failed_site.first) g_.failed_site = {F().chunk, pc};
+            fail("super() could not be entered");
+            g_.b[cb_].term.kind = T::Bail;
+            ended = true;
+        }
+        return true;
+    }
     case Op::CallViaFunctionCall: {
         const int32_t callee = site_of(cf_, pc);
         if (callee < 0) {
@@ -2409,7 +2425,7 @@ inline bool Builder::inline_targets(int32_t fi, const Insn& in, std::vector<Func
                 Graph::CtorPlan plan;
                 uint32_t n = 0;
                 const bool sc = fn->stackless_constructible() && (!fn->is_class_constructor() || fn->plain_class_ctor());
-                const bool ok = sc && ctor_plan(fn, plan, n, false);
+                const bool ok = (sc || fn->derived_frame_ok()) && ctor_plan(fn, plan, n, false);
                 // A class with literal fields: its object is made with them (helper_new_object), and its body inlined as a function's.
                 const bool gsc = sc || (fn->stackless_constructible() && fn->const_fields_class());
                 if (config().log) std::fprintf(stderr, "[opt] new at pc %u: constructible=%d plan=%d (%s, plan.inner %s)\n", in.pc, sc, ok, fn->get_name().c_str(), plan.inner ? plan.inner->get_name().c_str() : "-");
@@ -2877,47 +2893,75 @@ inline bool Builder::ctor_plan(Function* fn, Graph::CtorPlan& plan, uint32_t& in
     Object* proto = pv.is_function() ? static_cast<Object*>(pv.as_function()) : pv.is_object() ? pv.as_object() : nullptr;
     if (!proto) return fail_plan(2);
     if (!resolve_forwarder(fn, proto, plan)) return false;
-    const BytecodeChunk& c = plan.inner ? *plan.inner->get_executable()->bytecode_chunk : *exe->bytecode_chunk;
-    if ((c.handlers && !c.handlers->empty()) || c.register_count > kInlineMaxRegs) return fail_plan(1);
-    const uint8_t* code = c.code.data();
-    const uint32_t size = static_cast<uint32_t>(c.code.size());
+    const bool derived = fn->is_class_constructor() && fn->is_derived_ctor();
+    Function* parent = nullptr;
+    if (derived) {
+        if (!fn->derived_frame_ok() || plan.inner) return fail_plan(1);
+        parent = fn->class_slots().super_ctor;
+        if (parent->is_derived_ctor() || (parent->is_class_constructor() ? !parent->plain_class_ctor() : !parent->stackless_constructible())) return fail_plan(1);
+        if (!parent->get_executable() || !parent->get_executable()->bytecode_chunk || parent->get_executable()->owner_realm() != g_current_realm) return fail_plan(1);
+    }
     Shape* from = nullptr;
     Shape* cur = nullptr;
     insns = 0;
     plan.stores.clear();
+    plan.parent_stores.clear();
+    plan.parent_chunk = nullptr;
     plan.proto_epoch = Object::proto_epoch();
-    bool returned = false;
-    std::vector<std::pair<uint32_t, uint32_t>> skipped;
-    for (uint32_t pc = 0; pc < size;) {
-        if (returned || code[pc] >= static_cast<uint8_t>(Op::kCount)) return fail_plan(3);
-        const Op op = static_cast<Op>(code[pc]);
-        if (op_unsupported(op) || op == Op::Throw) return fail_plan(4);
-        // A body that calls is not private to the new object (a call is a step, which an inlined constructor cannot make): the general kind inlines it.
-        if (op == Op::Call || op == Op::CallResolved || op == Op::Construct || op == Op::CallViaFunctionCall || op == Op::CallViaFunctionCallWide || op == Op::CallViaFunctionApply || op == Op::CallSpread) { if (config().log) std::fprintf(stderr, "[opt] ctor body of a %zu-byte chunk has %s at pc %u\n", c.code.size(), op_name(op), pc); return fail_plan(11); }
-        // Forward branches only (a conditional expression computing a value): the code between a branch and its target runs
-        // on some paths and not on others, and a store there would add its property on some paths only.
-        if (const int bp = branch_offset_pos(op); bp >= 0) {
-            const int32_t off = read_i16(code, pc + bp);
-            if (off <= 0) return fail_plan(4);
-            skipped.push_back({pc + 1 + static_cast<uint32_t>(op_operand_bytes(op)), pc + 1 + static_cast<uint32_t>(op_operand_bytes(op)) + static_cast<uint32_t>(off)});
+    // One body's stores, in the order they happen. `super_of`: the body is a derived constructor's, whose one super() runs its parent's here.
+    auto walk = [&](auto& self, const BytecodeChunk& c, std::vector<std::pair<uint32_t, uint32_t>>& stores, Function* super_of) -> bool {
+        if ((c.handlers && !c.handlers->empty()) || c.register_count > kInlineMaxRegs) return fail_plan(1);
+        const uint8_t* code = c.code.data();
+        const uint32_t size = static_cast<uint32_t>(c.code.size());
+        bool returned = false, supered = false, branched = false;
+        std::vector<std::pair<uint32_t, uint32_t>> skipped;
+        for (uint32_t pc = 0; pc < size;) {
+            if (returned || code[pc] >= static_cast<uint8_t>(Op::kCount)) return fail_plan(3);
+            const Op op = static_cast<Op>(code[pc]);
+            if (op_unsupported(op) || op == Op::Throw || op == Op::LdaNewTarget) return fail_plan(4);
+            // A body that calls is not private to the new object (a call is a step, which an inlined constructor cannot make): the general kind inlines it.
+            if (op == Op::Call || op == Op::CallResolved || op == Op::Construct || op == Op::CallViaFunctionCall || op == Op::CallViaFunctionCallWide || op == Op::CallViaFunctionApply || op == Op::CallSpread) { if (config().log) std::fprintf(stderr, "[opt] ctor body of a %zu-byte chunk has %s at pc %u\n", c.code.size(), op_name(op), pc); return fail_plan(11); }
+            // `this` before super() throws, which the inlined copy would not.
+            if (super_of && !supered && (op == Op::LdaThis || op == Op::LdaThisStar)) return fail_plan(4);
+            if (op == Op::SuperCall) {
+                if (!super_of || supered || branched) return fail_plan(4);
+                supered = true;
+                plan.parent_chunk = super_of->get_executable()->bytecode_chunk.get();
+                if (!self(self, *plan.parent_chunk, plan.parent_stores, nullptr)) return false;
+            }
+            // Forward branches only (a conditional expression computing a value): the code between a branch and its target runs
+            // on some paths and not on others, and a store there would add its property on some paths only.
+            if (const int bp = branch_offset_pos(op); bp >= 0) {
+                const int32_t off = read_i16(code, pc + bp);
+                if (off <= 0) return fail_plan(4);
+                branched = true;
+                skipped.push_back({pc + 1 + static_cast<uint32_t>(op_operand_bytes(op)), pc + 1 + static_cast<uint32_t>(op_operand_bytes(op)) + static_cast<uint32_t>(off)});
+            }
+            if (op == Op::Return) returned = true;
+            if (op == Op::SetNamed) {
+                for (auto& [lo, hi] : skipped) if (pc >= lo && pc < hi) return fail_plan(10);
+                const uint32_t fbi = read_u16(code, pc + 4);
+                if (fbi >= c.feedback.size()) return fail_plan(5);
+                const FeedbackBody& fb = c.feedback[fbi].read();
+                if (fb.transition_mega || fb.transition_count == 0) return fail_plan(6);
+                // (A parent's site has met the objects of each class below it: the transition that fits this one.)
+                const FeedbackBody::TransitionEntry* found = nullptr;
+                for (uint32_t i = 0; i < fb.transition_count && !found; i++) {
+                    const FeedbackBody::TransitionEntry& te = fb.transitions[i];
+                    if (te.from_shape && te.to_shape && te.prototype == proto && te.proto_epoch == Object::proto_epoch() && (!cur || te.from_shape == cur)) found = &te;
+                }
+                if (!found) return fail_plan(7);
+                if (!cur) from = found->from_shape;
+                cur = found->to_shape;
+                stores.push_back({pc, found->slot_index});
+            }
+            pc += 1 + static_cast<uint32_t>(op_operand_bytes(op));
+            insns++;
         }
-        if (op == Op::Return) returned = true;
-        if (op == Op::SetNamed) {
-            for (auto& [lo, hi] : skipped) if (pc >= lo && pc < hi) return fail_plan(10);
-            const uint32_t fbi = read_u16(code, pc + 4);
-            if (fbi >= c.feedback.size()) return fail_plan(5);
-            const FeedbackBody& fb = c.feedback[fbi].read();
-            if (fb.transition_mega || fb.transition_count == 0) return fail_plan(6);
-            const FeedbackBody::TransitionEntry& te = fb.transitions[0];
-            if (!te.from_shape || !te.to_shape || te.prototype != proto || te.proto_epoch != Object::proto_epoch()) return fail_plan(7);
-            if (!cur) from = te.from_shape; else if (te.from_shape != cur) return fail_plan(8);
-            cur = te.to_shape;
-            plan.stores.push_back({pc, te.slot_index});
-        }
-        pc += 1 + static_cast<uint32_t>(op_operand_bytes(op));
-        insns++;
-    }
-    if (!returned || plan.stores.empty()) return fail_plan(9);
+        return returned && (!super_of || supered) ? true : fail_plan(9);
+    };
+    if (!walk(walk, plan.inner ? *plan.inner->get_executable()->bytecode_chunk : *exe->bytecode_chunk, plan.stores, parent)) return false;
+    if (!cur) return fail_plan(9);
     if (make_desc) {
         auto d = std::make_unique<JitCode::OptUnit::NewDesc>();
         d->from = from;
@@ -2953,11 +2997,12 @@ inline bool Builder::inline_scan(const Function* scan_fn, const BytecodeChunk& c
 // graph, the reachable ones listed in `added`), its returns wired to the block after the call. Returns its function
 // number, or -1 (with nothing wired) when the callee does not fit the budgets.
 inline int32_t Builder::make_instance(int32_t fi, const Insn& call, Function* target, std::vector<int32_t>& added) {
-    const bool is_ctor = static_cast<Op>(call.op) == Op::Construct;
+    const bool is_super = static_cast<Op>(call.op) == Op::SuperCall;
+    const bool is_ctor = is_super || static_cast<Op>(call.op) == Op::Construct;
     uint32_t n = 0;
     Graph::CtorPlan plan;
     bool generic = false;
-    if (is_ctor && (target->is_class_constructor() && target->field_initializers() ? true : !ctor_plan(target, plan, n, true))) {
+    if (is_ctor && !is_super && (target->is_class_constructor() && target->field_initializers() ? true : !ctor_plan(target, plan, n, true))) {
         plan = Graph::CtorPlan();
         if (!ctor_generic_ok(target, n, &plan)) return -1;
         generic = true;
@@ -3011,8 +3056,13 @@ inline int32_t Builder::make_instance(int32_t fi, const Insn& call, Function* ta
     }
     if (is_ctor && !generic) {
         f.ctor = true;
-        f.plan = static_cast<int32_t>(g_.ctors.size());
-        g_.ctors.push_back(plan);
+        if (is_super) {
+            f.plan = g_.funcs[fi].plan;      // (one object, one plan: the parent's stores are the second list of it)
+        } else {
+            f.derived = target->is_class_constructor() && target->is_derived_ctor();
+            f.plan = static_cast<int32_t>(g_.ctors.size());
+            g_.ctors.push_back(plan);
+        }
     }
     g_.nvars += nregs + nextra;
     g_.funcs.push_back(std::move(f));
@@ -3095,7 +3145,7 @@ inline bool Builder::expand_inline(int32_t blk, std::vector<int32_t>& added) {
     const bool failed_before = avoid_ && avoid_->fallback.count({g_.funcs[fi].chunk, call.pc});
     if (failed_before && !call_fn_ok(fi, call)) return false;      // (it cannot be called through the runtime either: not inlined)
     // A site the profile saw several callees at is the likelier to meet another; one callee only is inlined with a plain check until it is seen to fail.
-    const bool fallback = config().fallback && (failed_before || config().fallback_every || targets.size() >= 2 || (avoid_ && avoid_->fallback_all)) && call_fn_ok(fi, call);
+    const bool fallback = static_cast<Op>(call.op) != Op::SuperCall && config().fallback && (failed_before || config().fallback_every || targets.size() >= 2 || (avoid_ && avoid_->fallback_all)) && call_fn_ok(fi, call);
     if (targets.size() == 1 && !fallback) {
         const int32_t ci = make_instance(fi, call, targets[0], added);
         if (ci < 0) return false;
@@ -3176,17 +3226,20 @@ inline bool Builder::inline_define(const Insn& in, int32_t ci, int32_t fv_in, bo
     const bool via = op == Op::CallViaFunctionCall;
     const bool resolved = op == Op::CallResolved || via;
     const bool construct = op == Op::Construct;
-    const uint32_t callee_r = F().var_base + code[in.pc + 1];
+    const bool is_super = op == Op::SuperCall;
+    const uint32_t callee_r = is_super ? 0 : F().var_base + code[in.pc + 1];
     // `fn.call(thisArg, a, b)`: the receiver is the first of the registers from `start`, the arguments the ones after it.
     if (via && code[in.pc + 3] == 0) return false;
     const uint32_t this_r = via ? F().var_base + code[in.pc + 2] : resolved ? F().var_base + code[in.pc + 2] : 0;
-    const uint32_t start = via ? this_r + 1 : F().var_base + code[in.pc + (resolved ? 3 : 2)];
-    const uint32_t argc = via ? code[in.pc + 3] - 1u : code[in.pc + (resolved ? 4 : 3)];
-    if (callee_r >= F().acc_var || (resolved && this_r >= F().acc_var) || start + argc > F().acc_var) return false;
+    const uint32_t start = is_super ? F().var_base + code[in.pc + 1] : via ? this_r + 1 : F().var_base + code[in.pc + (resolved ? 3 : 2)];
+    const uint32_t argc = is_super ? code[in.pc + 2] : via ? code[in.pc + 3] - 1u : code[in.pc + (resolved ? 4 : 3)];
+    if ((!is_super && callee_r >= F().acc_var) || (resolved && this_r >= F().acc_var) || start + argc > F().acc_var) return false;
     const Func C = g_.funcs[ci];
-    const int32_t fv = fv_in >= 0 ? fv_in : tagged(value(callee_r));
+    const int32_t fv = fv_in >= 0 ? fv_in : is_super ? const_of(Value(C.fnp)) : tagged(value(callee_r));
     int32_t entry_state;
-    if (guard && !(g_.native_thunk && cf_ == 0)) {
+    if (is_super) {
+        entry_state = F().entry_state;      // (a guard in the parent's body leaves through the `new`, as one in this body does)
+    } else if (guard && !(g_.native_thunk && cf_ == 0)) {
         const int32_t chk = guarded(K::CheckFn, Rep::None, fv, -1, C.by_identity ? 1 : 0, reinterpret_cast<uint64_t>(C.by_identity ? static_cast<const void*>(C.fnp) : C.exe));
         g_.n[chk].imm2 = reinterpret_cast<uint64_t>(C.fnp);
         entry_state = g_.n[chk].state;
@@ -3226,6 +3279,8 @@ inline bool Builder::inline_define(const Insn& in, int32_t ci, int32_t fv_in, bo
             const int32_t held = emit(K::LoadHolder, Rep::Tagged, -1, -1, plan.holder_slot, reinterpret_cast<uint64_t>(plan.holder));
             guarded(K::CheckBits, Rep::None, held, -1, 0, plan.inner_bits);
         }
+    } else if (is_super) {
+        thisv = tagged(value(static_cast<uint32_t>(F().this_var)));
     } else {
         thisv = resolved ? tagged(value(this_r)) : const_of(Value());
     }
@@ -3306,6 +3361,9 @@ inline bool Builder::setup_func(int32_t fi, size_t max_insns) {
             std::vector<Function*> ts;
             if (inline_targets(fi, in, ts)) for (Function* t : ts) F().cand.push_back({in.pc, t});
         }
+        // super() of an inlined derived constructor: the parent is the class's own, so nothing is checked at run time.
+        if (F().derived) for (const Insn& in : F().insns)
+            if (static_cast<Op>(in.op) == Op::SuperCall) F().cand.push_back({in.pc, F().fnp->class_slots().super_ctor});
     }
 
     // ---- leaders and loop headers ----
