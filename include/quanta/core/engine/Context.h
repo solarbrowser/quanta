@@ -599,6 +599,20 @@ private:
     void register_typed_array_constructors();
 };
 
+// A call's own CallState, starting as the caller's, in force until the scope ends.
+class CallStateScope {
+public:
+    explicit CallStateScope(Context& ctx) : ctx_(ctx), state_(ctx.call_state()), was_(ctx.swap_call_state(&state_)) {}
+    ~CallStateScope() { ctx_.swap_call_state(was_); }
+    CallStateScope(const CallStateScope&) = delete;
+    CallStateScope& operator=(const CallStateScope&) = delete;
+
+private:
+    Context& ctx_;
+    CallState state_;
+    CallState* was_;
+};
+
 /**
  * Stack frame for function calls
  */

@@ -657,10 +657,8 @@ Value Function::call_gated_general(Context& ctx, std::span<const Value> args, Va
     // be saved here and restored after VM::run returns, or it leaks
     // into the caller. (super_called_ is the one deliberate exception,
     // see its own restore-less write below.)
-    bool saved_arrow_ctx = ctx.is_arrow_function_context();
-    bool saved_strict = ctx.is_strict_mode();
-    Value saved_new_target = ctx.get_new_target();
-    Value saved_this_value = ctx.get_this_value();
+    // This call's own state: what it starts from is the caller's, what it changes is gone when it returns, however it returns.
+    CallStateScope call_scope(ctx);
     // ctor_ok above already proves THIS call's own body is never a
     // this-needing-super derived constructor -- but ctx may still be a
     // derived constructor's own Context, mid-super-call (this is exactly
@@ -672,7 +670,6 @@ Value Function::call_gated_general(Context& ctx, std::span<const Value> args, Va
     // pending-super check. Force false for this call's own duration, restore
     // the caller's real value after (same pattern as every other per-call
     // identity field above).
-    bool saved_this_needs_super = ctx.this_needs_super();
     ctx.set_this_needs_super(false);
 
     // reset_for_call used to clear this as part of its bulk field
@@ -786,11 +783,6 @@ Value Function::call_gated_general(Context& ctx, std::span<const Value> args, Va
         closure_context_->set_this_needs_super(false);
     }
 
-    ctx.set_arrow_function_context(saved_arrow_ctx);
-    ctx.set_strict_mode(saved_strict);
-    ctx.set_new_target(saved_new_target);
-    ctx.set_this_value(saved_this_value);
-    ctx.set_this_needs_super(saved_this_needs_super);
 
     if (ctx.has_exception()) {
         return Value();
