@@ -2199,41 +2199,23 @@ void Collector::safepoint_slow() {
     }
 
     if (Heap::gc_requested()) {
-        // Majors must keep coming -- minors never reclaim old-generation
-        // garbage -- but a fixed one-in-eight charges the same price whether
-        // the last one paid for itself or not. A program whose old generation
-        // is nearly all live pays a full mark of it to free what a minor
-        // frees anyway, so the interval backs off when that is what happened
-        // and snaps back the moment a major earns its keep. Backing off cannot
-        // strand the survivor pool: a minor prunes it now (see
-        // run_minor_collection), so it no longer depends on a major arriving.
-        // The interval above backs off when majors come back empty-handed,
-        // which is right until the heap starts growing on top of what the last
-        // major left live: that growth is old-generation garbage no minor can
-        // reclaim, and no amount of poor yield makes it collectable any other
-        // way. Ask for one once the heap has added half of the live set again.
-        // Scaled by the same backoff the interval uses. Growth on top of the
-        // last live set is the signal that old-generation garbage is piling
-        // up, but it is only a guess -- and when the majors it forces keep
-        // coming back empty, it is a wrong guess. The interval is the
-        // collector's own measurement of exactly that, so the threshold rides
-        // it: unproductive majors make this trigger progressively harder to
-        // reach instead of firing on the same half-a-live-set forever.
+        // Majors must keep coming -- minors never reclaim old-generation garbage -- and what says one is due is how much has been allocated since the last:
+        // half of what that one left live, and never less than a floor. A count of collections asked for said it too (one in eight), which marked a small heap
+        // whole again after every few megabytes: most of the collector's work in a program that allocates steadily over a modest live set, and memory that
+        // only that marking's own timing decided. A major that freed little while the live set stood still raises the share (note_major_yield), and the floor
+        // only twice over, so a heap that has backed off does not sit on garbage many times its size.
         const size_t live = Heap::live_after_major();
         static const size_t growth_percent = [] { const char* e = std::getenv("QUANTA_GC_GROWTH"); return e ? static_cast<size_t>(std::atoi(e)) : size_t(50); }();
-        // A heap that is small is not worth a major for every megabyte it adds: marking has a fixed cost of its own (roots, stacks, the setup of the cycle), which a live
-        // set of a few hundred kilobytes does not repay. So the growth that asks for one has a floor.
-        static const size_t min_growth = [] { const char* e = std::getenv("QUANTA_GC_MIN_GROWTH_KB"); return (e ? static_cast<size_t>(std::atoi(e)) : size_t(4096)) * 1024; }();
-        const size_t growth_needed = std::max(live / 100 * growth_percent, min_growth) * (major_interval() / kMajorIntervalFloor);
-        const bool grown_enough = (live > 0 && Heap::bytes_since_major() >= growth_needed);
-        if (!barriers_disabled() && !grown_enough && ++cycle_count % major_interval() != 0) {
+        static const size_t min_growth = [] { const char* e = std::getenv("QUANTA_GC_MIN_GROWTH_KB"); return (e ? static_cast<size_t>(std::atoi(e)) : size_t(32768)) * 1024; }();
+        const size_t backoff = major_interval() / kMajorIntervalFloor;
+        const size_t growth_needed = std::max(live / 100 * growth_percent * backoff, min_growth * std::min<size_t>(backoff, 2));
+        if (!barriers_disabled() && Heap::bytes_since_major() < growth_needed) {
             run_minor_collection();
         } else {
             static const bool why = env_flag("QUANTA_GC_PROFILE");
             if (why) {
-                std::fprintf(stderr, "[gc-prof] major because %s: since_major=%zuKB live=%zuKB needed=%zuKB interval=%zu\n",
-                             grown_enough ? "growth" : "interval",
-                             Heap::bytes_since_major() / 1024, live / 1024, growth_needed / 1024, static_cast<size_t>(major_interval()));
+                std::fprintf(stderr, "[gc-prof] major: since_major=%zuKB live=%zuKB needed=%zuKB backoff=%zu\n",
+                             Heap::bytes_since_major() / 1024, live / 1024, growth_needed / 1024, backoff);
             }
             run_major_slice(next_slice_budget());
         }
