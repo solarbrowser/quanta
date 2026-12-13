@@ -1048,6 +1048,10 @@ protected:
     void ensure_element_capacity(uint32_t capacity);
     void compact_elements();
 
+public:
+    // A property of an object that was just made and has none of this name: nothing to validate against, no cache that could hold it.
+    void define_fresh_property(const std::string& key, const PropertyDescriptor& desc);
+private:
     bool store_in_overflow(const std::string& key, const Value& value);
 
     // Shape-mode fast-path helpers (named, non-index keys only -- see

@@ -4170,6 +4170,13 @@ bool Object::sparse_growth_too_costly(uint32_t index, uint32_t old_size) {
     return (static_cast<uint64_t>(index) - old_size) > kMaxSingleGap;
 }
 
+void Object::define_fresh_property(const std::string& key, const PropertyDescriptor& desc) {
+    migrate_to_dictionary_mode();
+    note_descriptor_key(key);
+    ensure_descriptors()[key] = desc;
+    push_extra_property_order(key);
+}
+
 bool Object::store_in_overflow(const std::string& key, const Value& value) {
     uint32_t index;
     if (is_array_index(key, &index)) {

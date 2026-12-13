@@ -437,7 +437,7 @@ std::unique_ptr<Object> Function::build_arguments_object(Context& fn_ctx, std::s
         arguments_obj->remove_own_property("length");
         PropertyDescriptor len_desc(Value(static_cast<double>(args.size())),
             static_cast<PropertyAttributes>(PropertyAttributes::Writable | PropertyAttributes::Configurable));
-        arguments_obj->set_property_descriptor("length", len_desc);
+        arguments_obj->define_fresh_property("length", len_desc);
     }
     // ES5: Arguments object [[Class]] is "Arguments"
     arguments_obj->set_type(Object::ObjectType::Arguments);
@@ -451,7 +451,7 @@ std::unique_ptr<Object> Function::build_arguments_object(Context& fn_ctx, std::s
         PropertyDescriptor iter_desc(arr_iter_fn,
             static_cast<PropertyAttributes>(PropertyAttributes::Writable | PropertyAttributes::Configurable));
         iter_desc.set_enumerable(false);
-        arguments_obj->set_property_descriptor(Symbol::ITERATOR, iter_desc);
+        arguments_obj->define_fresh_property(Symbol::ITERATOR, iter_desc);
     }
 
     // 10.4.4.7 CreateUnmappedArgumentsObject: 'callee' is the poison-pill
@@ -487,12 +487,12 @@ std::unique_ptr<Object> Function::build_arguments_object(Context& fn_ctx, std::s
         callee_desc.set_setter(realm_thrower);
         callee_desc.set_configurable(false);
         callee_desc.set_enumerable(false);
-        arguments_obj->set_property_descriptor("callee", callee_desc);
+        arguments_obj->define_fresh_property("callee", callee_desc);
         // 'caller' is NOT added as own property in strict mode (ES2017 spec)
     } else {
         // ES5 10.6 step 13.a: callee is {writable:true, enumerable:false, configurable:true}
         PropertyDescriptor callee_desc(Value(this), PropertyAttributes::BuiltinFunction);
-        arguments_obj->set_property_descriptor("callee", callee_desc);
+        arguments_obj->define_fresh_property("callee", callee_desc);
     }
     return arguments_obj;
 }
