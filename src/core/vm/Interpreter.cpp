@@ -264,6 +264,8 @@ inline bool instanceof_quick(const Value& l, const Value& r, bool& out) {
     if (ctor->is_native() && ctor->has_internal_slot(kBoundTarget)) return false;
     const Object* target = ctor->get_function_prototype();
     if (!target) {
+        // (A native's `prototype` may be anything a script defined on it, a getter too: that is the general path's to run, once.)
+        if (ctor->is_native()) return false;
         const Value prototype = ctor->constructor_prototype();
         if (!prototype.is_object()) return false;
         target = prototype.as_object();

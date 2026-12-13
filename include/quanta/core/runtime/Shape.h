@@ -64,6 +64,17 @@ public:
     // (parent shape, key) pair transitioning once as plain data and once as
     // an accessor must never collide on the same cached child.
     Shape* transition_accessor(const std::string& key);
+    // A data property that is writable and configurable but not enumerable (a class's method, a builtin-like definition): a child of its own, so that
+    // writes are as for any other slot and only what enumerates or reads attributes tells them apart.
+    Shape* transition_hidden(const std::string& key);
+    bool has_hidden() const { return has_any_hidden_; }
+    bool is_enumerable_key(const std::string& key) const {
+        if (!has_any_hidden_) return true;
+        for (const Shape* s = this; s->parent_; s = s->parent_) {
+            if (*s->added_key_ == key) return !s->is_hidden_added_;
+        }
+        return true;
+    }
 
     // O(1): the slot index for `key` across this shape's full property set
     // (own key plus everything inherited from parent_), or -1 if absent.
@@ -96,7 +107,7 @@ public:
     // The key is the interned pointer the shape already holds, not a copy of
     // it: enumerating an object copied every one of its key strings, which for
     // a spread or an Object.assign was most of the work.
-    struct PropertyInfo { const std::string* key; uint32_t slot_index; bool is_accessor; };
+    struct PropertyInfo { const std::string* key; uint32_t slot_index; bool is_accessor; bool enumerable = true; };
     std::vector<PropertyInfo> properties_in_order() const;
 
     // The same walk without the vector, for an enumeration that only passes
@@ -120,14 +131,14 @@ public:
             for (size_t at = longer.size(); at > 0;) {
                 const Shape* link = longer[--at];
                 const uint32_t width = link->is_accessor_added_ ? 2u : 1u;
-                fn(PropertyInfo{link->added_key_, link->slot_count_ - width, link->is_accessor_added_});
+                fn(PropertyInfo{link->added_key_, link->slot_count_ - width, link->is_accessor_added_, !link->is_hidden_added_});
             }
             return;
         }
         while (n > 0) {
             const Shape* link = chain[--n];
             const uint32_t width = link->is_accessor_added_ ? 2u : 1u;
-            fn(PropertyInfo{link->added_key_, link->slot_count_ - width, link->is_accessor_added_});
+            fn(PropertyInfo{link->added_key_, link->slot_count_ - width, link->is_accessor_added_, !link->is_hidden_added_});
         }
     }
 
@@ -180,6 +191,8 @@ private:
     // (added_key_) reserved two slots (getter then setter) instead of one
     // -- see transition_accessor().
     bool is_accessor_added_ : 1 = false;
+    bool is_hidden_added_ : 1 = false;       // the property this link adds is not enumerable
+    bool has_any_hidden_ : 1 = false;        // ... or one below it is
     // Discriminants for transitions_/accessor_transitions_ below: true
     // means the field points to a SingleTransition, false means it's
     // either null or a TransitionMap*. See those fields' own doc comment.

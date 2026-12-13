@@ -909,7 +909,7 @@ public:
         Shape* sh = get_shape();
         if (!sh) return true;
         sh->for_each_property([&](const Shape::PropertyInfo& p) {
-            if (include_symbols ? is_internal_key(*p.key) : is_hidden_key(*p.key)) return;
+            if (!p.enumerable || (include_symbols ? is_internal_key(*p.key) : is_hidden_key(*p.key))) return;
             fn(*p.key, p.slot_index, p.is_accessor);
         });
         return true;

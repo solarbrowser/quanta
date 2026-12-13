@@ -441,7 +441,7 @@ void Object::migrate_to_dictionary_mode() {
                 it->set_value(*shape_slot_ptr(prop.slot_index));
             }
         } else {
-            descs[*prop.key] = PropertyDescriptor(*shape_slot_ptr(prop.slot_index), PropertyAttributes::Default);
+            descs[*prop.key] = PropertyDescriptor(*shape_slot_ptr(prop.slot_index), prop.enumerable ? PropertyAttributes::Default : PropertyAttributes::BuiltinFunction);
         }
     }
     // RareExtras becomes the sole order authority once shape_ goes null
@@ -2491,12 +2491,12 @@ bool Object::any_own_enumerable() const {
     if (sh && sh->slot_count() > 0) {
         // A shape-resident property carries the default attributes unless a
         // descriptor overrides them, and the default is enumerable.
-        if (!extras || !extras->descriptors) return true;
+        if ((!extras || !extras->descriptors) && !sh->has_hidden()) return true;
         bool found = false;
         sh->for_each_property([&](const Shape::PropertyInfo& p) {
             if (found) return;
-            const PropertyDescriptor* d = extras->descriptors->find(*p.key);
-            if ((!d || d->is_enumerable()) && !is_hidden_own_key(*p.key)) found = true;
+            const PropertyDescriptor* d = extras && extras->descriptors ? extras->descriptors->find(*p.key) : nullptr;
+            if ((d ? d->is_enumerable() : p.enumerable) && !is_hidden_own_key(*p.key)) found = true;
         });
         if (found) return true;
     }
@@ -2556,7 +2556,7 @@ bool Object::for_in_own_keys_fast(std::vector<std::string>& out) const {
     if (!sh) return true;
     out.reserve(out.size() + sh->slot_count());
     sh->for_each_property([&](const Shape::PropertyInfo& p) {
-        if (is_hidden_own_key(*p.key)) return;
+        if (!p.enumerable || is_hidden_own_key(*p.key)) return;
         out.push_back(*p.key);
     });
     return true;
@@ -2845,7 +2845,7 @@ PropertyDescriptor Object::get_property_descriptor_default(const std::string& ke
             int32_t idx = shape_->find_data_slot(key);
             if (idx >= 0) {
                 return PropertyDescriptor(*shape_slot_ptr(static_cast<uint32_t>(idx)),
-                                           PropertyAttributes::Default);
+                                           shape_->is_enumerable_key(key) ? PropertyAttributes::Default : PropertyAttributes::BuiltinFunction);
             }
         }
         Value value = get_own_property(key);
@@ -2933,6 +2933,21 @@ bool Object::set_property_descriptor_default(const std::string& key, const Prope
         if (!is_extensible()) return false;
         store_in_overflow(key, desc.get_value());
         return true;
+    }
+    // Writable and configurable but not enumerable (a class's methods on its prototype): the shape carries that, no descriptor map is needed.
+    if (get_type() == ObjectType::Ordinary && shape_ && !descriptors() && desc.is_data_descriptor() && desc.has_value() && desc.has_writable() && desc.is_writable() &&
+        desc.has_configurable() && desc.is_configurable() && !(desc.has_enumerable() && desc.is_enumerable()) && !is_array_index(key) && !has_own_property(key) &&
+        // (Private names, symbols and internal slots are looked for in the descriptor map.)
+        !is_hidden_own_key(key) && !(!key.empty() && key[0] == '#')) {
+        if (!is_extensible()) return false;
+        if (Shape* next = shape_->transition_hidden(key)) {
+            Collector::write_barrier(this);
+            shape_ = next;
+            const uint32_t count = next->slot_count();
+            ensure_shape_capacity(count);
+            *shape_slot_ptr(count - 1) = desc.get_value();
+            return true;
+        }
     }
     // Same reasoning for descriptor_epoch_: this function is the only place
     // an own defineProperty call can introduce a descriptors_ override,

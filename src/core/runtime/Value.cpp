@@ -1059,6 +1059,15 @@ bool ordinary_has_instance(Context& ctx, const Value& c, const Value& v) {
         ctx.throw_type_error("Function has non-object prototype in Symbol.hasInstance check");
         return false;
     }
+    // A native's `prototype` may be a getter a script defined: it has been run, and the walk below must not run it again.
+    if (c.is_function() && c.as_function()->is_native() && !c.as_function()->get_function_prototype()) {
+        const Object* wanted = prot.is_function() ? static_cast<const Object*>(prot.as_function()) : prot.as_object();
+        const Object* o = v.is_function() ? static_cast<const Object*>(v.as_function()) : v.as_object();
+        for (o = o->get_prototype(); o; o = o->get_prototype()) {
+            if (o == wanted) return true;
+        }
+        return false;
+    }
     return v.instanceof_check(c);
 }
 

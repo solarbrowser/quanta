@@ -40,7 +40,8 @@ const std::string* Shape::intern_existing(const std::string& key) {
 Shape::Shape(Shape* parent, const std::string* key, uint32_t slot_index, bool is_accessor)
     : parent_(parent), added_key_(key),
       slot_count_(slot_index + (is_accessor ? 2u : 1u)), is_accessor_added_(is_accessor),
-      has_any_accessor_(is_accessor || (parent && parent->has_any_accessor_)) {
+      has_any_accessor_(is_accessor || (parent && parent->has_any_accessor_)),
+      has_any_hidden_(parent && parent->has_any_hidden_) {
     if (parent_) slots_ = parent_->slots_;
     slots_.set(key, slot_index, is_accessor);
 }
@@ -141,6 +142,19 @@ Shape* Shape::transition_accessor(const std::string& key) {
     return result;
 }
 
+Shape* Shape::transition_hidden(const std::string& key) {
+    // (Few shapes ever take one, so their children are kept here rather than in a table of each shape's own. Shapes live as long as the thread.)
+    static thread_local std::unordered_map<const Shape*, std::unordered_map<std::string, Shape*>> children;
+    auto& of_this = children[this];
+    if (auto it = of_this.find(key); it != of_this.end()) return it->second;
+    if (slot_count_ >= kMaxSlots) return nullptr;
+    Shape* child = new Shape(this, intern(key), slot_count_);
+    child->is_hidden_added_ = true;
+    child->has_any_hidden_ = true;
+    of_this.emplace(key, child);
+    return child;
+}
+
 int32_t Shape::find_slot(const std::string& key) const {
     return slots_.find(key, slot_count_);
 }
@@ -149,7 +163,7 @@ std::vector<Shape::PropertyInfo> Shape::properties_in_order() const {
     std::vector<PropertyInfo> props;
     for (const Shape* s = this; s->parent_; s = s->parent_) {
         uint32_t width = s->is_accessor_added_ ? 2u : 1u;
-        props.push_back({s->added_key_, s->slot_count_ - width, s->is_accessor_added_});
+        props.push_back({s->added_key_, s->slot_count_ - width, s->is_accessor_added_, !s->is_hidden_added_});
     }
     std::reverse(props.begin(), props.end());
     return props;
