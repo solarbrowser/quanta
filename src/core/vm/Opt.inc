@@ -28,6 +28,8 @@
 // Defined in Jit.inc: a call to a function that has a unit of its own, made without the interpreter's dispatch.
 [[gnu::always_inline]] inline bool unit_call_direct(VM::Frame& caller, Function* fn, const Value& this_value, const Value* argv, uint32_t argc, Value& out);
 void note_unit_callee(const BytecodeChunk& chunk);
+// Defined in Jit.inc: the address a unit calls a function it has no inline code for.
+const void* compiled_call_entry();
 
 namespace opt {
 
@@ -368,7 +370,7 @@ struct Config {
     bool inl = true;                  // QUANTA_OPT_INLINE=0 turns call inlining off
     bool typed = true;                // QUANTA_OPT_TYPED=0: typed array elements are stepped
     bool int32 = true;                // QUANTA_OPT_INT32=0: numbers that stay int32 are kept as doubles (no AddI/SubI/MulI, no int32 loop variables)
-    bool small_callee = false;         // QUANTA_OPT_SMALLCALLEE=1: a short function a unit calls through the interpreter is given a unit (+3 per cent DeltaBlue, +55 MB peak on a 3 MB bundle)
+    bool small_callee = true;          // a short function a unit calls is given a unit of its own, so that the call goes unit to unit (QUANTA_OPT_SMALLCALLEE=0 turns it off)
     bool callee_env = true;           // QUANTA_OPT_CALLENV=0: an inlined callee's reads of enclosing variables are steps
     bool callee_envmode = true;       // QUANTA_OPT_ENVCALLEE=0: a callee that runs in an environment of its own is not inlined
     bool rt = true;                   // QUANTA_OPT_RT=0: what the tier cannot compile is stepped
@@ -7259,12 +7261,12 @@ inline void Emitter::emit_node(int32_t id) {
             a_.mov_store(mem(RSP, bytes + area + 8 * kCallFnIcSlot), RAX);        // (the helper learns which cache it is for)
             a_.mov_imm64(RAX, static_cast<uint64_t>(n.aux));       // (and the call's count of arguments, flags and pc: a native entry needs none of it)
             a_.mov_store(mem(RSP, bytes + area + 8 * kCallFnMetaSlot), RAX);
-            call_c(reinterpret_cast<const void*>(&helper_call_fn));
+            call_c(compiled_call_entry());
             a_.bind(after);
         } else {
             a_.mov_imm64(RAX, static_cast<uint64_t>(n.aux));
             a_.mov_store(mem(RSP, bytes + area + 8 * kCallFnMetaSlot), RAX);
-            call_c(reinterpret_cast<const void*>(&helper_call_fn));
+            call_c(compiled_call_entry());
         }
         restore_live(bytes, &cur_ls_);
         {

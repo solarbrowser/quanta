@@ -1159,6 +1159,12 @@ struct BytecodeChunk {
         uint32_t inl_words = 0;         // what the frames of the inlined callees need, should the unit have to rebuild them
         uint32_t inl_depth = 0;
         const void* realm = nullptr;    // the realm the function belongs to
+        // What the call stub (compiled_call_entry) reads of the chunk without walking its containers.
+        const uint8_t* code = nullptr;
+        const Value* constants = nullptr;
+        LookupCacheEntry* lookup = nullptr;     // the chunk's own, for a callee that reads no name of its own
+        uint32_t nparams = 0;
+        bool osr_one = false;           // a frame starts with a budget of one back edge
     };
     static_assert(sizeof(LookupCacheEntry) == 32, "a lookup cache entry is 32 bytes (a chunk has one per name)");
     // What a call reads of a chunk, kept together so that a call touches one or two of its cache lines instead of one per field (jit_state, inline_state, register_count and

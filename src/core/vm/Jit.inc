@@ -4233,10 +4233,417 @@ QUANTA_JIT_ABI int32_t bl_call_fast(Frame* f, uint32_t pc, uint32_t kind, BlSite
             m.inl_words = u.inl.empty() ? 0 : u.inl_words;
             m.inl_depth = u.inl.empty() ? 0 : u.inl_depth;
             m.inl_strict = u.inl_strict;
+            m.code = chunk.code.data();
+            m.constants = chunk.constants.data();
+            m.lookup = const_cast<BytecodeChunk&>(chunk).lookup_cache.data();
+            m.nparams = chunk.parameter_count;
+            m.osr_one = (verdict & kInlineHasOpt) && !chunk.opt_loops;
             m.fast = true;
         }
     }
     return unit_run_entered<false>(caller, cf, chunk, d, out);
+}
+
+// ---- the compiled call ----
+// One entry for a call from a unit to a function that has a unit: the stackless frame the interpreter would make is made here by generated code and the callee's unit
+// is entered on it, with no C++ on the way. It has helper_call_fn's signature and results; whatever it does not take it hands to helper_call_fn with the arguments as
+// they came, so a call site only needs the address.
+
+// A callee that left its unit before finishing, or whose frame needs more than a plain pop.
+static uint64_t compiled_call_finish(Frame* cf, uint64_t status, JitRt* rt, uint32_t ix) noexcept {
+    constexpr uint64_t kThrew = ~0ull, kRethrow = ~0ull - 1, kNotFn = ~0ull - 2;
+    Context& ctx = *cf->ctx;
+    Frame* const caller = cf->caller;
+    const BytecodeChunk& chunk = *cf->chunk;
+    cf->inline_ok = true;
+    Value out;
+    try {
+        const int r = status == opt::kStatusFinished ? 1 : opt_unit_exit(*cf, chunk, chunk.jit.get(), ix, 0, rt, status);
+        if (r == 1) {
+            out = cf->acc;
+        } else {
+            Frame* t = cf;
+            if (r == 3) t = g_osr_target;
+            else if (r == 0) { cf->pc = 0; cf->code = chunk.code.data(); }
+            cf->caller = nullptr;
+            out = run_entered_frame(*cf, t);
+            cf->caller = caller;
+        }
+        inline_frame_pop(*cf);
+    } catch (...) {
+        cf->caller = caller;
+        inline_frame_pop(*cf);
+        g_pending_exc = std::current_exception();
+        return kRethrow;
+    }
+    if (ctx.has_exception()) { caller->acc = Value(); return kThrew; }
+    Collector::safepoint();
+    const uint64_t bits = std::bit_cast<uint64_t>(out);
+    return bits >= kNotFn ? kNotFn - 1 : bits;
+}
+
+// The names a closure reads are cached on the instance.
+static BytecodeChunk::LookupCacheEntry* compiled_call_lookup(Function* fn, const BytecodeChunk::DirectCall* d) noexcept {
+    auto& ic = fn->instance_lookup_cache();
+    if (ic.size() < d->names) ic.resize(d->names);
+    return ic.data();
+}
+
+static constinit thread_local int32_t t_compiled_poll = 1;
+static void compiled_call_poll() noexcept {
+    t_compiled_poll = 256;
+    Collector::safepoint();
+}
+
+#if !defined(QUANTA_JIT_ARCH_A64)
+static const void* build_compiled_call() {
+    if (!build_stubs() || !g_cfg.ctx_bits_ok) return nullptr;
+    if (!g_arena.values && !inline_arena_init()) return nullptr;
+    Assembler a;
+    Label miss, inl_ok, this_ok, env_ok, static_lookup, have_lookup, filled, fill_loop, args_loop, args_done, slow, threw, done, no_poll;
+    const int32_t shadow = abi::kShadow;
+    constexpr int32_t kLookup = 0, kEnv = 8, kRt = 16, kIx = 24, kResult = 32, kLocals = 40;
+    auto L = [&](int32_t off) { return mem(RSP, shadow + off); };
+    auto D = [](size_t off) { return mem(R15, static_cast<int32_t>(off)); };
+    using DC = BytecodeChunk::DirectCall;
+    CallStack& cstack = CallStack::established();
+    const uint64_t cs_addr = reinterpret_cast<uint64_t>(&cstack);
+    const uint64_t arena_addr = reinterpret_cast<uint64_t>(&g_arena);
+    auto restore = [&] {
+        a.add_imm(RSP, kLocals + shadow);
+        if (abi::kPreservesRdiRsi) { a.pop(RSI); a.pop(RDI); }
+        a.pop(R15); a.pop(R14); a.pop(R13); a.pop(R12); a.pop(RBP); a.pop(RBX);
+    };
+
+    a.push(RBX); a.push(RBP); a.push(R12); a.push(R13); a.push(R14); a.push(R15);
+    if (abi::kPreservesRdiRsi) { a.push(RDI); a.push(RSI); }
+    a.sub_imm(RSP, kLocals + shadow);
+    a.mov(RBX, abi::A0);        // the caller's frame
+    a.mov(R12, abi::A1);        // the callee's bits, later the Function
+    a.mov(R13, abi::A2);        // the receiver
+    a.mov(R14, abi::A3);        // the arguments, and the count, flags and pc in their slot
+    a.mov(RBP, R12);            // (the bits, for the way back to the helper)
+
+    // `new` and `fn.call` are the helper's.
+    a.test8_mem_imm(mem(R14, 8 * opt::kCallFnMetaSlot), 0x30);
+    a.jcc(CC_NE, miss);
+    a.mov(RAX, R12);
+    a.shr_imm(RAX, 48);
+    a.cmp32_imm(RAX, kTopFunction);
+    a.jcc(CC_NE, miss);
+    a.shl_imm(R12, 16);
+    a.shr_imm(R12, 16);
+    a.mov_load(RAX, mem(R12, static_cast<int32_t>(JitObjectLayout::function_executable())));
+    a.test(RAX, RAX);
+    a.jcc(CC_E, miss);
+    a.mov_load(RAX, mem(RAX, static_cast<int32_t>(offsetof(FunctionExecutable, bytecode_chunk))));
+    a.test(RAX, RAX);
+    a.jcc(CC_E, miss);
+    a.mov_load(R15, mem(RAX, static_cast<int32_t>(offsetof(BytecodeChunk, direct))));
+    a.test(R15, R15);
+    a.jcc(CC_E, miss);
+    a.cmp8_mem_imm(D(offsetof(DC, fast)), 1);
+    a.jcc(CC_NE, miss);
+    a.cmp8_mem_imm(mem(RAX, static_cast<int32_t>(offsetof(BytecodeChunk, opt_entry))), 3);
+    a.jcc(CC_NE, miss);
+    a.mov_imm64(RAX, reinterpret_cast<uint64_t>(&g_thread_marker));
+    a.cmp_load(RAX, D(offsetof(DC, owner)));
+    a.jcc(CC_NE, miss);
+    a.cmp8_mem_imm(D(offsetof(DC, uses_private)), 0);
+    a.jcc(CC_NE, miss);
+    // What the caller is: strictness, no pending super(), no new.target, no construction, this realm, the only one.
+    a.mov_load(R10, mem(RBX, static_cast<int32_t>(kOffCtx)));
+    a.mov_load(R11, mem(R10, static_cast<int32_t>(JitCallLayout::ctx_call_state())));
+    a.cmp8_mem_imm(mem(R11, static_cast<int32_t>(offsetof(CallState, this_needs_super))), 0);
+    a.jcc(CC_NE, miss);
+    a.movzx8_load(RAX, mem(R11, static_cast<int32_t>(offsetof(CallState, strict))));
+    a.movzx8_load(RCX, D(offsetof(DC, strict)));
+    a.cmp32(RAX, RCX);
+    a.jcc(CC_NE, miss);
+    a.mov_imm64(RAX, kUndefinedBits);
+    a.cmp_load(RAX, mem(R11, static_cast<int32_t>(offsetof(CallState, new_target))));
+    a.jcc(CC_NE, miss);
+    a.test8_mem_imm(mem(R10, static_cast<int32_t>(g_cfg.pending_off)), g_cfg.pending_mask);
+    a.jcc(CC_NE, miss);
+    a.mov_imm64(RAX, reinterpret_cast<uint64_t>(&g_current_realm));
+    a.mov_load(RAX, mem(RAX, 0));
+    a.cmp_load(RAX, D(offsetof(DC, realm)));
+    a.jcc(CC_NE, miss);
+    a.mov_imm64(RAX, reinterpret_cast<uint64_t>(&Engine::live_engines_));
+    a.cmp_mem_imm(mem(RAX, 0), 1);
+    a.jcc(CC_A, miss);
+    // A sloppy callee that reads `this` takes objects only (the helper boxes and substitutes).
+    a.cmp8_mem_imm(D(offsetof(DC, sloppy_this)), 0);
+    a.jcc(CC_E, this_ok);
+    a.mov(RAX, R13);
+    a.shr_imm(RAX, 48);
+    a.cmp32_imm(RAX, kTopObject);
+    a.jcc(CC_E, this_ok);
+    a.cmp32_imm(RAX, kTopFunction);
+    a.jcc(CC_NE, miss);
+    a.bind(this_ok);
+    // The outer environment is the closure's own, already marked escaped if a closure made in the callee can keep it.
+    a.mov_load(RAX, mem(R12, static_cast<int32_t>(JitObjectLayout::function_closure_environment())));
+    a.test(RAX, RAX);
+    a.jcc(CC_E, miss);
+    a.mov_store(L(kEnv), RAX);
+    a.cmp8_mem_imm(D(offsetof(DC, no_closures)), 0);
+    a.jcc(CC_NE, env_ok);
+    a.cmp8_mem_imm(mem(RAX, static_cast<int32_t>(JitEnvLayout::escaped())), 0);
+    a.jcc(CC_E, miss);
+    a.bind(env_ok);
+    // Room: nesting on the native stack, the side stack, a prepared slot, and what rebuilding inlined callees would need.
+    a.mov_imm64(RAX, cs_addr);
+    a.mov_load(RCX, mem(RAX, static_cast<int32_t>(JitCallLayout::stack_depth())));
+    a.cmp_imm(RCX, static_cast<int32_t>(kEntryMaxDepth));
+    a.jcc(CC_A, miss);
+    a.mov_imm64(RAX, arena_addr);
+    a.mov_load32(RDX, mem(RAX, static_cast<int32_t>(offsetof(InlineArena, depth))));
+    a.cmp32_load(RDX, mem(RAX, static_cast<int32_t>(offsetof(InlineArena, ready))));
+    a.jcc(CC_AE, miss);
+    a.mov_load32(R9, D(offsetof(DC, words)));
+    a.cmp32_mem_imm(D(offsetof(DC, inl_words)), 0);
+    a.jcc(CC_E, inl_ok);
+    a.movzx8_load(R8, mem(R11, static_cast<int32_t>(offsetof(CallState, strict))));
+    a.movzx8_load(RDX, D(offsetof(DC, inl_strict)));
+    a.cmp32(R8, RDX);
+    a.jcc(CC_NE, miss);
+    a.mov_load32(RDX, D(offsetof(DC, inl_depth)));
+    a.add(RDX, RCX);
+    a.cmp_imm(RDX, static_cast<int32_t>(CallStack::MAX_STACK_DEPTH) - 2);
+    a.jcc(CC_AE, miss);
+    a.mov_load32(RDX, D(offsetof(DC, inl_words)));
+    a.add(R9, RDX);
+    a.bind(inl_ok);
+    a.shl_imm(R9, 3);
+    a.mov_load(R8, mem(RAX, static_cast<int32_t>(offsetof(InlineArena, top))));
+    a.add(R9, R8);
+    a.cmp_load(R9, mem(RAX, static_cast<int32_t>(offsetof(InlineArena, limit))));
+    a.jcc(CC_A, miss);
+    // The name caches (a C++ call, so the last thing that can decline).
+    a.cmp8_mem_imm(D(offsetof(DC, uses_lookup)), 0);
+    a.jcc(CC_E, static_lookup);
+    a.mov(abi::A0, R12);
+    a.mov(abi::A1, R15);
+    a.call_abs(reinterpret_cast<const void*>(&compiled_call_lookup));
+    a.mov_store(L(kLookup), RAX);
+    a.jmp(have_lookup);
+    a.bind(static_lookup);
+    a.mov_load(RAX, D(offsetof(DC, lookup)));
+    a.mov_store(L(kLookup), RAX);
+    a.bind(have_lookup);
+
+    // ---- nothing declines past here ----
+    // The registers: `this`, the alignment word, undefined up to the frame's size, then the arguments.
+    a.mov_imm64(RAX, arena_addr);
+    a.mov_load(R8, mem(RAX, static_cast<int32_t>(offsetof(InlineArena, top))));
+    a.mov_load32(R9, D(offsetof(DC, words)));
+    a.mov_store(mem(R8, 0), R13);
+    a.mov_imm64(RCX, kUndefinedBits);
+    a.mov_store(mem(R8, 8), RCX);
+    a.lea(RDI, mem(R8, 16));
+    a.mov(RCX, R9);
+    a.sub32_imm(RCX, 2);
+    a.jcc(CC_E, filled);
+    a.mov_imm64(RDX, reinterpret_cast<uint64_t>(&g_undefined_pair[0]));
+    a.movups_load(XMM0, mem(RDX, 0));
+    a.bind(fill_loop);
+    a.movups_store(mem(RDI, 0), XMM0);
+    a.movups_store(mem(RDI, 16), XMM0);
+    a.add_imm(RDI, 32);
+    a.sub32_imm(RCX, 4);
+    a.jcc(CC_G, fill_loop);
+    a.bind(filled);
+    a.mov_load32(RDX, mem(R14, 8 * opt::kCallFnMetaSlot));
+    a.and32_imm(RDX, 0x0F);             // argc
+    a.mov_load32(RCX, D(offsetof(DC, nparams)));
+    a.cmp32(RDX, RCX);
+    a.cmov(CC_B, RCX, RDX);
+    a.lea(RDI, mem(R8, 16));
+    a.mov(RSI, R14);
+    a.test32(RCX, RCX);
+    a.jcc(CC_E, args_done);
+    a.bind(args_loop);
+    a.mov_load(RAX, mem(RSI, 0));
+    a.mov_store(mem(RDI, 0), RAX);
+    a.add_imm(RSI, 8);
+    a.add_imm(RDI, 8);
+    a.sub32_imm(RCX, 1);
+    a.jcc(CC_NE, args_loop);
+    a.bind(args_done);
+    // The arena's top and the slot.
+    a.mov_imm64(RAX, arena_addr);
+    a.mov(RCX, R9);
+    a.shl_imm(RCX, 3);
+    a.add(RCX, R8);
+    a.mov_store(mem(RAX, static_cast<int32_t>(offsetof(InlineArena, top))), RCX);
+    a.mov_load32(RBP, mem(RAX, static_cast<int32_t>(offsetof(InlineArena, depth))));
+    a.mov_imm64(RCX, sizeof(InlineSlot));
+    a.imul64(RCX, RBP);
+    a.add32_imm(RBP, 1);
+    a.mov_store32(mem(RAX, static_cast<int32_t>(offsetof(InlineArena, depth))), RBP);
+    a.mov_load(RBP, mem(RAX, static_cast<int32_t>(offsetof(InlineArena, slots))));
+    a.add(RBP, RCX);            // the slot, whose first member is the frame
+    // The frame. (The slot's own side stacks and call_info pointer were set when the slot was prepared.)
+    auto F = [](size_t off) { return mem(RBP, static_cast<int32_t>(off)); };
+    constexpr size_t kCi = offsetof(InlineSlot, call_info);
+    a.mov_load(RAX, L(kEnv));
+    a.mov_store(F(kCi + offsetof(CallInfo, lexical_environment_)), RAX);
+    a.mov_store(F(kCi + offsetof(CallInfo, variable_environment_)), RAX);
+    a.mov_store(F(offsetof(Frame, entry_env)), RAX);
+    a.mov_store(F(offsetof(Frame, current_lexical_env)), RAX);
+    a.mov_store(F(offsetof(Frame, current_variable_env)), RAX);
+    a.mov_load(RAX, D(offsetof(DC, code)));
+    a.mov_store(F(offsetof(Frame, code)), RAX);
+    a.mov_load(RCX, mem(R12, static_cast<int32_t>(JitObjectLayout::function_executable())));
+    a.mov_load(RCX, mem(RCX, static_cast<int32_t>(offsetof(FunctionExecutable, bytecode_chunk))));
+    a.mov_store(F(offsetof(Frame, chunk)), RCX);
+    a.mov_load(RAX, D(offsetof(DC, constants)));
+    a.mov_store(F(offsetof(Frame, constants)), RAX);
+    a.mov_load(RCX, mem(RBX, static_cast<int32_t>(kOffCtx)));
+    a.mov_store(F(offsetof(Frame, ctx)), RCX);
+    a.mov_store(F(offsetof(Frame, args)), R14);
+    a.mov_load32(RAX, mem(R14, 8 * opt::kCallFnMetaSlot));
+    a.and32_imm(RAX, 0x0F);
+    a.mov_store(F(offsetof(Frame, args) + sizeof(void*)), RAX);
+    a.mov_store(F(offsetof(Frame, owner)), R12);
+    a.lea(RAX, mem(R8, 16));
+    a.mov_store(F(offsetof(Frame, regs)), RAX);
+    a.mov_load(RAX, L(kLookup));
+    a.mov_store(F(offsetof(Frame, lookup_cache_data)), RAX);
+    a.xor_(RAX, RAX);
+    a.mov_store(F(offsetof(Frame, private_feedback_data)), RAX);
+    a.mov_store(F(offsetof(Frame, active)), RAX);
+    a.mov_store32(F(offsetof(Frame, return_pc)), RAX);
+    a.mov_store32(F(offsetof(Frame, pc)), RAX);
+    a.mov_store8_imm(F(offsetof(Frame, env_save_top)), 0);
+    a.mov_store8_imm(F(offsetof(Frame, this_resolved)), 1);
+    a.mov_store8_imm(F(offsetof(Frame, jit_halted)), 0);
+    // inline_ok off for a unit's frame, and no rare pop.
+    static_assert(offsetof(Frame, env_call) == offsetof(Frame, inline_ok) + 1 && sizeof(Frame) >= offsetof(Frame, inline_ok) + 8, "the frame's flag bytes are stored with one write");
+    a.mov_store(F(offsetof(Frame, inline_ok)), RAX);
+    a.mov_store(F(offsetof(Frame, this_value)), R13);
+    a.mov_imm64(RAX, kUndefinedBits);
+    a.mov_store(F(offsetof(Frame, acc)), RAX);
+    a.mov_store32(F(offsetof(Frame, value_words)), R9);
+    Label no_osr;
+    a.cmp8_mem_imm(D(offsetof(DC, osr_one)), 0);
+    a.jcc(CC_E, no_osr);
+    a.mov_store32_imm(F(offsetof(Frame, osr_budget)), 1);
+    a.bind(no_osr);
+    a.mov_store(F(offsetof(Frame, caller)), RBX);
+    a.mov_load(RAX, mem(RBX, static_cast<int32_t>(offsetof(Frame, base))));
+    a.test(RAX, RAX);
+    a.cmov(CC_E, RAX, RBX);
+    a.mov_store(F(offsetof(Frame, base)), RAX);
+    a.mov_store(mem(RAX, static_cast<int32_t>(offsetof(Frame, active))), RBP);
+    // The call stack's entry.
+    a.mov_imm64(RAX, cs_addr);
+    a.mov_load(RCX, mem(RAX, static_cast<int32_t>(JitCallLayout::stack_depth())));
+    a.mov_load(RDX, mem(RAX, static_cast<int32_t>(JitCallLayout::stack_frames())));
+    a.mov(R8, RCX);
+    a.shl_imm(R8, 4);
+    a.add(RDX, R8);
+    a.mov_load(R8, mem(RBX, static_cast<int32_t>(kOffCtx)));
+    a.mov_load(R8, mem(R8, static_cast<int32_t>(JitCallLayout::ctx_filename())));
+    a.mov_store(mem(RDX, 0), R8);
+    a.mov_store(mem(RDX, 8), R12);
+    a.add_imm(RCX, 1);
+    a.mov_store(mem(RAX, static_cast<int32_t>(JitCallLayout::stack_depth())), RCX);
+    // Where a stack trace names the call, and the unit's own count of runs.
+    a.mov_load32(RAX, mem(R14, 8 * opt::kCallFnMetaSlot));
+    a.shr_imm(RAX, 8);
+    a.mov_store32(mem(RBX, static_cast<int32_t>(offsetof(Frame, instr_pc))), RAX);
+    a.mov_load(RCX, D(offsetof(DC, rt)));
+    a.mov_store(L(kRt), RCX);
+    a.mov_load32(RAX, D(offsetof(DC, ix)));
+    a.mov_store(L(kIx), RAX);
+    a.mov_load(RAX, mem(RCX, static_cast<int32_t>(offsetof(JitRt, opt_runs))));
+    a.add_imm(RAX, 1);
+    a.mov_store(mem(RCX, static_cast<int32_t>(offsetof(JitRt, opt_runs))), RAX);
+    a.mov_load(abi::A2, D(offsetof(DC, target)));
+    a.mov_load(RAX, D(offsetof(DC, entry)));
+    a.mov(abi::A0, RBP);
+    a.mov_load(abi::A1, L(kRt));
+    a.call_reg(RAX);
+
+    a.test(RAX, RAX);                   // kStatusFinished
+    a.jcc(CC_NE, slow);
+    a.cmp8_mem_imm(mem(RBP, static_cast<int32_t>(offsetof(Frame, rare_pop))), 0);
+    a.jcc(CC_NE, slow);
+    a.mov_load(RAX, F(offsetof(Frame, acc)));
+    a.mov_store(L(kResult), RAX);
+    a.mov_load(RCX, F(offsetof(Frame, caller)));
+    a.mov_load(RDX, F(offsetof(Frame, base)));
+    a.xor_(RAX, RAX);
+    a.cmp(RCX, RDX);
+    a.cmov(CC_NE, RAX, RCX);
+    a.mov_store(mem(RDX, static_cast<int32_t>(offsetof(Frame, active))), RAX);
+    a.mov_imm64(RAX, arena_addr);
+    a.mov_load32(RCX, F(offsetof(Frame, value_words)));
+    a.shl_imm(RCX, 3);
+    a.mov_load(RDX, mem(RAX, static_cast<int32_t>(offsetof(InlineArena, top))));
+    a.sub(RDX, RCX);
+    a.mov_store(mem(RAX, static_cast<int32_t>(offsetof(InlineArena, top))), RDX);
+    a.sub32_mem_imm(mem(RAX, static_cast<int32_t>(offsetof(InlineArena, depth))), 1);
+    a.mov_imm64(RAX, cs_addr);
+    a.sub32_mem_imm(mem(RAX, static_cast<int32_t>(JitCallLayout::stack_depth())), 1);
+    a.mov_load(RCX, F(offsetof(Frame, ctx)));
+    a.test8_mem_imm(mem(RCX, static_cast<int32_t>(g_cfg.exc_off)), g_cfg.exc_mask);
+    a.jcc(CC_NE, threw);
+    a.mov_imm64(RAX, reinterpret_cast<uint64_t>(&t_compiled_poll));
+    a.sub32_mem_imm(mem(RAX, 0), 1);
+    a.jcc(CC_G, no_poll);
+    a.call_abs(reinterpret_cast<const void*>(&compiled_call_poll));
+    a.bind(no_poll);
+    a.mov_load(RAX, L(kResult));
+    a.cmp_imm(RAX, -3);                 // (helper_call_fn's sentinels are no Value)
+    a.jcc(CC_B, done);
+    a.mov_imm64(RAX, ~0ull - 3);
+    a.bind(done);
+    restore();
+    a.ret();
+
+    a.bind(threw);
+    a.mov_imm64(RAX, kUndefinedBits);
+    a.mov_store(mem(RBX, static_cast<int32_t>(kOffAcc)), RAX);
+    a.mov_imm64(RAX, ~0ull);
+    a.jmp(done);
+
+    a.bind(slow);
+    a.mov(abi::A1, RAX);
+    a.mov_load(abi::A2, L(kRt));
+    a.mov_load32(abi::A3, L(kIx));
+    a.mov(abi::A0, RBP);
+    a.call_abs(reinterpret_cast<const void*>(&compiled_call_finish));
+    a.jmp(done);
+
+    a.bind(miss);
+    a.mov(abi::A0, RBX);
+    a.mov(abi::A1, RBP);
+    a.mov(abi::A2, R13);
+    a.mov(abi::A3, R14);
+    restore();
+    a.mov_imm64(RAX, reinterpret_cast<uint64_t>(&opt::helper_call_fn));
+    a.jmp_reg(RAX);
+
+    static thread_local void* mem_block = nullptr;
+    static thread_local size_t mem_size = 0;
+    uint8_t* start = nullptr;
+    if (!alloc_exec(a.buf, mem_block, mem_size, start)) return nullptr;
+    return start;
+}
+#endif
+
+const void* compiled_call_entry() {
+    static thread_local const void* entry = nullptr;
+    if (UNLIKELY(!entry)) {
+#if !defined(QUANTA_JIT_ARCH_A64)
+        entry = build_compiled_call();
+#endif
+        if (!entry) entry = reinterpret_cast<const void*>(&opt::helper_call_fn);
+    }
+    return entry;
 }
 
 // ---- native units (F3) ----
