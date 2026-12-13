@@ -265,7 +265,6 @@ void String::ensure_flat() const {
     // visiting them, which pinned the whole tree behind a rope that had
     // already been collapsed -- for an append loop that is every node ever
     // built.
-    hash_  = std::hash<std::string>{}(data_);
     // Flattening a rope materialises the bytes for the first time.
     note_payload_bytes();
 }
@@ -453,6 +452,15 @@ String* String::make_concat(String* a, String* b) {
         if (String* flat = make_flat_concat(a->data_, b->data_)) return flat;
         return new String(a->data_ + b->data_);
     }
+    // Whether the joined text is ASCII follows from the two sides, and carrying it keeps `s += c; s.charCodeAt(i)` from
+    // rescanning all of s each turn. A side that is itself a link is not flattened to find out.
+    auto ascii_of = [](const String* side) -> uint8_t {
+        if (!side->ascii_ && !side->is_cons_) (void)side->is_ascii();
+        return side->ascii_;
+    };
+    const uint8_t left = ascii_of(a), right = ascii_of(b);
+    const uint8_t joined = left == 2 || right == 2 ? 2 : (left == 1 && right == 1 ? 1 : 0);
+    auto marked = [joined](String* s) { s->ascii_ = joined; return s; };
     // Put a small append in the last link rather than growing the rope by one.
     // `a` is untouched -- it is immutable and may be shared, so this builds a
     // second rope over the same left subtree, spelling the same bytes.
@@ -463,13 +471,13 @@ String* String::make_concat(String* a, String* b) {
         TailBuf merged;
         if (a->is_tail_) {
             if (merged_tail(a->inline_tail(), b->data_, merged))
-                return new (link) String(a->tail_.left, merged.bytes, merged.len);
+                return marked(new (link) String(a->tail_.left, merged.bytes, merged.len));
         } else if (!a->cons_.right->is_cons_) {
             if (merged_tail(a->cons_.right->data_, b->data_, merged))
-                return new (link) String(a->cons_.left, merged.bytes, merged.len);
+                return marked(new (link) String(a->cons_.left, merged.bytes, merged.len));
         }
     }
-    return new (link) String(a, b);
+    return marked(new (link) String(a, b));
 }
 
 namespace {
@@ -519,7 +527,10 @@ bool String::is_ascii() const {
 
 size_t String::utf16_length() const {
     if (utf16_len_ != UINT32_MAX) return utf16_len_;
-    if (is_ascii()) return utf16_len_;  // is_ascii() fills it in for this case
+    if (is_ascii()) {   // one unit per byte; a link that knew it was ASCII has not stored the count
+        if (utf16_len_ == UINT32_MAX && str().size() < UINT32_MAX) utf16_len_ = static_cast<uint32_t>(str().size());
+        return str().size();
+    }
     size_t n = Quanta::utf16_length(str());
     if (n < UINT32_MAX) utf16_len_ = static_cast<uint32_t>(n);
     return n;

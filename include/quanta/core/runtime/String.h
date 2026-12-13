@@ -214,7 +214,7 @@ public:
     // subject each time. Zero doubles as "not computed yet"; a string that
     // genuinely hashes to zero simply recomputes, which costs nothing else.
     [[nodiscard]] size_t hash() const noexcept {
-        if (!hash_) { if (is_cons_) ensure_flat(); else calculate_hash(); }
+        if (!hash_) { if (is_cons_) ensure_flat(); calculate_hash(); }
         return hash_;
     }
     [[nodiscard]] bool               interned() const noexcept { return interned_; }
