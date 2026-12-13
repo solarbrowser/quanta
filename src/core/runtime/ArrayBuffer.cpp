@@ -4,6 +4,7 @@
  * file, You can obtain one at http://mozilla.org/MPL/2.0/.
  */
 
+#include "quanta/core/gc/Heap.h"
 #include "quanta/core/runtime/ArrayBuffer.h"
 #include <span>
 #include <cstdio>
@@ -90,6 +91,8 @@ std::shared_ptr<ArrayBuffer::BackingStore> ArrayBuffer::make_store(size_t byte_l
             throw std::runtime_error("ArrayBuffer allocation failed: out of memory");
         }
         quanta_memset(store->data, 0, max_byte_length);
+        // The collector paces itself by what it is told of: uncounted, buffers that outlived one collection piled up without bound.
+        Heap::note_offheap_bytes(max_byte_length);
     }
     return store;
 }

@@ -1485,7 +1485,6 @@ static Value construct_builtin(Context& ctx, const char* name, std::vector<Value
 
 Value NewArrayBuffer(Context& ctx, size_t size) {
     Value buffer = construct_builtin(ctx, "ArrayBuffer", {Value(static_cast<double>(size))});
-    if (!ctx.has_exception() && size > 0) Heap::note_offheap_bytes(size);
     return buffer;
 }
 
