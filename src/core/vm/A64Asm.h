@@ -160,6 +160,8 @@ public:
     void cmp_imm(Reg d, int32_t imm) { cmp_imm_to(phys(d), imm, true); }
     void add32_imm(Reg d, int32_t imm) { add32_imm_to(phys(d), imm); }
     void and32_imm(Reg d, int32_t imm) { logical_imm(0x0A000000u, d, static_cast<int64_t>(static_cast<uint32_t>(imm))); }
+    void or32_imm(Reg d, int32_t imm) { logical_imm(0x2A000000u, d, static_cast<int64_t>(static_cast<uint32_t>(imm))); }
+    void xor32_imm(Reg d, int32_t imm) { logical_imm(0x4A000000u, d, static_cast<int64_t>(static_cast<uint32_t>(imm))); }
     void sub32_imm(Reg d, int32_t imm) { add32_imm_to(phys(d), -static_cast<int64_t>(imm)); }
     void cmp32_imm(Reg d, int32_t imm) { cmp_imm_to(phys(d), imm, false); }
     // add/sub of an immediate that sets the flags (adds/subs, 32-bit): for the overflow test that follows.
@@ -210,6 +212,7 @@ public:
     void sar_imm(Reg r, uint8_t n) { emit(0x9340FC00u | (static_cast<uint32_t>(n) << 16) | (phys(r) << 5) | phys(r)); }
     void shl32_imm(Reg r, uint8_t n) { emit(0x53000000u | (((32 - n) & 31u) << 16) | ((31u - n) << 10) | (phys(r) << 5) | phys(r)); }
     void shr32_imm(Reg r, uint8_t n) { emit(0x53007C00u | (static_cast<uint32_t>(n) << 16) | (phys(r) << 5) | phys(r)); }
+    void sar32_imm(Reg r, uint8_t n) { emit(0x13007C00u | (static_cast<uint32_t>(n) << 16) | (phys(r) << 5) | phys(r)); }
     // The count is in RCX, as x86's cl; the hardware masks it to five bits, as JS does.
     void shl32_cl(Reg r) { emit(0x1AC02000u | (phys(RCX) << 16) | (phys(r) << 5) | phys(r)); }
     void shr32_cl(Reg r) { emit(0x1AC02400u | (phys(RCX) << 16) | (phys(r) << 5) | phys(r)); }

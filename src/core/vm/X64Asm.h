@@ -130,6 +130,9 @@ public:
     void add32_imm(Reg d, int32_t imm) { alu_ri(0, d, imm, false); }
     void and32_imm(Reg d, int32_t imm) { alu_ri(4, d, imm, false); }
     void sub32_imm(Reg d, int32_t imm) { alu_ri(5, d, imm, false); }
+    void or32_imm(Reg d, int32_t imm) { alu_ri(1, d, imm, false); }
+    void xor32_imm(Reg d, int32_t imm) { alu_ri(6, d, imm, false); }
+    void sar32_imm(Reg r, uint8_t n) { shift_imm(7, r, n, false); }
     void cmp32_imm(Reg d, int32_t imm) { alu_ri(7, d, imm, false); }
     void add32_imm_o(Reg d, int32_t imm) { alu_ri(0, d, imm, false); }      // the same, for an overflow test after it (on arm64 the flags are set only by this form)
     void sub32_imm_o(Reg d, int32_t imm) { alu_ri(5, d, imm, false); }

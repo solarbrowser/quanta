@@ -6982,26 +6982,14 @@ inline void Emitter::emit_node(int32_t id) {
     case K::CheckI32: {
         const Reg s = use_g(n.a, RAX);
         const Reg d = def_g(id, RAX);
-        Label& dl = deopt_label(n.state);
-        // A tag or an infinity or a NaN is not an int32; nor is a double that does not come back the same from an integer, nor a negative zero.
-        a_.mov(RCX, s);
-        a_.shr_imm(RCX, 52);
-        a_.cmp32_imm(RCX, 0x7FF);
-        a_.jcc(CC_E, dl);
-        a_.mov(RDX, s);
-        a_.shr_imm(RDX, 63);                // the sign, for the zero case
+        // An int32 is exactly what comes back with the same bits from an integer. A tag, an infinity and NaN are NaN patterns here and become INT_MIN, a fraction
+        // or a number out of range comes back another number, and -0 comes back +0: one compare refuses them all.
         a_.movq_to_xmm(XMM1, s);
         a_.cvttsd2si32(RCX, XMM1);
         a_.cvtsi2sd32(XMM0, RCX);
-        a_.ucomisd(XMM0, XMM1);
-        a_.jcc(CC_NE, dl);
-        a_.jcc(CC_P, dl);
-        Label& nonzero = new_label();
-        a_.test32(RCX, RCX);
-        a_.jcc(CC_NE, nonzero);
-        a_.test32(RDX, RDX);
-        a_.jcc(CC_NE, dl);
-        a_.bind(nonzero);
+        a_.movq_from_xmm(RDX, XMM0);
+        a_.cmp(RDX, s);
+        a_.jcc(CC_NE, deopt_label(n.state));
         a_.mov32(d, RCX);
         commit_g(id, d);
         return;
@@ -7045,6 +7033,16 @@ inline void Emitter::emit_node(int32_t id) {
         return;
     }
     case K::AndI: case K::OrI: case K::XorI: {
+        if (const bool first = g_.n[n.a].op == K::ConstI32; first || g_.n[n.b].op == K::ConstI32) {
+            // A constant operand is an immediate (and `x | 0`, the usual int coercion, is nothing but a move).
+            const Reg a = use_g(first ? n.b : n.a, RAX);
+            const Reg d = def_g(id, RAX);
+            if (d != a) a_.mov32(d, a);
+            const int32_t k = static_cast<int32_t>(g_.n[first ? n.a : n.b].imm);
+            if (n.op == K::AndI) a_.and32_imm(d, k); else if (n.op == K::OrI) { if (k) a_.or32_imm(d, k); } else if (k) a_.xor32_imm(d, k);
+            commit_g(id, d);
+            return;
+        }
         const Reg a = use_g(n.a, RAX);
         const Reg b = use_g(n.b, RCX);
         Reg d = def_g(id, RAX);
@@ -7056,6 +7054,15 @@ inline void Emitter::emit_node(int32_t id) {
         return;
     }
     case K::ShlI: case K::SarI: case K::ShrI: {
+        if (g_.n[n.b].op == K::ConstI32) {
+            const Reg a = use_g(n.a, RAX);
+            const Reg d = def_g(id, RAX);
+            if (d != a) a_.mov32(d, a);
+            const uint8_t k = static_cast<uint8_t>(g_.n[n.b].imm & 31);
+            if (k) { if (n.op == K::ShlI) a_.shl32_imm(d, k); else if (n.op == K::SarI) a_.sar32_imm(d, k); else a_.shr32_imm(d, k); }
+            commit_g(id, d);
+            return;
+        }
         const Reg a = use_g(n.a, RAX);
         const Reg b = use_g(n.b, RCX);
         if (b != RCX) a_.mov32(RCX, b);
