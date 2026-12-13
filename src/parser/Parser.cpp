@@ -203,7 +203,12 @@ bool Parser::skip_recorded_body() {
     const BodyScopeInfo* info = unit->scope_info_at(open);
     if (!info || info->body_end <= open) return false;
     const size_t first = current_token_index_;
-    while (!at_end() && current_token().get_start().offset < info->body_end) advance();
+    // Once the parser has used every token lexed so far, the lexer is moved to the closing brace instead of reading the body to find it again.
+    bool jumped = false;
+    while (!at_end() && current_token().get_start().offset < info->body_end) {
+        if (!jumped && current_token_index_ + 1 >= tokens_.lexed_count()) jumped = tokens_.skip_source_to(info->body_end - 1);
+        advance();
+    }
     last_body_tok_first_ = first;
     last_body_tok_last_ = current_token_index_;
     last_body_src_first_ = open;

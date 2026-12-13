@@ -451,6 +451,9 @@ public:
         }
         return at_slow(index);
     }
+    // Streaming only: the lexer goes on from the `}` at `brace`, and what lies before it is never tokenized. For a body read once already, once every token
+    // lexed so far is behind the caller. False, with nothing done, when this sequence cannot.
+    bool skip_source_to(size_t brace);
     // Streaming only: takes ownership of the lexer that produces the rest.
     void stream_from(std::shared_ptr<Lexer> lexer);
     // Where the parser is, so what it has passed can be handed back.

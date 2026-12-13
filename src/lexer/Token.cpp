@@ -398,6 +398,20 @@ void TokenSequence::stream_from(std::shared_ptr<Lexer> lexer) {
     eof_seen_ = false;
 }
 
+bool TokenSequence::skip_source_to(size_t brace) {
+    if (!lexer_ || eof_seen_) return false;
+    const std::string& text = *source_;
+    const size_t from = lexer_->current_position().offset;
+    if (brace <= from || brace >= text.size() || text[brace] != '}') return false;
+    // U+2028 and U+2029 end a line too, which the position below does not count: such a body is read the long way.
+    const std::string_view skipped(text.data() + from, brace - from);
+    for (size_t at = skipped.find('\xE2'); at != std::string_view::npos; at = skipped.find('\xE2', at + 1)) {
+        if (at + 2 < skipped.size() && skipped[at + 1] == '\x80' && (skipped[at + 2] == '\xA8' || skipped[at + 2] == '\xA9')) return false;
+    }
+    lexer_->reset_to(Lexer::position_at_offset(text, lexer_->current_position(), brace));
+    return true;
+}
+
 // Pulls tokens until `index` is one of them, or the file runs out. The
 // filtering matches what a full tokenize does, so the two produce the same
 // sequence for the same source.
