@@ -11663,7 +11663,7 @@ template <bool Fast>
 [[gnu::always_inline]] inline bool stackless_root(Context& ctx, Function* fn, const Value& this_value, const Value* argv, uint32_t argc, Value& out) {
     if (UNLIKELY(!inline_calls_enabled() || g_track_positions || Function::is_borrowed_ctx(&ctx))) return false;
     Frame* root = nullptr;
-    if (!inline_call_enter_p<false>(nullptr, ctx, fn, argv, argc, this_value, 0, root)) return false;
+    if (!inline_call_enter_p(nullptr, ctx, fn, argv, argc, this_value, 0, root)) return false;
     // Whatever happens below -- a return, an exception nobody here handles, a C++ throw -- the frame and any stackless frames it still has running are given back.
     struct Giveback {
         Frame* root; Context* prev_context;
