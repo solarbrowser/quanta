@@ -6072,6 +6072,8 @@ private:
     LiveSet cur_ls_;
     LiveSet live_across(int32_t id) const;
     std::vector<int32_t> ivl_start_, ivl_end_;
+    struct InReg { int32_t start, end, id; uint32_t gm, xm; };
+    std::vector<InReg> in_regs_;      // the values that have a register, by where they start
     void save_live(int32_t& bytes, const LiveSet* ls = nullptr);
     void restore_live(int32_t bytes, const LiveSet* ls = nullptr);
     void emit_prologue_epilogue();
@@ -6163,9 +6165,17 @@ inline bool Emitter::allocate() {
         }
     }
     for (int32_t blk : order_) {
-        for (int32_t id : ids) {
-            if (getb(live_in[blk], id)) { start[id] = std::min(start[id], bstart_[blk]); end[id] = std::max(end[id], bstart_[blk]); }
-            if (getb(live_out[blk], id)) end[id] = std::max(end[id], bend_[blk]);
+        // (Only the values live at the block's ends are visited, not every value of the unit for every block.)
+        for (size_t w = 0; w < words; w++) {
+            for (uint64_t bits = live_in[blk][w]; bits; bits &= bits - 1) {
+                const size_t id = w * 64 + static_cast<size_t>(__builtin_ctzll(bits));
+                start[id] = std::min(start[id], bstart_[blk]);
+                end[id] = std::max(end[id], bstart_[blk]);
+            }
+            for (uint64_t bits = live_out[blk][w]; bits; bits &= bits - 1) {
+                const size_t id = w * 64 + static_cast<size_t>(__builtin_ctzll(bits));
+                end[id] = std::max(end[id], bend_[blk]);
+            }
         }
         for (int32_t id : g_.b[blk].nodes) {
             for_uses(id, [&](int32_t u) { end[u] = std::max(end[u], pos_[id]); });
@@ -6294,6 +6304,12 @@ inline bool Emitter::allocate() {
             active.erase(std::find(active.begin(), active.end(), victim));
             active.push_back(id);
         }
+    }
+    in_regs_.clear();
+    for (int32_t id : ids) {   // (sorted by start)
+        const Loc& l = loc_[id];
+        if (l.kind == kXmm) in_regs_.push_back({ivl_start_[id], ivl_end_[id], id, 0, 1u << l.reg});
+        else if (l.kind == kGpr) { const int k = gpr_index(l.reg); if (k >= 0) in_regs_.push_back({ivl_start_[id], ivl_end_[id], id, 1u << k, 0}); }
     }
     for (int32_t blk : order_)
         for (int32_t id : g_.b[blk].nodes)
@@ -6649,9 +6665,9 @@ inline Emitter::LiveSet Emitter::live_across(int32_t id) const {
                 if (kGprPool[i] == l.reg) { ls.gm |= 1u << i; break; }
         } else if (l.kind == kXmm) ls.xm |= 1u << l.reg;
     };
-    for (size_t v = 0; v < loc_.size(); v++) {
-        if (static_cast<int32_t>(v) == id || loc_[v].kind == kNone) continue;
-        if (ivl_start_[v] < p && ivl_end_[v] > p) add(static_cast<int32_t>(v));
+    for (const InReg& r : in_regs_) {
+        if (r.start >= p) break;
+        if (r.end > p && r.id != id) { ls.gm |= r.gm; ls.xm |= r.xm; }
     }
     const Node& n = g_.n[id];
     if (n.state >= 0) for (auto& [var, d] : g_.states[n.state].defs) add(d);      // (read by the deoptimization that follows a call that did not take)
