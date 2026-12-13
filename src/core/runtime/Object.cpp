@@ -4177,6 +4177,19 @@ void Object::define_fresh_property(const std::string& key, const PropertyDescrip
     push_extra_property_order(key);
 }
 
+void Object::copy_fresh_properties(const Object& from) {
+    migrate_to_dictionary_mode();
+    ensure_descriptors().copy_inline(*from.peek_extras()->descriptors);
+    RareExtras& e = ensure_extras();
+    e.extra_property_order = from.peek_extras()->extra_property_order;
+    e.next_order_snapshot = from.peek_extras()->next_order_snapshot;
+}
+
+void Object::set_fresh_value(size_t at, const Value& value) {
+    Collector::write_barrier(this);
+    peek_extras()->descriptors->inline_at(at).set_value(value);
+}
+
 bool Object::store_in_overflow(const std::string& key, const Value& value) {
     uint32_t index;
     if (is_array_index(key, &index)) {

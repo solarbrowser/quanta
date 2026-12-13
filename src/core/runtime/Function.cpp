@@ -435,9 +435,6 @@ std::unique_ptr<Object> Function::build_arguments_object(Context& fn_ctx, std::s
         // would be rejected as an attempt to relax it.
         arguments_obj->set_type(Object::ObjectType::Arguments);
         arguments_obj->remove_own_property("length");
-        PropertyDescriptor len_desc(Value(static_cast<double>(args.size())),
-            static_cast<PropertyAttributes>(PropertyAttributes::Writable | PropertyAttributes::Configurable));
-        arguments_obj->define_fresh_property("length", len_desc);
     }
     // ES5: Arguments object [[Class]] is "Arguments"
     arguments_obj->set_type(Object::ObjectType::Arguments);
@@ -447,11 +444,25 @@ std::unique_ptr<Object> Function::build_arguments_object(Context& fn_ctx, std::s
         arguments_obj->initialize_prototype(obj_proto);
     }
 
+    const bool poisoned = fn_ctx.is_strict_mode() || has_non_simple_params;
+    Object* shared = fn_ctx.arguments_template(poisoned);
+    if (LIKELY_NATIVE(shared != nullptr)) {
+        arguments_obj->copy_fresh_properties(*shared);
+        arguments_obj->set_fresh_value(0, Value(static_cast<double>(args.size())));
+        if (!poisoned) arguments_obj->set_fresh_value(2, Value(this));
+        return arguments_obj;
+    }
+    auto define_all = [&](Object* target) {
+    {
+        PropertyDescriptor len_desc(Value(static_cast<double>(args.size())),
+            static_cast<PropertyAttributes>(PropertyAttributes::Writable | PropertyAttributes::Configurable));
+        target->define_fresh_property("length", len_desc);
+    }
     {
         PropertyDescriptor iter_desc(arr_iter_fn,
             static_cast<PropertyAttributes>(PropertyAttributes::Writable | PropertyAttributes::Configurable));
         iter_desc.set_enumerable(false);
-        arguments_obj->define_fresh_property(Symbol::ITERATOR, iter_desc);
+        target->define_fresh_property(Symbol::ITERATOR, iter_desc);
     }
 
     // 10.4.4.7 CreateUnmappedArgumentsObject: 'callee' is the poison-pill
@@ -487,12 +498,20 @@ std::unique_ptr<Object> Function::build_arguments_object(Context& fn_ctx, std::s
         callee_desc.set_setter(realm_thrower);
         callee_desc.set_configurable(false);
         callee_desc.set_enumerable(false);
-        arguments_obj->define_fresh_property("callee", callee_desc);
+        target->define_fresh_property("callee", callee_desc);
         // 'caller' is NOT added as own property in strict mode (ES2017 spec)
     } else {
         // ES5 10.6 step 13.a: callee is {writable:true, enumerable:false, configurable:true}
         PropertyDescriptor callee_desc(Value(this), PropertyAttributes::BuiltinFunction);
-        arguments_obj->define_fresh_property("callee", callee_desc);
+        target->define_fresh_property("callee", callee_desc);
+    }
+    };
+    define_all(arguments_obj.get());
+    if (arr_iter_fn.is_function()) {
+        auto made = ObjectFactory::create_object();
+        define_all(made.get());
+        if (!poisoned) made->set_fresh_value(2, Value());      // (the template holds no function alive)
+        fn_ctx.set_arguments_template(poisoned, made.release());
     }
     return arguments_obj;
 }

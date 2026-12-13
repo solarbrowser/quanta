@@ -1051,6 +1051,10 @@ protected:
 public:
     // A property of an object that was just made and has none of this name: nothing to validate against, no cache that could hold it.
     void define_fresh_property(const std::string& key, const PropertyDescriptor& desc);
+    // All the properties of `from` (made with define_fresh_property, a few of them) on an object that was just made, in one go. The value of the
+    // `at`th is then this object's own to set.
+    void copy_fresh_properties(const Object& from);
+    void set_fresh_value(size_t at, const Value& value);
 private:
     bool store_in_overflow(const std::string& key, const Value& value);
 
@@ -1336,6 +1340,13 @@ public:
     // from the length and the two end bytes. It can only ever say "maybe" --
     // a key that is present always has its bit set -- so a hit still does the
     // real lookup and a miss is exact.
+    // Only for a map that has not spilled over its inline entries.
+    void copy_inline(const HybridDescriptorMap& from) {
+        for (uint8_t i = 0; i < from.inline_count_; i++) inline_[i] = from.inline_[i];
+        inline_count_ = from.inline_count_;
+        key_bits_ = from.key_bits_;
+    }
+    PropertyDescriptor& inline_at(size_t i) { return inline_[i].desc; }
     static uint64_t key_bit(const std::string& key) {
         const size_t n = key.size();
         if (n == 0) return 1ull;

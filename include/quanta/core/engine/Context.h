@@ -142,6 +142,7 @@ private:
         // finding it costs a lookup of `Array` on the global object and two
         // more behind it, per arguments object created.
         Object* arguments_iterator = nullptr;
+        Object* arguments_template[2] = {};     // the properties a new arguments object starts with: mapped or sloppy, and strict
         // The realm this global Context is the record of; null on a context
         // that is not a realm's root.
         Realm* realm = nullptr;
@@ -571,6 +572,8 @@ public:
     void set_regexp_prototype(Object* proto);
     Object* arguments_iterator() const;
     void set_arguments_iterator(Object* fn);
+    Object* arguments_template(bool poisoned) const;
+    void set_arguments_template(bool poisoned, Object* made);
     Function* get_built_in_function(const std::string& name) const;
 
     void suspend() { state_ = State::Suspended; }
