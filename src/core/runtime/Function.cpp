@@ -808,7 +808,12 @@ Value Function::call_fast_gate(Context& ctx, std::span<const Value> args, Value 
     if (UNLIKELY_NATIVE(is_arrow_ && closure_context_ && closure_context_->this_needs_super())) {
         return call_default_impl(ctx, args, this_value, nullptr);
     }
-    ctx.consume_pending_construct_call();
+    // A call that is not a construction has no new.target of its own (an arrow's captured one is set further on): not the caller's.
+    std::optional<CallStateScope> no_new_target;
+    if (!ctx.consume_pending_construct_call() && !is_native_ && !ctx.call_state().new_target.is_undefined()) {
+        no_new_target.emplace(ctx);
+        ctx.set_new_target(Value());
+    }
     // A body that only returns a constant, `this` or one of its data properties needs
     // neither a frame nor a call-stack entry: nothing in it can throw, call or be
     // observed (see VM::try_leaf_call for exactly what it takes). Not for an arrow,
@@ -847,6 +852,11 @@ Value Function::call_default_impl(Context& ctx, std::span<const Value> args, Val
     // Consumed immediately so a nested call triggered from inside this invocation
     // (e.g. a native function calling another function) doesn't inherit it.
     bool is_construct_invocation = ctx.consume_pending_construct_call();
+    std::optional<CallStateScope> no_new_target;      // (as in call_fast_gate)
+    if (!is_construct_invocation && !own_context && !is_native_ && !ctx.call_state().new_target.is_undefined()) {
+        no_new_target.emplace(ctx);
+        ctx.set_new_target(Value());
+    }
     CallStack& stack = CallStack::instance();
     // Runaway recursion has to become a catchable error before it becomes a
     // segfault: past this depth the C++ stack under the interpreter is nearly
@@ -2454,6 +2464,7 @@ bool Function::has_empty_default_body() const {
                     return Value();
                 }
             }
+            ctx.set_pending_construct_call(true);
             super_result = super_constructor->call_register_args(ctx, args, this_value);
             ctx.set_last_construct_explicit_return(true);
         }

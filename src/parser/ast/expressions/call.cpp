@@ -251,6 +251,8 @@ Value perform_super_call(Context& ctx, std::span<const Value> arg_values,
                 if (!parent_func->is_native()) {
                     parent_func->initialize_base_instance(ctx, this_obj);
                     if (ctx.has_exception()) return Value();
+                    // A field initializer's call takes the flag, and the parent body still has to see its new.target.
+                    ctx.set_pending_construct_call(true);
                 }
                 result = plain_parent ? parent_func->call_register_args(ctx, arg_values, this_value)
                                       : parent_func->call(ctx, parent_args, this_value);

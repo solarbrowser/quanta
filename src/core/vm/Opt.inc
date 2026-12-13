@@ -2195,7 +2195,7 @@ inline bool Builder::translate_fast(const Insn& in, bool& ended) {
             set(acc(), guarded(K::FrameOp, Rep::Tagged, -1, -1, static_cast<uint32_t>(op), idx));
             return true;
         }
-        if (F().cur_env_var < 0) return false;
+        if (F().cur_env_var < 0 || F().ctor || F().gctor) return false;   // (an arrow made in a construction captures its new.target)
         const int32_t id = guarded(K::NewClosure, Rep::Tagged, tagged(value(static_cast<uint32_t>(F().cur_env_var))), tagged(value(static_cast<uint32_t>(F().this_var))), 0,
                                    reinterpret_cast<uint64_t>(&(*F().chunk->closures)[idx]));
         set(acc(), id);
@@ -5449,6 +5449,9 @@ inline QUANTA_JIT_ABI uint64_t helper_new_closure(VM::Frame* f, uint64_t env_bit
     Value r;
     bool threw = false;
     try {
+        // (For an inlined callee: a plain call, whose new.target is undefined whatever the unit's own is.)
+        CallStateScope callee_state(ctx);
+        ctx.set_new_target(Value());
         r = ::Quanta::instantiate_closure(ctx, *tpl, true);
     } catch (...) {
         threw = true;

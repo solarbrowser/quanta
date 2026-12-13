@@ -3119,6 +3119,17 @@ inline bool super_frame_ok(const FunctionExecutable& exe, const BytecodeChunk& c
         if (chunk.opt_entry != 2) opt_note_call(chunk, *callee);
     }
 
+    // (new.target as for a register-mode callee, see inline_call_enter_p.)
+    Value new_target;
+    if (fn->is_arrow() && fn->has_internal_slot(kArrowNewTarget)) new_target = fn->get_internal_slot(kArrowNewTarget);
+    if (UNLIKELY(!new_target.is_undefined() || !ctx.call_state().new_target.is_undefined())) {
+        CallState& state = slot.call_state;
+        state = ctx.call_state();
+        state.new_target = new_target;
+        ctx.push_call_state(&state);
+        callee->own_call_state = true;
+    }
+
     InlineEnvState& st = slot.env;
     st.call_env = call_env;
     st.saved_this = ctx.get_this_value();
@@ -3177,7 +3188,7 @@ template <bool NoteCall = true>
     bool arrow = false;
     if (UNLIKELY(fn->is_arrow())) {
         arrow = true;
-        if (UNLIKELY(!rebuild && (fn->has_internal_slot(kArrowNewTarget) || (fn->get_closure_context() && fn->get_closure_context()->this_needs_super())))) return false;
+        if (UNLIKELY(!rebuild && fn->get_closure_context() && fn->get_closure_context()->this_needs_super())) return false;
         if (exe.fast_uses_this && fn->has_arrow_this()) { arrow_this = fn->arrow_this(); tv = &arrow_this; }
     }
     // A callee of another realm is the general path's. (this_needs_super, a derived constructor before super(): a plain function gets a state of its
@@ -3195,9 +3206,14 @@ template <bool NoteCall = true>
         }
         tv = &bound_this;
     }
-    // A callee that reads differently from its caller (the other strictness, or no pending super()) runs with a state of its own until it is popped.
+    // new.target of a call that is not a construction: the one an arrow captured, else none -- not the caller's. (A construction sets it after this.)
+    Value new_target;
+    if (arrow && fn->has_internal_slot(kArrowNewTarget)) new_target = fn->get_internal_slot(kArrowNewTarget);
+    // A callee that reads differently from its caller (the other strictness, no pending super(), another new.target) runs with a state of its own
+    // until it is popped.
     const bool callee_strict = (verdict & kInlineStrict) != 0;
-    const bool own_state = UNLIKELY(ctx.is_strict_mode() != callee_strict || ctx.this_needs_super());
+    const bool own_state = UNLIKELY(ctx.is_strict_mode() != callee_strict || ctx.this_needs_super() ||
+                                    !new_target.is_undefined() || !ctx.call_state().new_target.is_undefined());
     InlineArena& arena = g_arena;
     if (UNLIKELY(!arena.values)) {
         if (!inline_arena_init()) return false;
@@ -3268,6 +3284,7 @@ template <bool NoteCall = true>
         state = ctx.call_state();
         state.strict = callee_strict;
         state.this_needs_super = false;
+        state.new_target = new_target;
         ctx.push_call_state(&state);
         callee->own_call_state = true;
         callee->rare_pop = true;

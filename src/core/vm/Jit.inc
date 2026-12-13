@@ -4188,6 +4188,8 @@ QUANTA_JIT_ABI int32_t bl_call_fast(Frame* f, uint32_t pc, uint32_t kind, BlSite
 [[gnu::always_inline]] inline bool unit_call_direct(Frame& caller, Function* fn, const Value& this_value, const Value* argv, uint32_t argc, Value& out) {
     const FunctionExecutable* exe = fn->get_executable().get();
     if (UNLIKELY(!exe || !exe->bytecode_chunk)) return false;
+    // A caller that is constructing: the call needs a new.target of its own, which the gates bring (a unit entered directly would read the caller's).
+    if (UNLIKELY(!caller.ctx->call_state().new_target.is_undefined())) return false;
     const BytecodeChunk& chunk = *exe->bytecode_chunk;
     const BytecodeChunk::DirectCall* d = chunk.direct;
     Frame* cf;
