@@ -3184,7 +3184,8 @@ namespace {
 // to whoever started it).
 template <bool NoteCall = true>
 [[gnu::always_inline]] inline bool inline_call_enter_p(Frame* fp, Context& ctx, Function* fn, const Value* argv, uint32_t argc,
-                                                       const Value& this_value, uint32_t return_pc, Frame*& out, Environment* existing = nullptr, bool rebuild = false) {
+                                                       const Value& this_value, uint32_t return_pc, Frame*& out, Environment* existing = nullptr, bool rebuild = false,
+                                                       bool constructing = false) {
     const FunctionExecutable& exe = *fn->get_executable().get();
     const BytecodeChunk& chunk = *exe.bytecode_chunk;
     if (UNLIKELY(static_cast<uint8_t>(chunk.jit_state - 1) > 1)) bl_consider(chunk);      // (0 not seen, 3 and 4 counting: neither 1 compiled nor 2 never)
@@ -3231,8 +3232,10 @@ template <bool NoteCall = true>
         tv = &bound_this;
     }
     // new.target of a call that is not a construction: the one an arrow captured, else none -- not the caller's. (A construction sets it after this.)
+    // (A construction made by the caller has set it, and the body reads that one.)
     Value new_target;
     if (arrow && fn->has_internal_slot(kArrowNewTarget)) new_target = fn->get_internal_slot(kArrowNewTarget);
+    else if (UNLIKELY(constructing)) new_target = ctx.call_state().new_target;
     // A callee that reads differently from its caller (the other strictness, no pending super(), another new.target) runs with a state of its own
     // until it is popped.
     const bool callee_strict = (verdict & kInlineStrict) != 0;
@@ -11710,10 +11713,11 @@ template <bool Fast>
 }
 
 // See the declaration above run_dispatch's neighbours (before Jit.inc).
-[[gnu::always_inline]] inline bool stackless_root(Context& ctx, Function* fn, const Value& this_value, const Value* argv, uint32_t argc, Value& out) {
+[[gnu::always_inline]] inline bool stackless_root(Context& ctx, Function* fn, const Value& this_value, const Value* argv, uint32_t argc, Value& out,
+                                                  bool constructing) {
     if (UNLIKELY(!inline_calls_enabled() || g_track_positions || Function::is_borrowed_ctx(&ctx))) return false;
     Frame* root = nullptr;
-    if (!inline_call_enter_p(nullptr, ctx, fn, argv, argc, this_value, 0, root)) return false;
+    if (!inline_call_enter_p(nullptr, ctx, fn, argv, argc, this_value, 0, root, nullptr, false, constructing)) return false;
     // Whatever happens below -- a return, an exception nobody here handles, a C++ throw -- the frame and any stackless frames it still has running are given back.
     struct Giveback {
         Frame* root; Context* prev_context;
@@ -11786,11 +11790,11 @@ template <bool Fast>
 
 bool native_call_stackless(Context& ctx, Function* fn, const Value& this_value, const Value* argv, uint32_t argc, Value& out) {
     if (UNLIKELY(!fn->fast_callable() && !fn->maybe_env_callable())) return false;
-    return stackless_root(ctx, fn, this_value, argv, argc, out);
+    return stackless_root(ctx, fn, this_value, argv, argc, out, false);
 }
 
-bool gate_call_stackless(Context& ctx, Function* fn, const Value& this_value, const Value* argv, uint32_t argc, Value& out) {
-    return stackless_root(ctx, fn, this_value, argv, argc, out);
+bool gate_call_stackless(Context& ctx, Function* fn, const Value& this_value, const Value* argv, uint32_t argc, bool constructing, Value& out) {
+    return stackless_root(ctx, fn, this_value, argv, argc, out, constructing);
 }
 
 // A chunk with more registers than the inline bank holds. Its own function so
@@ -11846,21 +11850,6 @@ Value run(const BytecodeChunk& chunk, Context& ctx, std::span<const Value> args,
     return run_with_regs<false>(chunk, ctx, args, this_val, owner, initial_acc, call_info, inline_regs, final_lexical_env);
 }
 
-// run() for a call from Function::call_gated: a register-mode function with an owner, a
-// CallInfo and a `this`. See run_with_regs. A chunk that unexpectedly has an
-// environment, or too many registers for the inline bank, takes the general entry, so
-// the specialization can only ever be skipped, never wrong.
-Value run_register_call(const BytecodeChunk& chunk, Context& ctx, std::span<const Value> args,
-                        const Value* this_val, Function* owner, const CallInfo* call_info) {
-    constexpr uint16_t kInlineRegs = 32;
-    if (__builtin_expect(chunk.env_mode || chunk.register_count > kInlineRegs, 0)) {
-        return run(chunk, ctx, args, this_val, owner, nullptr, call_info, nullptr);
-    }
-    alignas(16) unsigned char bank[kInlineRegs * sizeof(Value)];      // (init_register_bank stores it with aligned 16-byte writes)
-    Value* inline_regs = reinterpret_cast<Value*>(bank);
-    init_register_bank(bank, std::max<unsigned>(chunk.register_count, chunk.parameter_count));
-    return run_with_regs<true>(chunk, ctx, args, this_val, owner, nullptr, call_info, inline_regs, nullptr);
-}
 
 Value run_script(std::vector<std::unique_ptr<ASTNode>>& statements,
                  Context& ctx, bool& used_vm, bool track_completion, bool keep_ast) {

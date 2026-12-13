@@ -87,7 +87,7 @@ void set_position_tracking(bool on, bool exact_calls = false);
 // Runs a callee the interpreter could enter stackless, for a caller outside it. False, with nothing done, when it is not one.
 bool native_call_stackless(Context& ctx, Function* fn, const Value& this_value, const Value* argv, uint32_t argc, Value& out);
 // The same for Function::call_fast_gate, whose callee is already known to be one of them.
-bool gate_call_stackless(Context& ctx, Function* fn, const Value& this_value, const Value* argv, uint32_t argc, Value& out);
+bool gate_call_stackless(Context& ctx, Function* fn, const Value& this_value, const Value* argv, uint32_t argc, bool constructing, Value& out);
 
 // Executes a chunk to completion. The register file lives on the C++ stack
 // so the conservative GC scan covers it for free (and generator fibers
@@ -114,12 +114,6 @@ Value run(const BytecodeChunk& chunk, Context& ctx, std::span<const Value> args,
           const Value* this_val = nullptr, Function* owner = nullptr,
           const Value* initial_acc = nullptr, const CallInfo* call_info = nullptr,
           Environment** final_lexical_env = nullptr);
-
-// run() for the call Function::call_gated makes to a register-mode function: it has an
-// owner, a CallInfo and a `this`, no initial accumulator and no final-environment
-// report, and with all of those decided at compile time it is the cheapest way in.
-Value run_register_call(const BytecodeChunk& chunk, Context& ctx, std::span<const Value> args,
-                        const Value* this_val, Function* owner, const CallInfo* call_info);
 
 // Compiles a generator/async BODY for the suspendable calling convention
 // (bindings already live in ctx; yield/await suspend the fiber from inside

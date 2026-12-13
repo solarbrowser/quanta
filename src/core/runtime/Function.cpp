@@ -548,248 +548,6 @@ Value Function::call_default(Context& ctx, const std::vector<Value>& args, Value
     return call_default_impl(ctx, args, this_value, &args);
 }
 
-// The register-mode body call_default_impl takes once its gate is open, on its
-// own so the call handlers can reach it without going through the general
-// entry's checks and frame. The caller has established the gate and holds the
-// call-stack frame.
-//
-// This is the call that writes nothing to the caller's Context: a plain
-// function whose strictness is the caller's, that does not read `this` and is
-// not an arrow. Those identity fields live in packed bit-fields, where saving
-// and restoring five of them around every call cost about thirty instructions
-// -- more than the checks that prove none of them changes -- so the general
-// form below is reached only by the calls that do change one.
-Value Function::call_gated(Context& ctx, std::span<const Value> args, Value this_value) {
-    if (Realm* foreign = foreign_realm(); UNLIKELY_NATIVE(foreign)) {
-        return call_gated_in_realm(foreign, ctx, args, this_value);
-    }
-    if (UNLIKELY_NATIVE(&ctx == g_borrowed_ctx)) {
-        return call_default_impl(ctx, args, this_value, nullptr, /*own_context=*/true);
-    }
-    const FunctionExecutable& exe = *executable_;
-    // `this` can go through untouched when the body reads it from the frame
-    // (Op::LdaThis) and nothing needs it re-bound: a strict callee takes it as
-    // it is, a sloppy one only when it is already an object -- boxing a
-    // primitive or substituting the global object is the general form's job.
-    // A body that reaches `this` through the Context instead (super) needs it
-    // written there, which is also the general form's.
-    const bool callee_strict = is_strict_ || exe.fast_strict;
-    // An arrow has no `this` of its own -- the one it was created with stands in for the receiver -- and no
-    // new.target unless it captured one; with neither of those in play it is called like any other function.
-    // (A method that reads super only through its home object and the frame's `this` -- super.x, super[k] -- runs here too: see super_frame_ok.)
-    if (UNLIKELY_NATIVE((exe.fast_uses_super && !(class_slots().home_object && !is_arrow_ && !is_class_constructor_ && exe.fast_no_closures &&
-                                                   !exe.bytecode_chunk->super_via_ctx && !exe.bytecode_chunk->has_nested_closures &&
-                                                   !exe.bytecode_chunk->needs_own_context)) ||
-                        ctx.this_needs_super() ||
-                        (is_arrow_ ? has_internal_slot(kArrowNewTargetKey)
-                                   : (exe.fast_uses_this && !callee_strict &&
-                                      !this_value.is_object() && !this_value.is_function())))) {
-        return call_gated_general(ctx, args, this_value);
-    }
-    if (is_arrow_ && exe.fast_uses_this && has_arrow_this_) this_value = arrow_this_;
-    Environment* outer_env = get_closure_environment();
-    if (!outer_env && closure_context_) outer_env = closure_context_->get_lexical_environment();
-    if (!outer_env) outer_env = ctx.get_lexical_environment();
-    // See call_gated_general for why only a chunk that can create a closure marks.
-    if (outer_env && !exe.fast_no_closures) outer_env->mark_escaped();
-    VM::CallInfo call_info;
-    call_info.lexical_environment_ = outer_env;
-    call_info.variable_environment_ = outer_env;
-    Context* prev_context = Object::current_context_;
-    Object::current_context_ = &ctx;
-    // A callee of the other strictness (a class method called from sloppy code) runs with the context's flag switched, and the caller's is put back after it.
-    struct StrictSwap {
-        Context& c; bool saved; bool on;
-        ~StrictSwap() { if (on) c.set_strict_mode(saved); }
-    } swap{ctx, ctx.is_strict_mode(), ctx.is_strict_mode() != callee_strict};
-    if (UNLIKELY_NATIVE(swap.on)) ctx.set_strict_mode(callee_strict);
-    Value vm_result = VM::run_register_call(*exe.bytecode_chunk, ctx, args, &this_value, this, &call_info);
-    Object::current_context_ = prev_context;
-    if (ctx.has_exception()) return Value();
-    return vm_result;
-}
-
-// The general form of call_gated: saves and restores every per-call identity
-// field of the caller's Context, and handles `this`, arrows and strictness.
-Value Function::call_gated_general(Context& ctx, std::span<const Value> args, Value this_value) {
-    // 10.2.1.1 PrepareForOrdinaryCall: the callee runs in its own realm. Almost
-    // every call finds it already current, which is the one compare this costs.
-    if (Realm* foreign = foreign_realm(); UNLIKELY_NATIVE(foreign)) {
-        return call_gated_in_realm(foreign, ctx, args, this_value);
-    }
-    if (UNLIKELY_NATIVE(&ctx == g_borrowed_ctx)) {
-        return call_default_impl(ctx, args, this_value, nullptr, /*own_context=*/true);
-    }
-    // Runs directly on the caller's own ctx instead of a freshly
-    // pool-acquired one. Native
-    // code (promise reactions, job queues) that captures ctx is still
-    // safe -- exposed_to_escape()/ContextSurvivorGuard key off the
-    // Context object itself, not off how many pool-acquire-skipping
-    // fast_gate frames sit between the capture site and whichever
-    // ancestor frame actually owns/releases it (verified against
-    // Collector.cpp's root walk and CallContextPool::release before
-    // this stage shipped).
-    Environment* outer_env = get_closure_environment();
-    if (!outer_env && closure_context_) outer_env = closure_context_->get_lexical_environment();
-    if (!outer_env) outer_env = ctx.get_lexical_environment();
-    // The chain can outlive this call for the same reason the context
-    // can -- but only if something in THIS call's own execution could
-    // hand out a reference to it that survives the call, which is
-    // exactly what creating a closure does (capture_closure_environment).
-    // A chunk that never emits Op::CreateClosure on any branch cannot do
-    // that no matter which branch runs, so the mark (and the outer-chain
-    // walk it can trigger the first time) is skipped entirely. Most
-    // closures already had this same chain marked once, at their OWN
-    // creation, via this same mechanism -- so even the common case where
-    // this executable's chunk isn't closure-free only ever repeats an
-    // already-amortized O(1) check here, never redoes real work.
-    if (outer_env && !executable_->fast_no_closures) outer_env->mark_escaped();
-    // CallInfo is the ONLY carrier of this call's own environment now --
-    // ctx's own lexical_environment_/variable_environment_ fields are
-    // never written here, so they still hold whatever the CALLER had,
-    // exactly as they should (this is the caller's own live object).
-    VM::CallInfo call_info;
-    call_info.lexical_environment_ = outer_env;
-    call_info.variable_environment_ = outer_env;
-
-    // ctx is the caller's own shared object now, not a throwaway --
-    // every per-call identity field this call is about to write has to
-    // be saved here and restored after VM::run returns, or it leaks
-    // into the caller. (super_called_ is the one deliberate exception,
-    // see its own restore-less write below.)
-    // This call's own state: what it starts from is the caller's, what it changes is gone when it returns, however it returns.
-    CallStateScope call_scope(ctx);
-    // ctor_ok above already proves THIS call's own body is never a
-    // this-needing-super derived constructor -- but ctx may still be a
-    // derived constructor's own Context, mid-super-call (this is exactly
-    // that base-class constructor's fast_gate call, reached through
-    // perform_super_call sharing the derived constructor's ctx). Op::LdaThis
-    // reads ctx.this_needs_super() unconditionally on every `this` access,
-    // with no per-callee distinction -- left true here, this call's own
-    // harmless `this.x = ...` would wrongly fail the derived class's own
-    // pending-super check. Force false for this call's own duration, restore
-    // the caller's real value after (same pattern as every other per-call
-    // identity field above).
-    ctx.set_this_needs_super(false);
-
-    // reset_for_call used to clear this as part of its bulk field
-    // reset -- there is no reset now, so a plain function call (the
-    // overwhelming majority of fast-gate traffic) must not pay a
-    // write it doesn't need; only an actual arrow does.
-    if (is_arrow_) ctx.set_arrow_function_context(true);
-    // The callee's own strictness, either way: a sloppy function called from strict code ran with the caller's flag and so got an undefined `this`
-    // where OrdinaryCallBindThis gives it the global object. (The caller's is put back when the call returns.)
-    if (const bool callee_strict = is_strict_ || executable_->fast_strict; callee_strict != ctx.is_strict_mode()) ctx.set_strict_mode(callee_strict);
-    // is_in_constructor_call_/new_target_ need no copy here any more:
-    // ctx IS the object Function::construct() already set them on
-    // before this call was ever reached (or left alone for a plain
-    // call), so they are already correct without a self-to-self copy.
-    // An arrow has no new.target of its own -- instantiate_closure stamped
-    // the enclosing one onto it at closure-creation time (see
-    // __arrow_new_target__'s write site), and reading it back here is the
-    // other half call_tree_walker does for its own per-call context. This
-    // temporarily overrides whatever new.target is currently active on
-    // ctx on purpose: an arrow's own captured value, not the caller's
-    // ambient one, is what a nested `new.target` inside it must see --
-    // restored below once the call returns.
-    // has_internal_slot/get_internal_slot rather than has_own_property/
-    // get_property: the latter pair walks the shape and (on a miss, the
-    // overwhelming common case -- most arrows never capture a
-    // constructor's new.target at all) the descriptor map too, on every
-    // single call. An internal slot is a 1-2 entry inline scan behind a
-    // lazily-allocated pointer that a plain arrow never even allocates.
-    if (is_arrow_ && has_internal_slot(kArrowNewTargetKey)) {
-        ctx.set_new_target(get_internal_slot(kArrowNewTargetKey));
-    }
-
-    Value fast_this = this_value;
-    // Skipped entirely when the body cannot observe `this` through
-    // Op::LdaThis, which is the only reader most calls here have. A
-    // super.x/super[expr] read is the exception: super_get_on calls its
-    // accessor with ctx.get_binding("this"), which answers from this
-    // context's own this_value_ regardless of how `this` got here --
-    // unrelated to (and not covered by) Op::LdaThis's own register-frame
-    // caching. That read was never reachable from this path before a
-    // method's own super.x stopped forcing env_mode, so this context's
-    // this_value_ was never set for the primitive case: only the
-    // boxed-or-object branch below used to write it, via
-    // set_this_binding.
-    if (executable_->fast_uses_this) {
-        if (is_arrow_) {
-            // Own, not inherited: ArrowFunctionExpression::evaluate stamps
-            // these markers on the arrow itself, so asking has_property here
-            // only bought a walk up to Function.prototype and Object.prototype
-            // on every call.
-            if (has_arrow_this_) fast_this = arrow_this_;
-        } else if (!ctx.is_strict_mode()) {
-            if (this_value.is_undefined() || this_value.is_null()) {
-                // OrdinaryCallBindThis's global-this substitution needs THIS
-                // function's own realm -- ctx is the caller's shared object
-                // here (this register-mode gate's whole point is skipping a
-                // fresh Context), so a cross-realm call must ask
-                // closure_context_ directly. Same fix as call_default_impl's
-                // fast_no_closures path.
-                Object* global = nullptr;
-                if (Engine::multi_engine() && closure_context_ && closure_context_ != &ctx) {
-                    global = closure_context_->get_global_this();
-                }
-                if (!global) global = ctx.get_global_this();
-                if (global) fast_this = Value(global);
-            } else if (!this_value.is_object() && !this_value.is_function()) {
-                // box_primitive_this_sloppy's own first check is exactly this --
-                // skip the cross-TU call for the common already-object `this`
-                // (every ordinary method call), not just primitives. ToObject
-                // must produce a wrapper from THIS function's own realm (see
-                // the global-this substitution above for why ctx isn't it).
-                Context& box_ctx = (Engine::multi_engine() && closure_context_ && closure_context_ != &ctx)
-                    ? *closure_context_ : ctx;
-                fast_this = ObjectFactory::box_primitive_this_sloppy(box_ctx, this_value);
-            }
-        }
-        // Strict-mode primitive `this` (a class method's super.x read,
-        // called with a primitive receiver) reaches here unboxed by
-        // design -- set_this_value takes it as-is, the same as
-        // set_this_binding always did for the object case (it is
-        // this_value_ = Value(obj) under its own name).
-        ctx.set_this_value(fast_this);
-    }
-
-    // No ExecContextScope here: ctx is the caller's own object, and the
-    // caller -- being mid-execution, making this very call -- already
-    // has an ancestor ExecContextScope open on the stack for as long as
-    // this nested call runs (Collector.cpp's root walk traces every
-    // scope on that chain, not just the innermost).
-    Context* prev_context = Object::current_context_;
-    Object::current_context_ = &ctx;
-    Value vm_result = VM::run_register_call(*executable_->bytecode_chunk, ctx, args, &fast_this, this, &call_info);
-    Object::current_context_ = prev_context;
-    // Only reachable at all when this call ran Op::SuperCall, which the
-    // parser accepts nowhere but a derived constructor's own body or an
-    // arrow nested inside one -- and ctor_ok above already excludes a
-    // derived constructor from this path, so is_arrow_ is the only way
-    // in. An arrow that escapes its constructor (stashed in a variable,
-    // called later, the shape this guards) needs the same propagation
-    // the general path gives it: closure_context_ is the constructor's
-    // OWN Context, the one every later standalone call of this arrow
-    // re-reads this_needs_super() from, and nothing else ever clears it.
-    // ctx.was_super_called() itself is deliberately NOT restored below --
-    // it always propagated outward to whatever the caller's own context
-    // was (the two were already the same kind of write before this
-    // stage, just onto a separate fast_ctx object read back through
-    // ctx.set_super_called(true) right here); ctx now IS that object,
-    // so leaving the write in place reproduces the exact same behavior.
-    if (ctx.was_super_called() && is_arrow_ && closure_context_ && closure_context_->this_needs_super()) {
-        closure_context_->set_super_called(true);
-        closure_context_->set_this_needs_super(false);
-    }
-
-
-    if (ctx.has_exception()) {
-        return Value();
-    }
-    return vm_result;
-}
-
 // Out of line, so that the check in call_fast_gate costs a function that is not a leaf
 // one byte test and no extra saved registers: this call is what gave the prologue more to
 // save, about ten instructions on every call of the benchmarks that have no leaf calls.
@@ -835,13 +593,11 @@ Value Function::call_fast_gate(Context& ctx, std::span<const Value> args, Value 
             return Value();
         }
     }
-    // The one way in that the interpreter's own calls use; what it does not take goes on through the gates.
-    if (!constructing) {
-        Value result;
-        if (VM::gate_call_stackless(ctx, this, this_value, args.data(), static_cast<uint32_t>(args.size()), result)) return result;
-    }
-    CallStackFrameGuard frame_guard(stack, &ctx.get_current_filename(), this);
-    return call_gated(ctx, args, this_value);
+    // The one way in, the interpreter's own; what it does not take is the general path's.
+    Value result;
+    if (VM::gate_call_stackless(ctx, this, this_value, args.data(), static_cast<uint32_t>(args.size()), constructing, result)) return result;
+    if (constructing) ctx.set_pending_construct_call(true);
+    return call_default_impl(ctx, args, this_value, nullptr);
 }
 
 Value Function::call_default_impl(Context& ctx, std::span<const Value> args, Value this_value,
@@ -883,23 +639,6 @@ Value Function::call_default_impl(Context& ctx, std::span<const Value> args, Val
             return Value();
         }
     }
-    CallStackFrameGuard frame_guard(stack, &ctx.get_current_filename(), this);
-
-    // Class constructors must be called with new
-    // Only a class declaration's constructor carries this, and that is always
-    // compiled function code, so the native entry has no reason to ask.
-    if (is_class_constructor_ && !ctx.is_in_constructor_call()) {
-        // 10.2.1 [[Call]] throws using the CLASS'S OWN realm (calleeContext.Realm
-        // = F.[[Realm]]), not the caller's -- closure_context_ is the class's own
-        // defining context, always available for compiled class code, so this is
-        // free (same cost as throwing on ctx) and correct whether or not the
-        // caller is cross-realm.
-        ctx.throw_type_error_as(closure_context_ ? *closure_context_ : ctx,
-            "Class constructor " + get_name() + " cannot be invoked without 'new'");
-        return Value();
-    }
-
-    
     // Resolve the fast-path gating states as early as possible (before any
     // Context exists) so a Function called for the first time -- e.g. a
     // closure recreated fresh on every call of its enclosing function, then
@@ -933,280 +672,29 @@ Value Function::call_default_impl(Context& ctx, std::span<const Value> args, Val
         }
     }
 
-    // Register-mode fast call: a compiled chunk with no env-resident names
-    // needs no per-call Environment (every binding insert is already skipped)
-    // and no heap Context / survivor-pool bookkeeping -- a stack Context
-    // pointing straight at the captured chain suffices.
-    // A class constructor is allowed in as long as it is a base class: a
-    // derived one needs the this-TDZ and super bookkeeping the full path sets
-    // up. The [[HomeObject]]/private-brand bindings the full path also creates
-    // cannot be missed here, because `super`, a private name and a direct eval
-    // each force env_mode, which this same condition already excludes.
-    bool ctor_ok = !is_class_constructor_ || !is_derived_ctor();
-    if (executable_ && executable_->fast_gate && ctor_ok && !own_context &&
-        !(is_arrow_ && closure_context_ && closure_context_->this_needs_super())) {
-        return call_gated(ctx, args, this_value);
+    // A plain compiled body is entered the way the interpreter enters it. What that does not take -- another realm, a context not its own, a body not yet
+    // judged -- goes on below.
+    if (executable_ && (executable_->fast_gate || executable_->fast_env_gate) && !own_context && (!is_class_constructor_ || (is_construct_invocation && !is_derived_ctor()))) {
+        Value result;
+        if (VM::gate_call_stackless(ctx, this, this_value, args.data(), static_cast<uint32_t>(args.size()), is_construct_invocation, result)) return result;
+    }
+    CallStackFrameGuard frame_guard(stack, &ctx.get_current_filename(), this);
+
+    // Class constructors must be called with new
+    // Only a class declaration's constructor carries this, and that is always
+    // compiled function code, so the native entry has no reason to ask.
+    if (is_class_constructor_ && !ctx.is_in_constructor_call()) {
+        // 10.2.1 [[Call]] throws using the CLASS'S OWN realm (calleeContext.Realm
+        // = F.[[Realm]]), not the caller's -- closure_context_ is the class's own
+        // defining context, always available for compiled class code, so this is
+        // free (same cost as throwing on ctx) and correct whether or not the
+        // caller is cross-realm.
+        ctx.throw_type_error_as(closure_context_ ? *closure_context_ : ctx,
+            "Class constructor " + get_name() + " cannot be invoked without 'new'");
+        return Value();
     }
 
-    // Environment-mode functions take the general path today only because the
-    // register-mode gate excludes them, not because they need any of what that
-    // path does: the context still has to be built and own an Environment, but
-    // the prologue around it -- parameter objects, the strict directive scan,
-    // new.target and arrow bookkeeping, the closure-property sweep, the class
-    // slots, the self-name and arguments questions -- is either decl-site
-    // constant or does not apply. Everything that is not constant is a term of
-    // this gate, so entering here means the general path would have done
-    // exactly what follows.
-    if (executable_ && executable_->fast_env_gate && !is_arrow_ &&
-        !is_class_constructor_ &&
-        !(ctx.is_in_constructor_call() && !ctx.get_new_target().is_undefined())) {
-        const ClassSlots& slots = class_slots();
-        // A method that reaches `super` was kept out of here for as long as
-        // nothing in this path created the bindings its opcodes resolve
-        // through -- not because the path could not serve it. It builds a
-        // per-call Environment already, which is the only thing those
-        // bindings need, so they are written into it below exactly as the
-        // general path writes them into its own. Private brands stay out:
-        // the general path only binds those for a body a direct eval can
-        // reach, which is a question this gate does not ask.
-        // fast_shared_ctx means nothing this chunk makes holds the Context it
-        // ran on (BytecodeChunk::shares_caller_context): a closure it creates
-        // keeps the call's environment and its realm's global Context
-        // (instantiate_closure, ctx_is_borrowed), which is what lets a call
-        // that creates closures skip the Context a call of its own would
-        // need. capture_closure_environment marks the environment referenced
-        // or escaped at the point a closure actually takes it, not on a
-        // decision made here. That is exactly why ctx is never mutated
-        // below: frame_lexical_env/frame_variable_env (via call_info) are
-        // what every env-reading opcode -- including CreateClosure/
-        // DeclareFunction's own swap -- resolves the live environment
-        // through now, so this call never needs to be the one Context
-        // currently "is". No CallContextPool::acquire, no ExecContextScope:
-        // ctx is the caller's own shared object, same as call_gated.
-        // A closure made here is the one thing that reads more of ctx than the
-        // call's own environment: an arrow takes the enclosing new.target and
-        // class-field-init state off it at creation. A fresh Context says
-        // neither, the borrowed one would repeat whatever an ancestor left.
-        if (!slots.private_brands && executable_->fast_shared_ctx && !own_context &&
-            (executable_->fast_no_closures ||
-             (ctx.get_new_target().is_undefined() && !ctx.is_in_class_field_init()))) {
-            Environment* outer_env = get_closure_environment();
-            if (!outer_env && closure_context_) outer_env = closure_context_->get_lexical_environment();
-            if (!outer_env) outer_env = ctx.get_lexical_environment();
-            if (is_param_default()) {
-                Environment* walk = outer_env;
-                while (walk && walk->get_type() == Environment::Type::Declarative) {
-                    if (!walk->get_outer()) break;
-                    walk = walk->get_outer();
-                }
-                if (walk && walk->get_type() != Environment::Type::Declarative) outer_env = walk;
-            }
-            // Same condition as the env_ctx-acquiring path below: only a chunk
-            // that can hand out a closure can make this chain outlive the call.
-            if (outer_env && !executable_->fast_no_closures) outer_env->mark_escaped();
-            Environment* call_env = Environment::create(Environment::Type::Function, outer_env, 0, 1);
-
-            VM::CallInfo call_info;
-            call_info.lexical_environment_ = call_env;
-            call_info.variable_environment_ = call_env;
-
-            // ctx is the caller's own shared object now, not a throwaway --
-            // save/restore exactly call_gated's own list, minus the two
-            // terms this gate's own preconditions already rule out
-            // (is_arrow_function_context_: this gate requires !is_arrow_;
-            // new_target_: this gate requires ctx not be mid-constructor-call
-            // with a defined new_target) -- same reasoning call_gated gives
-            // for skipping those same two. this_needs_super is NOT saved/
-            // forced-false/restored here, unlike call_gated's own list: ctx
-            // is shared with whatever ancestor call put a real derived
-            // constructor's pending-super state there, and forcing it false
-            // for this call's own duration is visible to anything invoked
-            // from within this call's body that reads the SAME Context object
-            // (a callback parameter that turns out to be an arrow whose own
-            // closure_context_ IS that constructor's Context -- see
-            // h_gen_LdaThis's own comment on the call_info&&env_mode skip,
-            // which is what makes leaving this field alone here safe: this
-            // frame's own `this` reads never consult it at all now).
-            bool saved_strict = ctx.is_strict_mode();
-            Value saved_this_value = ctx.get_this_value();
-            // Set unconditionally (call_gated's own list only sets true, see
-            // its identical-looking line) -- ctx is shared here, so a NON-
-            // strict callee that only ever forced true would silently
-            // inherit whatever an ancestor call still executing left set,
-            // e.g. a strict class method's own force-true still in effect
-            // while it's mid-call to a plain callback parameter. That
-            // wrongly strict reading feeds this call's own sloppy-mode
-            // `this` substitution just below, among other strict-mode
-            // checks this call's body makes.
-            ctx.set_strict_mode(is_strict_ || executable_->fast_strict);
-
-            // __home_object__ written straight into call_env -- Context::
-            // create_binding for a non-"this" name is itself only a call to
-            // variable_environment_->create_binding, so this is that same
-            // call with the middleman removed, not a different path.
-            if (slots.home_object) {
-                static const std::string* const k_home_object = Shape::intern("__home_object__");
-                call_env->create_binding_interned(k_home_object, Value(slots.home_object), false, true);   // deletable, as create_binding made it
-            }
-
-            Value actual_this = this_value;
-            if (!ctx.is_strict_mode()) {
-                if (this_value.is_undefined() || this_value.is_null()) {
-                    // OrdinaryCallBindThis's global-this substitution needs THIS
-                    // function's own realm, not the caller's -- ctx is reused
-                    // here (this gate's whole point is skipping a fresh Context),
-                    // so a cross-realm call must ask closure_context_ directly
-                    // rather than the shared ctx it would otherwise read.
-                    Object* global = nullptr;
-                    if (Engine::multi_engine() && closure_context_ && closure_context_ != &ctx) {
-                        global = closure_context_->get_global_this();
-                    }
-                    if (!global) global = ctx.get_global_this();
-                    if (global) actual_this = Value(global);
-                } else if (!this_value.is_object() && !this_value.is_function()) {
-                    // ToObject must produce a wrapper from THIS function's own
-                    // realm -- same reasoning as the global-this substitution above.
-                    Context& box_ctx = (Engine::multi_engine() && closure_context_ && closure_context_ != &ctx)
-                        ? *closure_context_ : ctx;
-                    actual_this = ObjectFactory::box_primitive_this_sloppy(box_ctx, this_value);
-                }
-            }
-            // Context::create_binding("this", ...) is itself only
-            // this_value_ = value (see its own definition) -- this is that,
-            // not a different path either.
-            ctx.set_this_value(actual_this);
-            Context* prev_context = Object::current_context_;
-            Object::current_context_ = &ctx;
-            Environment* final_env = nullptr;
-            Value vm_result = VM::run(*executable_->bytecode_chunk, ctx, args, nullptr, this,
-                                       nullptr, &call_info, &final_env);
-            Object::current_context_ = prev_context;
-
-            bool had_exception = ctx.has_exception();
-
-            ctx.set_strict_mode(saved_strict);
-            ctx.set_this_value(saved_this_value);
-
-            // Context::release_owned_env's own logic (Context.cpp), walking
-            // final_env (what VM::run handed back -- deeper than call_env
-            // only if the call returned/threw out of a still-open block
-            // scope) down to call_env instead of ctx's own fields, since ctx
-            // never pointed at either. was_super_called()/__super__ have no
-            // equivalent check here: unreachable for the same reason the
-            // env_ctx-acquiring path below gives (is_class_constructor_ and
-            // is_arrow_ are both excluded by this gate's own condition).
-            for (Environment* e = final_env; e && e != call_env; ) {
-                Environment* outer = e->get_outer();
-                if (!e->is_escaped()) Collector::release_env(e);
-                else if (Engine* eng = ctx.get_engine()) eng->add_survivor_environment(e);
-                e = outer;
-            }
-            if (!call_env->is_escaped()) {
-                Collector::release_env(call_env);
-            } else if (Engine* eng = ctx.get_engine()) {
-                eng->add_survivor_environment(call_env);
-            }
-
-            if (had_exception) {
-                return Value();
-            }
-            return vm_result;
-        }
-        if (!slots.private_brands) {
-            Engine* env_engine = ctx.get_engine();
-            // global_object_/builtins_root_ (see reset_for_call) must come from
-            // THIS function's own realm, not the caller's -- same reasoning as
-            // create_function_context's identical fix.
-            Context& env_ctx = *CallContextPool::acquire(env_engine, closure_context_ ? closure_context_ : &ctx);
-            struct PoolRelease {
-                Context* c; Engine* e;
-                ~PoolRelease() { CallContextPool::release(c, e); }
-            } env_release{&env_ctx, env_engine};
-            // What create_function_context builds around the context: the
-            // scope the closure was created in, and a fresh Environment of
-            // this call's own hanging off it.
-            Environment* outer_env = get_closure_environment();
-            if (!outer_env && closure_context_) outer_env = closure_context_->get_lexical_environment();
-            if (!outer_env) outer_env = ctx.get_lexical_environment();
-            if (is_param_default()) {
-                Environment* walk = outer_env;
-                while (walk && walk->get_type() == Environment::Type::Declarative) {
-                    if (!walk->get_outer()) break;
-                    walk = walk->get_outer();
-                }
-                if (walk && walk->get_type() != Environment::Type::Declarative) outer_env = walk;
-            }
-            // The chain can outlive this call: a closure made inside it keeps
-            // pointing here after the call returns -- but only a chunk that
-            // actually emits Op::CreateClosure on some branch can ever make
-            // that happen (see the identical reasoning on the fast_ctx path
-            // above). call_env below is a fresh, per-call Environment either
-            // way; its own escape is decided separately, at whichever
-            // Op::CreateClosure execution (if any) captures it.
-            if (outer_env && !executable_->fast_no_closures) outer_env->mark_escaped();
-            Environment* call_env = Environment::create(Environment::Type::Function, outer_env, 0, 2);
-            env_ctx.set_lexical_environment(call_env);
-            env_ctx.set_variable_environment(call_env);
-            env_ctx.set_owned_env(call_env);
-            ExecContextScope gc_frame(&env_ctx);
-            // No set_arrow_function_context call needed here: this gate
-            // already requires !is_arrow_ (see its own condition above), and
-            // reset_for_call already cleared the bit -- writing false over
-            // false was pure redundant bitfield read-modify-write.
-            if (is_strict_ || executable_->fast_strict) env_ctx.set_strict_mode(true);
-            // __home_object__ is what Op::GetSuper's fallback needs: the gate
-            // above already excludes a constructor, so `owner` (this very
-            // Function, passed through the VM frame) resolves every super.x
-            // in this body's own bytecode straight from class_slots(), no
-            // lookup involved -- this binding exists only for an ARROW
-            // nested inside, whose own frame has no home object of its own
-            // and walks the chain to find this one instead.
-            if (slots.home_object) {
-                static const std::string* const k_home_object = Shape::intern("__home_object__");
-                call_env->create_binding_interned(k_home_object, Value(slots.home_object), false, true);   // deletable, as create_binding made it
-            }
-            // __super__/__super_is_static__/__super_is_null__ back a super(...)
-            // CALL, which only Op::SuperCall performs and which the parser
-            // refuses anywhere but a derived class constructor's own body --
-            // impossible here since the gate above already excludes
-            // is_class_constructor_. A nested arrow cannot reach one either,
-            // for the same syntactic reason, so nothing this call makes can
-            // ever read them.
-
-            Value actual_this = this_value;
-            if (!env_ctx.is_strict_mode()) {
-                if (this_value.is_undefined() || this_value.is_null()) {
-                    if (Object* global = env_ctx.get_global_this()) actual_this = Value(global);
-                } else if (!this_value.is_object() && !this_value.is_function()) {
-                    actual_this = ObjectFactory::box_primitive_this_sloppy(env_ctx, this_value);
-                }
-            }
-            if (actual_this.is_object() || actual_this.is_function()) {
-                env_ctx.set_this_binding(actual_this.is_object() ? actual_this.as_object()
-                                                                 : actual_this.as_function());
-            }
-            env_ctx.set_this_value(actual_this);   // what create_binding("this", ...) does
-
-            Context* prev_context = Object::current_context_;
-            Object::current_context_ = &env_ctx;
-            Value vm_result = VM::run(*executable_->bytecode_chunk, env_ctx, args, nullptr, this);
-            Object::current_context_ = prev_context;
-
-            if (env_ctx.was_super_called()) {
-                ctx.set_super_called(true);
-                if (env_ctx.last_super_override()) {
-                    ctx.set_last_super_override(env_ctx.last_super_override());
-                    ctx.set_last_super_override_needs_reparent(env_ctx.last_super_override_needs_reparent());
-                }
-            }
-            if (env_ctx.has_exception()) {
-                ctx.throw_exception(env_ctx.get_exception(), true);
-                return Value();
-            }
-            return vm_result;
-        }
-    }
-
+    
     // A derived class constructor whose compiled body makes no closure, reads no `arguments` and has nothing the general path
     // would bind beyond the super bindings: the same call as call_tree_walker below makes, on a pooled Context and one
     // Environment instead of a heap Context with a survivor guard around it.
@@ -1351,12 +839,6 @@ inline Realm* Function::foreign_realm() const {
 }
 
 bool Function::runs_in_foreign_realm() const { return foreign_realm() != nullptr; }
-
-Value Function::call_gated_in_realm(Realm* realm, Context& ctx, std::span<const Value> args,
-                                    Value this_value) {
-    RealmScope scope(realm);
-    return call_default_impl(ctx, args, this_value, nullptr, /*own_context=*/true);
-}
 
 Value Function::call_default_impl_in_realm(Realm* realm, Context& ctx, std::span<const Value> args,
                                            Value this_value, const std::vector<Value>* args_vec) {
