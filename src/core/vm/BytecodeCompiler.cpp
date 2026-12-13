@@ -5021,7 +5021,537 @@ std::unique_ptr<BytecodeChunk> BytecodeCompiler::compile(
         WideJumpScope wide;
         chunk = attempts();
     }
+    static const long disasm_line = [] { const char* e = std::getenv("QUANTA_DISASM_LINE"); return e ? std::atol(e) : -1L; }();
+    if (disasm_line >= 0 && chunk && body && static_cast<long>(body->get_start().line) == disasm_line) {
+        std::fprintf(stderr, "%s", disassemble_chunk(*chunk, "<line>").c_str());
+    }
     return chunk;
+}
+
+// ---------------------------------------------------------------------------
+// Shadow renaming.
+//
+// The register allocator keys locals by name, so a function that declares the
+// same name twice -- `const t = ...` in a block of a function whose parameter
+// is `t`, or two nested blocks each with their own `const r` -- had to leave
+// that name in the Environment: one register cannot stand for two bindings
+// that are live at once. Minified code does this everywhere (a minifier reuses
+// the same one-letter names in every block), and every block entry then paid
+// for an Environment, and every read of the name a lookup by name.
+//
+// Two bindings that share a name are still two bindings, so this gives each
+// nested one a name of its own before the body is analysed: `t` in the block
+// becomes `t\x01\x1f1`, and every reference that resolves to that block's
+// binding is renamed to match. After that the name is declared once and the
+// ordinary register path takes it. Only names no closure can see are renamed
+// (a closure resolves by name at run time), and the walk gives up -- leaving
+// the body exactly as it was -- on any node it does not know, on eval/with/
+// class, and on any form where the name itself is observable (a function's
+// inferred .name). Error messages strip the suffix (strip_rename_marks).
+namespace {
+
+struct ShadowRenamer {
+    enum class Mode { Collect, Apply };
+    Mode mode = Mode::Collect;
+    bool abort = false;
+    // Collect: every declaration site per name, and names that must keep theirs.
+    std::unordered_map<std::string, int> decl_count;
+    std::unordered_set<std::string> excluded;
+    // Apply: one frame per scope, name -> the id references to it should carry.
+    std::vector<std::unordered_map<std::string, uint32_t>> frames;
+    std::vector<std::pair<Identifier*, uint32_t>> id_edits;
+    std::vector<std::tuple<const TapedExpression*, size_t, uint32_t>> tape_edits;
+    int counter = 0;
+    int renamed = 0;
+
+    void count(const std::string& n) { if (!n.empty()) decl_count[n]++; }
+
+    // Apply: the id a reference to `n` resolves to, or 0 for "unchanged".
+    uint32_t resolve(const std::string& n) const {
+        for (size_t i = frames.size(); i-- > 0;) {
+            auto it = frames[i].find(n);
+            if (it != frames[i].end()) return it->second;
+        }
+        return 0;
+    }
+    bool renames(const std::string& n) const {
+        uint32_t to = resolve(n);
+        return to && to != NamePool::intern(n);
+    }
+    void ref(const Identifier* id) {
+        if (!id || mode != Mode::Apply) return;
+        uint32_t to = resolve(id->get_name());
+        if (to && to != id->get_name_id()) id_edits.push_back({const_cast<Identifier*>(id), to});
+    }
+
+    // A scope's own lexical declarations: Collect counts them; Apply decides each one's name.
+    void open_scope(const std::vector<std::pair<const Identifier*, bool>>& decls) {
+        if (mode == Mode::Collect) {
+            for (const auto& d : decls) count(d.first->get_name());
+            return;
+        }
+        std::unordered_map<std::string, uint32_t> frame;
+        for (const auto& [id, renameable] : decls) {
+            const std::string& n = id->get_name();
+            uint32_t to = id->get_name_id();
+            if (renameable && !excluded.count(n)) {
+                auto it = decl_count.find(n);
+                if (it != decl_count.end() && it->second > 1) {
+                    to = NamePool::intern(n + kRenameMark + std::to_string(++counter));
+                    renamed++;
+                }
+            }
+            frame[n] = to;
+            if (to != id->get_name_id()) id_edits.push_back({const_cast<Identifier*>(id), to});
+        }
+        frames.push_back(std::move(frame));
+    }
+    void close_scope() { if (mode == Mode::Apply) frames.pop_back(); }
+
+    // A name bound some other way than a plain declarator (a pattern, a catch
+    // parameter, a class, a block function): it keeps its name, and, being a
+    // binding of the scope, still shadows an outer renamed one.
+    void open_scope_names(const std::vector<std::pair<const Identifier*, bool>>& decls,
+                          const std::vector<std::string>& fixed) {
+        if (mode == Mode::Collect) {
+            for (const auto& n : fixed) { count(n); excluded.insert(n); }
+        }
+        open_scope(decls);
+        if (mode == Mode::Apply) {
+            for (const auto& n : fixed) frames.back()[n] = NamePool::intern(n);
+        }
+    }
+
+    void pattern_expressions(const DestructuringAssignment* da) {
+        da->for_each_expression([&](const ASTNode* e) { walk(e); });
+    }
+
+    // Declarations made directly in a statement list (a block, a switch's cases).
+    bool list_decls(const std::vector<std::unique_ptr<ASTNode>>& stmts,
+                    std::vector<std::pair<const Identifier*, bool>>& decls,
+                    std::vector<std::string>& fixed) {
+        for (const auto& st : stmts) {
+            switch (st->get_type()) {
+                case ASTNode::Type::VARIABLE_DECLARATION: {
+                    const auto* vd = static_cast<const VariableDeclaration*>(st.get());
+                    if (vd->get_kind() == VariableDeclarator::Kind::VAR) break;
+                    for (const auto& d : vd->get_declarations()) {
+                        if (!d->get_id()) return false;
+                        if (d->get_id()->get_name().empty()) {
+                            const ASTNode* init = d->get_init();
+                            if (!init || init->get_type() != ASTNode::Type::DESTRUCTURING_ASSIGNMENT) return false;
+                            static_cast<const DestructuringAssignment*>(init)->collect_bound_names(fixed);
+                            continue;
+                        }
+                        decls.push_back({d->get_id(), true});
+                    }
+                    break;
+                }
+                case ASTNode::Type::FUNCTION_DECLARATION: {
+                    const auto* fd = static_cast<const FunctionDeclaration*>(st.get());
+                    if (fd->get_id()) fixed.push_back(fd->get_id()->get_name());
+                    break;
+                }
+                case ASTNode::Type::CLASS_DECLARATION:
+                case ASTNode::Type::USING_DECLARATION:
+                    return false;
+                default:
+                    break;
+            }
+        }
+        return true;
+    }
+
+    void walk_stmts(const std::vector<std::unique_ptr<ASTNode>>& stmts) {
+        for (const auto& st : stmts) { if (abort) return; walk(st.get()); }
+    }
+
+    void declarator_inits(const VariableDeclaration* vd) {
+        for (const auto& d : vd->get_declarations()) {
+            const ASTNode* init = d->get_init();
+            if (d->get_id() && !d->get_id()->get_name().empty()) {
+                if (vd->get_kind() == VariableDeclarator::Kind::VAR) {
+                    if (mode == Mode::Collect) count(d->get_id()->get_name());
+                    else if (renames(d->get_id()->get_name())) { abort = true; return; }
+                }
+                // `const f = () => {}` names the function after the binding.
+                if (init && is_named_evaluation_rhs(init) && mode == Mode::Collect)
+                    excluded.insert(d->get_id()->get_name());
+                walk(init);
+                continue;
+            }
+            if (!init || init->get_type() != ASTNode::Type::DESTRUCTURING_ASSIGNMENT) { abort = true; return; }
+            const auto* da = static_cast<const DestructuringAssignment*>(init);
+            if (vd->get_kind() == VariableDeclarator::Kind::VAR && mode == Mode::Collect) {
+                std::vector<std::string> bound;
+                da->collect_bound_names(bound);
+                for (const auto& n : bound) { count(n); excluded.insert(n); }
+            }
+            walk(da->get_source());
+            pattern_expressions(da);
+        }
+    }
+
+    // A for/for-in/for-of head that declares with let/const: its own scope.
+    bool head_decls(const ASTNode* left, std::vector<std::pair<const Identifier*, bool>>& decls,
+                    std::vector<std::string>& fixed, bool& lexical) {
+        lexical = false;
+        if (!left) return true;
+        if (left->get_type() == ASTNode::Type::VARIABLE_DECLARATION) {
+            const auto* vd = static_cast<const VariableDeclaration*>(left);
+            if (vd->get_kind() == VariableDeclarator::Kind::VAR) return true;
+            lexical = true;
+            for (const auto& d : vd->get_declarations()) {
+                if (!d->get_id()) return false;
+                if (d->get_id()->get_name().empty()) {
+                    const ASTNode* init = d->get_init();
+                    if (!init || init->get_type() != ASTNode::Type::DESTRUCTURING_ASSIGNMENT) return false;
+                    static_cast<const DestructuringAssignment*>(init)->collect_bound_names(fixed);
+                    continue;
+                }
+                decls.push_back({d->get_id(), true});
+            }
+            return true;
+        }
+        return true;
+    }
+
+    void walk(const ASTNode* node) {
+        if (!node || abort) return;
+        switch (node->get_type()) {
+            case ASTNode::Type::NUMBER_LITERAL:
+            case ASTNode::Type::STRING_LITERAL:
+            case ASTNode::Type::BOOLEAN_LITERAL:
+            case ASTNode::Type::NULL_LITERAL:
+            case ASTNode::Type::UNDEFINED_LITERAL:
+            case ASTNode::Type::BIGINT_LITERAL:
+            case ASTNode::Type::REGEX_LITERAL:
+            case ASTNode::Type::ENGINE_HELPER:
+            case ASTNode::Type::EMPTY_STATEMENT:
+            case ASTNode::Type::BREAK_STATEMENT:
+            case ASTNode::Type::CONTINUE_STATEMENT:
+            case ASTNode::Type::META_PROPERTY:
+                return;
+            // A nested function is its own scope; any of our names it mentions
+            // is excluded (see the closure scan), so nothing in it is renamed.
+            case ASTNode::Type::FUNCTION_EXPRESSION:
+            case ASTNode::Type::ARROW_FUNCTION_EXPRESSION:
+                return;
+            case ASTNode::Type::FUNCTION_DECLARATION:
+                // In a statement list it was declared by list_decls; anywhere else
+                // (an if-clause, a label: Annex B) its name stays as it is.
+                if (mode == Mode::Collect) {
+                    if (const Identifier* id = static_cast<const FunctionDeclaration*>(node)->get_id()) {
+                        excluded.insert(id->get_name());
+                    }
+                }
+                return;
+            case ASTNode::Type::IDENTIFIER:
+                ref(static_cast<const Identifier*>(node));
+                return;
+            case ASTNode::Type::TAPED_EXPRESSION: {
+                const auto* tp = static_cast<const TapedExpression*>(node);
+                TapeView tape = tp->tape();
+                bool risky = false;
+                for (size_t i = 0; i < tape.size(); i++) {
+                    const TapeEntry& e = tape[i];
+                    if ((e.tag == TapeTag::Call || e.tag == TapeTag::New) && e.call_argc > 200) risky = true;
+                    if (e.tag == TapeTag::Identifier) {
+                        const std::string& tn = NamePool::text(e.name_id);
+                        if (tn == "arguments" || tn == "super" || tn == "new") risky = true;
+                    }
+                }
+                if (!tp->embedded().empty()) risky = true;
+                for (size_t i = 0; i < tape.size(); i++) {
+                    const TapeEntry& e = tape[i];
+                    if (e.tag != TapeTag::Identifier && e.tag != TapeTag::Assign) continue;
+                    const std::string& n = NamePool::text(e.name_id);
+                    if (mode == Mode::Collect) {
+                        // A tape the compiler might rebuild from source would lose the rename.
+                        if (risky) excluded.insert(n);
+                        continue;
+                    }
+                    uint32_t to = resolve(n);
+                    if (to && to != e.name_id) tape_edits.emplace_back(tp, i, to);
+                }
+                return;
+            }
+            case ASTNode::Type::BINARY_EXPRESSION: {
+                const auto* n = static_cast<const BinaryExpression*>(node);
+                walk(n->get_left()); walk(n->get_right());
+                return;
+            }
+            case ASTNode::Type::NULLISH_COALESCING_EXPRESSION: {
+                const auto* n = static_cast<const NullishCoalescingExpression*>(node);
+                walk(n->get_left()); walk(n->get_right());
+                return;
+            }
+            case ASTNode::Type::UNARY_EXPRESSION:
+                walk(static_cast<const UnaryExpression*>(node)->get_operand());
+                return;
+            case ASTNode::Type::CONDITIONAL_EXPRESSION: {
+                const auto* n = static_cast<const ConditionalExpression*>(node);
+                walk(n->get_test()); walk(n->get_consequent()); walk(n->get_alternate());
+                return;
+            }
+            case ASTNode::Type::ASSIGNMENT_EXPRESSION: {
+                const auto* n = static_cast<const AssignmentExpression*>(node);
+                const ASTNode* l = n->get_left();
+                if (!l) { abort = true; return; }
+                if (l->get_type() == ASTNode::Type::IDENTIFIER) {
+                    if (mode == Mode::Collect && is_named_evaluation_rhs(n->get_right()))
+                        excluded.insert(static_cast<const Identifier*>(l)->get_name());
+                } else if (l->get_type() != ASTNode::Type::MEMBER_EXPRESSION) {
+                    abort = true;  // a pattern target
+                    return;
+                }
+                walk(l); walk(n->get_right());
+                return;
+            }
+            case ASTNode::Type::CALL_EXPRESSION: {
+                const auto* n = static_cast<const CallExpression*>(node);
+                walk(n->get_callee());
+                for (const auto& a : n->get_arguments()) walk(a.get());
+                return;
+            }
+            case ASTNode::Type::NEW_EXPRESSION: {
+                const auto* n = static_cast<const NewExpression*>(node);
+                walk(n->get_constructor());
+                for (const auto& a : n->get_arguments()) walk(a.get());
+                return;
+            }
+            case ASTNode::Type::MEMBER_EXPRESSION: {
+                const auto* n = static_cast<const MemberExpression*>(node);
+                walk(n->get_object());
+                if (n->is_computed()) walk(n->get_property());
+                return;
+            }
+            case ASTNode::Type::OPTIONAL_CHAINING_EXPRESSION: {
+                const auto* n = static_cast<const OptionalChainingExpression*>(node);
+                walk(n->get_object());
+                if (n->is_computed()) walk(n->get_property());
+                return;
+            }
+            case ASTNode::Type::SPREAD_ELEMENT:
+                walk(static_cast<const SpreadElement*>(node)->get_argument());
+                return;
+            case ASTNode::Type::TEMPLATE_LITERAL:
+                for (const auto& el : static_cast<const TemplateLiteral*>(node)->get_elements())
+                    if (el.type == TemplateLiteral::Element::Type::EXPRESSION) walk(el.expression.get());
+                return;
+            case ASTNode::Type::OBJECT_LITERAL:
+                for (const auto& prop : static_cast<const ObjectLiteral*>(node)->get_properties()) {
+                    if (prop->computed && prop->key) walk(prop->key.get());
+                    if (prop->value) walk(prop->value.get());
+                }
+                return;
+            case ASTNode::Type::ARRAY_LITERAL:
+                for (const auto& el : static_cast<const ArrayLiteral*>(node)->get_elements()) walk(el.get());
+                return;
+            case ASTNode::Type::EXPRESSION_STATEMENT:
+                walk(static_cast<const ExpressionStatement*>(node)->get_expression());
+                return;
+            case ASTNode::Type::RETURN_STATEMENT:
+                walk(static_cast<const ReturnStatement*>(node)->get_argument());
+                return;
+            case ASTNode::Type::THROW_STATEMENT:
+                walk(static_cast<const ThrowStatement*>(node)->get_expression());
+                return;
+            case ASTNode::Type::LABELED_STATEMENT:
+                walk(static_cast<const LabeledStatement*>(node)->get_statement());
+                return;
+            case ASTNode::Type::IF_STATEMENT: {
+                const auto* n = static_cast<const IfStatement*>(node);
+                walk(n->get_test()); walk(n->get_consequent()); walk(n->get_alternate());
+                return;
+            }
+            case ASTNode::Type::WHILE_STATEMENT: {
+                const auto* n = static_cast<const WhileStatement*>(node);
+                walk(n->get_test()); walk(n->get_body());
+                return;
+            }
+            case ASTNode::Type::DO_WHILE_STATEMENT: {
+                const auto* n = static_cast<const DoWhileStatement*>(node);
+                walk(n->get_body()); walk(n->get_test());
+                return;
+            }
+            case ASTNode::Type::VARIABLE_DECLARATION:
+                declarator_inits(static_cast<const VariableDeclaration*>(node));
+                return;
+            case ASTNode::Type::BLOCK_STATEMENT: {
+                const auto* b = static_cast<const BlockStatement*>(node);
+                std::vector<std::pair<const Identifier*, bool>> decls;
+                std::vector<std::string> fixed;
+                if (!list_decls(b->get_statements(), decls, fixed)) { abort = true; return; }
+                open_scope_names(decls, fixed);
+                walk_stmts(b->get_statements());
+                close_scope();
+                return;
+            }
+            case ASTNode::Type::SWITCH_STATEMENT: {
+                const auto* n = static_cast<const SwitchStatement*>(node);
+                walk(n->get_discriminant());
+                std::vector<std::pair<const Identifier*, bool>> decls;
+                std::vector<std::string> fixed;
+                for (const auto& c : n->get_cases()) {
+                    if (c->get_type() != ASTNode::Type::CASE_CLAUSE) { abort = true; return; }
+                    if (!list_decls(static_cast<const CaseClause*>(c.get())->get_consequent(), decls, fixed)) {
+                        abort = true;
+                        return;
+                    }
+                }
+                open_scope_names(decls, fixed);
+                for (const auto& c : n->get_cases()) {
+                    const auto* cc = static_cast<const CaseClause*>(c.get());
+                    walk(cc->get_test());
+                    walk_stmts(cc->get_consequent());
+                }
+                close_scope();
+                return;
+            }
+            case ASTNode::Type::FOR_STATEMENT: {
+                const auto* n = static_cast<const ForStatement*>(node);
+                std::vector<std::pair<const Identifier*, bool>> decls;
+                std::vector<std::string> fixed;
+                bool lexical = false;
+                if (!head_decls(n->get_init(), decls, fixed, lexical)) { abort = true; return; }
+                if (lexical) open_scope_names(decls, fixed);
+                walk(n->get_init()); walk(n->get_test()); walk(n->get_update()); walk(n->get_body());
+                if (lexical) close_scope();
+                return;
+            }
+            case ASTNode::Type::FOR_OF_STATEMENT:
+            case ASTNode::Type::FOR_IN_STATEMENT: {
+                const bool is_of = node->get_type() == ASTNode::Type::FOR_OF_STATEMENT;
+                const ASTNode* left = is_of ? static_cast<const ForOfStatement*>(node)->get_left()
+                                            : static_cast<const ForInStatement*>(node)->get_left();
+                const ASTNode* right = is_of ? static_cast<const ForOfStatement*>(node)->get_right()
+                                             : static_cast<const ForInStatement*>(node)->get_right();
+                const ASTNode* body = is_of ? static_cast<const ForOfStatement*>(node)->get_body()
+                                            : static_cast<const ForInStatement*>(node)->get_body();
+                if (!left) { abort = true; return; }
+                std::vector<std::pair<const Identifier*, bool>> decls;
+                std::vector<std::string> fixed;
+                bool lexical = false;
+                if (left->get_type() == ASTNode::Type::VARIABLE_DECLARATION) {
+                    const auto* vd = static_cast<const VariableDeclaration*>(left);
+                    if (!head_decls(left, decls, fixed, lexical)) { abort = true; return; }
+                    if (!lexical) {
+                        // `for (var x of ...)`: a function-wide name.
+                        for (const auto& d : vd->get_declarations()) {
+                            if (!d->get_id() || d->get_id()->get_name().empty()) { abort = true; return; }
+                            if (mode == Mode::Collect) count(d->get_id()->get_name());
+                            else if (renames(d->get_id()->get_name())) { abort = true; return; }
+                        }
+                    }
+                } else if (left->get_type() == ASTNode::Type::DESTRUCTURING_ASSIGNMENT) {
+                    const auto* da = static_cast<const DestructuringAssignment*>(left);
+                    const int kind = is_of ? static_cast<const ForOfStatement*>(node)->get_left_decl_kind()
+                                           : static_cast<const ForInStatement*>(node)->get_left_decl_kind();
+                    if (kind < 0) { abort = true; return; }  // assigns to existing targets
+                    std::vector<std::string> bound;
+                    da->collect_bound_names(bound);
+                    if (kind == 0) {
+                        if (mode == Mode::Collect) for (const auto& b : bound) { count(b); excluded.insert(b); }
+                    } else {
+                        lexical = true;
+                        fixed = bound;
+                    }
+                } else if (left->get_type() == ASTNode::Type::IDENTIFIER ||
+                           left->get_type() == ASTNode::Type::MEMBER_EXPRESSION) {
+                    // assigns an existing binding: an ordinary reference below
+                } else {
+                    abort = true;
+                    return;
+                }
+                // The right-hand side is evaluated with the head's names in TDZ: in scope.
+                if (lexical) open_scope_names(decls, fixed);
+                if (left->get_type() == ASTNode::Type::IDENTIFIER || left->get_type() == ASTNode::Type::MEMBER_EXPRESSION) {
+                    walk(left);
+                } else if (left->get_type() == ASTNode::Type::DESTRUCTURING_ASSIGNMENT) {
+                    pattern_expressions(static_cast<const DestructuringAssignment*>(left));
+                } else {
+                    for (const auto& d : static_cast<const VariableDeclaration*>(left)->get_declarations())
+                        walk(d->get_init());
+                }
+                walk(right);
+                walk(body);
+                if (lexical) close_scope();
+                return;
+            }
+            case ASTNode::Type::TRY_STATEMENT: {
+                const auto* n = static_cast<const TryStatement*>(node);
+                walk(n->get_try_block());
+                if (const ASTNode* cc = n->get_catch_clause()) {
+                    const auto* clause = static_cast<const CatchClause*>(cc);
+                    std::vector<std::string> fixed;
+                    if (const ASTNode* pat = clause->get_destructuring_pattern()) {
+                        if (pat->get_type() != ASTNode::Type::DESTRUCTURING_ASSIGNMENT) { abort = true; return; }
+                        static_cast<const DestructuringAssignment*>(pat)->collect_bound_names(fixed);
+                    } else if (!clause->get_parameter_name().empty()) {
+                        fixed.push_back(clause->get_parameter_name());
+                    }
+                    open_scope_names({}, fixed);
+                    if (const ASTNode* pat = clause->get_destructuring_pattern())
+                        pattern_expressions(static_cast<const DestructuringAssignment*>(pat));
+                    walk(clause->get_body());
+                    close_scope();
+                }
+                walk(n->get_finally_block());
+                return;
+            }
+            default:
+                abort = true;
+                return;
+        }
+    }
+};
+
+}  // namespace
+
+// Renames shadowing block-scoped bindings in `body` (see ShadowRenamer). Returns
+// how many bindings were given a name of their own.
+static int rename_shadowed_lexicals(const BlockStatement* body, const std::vector<std::string>& param_names) {
+    static const bool off = [] { const char* e = std::getenv("QUANTA_NO_SHADOW_RENAME"); return e && e[0] != '0'; }();
+    if (off || !body) return 0;
+    // Names any closure in the body mentions resolve by name at run time.
+    std::unordered_set<std::string> closure_names;
+    ScanOpacity op;
+    collect_closure_names(body, /*inside_closure=*/false, closure_names, op);
+    if (op.opaque() || contains_with(body)) return 0;
+    ShadowRenamer r;
+    r.excluded = std::move(closure_names);
+    r.excluded.insert("arguments");
+    r.excluded.insert("eval");
+    for (const auto& p : param_names) r.count(p);
+    // The body's own top-level declarations are the function scope's: never renamed,
+    // but counted, so a nested one that repeats them is.
+    std::vector<std::pair<const Identifier*, bool>> top;
+    std::vector<std::string> top_fixed;
+    if (!r.list_decls(body->get_statements(), top, top_fixed)) return 0;
+    for (const auto& d : top) r.count(d.first->get_name());
+    for (const auto& n : top_fixed) r.count(n);
+    r.walk_stmts(body->get_statements());
+    if (r.abort) return 0;
+    bool any = false;
+    for (const auto& [n, c] : r.decl_count) {
+        if (c > 1 && !r.excluded.count(n)) { any = true; break; }
+    }
+    if (!any) return 0;
+    r.mode = ShadowRenamer::Mode::Apply;
+    // The top level is a frame of identity entries, so a nested declaration that
+    // is renamed never captures a reference made at the top.
+    {
+        std::unordered_map<std::string, uint32_t> frame;
+        for (const auto& d : top) frame[d.first->get_name()] = d.first->get_name_id();
+        for (const auto& n : top_fixed) frame[n] = NamePool::intern(n);
+        r.frames.push_back(std::move(frame));
+    }
+    r.walk_stmts(body->get_statements());
+    if (r.abort || r.renamed == 0) return 0;
+    for (const auto& [id, to] : r.id_edits) id->set_name_id(to);
+    for (const auto& [tp, idx, to] : r.tape_edits) tp->set_entry_name(idx, to);
+    return r.renamed;
 }
 
 std::unique_ptr<BytecodeChunk> BytecodeCompiler::compile_attempt(
@@ -5103,6 +5633,12 @@ std::unique_ptr<BytecodeChunk> BytecodeCompiler::compile_attempt(
             if (!seen.insert(n).second) return nullptr;
         }
         if (has_rest && !seen.insert(rest_name).second) return nullptr;
+    }
+
+    if (!concise && !suspendable && !has_complex_params && spilled_params.empty()) {
+        std::vector<std::string> all_params = param_names;
+        if (has_rest) all_params.push_back(rest_name);
+        rename_shadowed_lexicals(static_cast<const BlockStatement*>(body), all_params);
     }
 
     std::vector<DeclInfo> declared;

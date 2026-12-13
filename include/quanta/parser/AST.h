@@ -281,6 +281,8 @@ public:
     }
 
     TapeView tape() const { return TapeView(entries_, count_); }
+    // For the compiler's shadow renaming only: an Identifier/Assign entry's name.
+    void set_entry_name(size_t index, uint32_t name_id) const { entries_[index].name_id = name_id; }
     // Hands an embedded node over, for the parser rebuilding this tape as a
     // tree; the tape is spent afterwards.
     std::unique_ptr<ASTNode> take_embedded(size_t index) { return std::move((*embedded_)[index]); }
@@ -494,6 +496,9 @@ public:
 
     const std::string& get_name() const { return NamePool::text(name_id_); }
     uint32_t get_name_id() const { return name_id_; }
+    // For the compiler's shadow renaming only (see rename_shadowed_lexicals):
+    // gives a nested block's binding a name of its own.
+    void set_name_id(uint32_t id) { name_id_ = id; }
     bool has_escaped_keyword() const { return has_escaped_keyword_; }
     void set_escaped_keyword(bool v) { has_escaped_keyword_ = v; }
 

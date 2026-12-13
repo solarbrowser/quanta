@@ -29,6 +29,23 @@ public:
     static const std::string& text(uint32_t id);
 };
 
+// The compiler gives a block's binding that shadows another of the same name
+// a name of its own: the source name, this mark, and a number. Never part of
+// an identifier the source can spell (and never shown: error text strips it).
+inline constexpr const char kRenameMark[] = "\x01\x1f";
+
+// `text` with every renamed binding's suffix taken off.
+inline std::string strip_rename_marks(std::string text) {
+    size_t at = text.find(kRenameMark);
+    while (at != std::string::npos) {
+        size_t end = at + 2;
+        while (end < text.size() && text[end] >= '0' && text[end] <= '9') end++;
+        text.erase(at, end - at);
+        at = text.find(kRenameMark, at);
+    }
+    return text;
+}
+
 }  // namespace Quanta
 
 #endif

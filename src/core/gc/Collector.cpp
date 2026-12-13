@@ -1194,6 +1194,8 @@ uint32_t major_interval() { return major_interval_ref(); }
 // and the backoff below reset to the floor every time, so it never engaged.
 constexpr size_t kMajorYieldDivisor = 4;
 static const uint32_t kMajorIntervalCap = kMajorIntervalFloor * 8;
+// Below this share of what it marked (one in sixteen), a major is starved even while the live set grows.
+constexpr size_t kMajorStarvedDivisor = 16;
 
 void note_major_yield(size_t marked, size_t swept) {
     uint32_t& interval = major_interval_ref();
@@ -1207,7 +1209,13 @@ void note_major_yield(size_t marked, size_t swept) {
     const bool still_growing = marked > previous_marked + previous_marked / 4;
     previous_marked = marked;
     if (swept * kMajorYieldDivisor >= marked) interval = kMajorIntervalFloor;
-    else if (still_growing) return;
+    // Growing, and this major found next to nothing to free: a parse building
+    // its tree. Marking the whole tree again for every few megabytes of young
+    // allocation (which the minors already reclaim) made the collector's cost
+    // quadratic in the tree's size; the next major still comes, only after
+    // proportionally more allocation, and one that finds garbage again resets
+    // the interval to the floor above.
+    else if (still_growing && swept * kMajorStarvedDivisor >= marked) return;
     else if (interval < kMajorIntervalCap) interval *= 2;
 }
 
