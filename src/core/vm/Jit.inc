@@ -3594,7 +3594,23 @@ int opt_unit_exit(Frame& f, const BytecodeChunk& chunk, JitCode* jc, long ui, ui
 // `new` from a unit of a constructor that has a unit: the frame the interpreter's stackless construction makes (h_ConstructInlineGo) with the unit entered on it.
 // False, with nothing done, for what it does not take.
 bool compiled_construct(Frame& caller, Function* fn, const Value* argv, uint32_t argc, Value& out) {
-    if (!fn->stackless_constructible()) return false;
+    if (!fn->stackless_constructible()) {
+        // A derived class constructor runs on a frame of its own, with `this` out of reach until its super().
+        if (!fn->derived_frame_ok()) return false;
+        Context& ctx = *caller.ctx;
+        const Value proto_value = fn->constructor_prototype();
+        Object* proto = proto_value.is_function() ? static_cast<Object*>(proto_value.as_function()) : proto_value.is_object() ? proto_value.as_object() : nullptr;
+        if (!proto) return false;
+        Object* self = fn->new_construct_object(proto);
+        const Value self_value(self);
+        CallStateScope construction(ctx);
+        ctx.set_new_target(Value(static_cast<Object*>(fn)));
+        const bool was_super_called = ctx.was_super_called();
+        const bool ran = construct_derived_stackless(ctx, fn, self_value, argv, argc, out);
+        ctx.set_super_called(was_super_called);
+        if (ran && !ctx.has_exception() && out.is_object() && out.as_object() == self) fn->learn_construct_slot_hint(self);
+        return ran;
+    }
     const BytecodeChunk& chunk = *fn->get_executable()->bytecode_chunk;
     const BytecodeChunk::DirectCall* d = chunk.direct;
     if (chunk.opt_entry != 3 || !d || d->owner != &g_thread_marker || CallStack::established().depth() > kEntryMaxDepth) return false;
@@ -3612,7 +3628,7 @@ bool compiled_construct(Frame& caller, Function* fn, const Value* argv, uint32_t
         out = Value();
         return true;
     }
-    inline_construct_begin(ctx, *callee, fn, proto);
+    inline_construct_begin(ctx, *callee, fn, proto, Value(static_cast<Object*>(fn)));
     Value result;
     unit_run_entered(caller, callee, chunk, d, result);       // (popping the frame puts the construction's flags back)
     if (ctx.has_exception()) { out = Value(); return true; }

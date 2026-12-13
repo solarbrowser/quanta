@@ -104,6 +104,9 @@ private:
     uint32_t registers_ = 0;
 };
 
+// The body of a derived class constructor, for a construction made outside the interpreter (Function::derived_frame_ok).
+bool construct_derived_stackless(Context& ctx, Function* fn, const Value& this_value, const Value* argv, uint32_t argc, Value& out);
+
 // Runs a callee the interpreter could enter stackless, for a caller outside it. False, with nothing done, when it is not one.
 bool native_call_stackless(Context& ctx, Function* fn, const Value& this_value, const Value* argv, uint32_t argc, Value& out);
 // The same for Function::call_fast_gate, whose callee is already known to be one of them.

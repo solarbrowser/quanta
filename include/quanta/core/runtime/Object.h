@@ -2319,6 +2319,11 @@ public:
     }
     // A base class constructor with no fields and no private methods: its `new` is the `new` of a strict function
     // (InitializeInstanceElements has nothing to do), so the fast roads that take a plain constructor take it too.
+    // A derived class constructor that runs on a stackless frame: a compiled body with no fields, no private methods, and above it only constructors
+    // that do too (a native base builds its own object, which the general construction handles).
+    bool derived_frame_ok() const;
+    // ... and one of those above it, entered for its super() call.
+    bool super_frame_parent() const { return stackless_constructible() || (plain_class_ctor() && executable_ && executable_->fast_gate) || derived_frame_ok(); }
     bool plain_class_ctor() const { return is_class_constructor() && !is_derived_ctor() && pm_brand_slot().empty() && !field_initializers(); }
     // A base class constructor whose fields are all public literals, with the shapes they give an instance learned (init_const_fields_fast).
     bool const_fields_class() const {

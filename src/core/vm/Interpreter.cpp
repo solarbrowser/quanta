@@ -2708,6 +2708,8 @@ struct InlineEnvState {
 // What a stackless `new` changed on the context, to be put back when its frame ends -- the same five
 // flags construct_plain's ConstructFlagsGuard keeps, and new.target.
 struct InlineConstructState {
+    bool derived;           // a derived class constructor: `this` comes from super()
+    bool super_parent;      // entered for a super() of the frame below
     Value saved_new_target;
     Object* proto;
     Object* super_override;
@@ -2878,10 +2880,12 @@ void scan_frame_envs(Visitor& v) {
 
 // What a stackless `new` put on the context, undone: new.target and the flags construct_plain's guard keeps.
 // What a `new` sets on the context for the constructor's body, kept in the callee's slot until its frame is popped.
-[[gnu::always_inline]] inline void inline_construct_begin(Context& ctx, Frame& callee, Function* fn, Object* proto) {
+[[gnu::always_inline]] inline void inline_construct_begin(Context& ctx, Frame& callee, Function* fn, Object* proto, const Value& new_target) {
     InlineConstructState& st = reinterpret_cast<InlineSlot*>(&callee)->construct;
     st.saved_new_target = ctx.get_new_target();
     st.proto = proto;
+    st.derived = false;
+    st.super_parent = false;
     st.super_called = ctx.was_super_called();
     st.in_constructor_call = ctx.is_in_constructor_call();
     st.super_override = ctx.last_super_override();
@@ -2889,7 +2893,7 @@ void scan_frame_envs(Visitor& v) {
     st.construct_explicit_return = ctx.last_construct_explicit_return();
     ctx.set_in_constructor_call(true);
     ctx.set_super_called(false);
-    ctx.set_new_target(Value(static_cast<Object*>(fn)));
+    ctx.set_new_target(new_target);
     ctx.set_last_super_override(nullptr);
     ctx.set_last_super_override_needs_reparent(false);
     callee.construct_call = true;
@@ -2983,7 +2987,7 @@ inline bool super_frame_ok(const FunctionExecutable& exe, const BytecodeChunk& c
     uint8_t v = kInlineNever;
     const bool declined = chunk.jit_state == 2 || undecided_loop || baseline_compiled || chunk.bl_compiled;      // (a chunk the baseline compiler has: the verdict is what a direct call of it needs)
     if (declined && !chunk.env_mode && chunk.register_count <= kStacklessMaxRegs &&
-        (!exe.fast_uses_super || super_frame_ok(exe, chunk, fn)) && !exe.fast_leaf) {
+        (!exe.fast_uses_super || super_frame_ok(exe, chunk, fn) || (fn->is_class_constructor() && fn->derived_frame_ok())) && !exe.fast_leaf) {
         v = kInlineOk | (strict ? kInlineStrict : 0) | (exe.fast_uses_this ? kInlineWantsThis : 0);
     } else if (declined && chunk.env_mode && chunk.env && chunk.register_count <= kStacklessMaxRegs &&
                exe.fast_env_gate && (exe.fast_no_closures || exe.fast_shared_ctx) && (!fn->is_arrow() || arrow_env_ok(fn)) &&
@@ -3371,6 +3375,71 @@ template <bool NoteCall = true>
     return true;
 }
 
+// The value a construction's frame hands back, its body having returned `acc`. False, with an exception pending, for what a derived constructor may not do.
+inline bool inline_construct_result(Frame& f, Value& acc) {
+    InlineConstructState& st = reinterpret_cast<InlineSlot*>(&f)->construct;
+    Context& ctx = *f.ctx;
+    Object* self = f.this_value.as_object();
+    const bool object = acc.is_object() || acc.is_function();
+    if (st.derived) {
+        if (object) return true;
+        if (!acc.is_undefined()) {
+            ctx.throw_type_error("Derived constructors may only return object or undefined");
+            return false;
+        }
+        if (!ctx.was_super_called()) {
+            ctx.throw_reference_error("Must call super constructor before accessing 'this' in derived class constructor");
+            return false;
+        }
+        acc = Value(ctx.get_this_binding());
+        return true;
+    }
+    // construct_plain's ending: an explicit `return obj` is used as it is, and an object that came back with no prototype gets the one `this` would have had.
+    if (object && acc.as_object() != self) {
+        Object* ret_obj = acc.as_object();
+        if (st.proto && !ret_obj->get_prototype_raw()) ret_obj->set_prototype(st.proto);
+    } else {
+        f.owner->learn_construct_slot_hint(self);
+        acc = f.this_value;
+    }
+    return true;
+}
+
+// The frame of a derived class constructor: `self` is its `this`, out of reach until it has called super(). It has a call state of its own for that.
+[[gnu::noinline]] bool inline_enter_derived(Frame* fp, Context& ctx, Function* fn, const Value* argv, uint32_t argc, Object* self, const Value& new_target,
+                                            uint32_t return_pc, Frame*& out) {
+    if (!inline_call_enter_p<false>(fp, ctx, fn, argv, argc, Value(self), return_pc, out, nullptr, false, true)) return false;
+    Frame& callee = *out;
+    if (!callee.own_call_state) {
+        CallState& state = reinterpret_cast<InlineSlot*>(&callee)->call_state;
+        state = ctx.call_state();
+        ctx.push_call_state(&state);
+        callee.own_call_state = true;
+    }
+    inline_construct_begin(ctx, callee, fn, nullptr, new_target);
+    reinterpret_cast<InlineSlot*>(&callee)->construct.derived = true;
+    ctx.set_this_binding(self);
+    ctx.set_this_needs_super(true);
+    return true;
+}
+
+// The frame super() of a derived constructor's frame runs in: the parent, on the same object. False, with nothing done, for one that does not qualify.
+[[gnu::noinline]] bool inline_enter_super(Frame& f, const Value* argv, uint32_t argc, uint32_t return_pc, Frame*& out) {
+    Context& ctx = *f.ctx;
+    Function* parent = f.owner->class_slots().super_ctor;
+    if (!parent || !f.this_value.is_object() || !parent->super_frame_parent()) return false;
+    Object* self = f.this_value.as_object();
+    const Value new_target = ctx.get_new_target();
+    if (parent->is_class_constructor() && parent->is_derived_ctor()) {
+        if (!inline_enter_derived(&f, ctx, parent, argv, argc, self, new_target, return_pc, out)) return false;
+    } else {
+        if (!inline_call_enter_p<false>(&f, ctx, parent, argv, argc, Value(self), return_pc, out, nullptr, false, true)) return false;
+        inline_construct_begin(ctx, *out, parent, nullptr, new_target);
+    }
+    reinterpret_cast<InlineSlot*>(out)->construct.super_parent = true;
+    return true;
+}
+
 // The most arguments a bound call is opened here with; more go through the bound function itself.
 constexpr uint32_t kBoundMaxArgs = 32;
 
@@ -3505,17 +3574,13 @@ QUANTA_HANDLER Value h_ReturnInline(HANDLER_PARAMS);
 // construction's result is chosen (an object the body returned, or `this`) before the flags it set go
 // back. Calls, so not folded into h_ReturnInline, which would then save registers on every return.
 [[gnu::noinline]] QUANTA_HANDLER Value h_ReturnInlineRare(HANDLER_PARAMS) {
+    bool super_returned = false;
     if (f.construct_call) {
-        InlineConstructState& st = reinterpret_cast<InlineSlot*>(&f)->construct;
-        Object* self = f.this_value.as_object();
-        // construct_plain's ending: an explicit `return obj` is used as it is, and an object that came
-        // back with no prototype gets the one `this` would have had.
-        if ((acc.is_object() || acc.is_function()) && acc.as_object() != self) {
-            Object* ret_obj = acc.as_object();
-            if (!ret_obj->get_prototype_raw()) ret_obj->set_prototype(st.proto);
-        } else {
-            f.owner->learn_construct_slot_hint(self);
-            acc = f.this_value;
+        super_returned = reinterpret_cast<InlineSlot*>(&f)->construct.super_parent;
+        if (UNLIKELY(!inline_construct_result(f, acc))) {
+            Frame* const thrower = f.caller;
+            inline_frame_pop(f);
+            [[clang::musttail]] return h_ExceptionAt(*thrower, thrower->instr_pc, Value(), thrower->regs, thrower->code);
         }
         inline_construct_restore(f);
     }
@@ -3529,6 +3594,15 @@ QUANTA_HANDLER Value h_ReturnInline(HANDLER_PARAMS);
         f.store_acc_reg = false;
     }
     f.rare_pop = false;
+    // super() returned: the constructor below has its `this` from here on (the parent's, or the object the parent returned instead).
+    if (super_returned) {
+        Context& ctx = *f.ctx;
+        ctx.set_super_called(true);
+        ctx.set_this_needs_super(false);
+        ctx.set_this_binding(acc.as_object());
+        f.caller->this_value = acc;
+        f.caller->this_resolved = true;
+    }
     [[clang::musttail]] return h_ReturnInline(f, pc, acc, regs, code);
 }
 
@@ -7742,10 +7816,25 @@ static int decode_ctor_leaf(const BytecodeChunk& c, CtorLeafStore* out) {
                 inline_frame_pop(*callee);
                 [[clang::musttail]] return h_ExceptionAt(f, pc, Value(), regs, code);
             }
-            inline_construct_begin(ctx, *callee, fn, proto);
+            inline_construct_begin(ctx, *callee, fn, proto, Value(static_cast<Object*>(fn)));
             [[clang::musttail]] return kHandlers[callee->code[0]](*callee, 0, Value(), callee->regs, callee->code);
         }
     }
+    [[clang::musttail]] return h_ConstructPlain(f, pc, acc, regs, code);
+}
+
+QUANTA_HANDLER Value h_ConstructPlain(HANDLER_PARAMS);
+
+// `new` of a derived class constructor that runs on a stackless frame.
+[[gnu::noinline]] QUANTA_HANDLER Value h_ConstructDerived(HANDLER_PARAMS) {
+    Function* fn = regs[code[pc + 1]].as_function();
+    Context& ctx = *f.ctx;
+    f.instr_pc = pc;
+    const Value proto_value = fn->constructor_prototype();
+    Object* proto = proto_value.is_function() ? static_cast<Object*>(proto_value.as_function()) : proto_value.is_object() ? proto_value.as_object() : nullptr;
+    Frame* callee;
+    if (proto && inline_enter_derived(&f, ctx, fn, regs + code[pc + 2], code[pc + 3], fn->new_construct_object(proto), Value(static_cast<Object*>(fn)), pc + 6, callee))
+        [[clang::musttail]] return kHandlers[callee->code[0]](*callee, 0, Value(), callee->regs, callee->code);
     [[clang::musttail]] return h_ConstructPlain(f, pc, acc, regs, code);
 }
 
@@ -7753,6 +7842,8 @@ QUANTA_HANDLER Value h_ConstructLean(HANDLER_PARAMS) {
     const Value& callee = regs[code[pc + 1]];
     if (LIKELY(callee.is_function() && f.inline_ok && callee.as_function()->stackless_constructible()))
         [[clang::musttail]] return h_ConstructInlineGo(f, pc, acc, regs, code);
+    if (callee.is_function() && f.inline_ok && callee.as_function()->derived_frame_ok())
+        [[clang::musttail]] return h_ConstructDerived(f, pc, acc, regs, code);
     [[clang::musttail]] return h_ConstructPlain(f, pc, acc, regs, code);
 }
 
@@ -8556,6 +8647,12 @@ QUANTA_HANDLER Value h_gen_SuperCall(HANDLER_PARAMS) {
     Context& ctx = *f.ctx;
     uint32_t& instr_pc = f.instr_pc;
     instr_pc = pc;
+    const bool derived_frame = f.inline_ok && f.construct_call && reinterpret_cast<InlineSlot*>(&f)->construct.derived;
+    if (derived_frame && !ctx.was_super_called()) {
+        Frame* parent_frame;
+        if (inline_enter_super(f, regs + code[pc + 1], code[pc + 2], pc + 3, parent_frame))
+            [[clang::musttail]] return kHandlers[parent_frame->code[0]](*parent_frame, 0, Value(), parent_frame->regs, parent_frame->code);
+    }
     pc += 1;
     do {
                 {
@@ -8567,6 +8664,8 @@ QUANTA_HANDLER Value h_gen_SuperCall(HANDLER_PARAMS) {
                 // tree-walker gets by OR-ing its before/after samples.
                 acc = perform_super_call(ctx, call_args, ctx.was_super_called());
                 CHECK_EXC();
+                // (The general super() gave the constructor its `this`: the frame's own copy follows.)
+                if (derived_frame) { f.this_value = Value(ctx.get_this_binding()); f.this_resolved = true; }
                 Collector::safepoint();
                 break;
             }
@@ -11915,6 +12014,81 @@ Value RepeatCall::operator()(std::span<const Value> args) {
     }
     Object::current_context_ = prev_context;
     return out;
+}
+
+bool construct_derived_stackless(Context& ctx, Function* fn, const Value& this_value, const Value* argv, uint32_t argc, Value& out) {
+    if (!inline_calls_enabled() || g_track_positions || Function::is_borrowed_ctx(&ctx) || !this_value.is_object() || thread_stack_low()) return false;
+    if (const char* floor = current_stack_floor()) {
+        const char probe = 0;
+        if (&probe < floor) return false;
+    }
+    Frame* root = nullptr;
+    if (!inline_enter_derived(nullptr, ctx, fn, argv, argc, this_value.as_object(), ctx.get_new_target(), 0, root)) return false;
+    struct Giveback {
+        Frame* root; Context* prev_context;
+        ~Giveback() {
+            while (root->active) inline_frame_pop(*root->active);
+            inline_frame_pop(*root);
+            Object::current_context_ = prev_context;
+        }
+    };
+    Value result;
+    bool finished = false;
+    {
+        Giveback giveback{root, Object::current_context_};
+        Object::current_context_ = &ctx;
+        Frame& frame = *root;
+        frame.pc = 0;
+        frame.acc = Value();
+        frame.instr_pc = 0;
+        frame.inline_ok = !(frame.chunk->jit && frame.chunk->jit->entry && !frame.chunk->jit->disabled);
+        Frame* run_target = &frame;
+        bool first = true;
+        for (;;) {
+            try {
+                const Value r = first ? run_entry(frame) : run_dispatch(*run_target);
+                first = false;
+                if (LIKELY(frame.active == nullptr)) { result = r; finished = !ctx.has_exception(); break; }
+            } catch (const YieldException&) {
+                throw;
+            } catch (const GeneratorReturnException&) {
+                throw;
+            } catch (const std::exception& e) {
+                if (!ctx.has_exception()) ctx.throw_exception(Value(std::string(e.what())));
+            } catch (...) {
+                if (!ctx.has_exception()) ctx.throw_exception(Value(std::string("Error: Unknown error")));
+            }
+            first = false;
+            Frame* cur = frame.active ? frame.active : &frame;
+            if (!ctx.has_exception()) {
+                cur->pc = cur->instr_pc;
+                run_target = cur;
+                continue;
+            }
+            bool handled = false;
+            for (;;) {
+                const int32_t handler_pc = jit::find_handler(*cur->chunk, cur->instr_pc);
+                if (handler_pc >= 0) {
+                    cur->acc = ctx.get_exception();
+                    ctx.clear_exception();
+                    cur->pc = static_cast<uint32_t>(handler_pc);
+                    run_target = cur;
+                    handled = true;
+                    break;
+                }
+                if (cur == &frame) break;
+                Frame* const up = cur->caller;
+                inline_frame_pop(*cur);
+                cur = up;
+            }
+            if (!handled) break;
+        }
+        if (finished) finished = inline_construct_result(frame, result);
+    }
+    // What the construction around this one reads of the constructor it ran.
+    if (finished) ctx.set_super_called(true);
+    out = finished ? result : Value();
+    return true;
 }
 
 bool gate_call_stackless(Context& ctx, Function* fn, const Value& this_value, const Value* argv, uint32_t argc, bool constructing, Value& out) {
