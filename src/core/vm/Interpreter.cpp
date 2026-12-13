@@ -2551,6 +2551,15 @@ struct Frame {
 // current_lexical_env starts equal to call_info's own value and nothing
 // moves it -- so this is not a behavior change for fast_gate, only a second
 // reader added ahead of it for a call_info-bearing frame that does open one.
+// Whether a binding found exactly at the frame's entry environment may be cached. A function's own call environment is made anew on every call, so its
+// bindings may not be; a script's is the persistent script environment. A frame that made no environment of its own enters at its closure's captured one,
+// which is the same on every call of that closure -- and such a frame's lookup entries are the closure's own (a chunk that looks names up keeps them per
+// closure), never the ones the chunk shares among all of its closures.
+inline bool entry_env_cacheable(const Frame& f) {
+    if (f.chunk->script_mode) return true;
+    return f.owner && f.entry_env && f.entry_env == f.owner->get_closure_environment() &&
+           f.lookup_cache_data != f.chunk->lookup_cache.data();
+}
 inline Environment* frame_lexical_env(Frame& f) {
     return f.call_info ? f.current_lexical_env : f.ctx->get_lexical_environment();
 }
@@ -4824,7 +4833,7 @@ QUANTA_HANDLER Value h_gen_LdaLookup(HANDLER_PARAMS) {
                     // A script's entry_env is the persistent script environment,
                     // not a per-call frame like a function's -- so caching a slot
                     // found exactly there is safe too, unlike for a function chunk.
-                    if (beyond_frame && (env != entry_env || chunk.script_mode) &&
+                    if (beyond_frame && (env != entry_env || entry_env_cacheable(f)) &&
                         !env->is_per_call_scope()) {
                         uint32_t obj_slot = 0;
                         bool slot_writable = false;
@@ -4919,7 +4928,7 @@ QUANTA_HANDLER Value h_LdaLookupWide(HANDLER_PARAMS) {
             }
             CHECK_EXC();
             if (found) {
-                if (beyond_frame && (env != entry_env || chunk.script_mode) &&
+                if (beyond_frame && (env != entry_env || entry_env_cacheable(f)) &&
                     !env->is_per_call_scope()) {
                     uint32_t obj_slot = 0;
                     bool slot_writable = false;
@@ -5031,8 +5040,9 @@ QUANTA_HANDLER Value h_gen_LdaLookupTypeof(HANDLER_PARAMS) {
 inline void cache_store_binding(Frame& f, Environment* env, const std::string& name,
                                 uint32_t name_idx) {
     Environment* entry_env = f.entry_env;
-    if (!(env != entry_env || f.chunk->script_mode)) return;
-    bool beyond_frame = f.chunk->script_mode && env == entry_env;
+    const bool entry_ok = entry_env_cacheable(f);
+    if (!(env != entry_env || entry_ok)) return;
+    bool beyond_frame = entry_ok && env == entry_env;
     if (!beyond_frame) {
         for (Environment* e = entry_env->get_outer(); e; e = e->get_outer()) {
             if (e == env) { beyond_frame = true; break; }
@@ -5463,7 +5473,7 @@ bool refill_binding_entry(Frame& f, uint32_t idx) {
         bool bound = false, writable = false;
         Value* slot = env->stable_binding_slot_interned(key, bound, writable);
         if (!bound) continue;
-        if (!slot || !beyond_frame || (env == f.entry_env && !chunk.script_mode) || env->is_per_call_scope()) return false;
+        if (!slot || !beyond_frame || (env == f.entry_env && !entry_env_cacheable(f)) || env->is_per_call_scope()) return false;
         env->mark_referenced();
         f.lookup_cache_data[idx] = BytecodeChunk::LookupCacheEntry::make_slot(env, slot, writable, Environment::binding_shadow_epoch());
         return true;

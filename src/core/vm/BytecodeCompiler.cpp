@@ -4385,12 +4385,34 @@ void collect_lexical_regions(const ASTNode* node, const ASTNode* current_region,
             collect_lexical_regions(n->get_body(), current_region, out);
             return;
         }
+        // A for-of/for-in head's let/const (plain or a pattern) is the loop's
+        // own: the statement is its region, as it is for a for statement's.
+        // Without this every such name counted as escaping and went to the
+        // environment, with a per-iteration Environment to hold it.
         case ASTNode::Type::FOR_OF_STATEMENT:
-            collect_lexical_regions(static_cast<const ForOfStatement*>(node)->get_body(), current_region, out);
+        case ASTNode::Type::FOR_IN_STATEMENT: {
+            const bool is_of = node->get_type() == ASTNode::Type::FOR_OF_STATEMENT;
+            const ASTNode* left = is_of ? static_cast<const ForOfStatement*>(node)->get_left()
+                                        : static_cast<const ForInStatement*>(node)->get_left();
+            const int kind = is_of ? static_cast<const ForOfStatement*>(node)->get_left_decl_kind()
+                                   : static_cast<const ForInStatement*>(node)->get_left_decl_kind();
+            if (left && left->get_type() == ASTNode::Type::VARIABLE_DECLARATION) {
+                const auto* vd = static_cast<const VariableDeclaration*>(left);
+                if (vd->get_kind() != VariableDeclarator::Kind::VAR) {
+                    for (const auto& d : vd->get_declarations()) bind_declarator(d.get(), node);
+                }
+            } else if (left && left->get_type() == ASTNode::Type::DESTRUCTURING_ASSIGNMENT && kind > 0) {
+                std::vector<std::string> bound;
+                static_cast<const DestructuringAssignment*>(left)->collect_bound_names(bound);
+                for (const auto& name : bound) {
+                    if (!name.empty()) out.emplace(name, node);
+                }
+            }
+            collect_lexical_regions(is_of ? static_cast<const ForOfStatement*>(node)->get_body()
+                                          : static_cast<const ForInStatement*>(node)->get_body(),
+                                    current_region, out);
             return;
-        case ASTNode::Type::FOR_IN_STATEMENT:
-            collect_lexical_regions(static_cast<const ForInStatement*>(node)->get_body(), current_region, out);
-            return;
+        }
         case ASTNode::Type::TRY_STATEMENT: {
             const auto* n = static_cast<const TryStatement*>(node);
             collect_lexical_regions(n->get_try_block(), current_region, out);
@@ -5057,6 +5079,24 @@ struct ShadowRenamer {
     // Collect: every declaration site per name, and names that must keep theirs.
     std::unordered_map<std::string, int> decl_count;
     std::unordered_set<std::string> excluded;
+    // Collect: the scopes open at this point, name -> its declaration (null for
+    // one that is never renamed), and the declarations some closure can see.
+    std::vector<std::unordered_map<std::string, const Identifier*>> cframes;
+    std::unordered_set<const Identifier*> captured;
+    // Collect: names read somewhere no nested declaration of theirs is in
+    // scope (a parameter, a top-level local, an outer function's binding). A
+    // nested declaration of one of these is two bindings under one name too.
+    std::unordered_set<std::string> free_refs;
+    void note_ref(const std::string& n) {
+        for (size_t i = cframes.size(); i-- > 0;) {
+            auto it = cframes[i].find(n);
+            if (it != cframes[i].end()) {
+                if (!it->second) free_refs.insert(n);
+                return;
+            }
+        }
+        free_refs.insert(n);
+    }
     // Apply: one frame per scope, name -> the id references to it should carry.
     std::vector<std::unordered_map<std::string, uint32_t>> frames;
     std::vector<std::pair<Identifier*, uint32_t>> id_edits;
@@ -5065,6 +5105,26 @@ struct ShadowRenamer {
     int renamed = 0;
 
     void count(const std::string& n) { if (!n.empty()) decl_count[n]++; }
+
+    // Collect: a closure (or a tape the compiler may rebuild from source)
+    // mentions `n`, so the declaration it resolves to here keeps its name.
+    void capture(const std::string& n) {
+        for (size_t i = cframes.size(); i-- > 0;) {
+            auto it = cframes[i].find(n);
+            if (it != cframes[i].end()) {
+                if (it->second) captured.insert(it->second);
+                return;
+            }
+        }
+    }
+    void capture_closure(const ASTNode* fn) {
+        if (mode != Mode::Collect) return;
+        std::unordered_set<std::string> names;
+        ScanOpacity op;
+        collect_closure_names(fn, /*inside_closure=*/false, names, op);
+        if (op.opaque()) { abort = true; return; }
+        for (const auto& n : names) capture(n);
+    }
 
     // Apply: the id a reference to `n` resolves to, or 0 for "unchanged".
     uint32_t resolve(const std::string& n) const {
@@ -5079,6 +5139,7 @@ struct ShadowRenamer {
         return to && to != NamePool::intern(n);
     }
     void ref(const Identifier* id) {
+        if (id && mode == Mode::Collect) { note_ref(id->get_name()); return; }
         if (!id || mode != Mode::Apply) return;
         uint32_t to = resolve(id->get_name());
         if (to && to != id->get_name_id()) id_edits.push_back({const_cast<Identifier*>(id), to});
@@ -5087,16 +5148,21 @@ struct ShadowRenamer {
     // A scope's own lexical declarations: Collect counts them; Apply decides each one's name.
     void open_scope(const std::vector<std::pair<const Identifier*, bool>>& decls) {
         if (mode == Mode::Collect) {
-            for (const auto& d : decls) count(d.first->get_name());
+            std::unordered_map<std::string, const Identifier*> frame;
+            for (const auto& d : decls) {
+                count(d.first->get_name());
+                frame[d.first->get_name()] = d.second ? d.first : nullptr;
+            }
+            cframes.push_back(std::move(frame));
             return;
         }
         std::unordered_map<std::string, uint32_t> frame;
         for (const auto& [id, renameable] : decls) {
             const std::string& n = id->get_name();
             uint32_t to = id->get_name_id();
-            if (renameable && !excluded.count(n)) {
+            if (renameable && !excluded.count(n) && !captured.count(id)) {
                 auto it = decl_count.find(n);
-                if (it != decl_count.end() && it->second > 1) {
+                if (it != decl_count.end() && (it->second > 1 || free_refs.count(n))) {
                     to = NamePool::intern(n + kRenameMark + std::to_string(++counter));
                     renamed++;
                 }
@@ -5106,20 +5172,31 @@ struct ShadowRenamer {
         }
         frames.push_back(std::move(frame));
     }
-    void close_scope() { if (mode == Mode::Apply) frames.pop_back(); }
+    void close_scope() {
+        if (mode == Mode::Apply) frames.pop_back();
+        else cframes.pop_back();
+    }
 
     // A name bound some other way than a plain declarator (a pattern, a catch
     // parameter, a class, a block function): it keeps its name, and, being a
     // binding of the scope, still shadows an outer renamed one.
     void open_scope_names(const std::vector<std::pair<const Identifier*, bool>>& decls,
                           const std::vector<std::string>& fixed) {
-        if (mode == Mode::Collect) {
-            for (const auto& n : fixed) { count(n); excluded.insert(n); }
-        }
         open_scope(decls);
-        if (mode == Mode::Apply) {
+        if (mode == Mode::Collect) {
+            for (const auto& n : fixed) { count(n); excluded.insert(n); cframes.back()[n] = nullptr; }
+        } else {
             for (const auto& n : fixed) frames.back()[n] = NamePool::intern(n);
         }
+    }
+
+    // A let/const pattern's names are declarations like any other; one whose
+    // default is an anonymous function takes its name from the binding.
+    static void pattern_decls(const DestructuringAssignment* da,
+                              std::vector<std::pair<const Identifier*, bool>>& decls) {
+        da->for_each_bound_identifier([&](const Identifier* id, const ASTNode* def) {
+            decls.push_back({id, !(def && is_named_evaluation_rhs(def))});
+        });
     }
 
     void pattern_expressions(const DestructuringAssignment* da) {
@@ -5140,7 +5217,7 @@ struct ShadowRenamer {
                         if (d->get_id()->get_name().empty()) {
                             const ASTNode* init = d->get_init();
                             if (!init || init->get_type() != ASTNode::Type::DESTRUCTURING_ASSIGNMENT) return false;
-                            static_cast<const DestructuringAssignment*>(init)->collect_bound_names(fixed);
+                            pattern_decls(static_cast<const DestructuringAssignment*>(init), decls);
                             continue;
                         }
                         decls.push_back({d->get_id(), true});
@@ -5206,7 +5283,7 @@ struct ShadowRenamer {
                 if (d->get_id()->get_name().empty()) {
                     const ASTNode* init = d->get_init();
                     if (!init || init->get_type() != ASTNode::Type::DESTRUCTURING_ASSIGNMENT) return false;
-                    static_cast<const DestructuringAssignment*>(init)->collect_bound_names(fixed);
+                    pattern_decls(static_cast<const DestructuringAssignment*>(init), decls);
                     continue;
                 }
                 decls.push_back({d->get_id(), true});
@@ -5232,12 +5309,14 @@ struct ShadowRenamer {
             case ASTNode::Type::CONTINUE_STATEMENT:
             case ASTNode::Type::META_PROPERTY:
                 return;
-            // A nested function is its own scope; any of our names it mentions
-            // is excluded (see the closure scan), so nothing in it is renamed.
+            // A nested function is its own scope; whatever of ours it mentions
+            // keeps its name (capture_closure), so nothing in it is renamed.
             case ASTNode::Type::FUNCTION_EXPRESSION:
             case ASTNode::Type::ARROW_FUNCTION_EXPRESSION:
+                capture_closure(node);
                 return;
             case ASTNode::Type::FUNCTION_DECLARATION:
+                capture_closure(node);
                 // In a statement list it was declared by list_decls; anywhere else
                 // (an if-clause, a label: Annex B) its name stays as it is.
                 if (mode == Mode::Collect) {
@@ -5262,13 +5341,15 @@ struct ShadowRenamer {
                     }
                 }
                 if (!tp->embedded().empty()) risky = true;
+                for (const auto& fn : tp->embedded()) capture_closure(fn.get());
                 for (size_t i = 0; i < tape.size(); i++) {
                     const TapeEntry& e = tape[i];
                     if (e.tag != TapeTag::Identifier && e.tag != TapeTag::Assign) continue;
                     const std::string& n = NamePool::text(e.name_id);
                     if (mode == Mode::Collect) {
                         // A tape the compiler might rebuild from source would lose the rename.
-                        if (risky) excluded.insert(n);
+                        if (risky) capture(n);
+                        note_ref(n);
                         continue;
                     }
                     uint32_t to = resolve(n);
@@ -5455,7 +5536,7 @@ struct ShadowRenamer {
                         if (mode == Mode::Collect) for (const auto& b : bound) { count(b); excluded.insert(b); }
                     } else {
                         lexical = true;
-                        fixed = bound;
+                        pattern_decls(da, decls);
                     }
                 } else if (left->get_type() == ASTNode::Type::IDENTIFIER ||
                            left->get_type() == ASTNode::Type::MEMBER_EXPRESSION) {
@@ -5514,13 +5595,13 @@ struct ShadowRenamer {
 static int rename_shadowed_lexicals(const BlockStatement* body, const std::vector<std::string>& param_names) {
     static const bool off = [] { const char* e = std::getenv("QUANTA_NO_SHADOW_RENAME"); return e && e[0] != '0'; }();
     if (off || !body) return 0;
-    // Names any closure in the body mentions resolve by name at run time.
+    // Closures resolve by name at run time: what they mention keeps its name
+    // (ShadowRenamer::capture_closure); this rules out eval and friends.
     std::unordered_set<std::string> closure_names;
     ScanOpacity op;
     collect_closure_names(body, /*inside_closure=*/false, closure_names, op);
     if (op.opaque() || contains_with(body)) return 0;
     ShadowRenamer r;
-    r.excluded = std::move(closure_names);
     r.excluded.insert("arguments");
     r.excluded.insert("eval");
     for (const auto& p : param_names) r.count(p);
@@ -5531,11 +5612,18 @@ static int rename_shadowed_lexicals(const BlockStatement* body, const std::vecto
     if (!r.list_decls(body->get_statements(), top, top_fixed)) return 0;
     for (const auto& d : top) r.count(d.first->get_name());
     for (const auto& n : top_fixed) r.count(n);
+    {
+        std::unordered_map<std::string, const Identifier*> frame;
+        for (const auto& p : param_names) frame[p] = nullptr;
+        for (const auto& d : top) frame[d.first->get_name()] = nullptr;
+        for (const auto& n : top_fixed) frame[n] = nullptr;
+        r.cframes.push_back(std::move(frame));
+    }
     r.walk_stmts(body->get_statements());
     if (r.abort) return 0;
     bool any = false;
     for (const auto& [n, c] : r.decl_count) {
-        if (c > 1 && !r.excluded.count(n)) { any = true; break; }
+        if ((c > 1 || r.free_refs.count(n)) && !r.excluded.count(n)) { any = true; break; }  // (captured is per declaration)
     }
     if (!any) return 0;
     r.mode = ShadowRenamer::Mode::Apply;
@@ -6180,6 +6268,38 @@ std::unique_ptr<BytecodeChunk> BytecodeCompiler::compile_attempt(
     if (!full_env) {
         for (const auto& name : annexb_block.names) {
             if (env_resident.insert(name).second) selective = true;
+        }
+    }
+    // A nested closure's free names are all in the parse's captured set, its
+    // own outer names among them -- a name this function never declares is
+    // looked up past this function's scope whatever storage it picks, so
+    // keeping it here only bought an Environment per call that holds nothing.
+    // Dropped only where nothing else can bind a name in this scope.
+    if (selective && !full_env && !env_bound && !needs_self_binding && !outer_with) {
+        std::unordered_set<std::string> own(param_names.begin(), param_names.end());
+        for (const auto& info : declared) own.insert(info.name);
+        for (size_t pidx = 0; pidx < params.size(); pidx++) {
+            if (params.is_rest(pidx) || !params.has_pattern(pidx)) continue;
+            const ASTNode* pat = params.pattern(pidx);
+            if (pat && pat->get_type() == ASTNode::Type::DESTRUCTURING_ASSIGNMENT) {
+                std::vector<std::string> leaves;
+                static_cast<const DestructuringAssignment*>(pat)->collect_bound_names(leaves);
+                own.insert(leaves.begin(), leaves.end());
+            }
+        }
+        auto plain_identifier = [](const std::string& n) {
+            if (n.empty()) return false;
+            for (unsigned char c : n) {
+                if (!(std::isalnum(c) || c == '_' || c == '$')) return false;
+            }
+            return !std::isdigit(static_cast<unsigned char>(n[0]));
+        };
+        for (auto it = env_resident.begin(); it != env_resident.end();) {
+            if (!own.count(*it) && *it != "arguments" && plain_identifier(*it)) {
+                it = env_resident.erase(it);
+            } else {
+                ++it;
+            }
         }
     }
     const bool env_mode = full_env || has_hoisted_decl || !env_resident.empty() ||
@@ -7742,7 +7862,23 @@ bool BytecodeCompiler::compile_for_each_loop(const ASTNode* left, const ASTNode*
         BytecodeCompiler* c;
         ~LexicalScopePop() { c->lexical_scopes_.pop_back(); }
     } lexical_pop{this};
-    int loop_env_idx = setup_loop_env(std::move(extra_vars), body, /*force_own_env=*/pattern_lit && is_lexical,
+    // A pattern's leaves that all live in registers need no environment of
+    // their own: the binder writes the register afresh every iteration.
+    bool pattern_needs_env = false;
+    if (pattern_lit && is_lexical) {
+        std::vector<DeclInfo> leaves;
+        if (!collect_flat_pattern_names(left, true, is_const, leaves)) {
+            pattern_needs_env = true;
+        } else {
+            for (const auto& d : leaves) {
+                if (d.name.empty() || env_names_.count(d.name) || lookup_local(d.name) < 0) {
+                    pattern_needs_env = true;
+                    break;
+                }
+            }
+        }
+    }
+    int loop_env_idx = setup_loop_env(std::move(extra_vars), body, /*force_own_env=*/pattern_needs_env,
                                        {left, right});
     if (loop_env_idx >= 0) {
         emit(Op::EnterLoopEnv);

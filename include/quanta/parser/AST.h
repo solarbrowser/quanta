@@ -763,6 +763,10 @@ public:
     // the callers that walked targets_ and property_mappings_ separately and
     // then had to filter out the property keys that shared that storage.
     void collect_bound_names(std::vector<std::string>& out) const;
+    // The same names as their Identifier nodes, each with the default it
+    // carries (`a = 1` -> 1) or null. For the compiler's shadow renaming.
+    void for_each_bound_identifier(
+        const std::function<void(const Identifier*, const ASTNode* default_value)>& fn) const;
 
     // Every expression a pattern contains: defaults and computed keys, at any
     // depth. For the closure/env-residency analyses, which need to know what a
