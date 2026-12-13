@@ -2482,7 +2482,7 @@ struct Frame {
     bool native_entered = false;
     // A stackless frame whose strictness is not the caller's (a class method called from sloppy code, or the reverse): the context's flag was switched
     // for it, and popping the frame puts the caller's back (rare_pop is set with it).
-    bool strict_swap = false;
+    bool own_call_state = false;
     // A stackless frame of an accessor read by GetNamedStar: its return stores the value in the caller's register named by InlineSlot::store_reg.
     bool store_acc_reg = false;
 };
@@ -2722,6 +2722,7 @@ struct InlineSlot {
     Environment* resolved_envs[8];
     InlineEnvState env;
     InlineConstructState construct;
+    CallState call_state;      // in force while the frame runs, when it differs from the caller's
     uint8_t store_reg;
     Frame& frame() { return *reinterpret_cast<Frame*>(frame_storage); }
 };
@@ -2891,9 +2892,9 @@ void inline_construct_restore(Frame& f) {
 [[gnu::noinline]] void inline_release_rare(Frame& f) {
     if (f.construct_call) inline_construct_restore(f);
     if (f.env_call) inline_env_release(f);
-    if (f.strict_swap) {
-        f.ctx->set_strict_mode(reinterpret_cast<InlineSlot*>(&f)->env.saved_strict);
-        f.strict_swap = false;
+    if (f.own_call_state) {
+        f.ctx->pop_call_state();
+        f.own_call_state = false;
     }
     f.store_acc_reg = false;
     f.rare_pop = false;
@@ -3179,17 +3180,18 @@ template <bool NoteCall = true>
         if (UNLIKELY(!rebuild && (fn->has_internal_slot(kArrowNewTarget) || (fn->get_closure_context() && fn->get_closure_context()->this_needs_super())))) return false;
         if (exe.fast_uses_this && fn->has_arrow_this()) { arrow_this = fn->arrow_this(); tv = &arrow_this; }
     }
-    // A call that changes the strictness, needs a boxed `this`, or runs in another realm is the
-    // general path's. (this_needs_super: an arrow's super lookup, which the callee would not see.)
-    if (UNLIKELY(ctx.this_needs_super() ||
+    // A call that needs a boxed `this`, or runs in another realm is the general path's. (this_needs_super, a derived constructor before super():
+    // a plain function gets a state of its own that says no; an arrow reads that constructor's `this`, and an environment-mode call does not bring a
+    // state yet.)
+    if (UNLIKELY((ctx.this_needs_super() && (arrow || (verdict & kInlineEnv))) ||
                  (!arrow && (verdict & (kInlineWantsThis | kInlineStrict)) == kInlineWantsThis && !this_value.is_object() &&
                   !this_value.is_function()) ||
                  exe.owner_realm() != g_current_realm)) {
         return false;
     }
-    // A callee of the other strictness runs with the context's flag switched, and puts it back when it is popped.
+    // A callee that reads differently from its caller (the other strictness, or no pending super()) runs with a state of its own until it is popped.
     const bool callee_strict = (verdict & kInlineStrict) != 0;
-    const bool strict_swap = UNLIKELY(ctx.is_strict_mode() != callee_strict);
+    const bool own_state = UNLIKELY(ctx.is_strict_mode() != callee_strict || ctx.this_needs_super());
     InlineArena& arena = g_arena;
     if (UNLIKELY(!arena.values)) {
         if (!inline_arena_init()) return false;
@@ -3255,10 +3257,13 @@ template <bool NoteCall = true>
         if (!chunk.opt_loops) callee->osr_budget = 1;
         if (NoteCall && chunk.opt_entry != 2) opt_note_call(chunk, *callee);
     }
-    if (UNLIKELY(strict_swap)) {
-        reinterpret_cast<InlineSlot*>(callee)->env.saved_strict = ctx.is_strict_mode();
-        ctx.set_strict_mode(callee_strict);
-        callee->strict_swap = true;
+    if (UNLIKELY(own_state)) {
+        CallState& state = reinterpret_cast<InlineSlot*>(callee)->call_state;
+        state = ctx.call_state();
+        state.strict = callee_strict;
+        state.this_needs_super = false;
+        ctx.push_call_state(&state);
+        callee->own_call_state = true;
         callee->rare_pop = true;
     }
     if (fp) base->active = callee;
@@ -3413,9 +3418,9 @@ QUANTA_HANDLER Value h_ReturnInline(HANDLER_PARAMS);
         inline_construct_restore(f);
     }
     if (f.env_call) inline_env_release(f);
-    if (f.strict_swap) {
-        f.ctx->set_strict_mode(reinterpret_cast<InlineSlot*>(&f)->env.saved_strict);
-        f.strict_swap = false;
+    if (f.own_call_state) {
+        f.ctx->pop_call_state();
+        f.own_call_state = false;
     }
     if (f.store_acc_reg) {
         f.caller->regs[reinterpret_cast<InlineSlot*>(&f)->store_reg] = acc;

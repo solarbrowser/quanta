@@ -51,7 +51,7 @@
 namespace Quanta {
 
 #if defined(__GLIBCXX__)
-static_assert(sizeof(Context) == 184);
+static_assert(sizeof(Context) == 192);
 static_assert(sizeof(Environment) == 208);
 #else
 static_assert(sizeof(Context) <= 896);
@@ -99,8 +99,7 @@ void Context::gc_trace(Visitor& v) const {
     // to it.
     v.visit_environment(script_global_lexical_env_);
     v.visit_environment(owned_env_);
-    v.visit(call_->this_value);
-    v.visit(own_call_.this_value);
+    for (const CallState* state = call_; state; state = state->outer) v.visit(state->this_value);
     v.visit_object(global_object_);
     if (builtins_) {
         if (builtins_->realm) builtins_->realm->trace(v);
@@ -110,8 +109,7 @@ void Context::gc_trace(Visitor& v) const {
     }
     v.visit(current_exception_);
     v.visit(return_value_);
-    v.visit(call_->new_target);
-    v.visit(own_call_.new_target);
+    for (const CallState* state = call_; state; state = state->outer) v.visit(state->new_target);
     v.visit(import_meta_);
 }
 

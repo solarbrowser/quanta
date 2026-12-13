@@ -38,6 +38,7 @@ struct CallState {
     bool arrow = false;                 // an arrow's body: no `arguments`, `super` and new.target of its own
     bool this_needs_super = false;      // derived class constructor: reading `this` before super() throws
     bool in_constructor_call = false;
+    CallState* outer = nullptr;         // the one this replaced, for the collector and for the way back
 };
 
 class Context {
@@ -348,11 +349,12 @@ public:
     const Value& get_this_value() const { return call_->this_value; }
     void set_this_value(const Value& v) { call_->this_value = v; }
     CallState& call_state() { return *call_; }
-    CallState* swap_call_state(CallState* next) {
-        CallState* was = call_;
+    // In force until the matching pop, which comes in the reverse order of the pushes.
+    void push_call_state(CallState* next) {
+        next->outer = call_;
         call_ = next;
-        return was;
     }
+    void pop_call_state() { call_ = call_->outer; }
 
     Environment* get_lexical_environment() const { return lexical_environment_; }
     // The env created FOR this context (function/eval env); dies with the
@@ -602,15 +604,14 @@ private:
 // A call's own CallState, starting as the caller's, in force until the scope ends.
 class CallStateScope {
 public:
-    explicit CallStateScope(Context& ctx) : ctx_(ctx), state_(ctx.call_state()), was_(ctx.swap_call_state(&state_)) {}
-    ~CallStateScope() { ctx_.swap_call_state(was_); }
+    explicit CallStateScope(Context& ctx) : ctx_(ctx), state_(ctx.call_state()) { ctx.push_call_state(&state_); }
+    ~CallStateScope() { ctx_.pop_call_state(); }
     CallStateScope(const CallStateScope&) = delete;
     CallStateScope& operator=(const CallStateScope&) = delete;
 
 private:
     Context& ctx_;
     CallState state_;
-    CallState* was_;
 };
 
 /**
