@@ -1338,20 +1338,52 @@ void register_string_builtins(Context& ctx) {
             if (lim == 0) return Value(result_array.release());
 
             uint32_t idx = 0;
+            // The result is a new plain array, so each piece is appended to its elements directly (set_element asks about descriptors,
+            // setters and length on every one).
+            auto put = [&](const Value& piece) {
+                if (!result_array->store_dense_element(idx, piece)) result_array->set_element(idx, piece);
+                idx++;
+            };
+            auto cut = [&](size_t from, size_t len) -> Value {
+                if (len == 1) if (String* one = String::single_char(static_cast<unsigned char>(str[from]))) return Value(one);
+                if (String* flat = String::make_flat(str.data() + from, len)) return Value(flat);
+                return Value(str.substr(from, len));
+            };
             if (sep_str.empty()) {
                 const size_t str_units = bytes_utf16_length(receiver, str);
                 for (size_t i = 0; i < str_units && idx < lim; i++) {
                     int32_t unit = bytes_code_unit_at(receiver, str, i);
                     if (unit < 0) break;
-                    result_array->set_element(idx++, Value(encode_utf16_unit(static_cast<uint32_t>(unit))));
+                    put(Value(encode_utf16_unit(static_cast<uint32_t>(unit))));
                 }
             } else {
                 size_t start = 0, found;
+                // A short result is counted first so the array is made at its size.
+                uint32_t pieces = 1;
+                for (size_t at = 0; pieces < lim && pieces <= 32 && (at = str.find(sep_str, at)) != std::string::npos; at += sep_str.length()) pieces++;
+                pieces = std::min(pieces, lim);
+                // A handful of pieces (nearly every split) are cut first and laid into an array made at their size.
+                constexpr uint32_t kAtOnce = 32;
+                if (pieces && pieces <= kAtOnce) {
+                    Value cuts[kAtOnce];   // on the stack, where the collector looks
+                    for (uint32_t i = 0; i < pieces; i++) {
+                        found = str.find(sep_str, start);
+                        const size_t end = found == std::string::npos ? str.size() : found;
+                        cuts[i] = cut(start, end - start);
+                        start = end + sep_str.length();
+                    }
+                    auto sized = ObjectFactory::create_array_with_room(pieces);
+                    Engine::fixup_new_array_realm(sized.get(), home_ctx);
+                    sized->set_length(pieces);
+                    sized->reserve_elements(pieces);
+                    sized->fill_new_array(cuts, pieces);
+                    return Value(sized.release());
+                }
                 while (idx < lim && (found = str.find(sep_str, start)) != std::string::npos) {
-                    result_array->set_element(idx++, Value(str.substr(start, found - start)));
+                    put(cut(start, found - start));
                     start = found + sep_str.length();
                 }
-                if (idx < lim) result_array->set_element(idx++, Value(str.substr(start)));
+                if (idx < lim) put(cut(start, str.size() - start));
             }
             result_array->set_length(idx);
             return Value(result_array.release());
