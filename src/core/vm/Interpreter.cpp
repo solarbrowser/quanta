@@ -2877,6 +2877,25 @@ void scan_frame_envs(Visitor& v) {
 }
 
 // What a stackless `new` put on the context, undone: new.target and the flags construct_plain's guard keeps.
+// What a `new` sets on the context for the constructor's body, kept in the callee's slot until its frame is popped.
+[[gnu::always_inline]] inline void inline_construct_begin(Context& ctx, Frame& callee, Function* fn, Object* proto) {
+    InlineConstructState& st = reinterpret_cast<InlineSlot*>(&callee)->construct;
+    st.saved_new_target = ctx.get_new_target();
+    st.proto = proto;
+    st.super_called = ctx.was_super_called();
+    st.in_constructor_call = ctx.is_in_constructor_call();
+    st.super_override = ctx.last_super_override();
+    st.super_override_needs_reparent = ctx.last_super_override_needs_reparent();
+    st.construct_explicit_return = ctx.last_construct_explicit_return();
+    ctx.set_in_constructor_call(true);
+    ctx.set_super_called(false);
+    ctx.set_new_target(Value(static_cast<Object*>(fn)));
+    ctx.set_last_super_override(nullptr);
+    ctx.set_last_super_override_needs_reparent(false);
+    callee.construct_call = true;
+    callee.rare_pop = true;
+}
+
 void inline_construct_restore(Frame& f) {
     InlineConstructState& st = reinterpret_cast<InlineSlot*>(&f)->construct;
     Context& ctx = *f.ctx;
@@ -7653,21 +7672,7 @@ static int decode_ctor_leaf(const BytecodeChunk& c, CtorLeafStore* out) {
                 inline_frame_pop(*callee);
                 [[clang::musttail]] return h_ExceptionAt(f, pc, Value(), regs, code);
             }
-            InlineConstructState& st = reinterpret_cast<InlineSlot*>(callee)->construct;
-            st.saved_new_target = ctx.get_new_target();
-            st.proto = proto;
-            st.super_called = ctx.was_super_called();
-            st.in_constructor_call = ctx.is_in_constructor_call();
-            st.super_override = ctx.last_super_override();
-            st.super_override_needs_reparent = ctx.last_super_override_needs_reparent();
-            st.construct_explicit_return = ctx.last_construct_explicit_return();
-            ctx.set_in_constructor_call(true);
-            ctx.set_super_called(false);
-            ctx.set_new_target(Value(static_cast<Object*>(fn)));
-            ctx.set_last_super_override(nullptr);
-            ctx.set_last_super_override_needs_reparent(false);
-            callee->construct_call = true;
-            callee->rare_pop = true;
+            inline_construct_begin(ctx, *callee, fn, proto);
             [[clang::musttail]] return kHandlers[callee->code[0]](*callee, 0, Value(), callee->regs, callee->code);
         }
     }

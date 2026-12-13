@@ -4244,6 +4244,41 @@ QUANTA_JIT_ABI int32_t bl_call_fast(Frame* f, uint32_t pc, uint32_t kind, BlSite
     return unit_run_entered<false>(caller, cf, chunk, d, out);
 }
 
+// `new` from a unit of a constructor that has a unit: the frame the interpreter's stackless construction makes (h_ConstructInlineGo) with the unit entered on it.
+// False, with nothing done, for what it does not take.
+bool compiled_construct(Frame& caller, Function* fn, const Value* argv, uint32_t argc, Value& out) {
+    if (!fn->stackless_constructible()) return false;
+    const BytecodeChunk& chunk = *fn->get_executable()->bytecode_chunk;
+    const BytecodeChunk::DirectCall* d = chunk.direct;
+    if (chunk.opt_entry != 3 || !d || d->owner != &g_thread_marker || CallStack::established().depth() > kEntryMaxDepth) return false;
+    Context& ctx = *caller.ctx;
+    const Value proto_value = fn->constructor_prototype();
+    Object* proto = proto_value.is_function() ? static_cast<Object*>(proto_value.as_function()) : proto_value.is_object() ? proto_value.as_object() : nullptr;
+    if (!proto) return false;
+    Object* self = fn->new_construct_object(proto);
+    const Value self_value(self);
+    Frame* callee;
+    if (!inline_call_enter(caller, fn, argv, argc, self_value, 0, callee)) return false;
+    fn->initialize_base_instance(ctx, self);
+    if (UNLIKELY(ctx.has_exception())) {
+        inline_frame_pop(*callee);
+        out = Value();
+        return true;
+    }
+    inline_construct_begin(ctx, *callee, fn, proto);
+    Value result;
+    unit_run_entered<false>(caller, callee, chunk, d, result);       // (popping the frame puts the construction's flags back)
+    if (ctx.has_exception()) { out = Value(); return true; }
+    if ((result.is_object() || result.is_function()) && result.as_object() != self) {
+        if (!result.as_object()->get_prototype_raw()) result.as_object()->set_prototype(proto);
+        out = result;
+    } else {
+        fn->learn_construct_slot_hint(self);
+        out = self_value;
+    }
+    return true;
+}
+
 // ---- the compiled call ----
 // One entry for a call from a unit to a function that has a unit: the stackless frame the interpreter would make is made here by generated code and the callee's unit
 // is entered on it, with no C++ on the way. It has helper_call_fn's signature and results; whatever it does not take it hands to helper_call_fn with the arguments as

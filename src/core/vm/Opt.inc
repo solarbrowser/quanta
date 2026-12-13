@@ -30,6 +30,7 @@
 void note_unit_callee(const BytecodeChunk& chunk);
 // Defined in Jit.inc: the address a unit calls a function it has no inline code for.
 const void* compiled_call_entry();
+bool compiled_construct(VM::Frame& caller, Function* fn, const Value* argv, uint32_t argc, Value& out);
 
 namespace opt {
 
@@ -5108,6 +5109,17 @@ inline QUANTA_JIT_ABI uint64_t helper_call_fn(VM::Frame* f, uint64_t fn_bits, ui
             Object* proto = pv.is_function() ? static_cast<Object*>(pv.as_function()) : pv.is_object() ? pv.as_object() : nullptr;
             Value made;
             if (proto && fn->fast_callable() && ctor_leaf_construct(fn, proto, args, argc, made)) return std::bit_cast<uint64_t>(made);
+        }
+        try {
+            if (compiled_construct(*f, fn, args, argc, r)) {
+                if (__builtin_expect(ctx.has_exception(), 0)) { f->acc = Value(); return kThrew; }
+                Collector::safepoint();
+                const uint64_t cbits = std::bit_cast<uint64_t>(r);
+                return cbits >= kNotFn ? kNotFn - 1 : cbits;
+            }
+        } catch (...) {
+            g_pending_exc = std::current_exception();
+            return kRethrow;
         }
         // `new`: h_ConstructPlain's call, new.target set for its duration.
         const Value old_new_target = ctx.get_new_target();
