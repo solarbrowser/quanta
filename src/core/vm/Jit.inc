@@ -3594,6 +3594,21 @@ int opt_unit_exit(Frame& f, const BytecodeChunk& chunk, JitCode* jc, long ui, ui
     return true;
 }
 
+// Whether the generated call may enter an environment-mode callee of this chunk (compiled_env_enter makes the environment): one seeded by index that wants no
+// `arguments` object. The answer is the declaration site's, asked once.
+inline bool env_stub_ok(const BytecodeChunk& chunk) {
+#if defined(QUANTA_JIT_ARCH_A64)
+    (void)chunk;
+    return false;
+#else
+    if (!chunk.env || !chunk.env->env_seed_ok || chunk.needs_arguments || !chunk.env->env_keys_ready) return false;
+    Environment* probe = Environment::create(Environment::Type::Function, nullptr, chunk.env->env_slot_total, 4);
+    const bool fits = probe->fresh_with_room(chunk.env->env_seed_plan.size());
+    Collector::release_env(probe);
+    return fits;
+#endif
+}
+
 [[gnu::always_inline]] inline bool unit_call_direct(Frame& caller, Function* fn, const Value& this_value, const Value* argv, uint32_t argc, Value& out) {
     const FunctionExecutable* exe = fn->get_executable().get();
     if (UNLIKELY(!exe || !exe->bytecode_chunk)) return false;
@@ -3617,7 +3632,7 @@ int opt_unit_exit(Frame& f, const BytecodeChunk& chunk, JitCode* jc, long ui, ui
         else if (!fn->fast_callable()) return false;
         // What a later call of this chunk need not ask again: a unit of a function that is not an arrow (an arrow reads the `this` it was created with), on this
         // thread, in an ordinary frame. The same for every closure of the declaration site.
-        if (d && d->owner == &g_thread_marker && !fn->is_arrow() && !(verdict & kInlineEnv) && chunk.jit && chunk.jit->owner_thread == &g_thread_marker &&
+        if (d && d->owner == &g_thread_marker && !fn->is_arrow() && (!(verdict & kInlineEnv) || env_stub_ok(chunk)) && chunk.jit && chunk.jit->owner_thread == &g_thread_marker &&
             d->ix < chunk.jit->opt_units.size() && opt::config().fast_enter) {
             auto& m = const_cast<BytecodeChunk::DirectCall&>(*d);
             const JitCode::OptUnit& u = chunk.jit->opt_units[d->ix];
@@ -3640,6 +3655,7 @@ int opt_unit_exit(Frame& f, const BytecodeChunk& chunk, JitCode* jc, long ui, ui
             m.lookup = const_cast<BytecodeChunk&>(chunk).lookup_cache.data();
             m.nparams = chunk.parameter_count;
             m.osr_one = (verdict & kInlineHasOpt) && !chunk.opt_loops;
+            m.env = (verdict & kInlineEnv) != 0;
             m.fast = true;
         }
         if (d && d->leaf && unit_leaf_call(caller, fn, *exe, verdict, *d, this_value, argv, argc, out)) return true;
@@ -3743,6 +3759,51 @@ static BytecodeChunk::LookupCacheEntry* compiled_call_lookup(Function* fn, const
     auto& ic = fn->instance_lookup_cache();
     if (ic.size() < d->names) ic.resize(d->names);
     return ic.data();
+}
+
+// What the stub cannot settle from the chunk alone for an environment-mode callee, asked before anything is built: the closure's own kind, and a receiver that
+// would have to be boxed. False is the helper's.
+static uint64_t compiled_env_check(Function* fn, Context* ctx, const BytecodeChunk::DirectCall* d, uint64_t this_bits) noexcept {
+    if (!fn->fast_env_callable()) return 0;
+    if (!d->no_closures && ctx->is_in_class_field_init()) return 0;
+    if (d->strict) return 1;
+    const Value th = std::bit_cast<Value>(this_bits);
+    if (th.is_undefined() || th.is_null()) return ctx->get_global_this() != nullptr;
+    return th.is_object() || th.is_function();
+}
+
+// The part of inline_call_enter_env that makes the call's environment and puts it in the frame the stub has built; inline_env_release undoes it.
+static void compiled_env_enter(Frame* callee, Function* fn, const BytecodeChunk::DirectCall* d) noexcept {
+    InlineSlot& slot = *reinterpret_cast<InlineSlot*>(callee);
+    Context& ctx = *callee->ctx;
+    const BytecodeChunk& chunk = *callee->chunk;
+    Environment* outer = fn->get_closure_environment();
+    if (!d->no_closures) outer->mark_escaped();
+    Environment* call_env = Environment::create(Environment::Type::Function, outer, chunk.env->env_slot_total, 4);
+    seed_call_env(call_env, chunk.env->env_seed_plan, callee->args.data(), static_cast<uint32_t>(callee->args.size()));
+    if (!d->strict && (callee->this_value.is_undefined() || callee->this_value.is_null())) {
+        callee->this_value = Value(ctx.get_global_this());
+        callee->regs[-2] = callee->this_value;
+    }
+    slot.call_info.lexical_environment_ = call_env;
+    slot.call_info.variable_environment_ = call_env;
+    callee->entry_env = call_env;
+    callee->current_lexical_env = call_env;
+    callee->current_variable_env = call_env;
+    callee->env_call = true;
+    callee->rare_pop = true;
+    InlineEnvState& st = slot.env;
+    st.call_env = call_env;
+    st.saved_this = ctx.get_this_value();
+    st.saved_strict = ctx.is_strict_mode();
+    st.prev_context = Object::current_context_;
+    ctx.set_strict_mode(d->strict);
+    ctx.set_this_value(callee->this_value);
+    Object::current_context_ = &ctx;
+    if (!call_env->is_cell()) {
+        new (st.roots[0]) EnvironmentRoot(&callee->current_lexical_env);
+        new (st.roots[1]) EnvironmentRoot(&callee->current_variable_env);
+    }
 }
 
 static constinit thread_local int32_t t_compiled_poll = 1;
@@ -3878,6 +3939,18 @@ static const void* build_compiled_call() {
     a.add(R9, R8);
     a.cmp_load(R9, mem(RAX, static_cast<int32_t>(offsetof(InlineArena, limit))));
     a.jcc(CC_A, miss);
+    // An environment-mode callee has a question only C++ answers.
+    Label not_env;
+    a.cmp8_mem_imm(D(offsetof(DC, env)), 0);
+    a.jcc(CC_E, not_env);
+    a.mov(abi::A0, R12);
+    a.mov_load(abi::A1, mem(RBX, static_cast<int32_t>(kOffCtx)));
+    a.mov(abi::A2, R15);
+    a.mov(abi::A3, R13);
+    a.call_abs(reinterpret_cast<const void*>(&compiled_env_check));
+    a.test(RAX, RAX);
+    a.jcc(CC_E, miss);
+    a.bind(not_env);
     // The name caches (a C++ call, so the last thing that can decline).
     a.cmp8_mem_imm(D(offsetof(DC, uses_lookup)), 0);
     a.jcc(CC_E, static_lookup);
@@ -4019,6 +4092,14 @@ static const void* build_compiled_call() {
     a.mov_load(RAX, mem(RCX, static_cast<int32_t>(offsetof(JitRt, opt_runs))));
     a.add_imm(RAX, 1);
     a.mov_store(mem(RCX, static_cast<int32_t>(offsetof(JitRt, opt_runs))), RAX);
+    Label no_env;
+    a.cmp8_mem_imm(D(offsetof(DC, env)), 0);
+    a.jcc(CC_E, no_env);
+    a.mov(abi::A0, RBP);
+    a.mov(abi::A1, R12);
+    a.mov(abi::A2, R15);
+    a.call_abs(reinterpret_cast<const void*>(&compiled_env_enter));
+    a.bind(no_env);
     a.mov_load(abi::A2, D(offsetof(DC, target)));
     a.mov_load(RAX, D(offsetof(DC, entry)));
     a.mov(abi::A0, RBP);

@@ -3078,6 +3078,23 @@ inline bool super_frame_ok(const FunctionExecutable& exe, const BytecodeChunk& c
     }
 }
 
+// Lays a fresh call environment down by index: the parameters' values, the locals as the plan says.
+template <typename Plan>
+[[gnu::always_inline]] inline void seed_call_env(Environment* call_env, const Plan& plan, const Value* argv, uint32_t argc) {
+    size_t at = 0;
+    for (const auto& se : plan) {
+        Environment::BindingSlot slot{Value(), true, true, false};
+        if (se.param_index >= 0) {
+            if (static_cast<uint32_t>(se.param_index) < argc) slot.value = argv[se.param_index];
+        } else {
+            slot.mutable_flag = (se.flags & 2) == 0;
+            slot.initialized = (se.flags & 1) == 0;
+            if (se.flags & 2) slot.const_binding = true;
+        }
+        call_env->seed_binding(at++, se.key, slot);
+    }
+}
+
 // inline_call_enter for an environment-mode callee (one that needs a call environment of its own
 // and creates no closures). It does what call_default_impl's fast environment path does around
 // VM::run, with the undoing deferred to inline_env_release: the call environment is made and
@@ -3161,18 +3178,7 @@ inline bool super_frame_ok(const FunctionExecutable& exe, const BytecodeChunk& c
     } else if (!existing && !chunk.env->env_seed_ok) {
         for (const auto* k : chunk.env->env_param_keys) call_env->create_uninitialized_binding_interned(k, true);
     } else if (!existing) {
-        size_t at = 0;
-        for (const auto& se : plan) {
-            Environment::BindingSlot slot{Value(), true, true, false};
-            if (se.param_index >= 0) {
-                if (static_cast<uint32_t>(se.param_index) < argc) slot.value = argv[se.param_index];
-            } else {
-                slot.mutable_flag = (se.flags & 2) == 0;
-                slot.initialized = (se.flags & 1) == 0;
-                if (se.flags & 2) slot.const_binding = true;
-            }
-            call_env->seed_binding(at++, se.key, slot);
-        }
+        seed_call_env(call_env, plan, argv, argc);
     }
     ctx.consume_pending_construct_call();
 
