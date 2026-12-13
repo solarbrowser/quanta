@@ -3343,6 +3343,36 @@ template <bool NoteCall = true>
     return true;
 }
 
+// The most arguments a bound call is opened here with; more go through the bound function itself.
+constexpr uint32_t kBoundMaxArgs = 32;
+
+// What calling `fn` with these arguments calls, a bound function of a bound function and so on opened up: the target, its receiver and all the arguments in
+// `out`. Null for a chain with more arguments than fit.
+[[gnu::noinline]] Function* open_bound(Function* fn, const Value* argv, uint32_t argc, Value* out, uint32_t& n, Value& this_value) {
+    if (argc > kBoundMaxArgs) return nullptr;
+    n = argc;
+    for (uint32_t i = 0; i < argc; i++) out[i] = argv[i];
+    while (const BoundInfo* b = fn->bound()) {
+        const uint32_t more = static_cast<uint32_t>(b->args.size());
+        if (n + more > kBoundMaxArgs) return nullptr;
+        for (uint32_t i = n; i-- > 0;) out[i + more] = out[i];
+        for (uint32_t i = 0; i < more; i++) out[i] = b->args[i];
+        n += more;
+        this_value = b->this_value;
+        fn = b->target;
+    }
+    return fn;
+}
+
+// A call of a bound function from the interpreter: the target's frame is entered, without the native layer of the bound function.
+[[gnu::noinline]] bool inline_call_enter_bound(Frame& f, Function* fn, const Value* argv, uint32_t argc, uint32_t return_pc, Frame*& out) {
+    Value all[kBoundMaxArgs];
+    uint32_t n = 0;
+    Value this_value;
+    Function* target = open_bound(fn, argv, argc, all, n, this_value);
+    return target && inline_call_enter_copied(f, target, all, n, this_value, return_pc, out);
+}
+
 }  // namespace
 
 #define DISPATCH() [[clang::musttail]] return kHandlers[code[pc]](f, pc, acc, regs, code)
@@ -7222,6 +7252,9 @@ QUANTA_HANDLER Value h_gen_Call(HANDLER_PARAMS) {
                 std::span<const Value> call_args(regs + args_start, argc);
                 if (callee.is_function()) {
                     Function* fn = callee.as_function();
+                    Frame* bound_frame;
+                    if (fn->bound() && inline_call_enter_bound(f, fn, regs + args_start, argc, pc, bound_frame))
+                        [[clang::musttail]] return kHandlers[bound_frame->code[0]](*bound_frame, 0, Value(), bound_frame->regs, bound_frame->code);
                     acc = fn->fast_callable() ? fn->call_fast_gate(ctx, call_args, Value())
                                               : fn->call_register_args(ctx, call_args, Value());
                 } else if (callee.is_object() &&
@@ -7301,6 +7334,9 @@ QUANTA_HANDLER Value h_gen_CallResolved(HANDLER_PARAMS) {
                 std::span<const Value> call_args(regs + args_start, argc);
                 if (callee.is_function()) {
                     Function* fn = callee.as_function();
+                    Frame* bound_frame;
+                    if (fn->bound() && inline_call_enter_bound(f, fn, regs + args_start, argc, pc, bound_frame))
+                        [[clang::musttail]] return kHandlers[bound_frame->code[0]](*bound_frame, 0, Value(), bound_frame->regs, bound_frame->code);
                     acc = fn->fast_callable() ? fn->call_fast_gate(ctx, call_args, receiver)
                                               : fn->call_register_args(ctx, call_args, receiver);
                 } else if (callee.is_object() &&
@@ -7366,6 +7402,9 @@ QUANTA_HANDLER Value h_CallPlain(HANDLER_PARAMS) {
             }
             acc = fn->call_fast_gate(ctx, call_args, Value());
         } else {
+            Frame* bound_frame;
+            if (fn->bound() && inline_call_enter_bound(f, fn, regs + code[pc + 2], code[pc + 3], pc + 6, bound_frame))
+                [[clang::musttail]] return kHandlers[bound_frame->code[0]](*bound_frame, 0, Value(), bound_frame->regs, bound_frame->code);
             acc = fn->call_register_args(ctx, call_args, Value());
         }
         if (UNLIKELY(ctx.has_exception())) [[clang::musttail]] return h_ExceptionAt(f, pc, acc, regs, code);
@@ -7399,6 +7438,9 @@ QUANTA_HANDLER Value h_CallResolvedPlain(HANDLER_PARAMS) {
                 pc += 7;
                 DISPATCH();
             }
+            Frame* bound_frame;
+            if (fn->bound() && inline_call_enter_bound(f, fn, regs + code[pc + 3], code[pc + 4], pc + 7, bound_frame))
+                [[clang::musttail]] return kHandlers[bound_frame->code[0]](*bound_frame, 0, Value(), bound_frame->regs, bound_frame->code);
             acc = fn->call_register_args(ctx, call_args, receiver);
         }
         if (UNLIKELY(ctx.has_exception())) [[clang::musttail]] return h_ExceptionAt(f, pc, acc, regs, code);

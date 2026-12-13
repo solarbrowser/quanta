@@ -30,6 +30,7 @@
 void note_unit_callee(const BytecodeChunk& chunk);
 // Defined in Jit.inc: the address a unit calls a function it has no inline code for.
 const void* compiled_call_entry();
+constexpr uint32_t kBoundCallMax = 32;
 bool compiled_construct(VM::Frame& caller, Function* fn, const Value* argv, uint32_t argc, Value& out);
 
 namespace opt {
@@ -5138,13 +5139,26 @@ inline QUANTA_JIT_ABI uint64_t helper_call_fn(VM::Frame* f, uint64_t fn_bits, ui
         const uint64_t cbits = std::bit_cast<uint64_t>(r);
         return cbits >= kNotFn ? kNotFn - 1 : cbits;
     }
+    // A bound function: the target is called, with the bound receiver and arguments ahead of the call's.
+    Value opened[kBoundCallMax];
+    uint32_t n_args = argc;
+    Value receiver = th;
+    if (const BoundInfo* b = fn->bound(); UNLIKELY(b != nullptr) && !(meta & 0x20) && b->args.size() + argc <= kBoundCallMax && !b->target->bound()) {
+        const uint32_t more = static_cast<uint32_t>(b->args.size());
+        for (uint32_t i = 0; i < more; i++) opened[i] = b->args[i];
+        for (uint32_t i = 0; i < argc; i++) opened[more + i] = args[i];
+        args = opened;
+        n_args = more + argc;
+        receiver = b->this_value;
+        fn = b->target;
+    }
     try {
-        const bool direct_ok = g_config_storage.direct && (fn->fast_callable() || (g_config_storage.env_direct && fn->fast_env_callable() && env_direct_allowed(fn))) && unit_call_direct(*f, fn, th, args, argc, r);
+        const bool direct_ok = g_config_storage.direct && (fn->fast_callable() || (g_config_storage.env_direct && fn->fast_env_callable() && env_direct_allowed(fn))) && unit_call_direct(*f, fn, receiver, args, n_args, r);
         if (!direct_ok) {
             if (const FunctionExecutable* e = fn->get_executable().get(); e && e->bytecode_chunk && !e->bytecode_chunk->unit_callee) note_unit_callee(*e->bytecode_chunk);
-            if (!VM::native_call_stackless(ctx, fn, th, args, argc, r)) {
-                const std::span<const Value> call_args(args, argc);
-                r = fn->fast_callable() ? fn->call_fast_gate(ctx, call_args, th) : fn->call_register_args(ctx, call_args, th);
+            if (!VM::native_call_stackless(ctx, fn, receiver, args, n_args, r)) {
+                const std::span<const Value> call_args(args, n_args);
+                r = fn->fast_callable() ? fn->call_fast_gate(ctx, call_args, receiver) : fn->call_register_args(ctx, call_args, receiver);
             }
         }
     } catch (...) {

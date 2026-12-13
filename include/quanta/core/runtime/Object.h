@@ -1601,6 +1601,14 @@ inline bool Object::has_descriptor_override(const std::string& key) const {
 /**
  * JavaScript Function object implementation
  */
+class Function;
+// What a bound function calls, so that a call can go to the target itself. The values are kept alive by the bound function's own properties.
+struct BoundInfo {
+    Function* target = nullptr;
+    Value this_value;
+    std::vector<Value> args;
+};
+
 class Function : public Object {
 public:
     enum class CallType {
@@ -1771,6 +1779,7 @@ private:
                              bool is_construct, Value new_target)> construct_fn;
         size_t declared_length = 0;
         std::string name;
+        std::unique_ptr<struct BoundInfo> bound;     // set for a function bind() made
     };
     // InstanceOverrides/InstanceFeedback above only exist for non-native
     // functions (need executable_ to have a decl-site default to deviate
@@ -1992,6 +2001,8 @@ public:
     // The node of parameter i when it has something to run (a default or a pattern), else null.
     const class Parameter* parameter_node(size_t i) const;
     bool is_native() const { return is_native_; }
+    const BoundInfo* bound() const { const NativeFunctionData* d = is_native_ ? native_data() : nullptr; return d ? d->bound.get() : nullptr; }
+    void set_bound(std::unique_ptr<BoundInfo> info) { if (NativeFunctionData* d = is_native_ ? native_data() : nullptr) d->bound = std::move(info); }
     // Whether this is a native function whose body is that plain function (a builtin a caller can do the work of itself).
     bool runs_native(Value (*body)(Context&, std::span<const Value>, Value)) const {
         const NativeFunctionData* data = native_data();

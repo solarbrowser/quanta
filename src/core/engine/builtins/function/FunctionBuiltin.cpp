@@ -466,6 +466,7 @@ void register_function_builtins(Context& ctx) {
                     }
                 }, bound_arity);
             *self_ptr = bound_function.get();
+            bound_function->set_bound(std::make_unique<BoundInfo>(BoundInfo{target_func, bound_this, bound_args}));
 
             bound_function->initialize_prototype(target_func->get_prototype());
             bound_function->set_internal_slot("__bound_target__", Value(static_cast<Object*>(target_func)));
