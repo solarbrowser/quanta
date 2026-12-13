@@ -2710,6 +2710,14 @@ inline bool Builder::native_call(const Insn& in) {
             if (argc != 2 || !ho.is_function() || ho.as_function() != fn) continue;
             d->special = 3;
         }
+        if (name == "slice" && argc >= 1) {
+            // String.prototype.slice is cut in place for a single-byte string and number bounds (special 4); the array one stays a call.
+            Object* global = g_.frame->ctx->get_global_object();
+            const Value sc = global ? global->get_property("String") : Value();
+            const Value sp = sc.is_function() ? sc.as_function()->get_property("prototype") : Value();
+            const Value sl = sp.is_object() ? sp.as_object()->get_property("slice") : Value();
+            if (sl.is_function() && sl.as_function() == fn) d->special = 4;
+        }
         JitCode::OptUnit::NativeDesc* dp = d.get();
         g_.natives.push_back(std::move(d));
         guarded(K::CheckFn, Rep::None, tagged(value(callee_r)), -1, 1, reinterpret_cast<uint64_t>(fn));
@@ -5056,6 +5064,36 @@ inline QUANTA_JIT_ABI uint64_t helper_call_native(VM::Frame* f, const JitCode::O
         // Object.hasOwn(o, "key") for an object that is not a proxy: [[GetOwnProperty]] with the key as it stands (a string is its own property key).
         Object* o = args[0].as_object();
         if (o->get_type() != Object::ObjectType::Proxy) return std::bit_cast<uint64_t>(Value(o->has_own_property(args[1].as_string()->str())));
+    }
+    if (d->special == 4 && th.is_string() && args[0].is_number() && (d->argc == 1 || args[1].is_number() || args[1].is_undefined())) {
+        // str.slice(a[, b]) on a single-byte string: the same bounds the native computes, and the same result (a view of the string
+        // for a long range, a fresh flat string otherwise), without the call through the function object.
+        String* self = th.as_string();
+        if (self->is_ascii()) {
+            const int len = static_cast<int>(self->utf16_length());
+            auto to_int = [len](double v) -> int {
+                if (std::isnan(v)) return 0;
+                if (v == std::numeric_limits<double>::infinity()) return len;
+                if (v == -std::numeric_limits<double>::infinity()) return 0;
+                return static_cast<int>(std::min(std::max(v, static_cast<double>(INT_MIN)), static_cast<double>(INT_MAX)));
+            };
+            int start = to_int(args[0].as_number());
+            int end = (d->argc == 2 && !args[1].is_undefined()) ? to_int(args[1].as_number()) : len;
+            start = start < 0 ? std::max(len + start, 0) : std::min(start, len);
+            end = end < 0 ? std::max(len + end, 0) : std::min(end, len);
+            String* out;
+            if (start >= end) {
+                out = String::make_flat("", 0);
+            } else if (static_cast<size_t>(end - start) >= String::kMinSliceBytes) {
+                out = String::make_slice(self, static_cast<size_t>(start), static_cast<size_t>(end - start));
+            } else if (end - start == 1) {
+                out = String::single_char(static_cast<unsigned char>(self->str()[static_cast<size_t>(start)]));
+            } else {
+                const std::string& bytes = self->str();
+                out = String::make_flat(bytes.data() + start, static_cast<size_t>(end - start));
+            }
+            if (out) return std::bit_cast<uint64_t>(Value(out));
+        }
     }
     // (A push that the dense case did not take is the interpreter's: its argument may be anything, and the call is not made twice.)
     if (d->special == 2) return kNo;

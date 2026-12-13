@@ -11170,7 +11170,7 @@ inline Object* new_literal_object(const BytecodeChunk::IcFeedback::LiteralTempla
         void* cell = Object::operator new(sizeof(Object), words * 8 - sizeof(Object), Object::PureTag{});
         const uint64_t* src = t.image.data();
         uint64_t* dst = static_cast<uint64_t*>(cell);
-        for (size_t i = 0; i < words; i++) dst[i] = src[i];
+        std::memcpy(dst, src, words * 8);
         Object* copy = static_cast<Object*>(cell);
         copy->adopt_copied_inline_butterfly(sizeof(Object));
         return copy;
@@ -11710,19 +11710,26 @@ template <bool Fast>
             b.env_local_keys.reserve(b.env_locals.size());
             for (const auto& l : b.env_locals) b.env_local_keys.push_back(Shape::intern(l.name));
             b.env_seed_plan.clear();
+            // Keys are interned, so the pointer is the identity. A script body can hold thousands of names: an index keeps the
+            // plan linear where a scan per name made it quadratic (a 6,000-name body cost ~120M instructions here).
+            std::unordered_map<const std::string*, int> planned;
+            planned.reserve(b.env_param_keys.size() + b.env_local_keys.size());
             auto find_planned = [&](const std::string* k) -> int {
-                for (size_t i = 0; i < b.env_seed_plan.size(); i++)
-                    if (b.env_seed_plan[i].key == k) return static_cast<int>(i);
-                return -1;
+                auto it = planned.find(k);
+                return it == planned.end() ? -1 : it->second;
             };
             for (size_t i = 0; i < b.env_param_keys.size(); i++) {
                 const int at = find_planned(b.env_param_keys[i]);
                 if (at >= 0) b.env_seed_plan[at].param_index = static_cast<int16_t>(i);
-                else b.env_seed_plan.push_back({b.env_param_keys[i], static_cast<int16_t>(i), 0});
+                else {
+                    planned.emplace(b.env_param_keys[i], static_cast<int>(b.env_seed_plan.size()));
+                    b.env_seed_plan.push_back({b.env_param_keys[i], static_cast<int16_t>(i), 0});
+                }
             }
             for (size_t i = 0; i < b.env_local_keys.size(); i++) {
                 if (find_planned(b.env_local_keys[i]) >= 0) continue;
                 const auto& l = b.env_locals[i];
+                planned.emplace(b.env_local_keys[i], static_cast<int>(b.env_seed_plan.size()));
                 b.env_seed_plan.push_back({b.env_local_keys[i], static_cast<int16_t>(-1),
                                            static_cast<uint8_t>((l.is_lexical ? 1 : 0) | (l.is_lexical && l.is_const ? 2 : 0))});
             }
