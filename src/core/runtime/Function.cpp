@@ -810,7 +810,8 @@ Value Function::call_fast_gate(Context& ctx, std::span<const Value> args, Value 
     }
     // A call that is not a construction has no new.target of its own (an arrow's captured one is set further on): not the caller's.
     std::optional<CallStateScope> no_new_target;
-    if (!ctx.consume_pending_construct_call() && !is_native_ && !ctx.call_state().new_target.is_undefined()) {
+    const bool constructing = ctx.consume_pending_construct_call();
+    if (!constructing && !is_native_ && !ctx.call_state().new_target.is_undefined()) {
         no_new_target.emplace(ctx);
         ctx.set_new_target(Value());
     }
@@ -833,6 +834,11 @@ Value Function::call_fast_gate(Context& ctx, std::span<const Value> args, Value 
             ctx.throw_range_error("Maximum call stack size exceeded");
             return Value();
         }
+    }
+    // The one way in that the interpreter's own calls use; what it does not take goes on through the gates.
+    if (!constructing) {
+        Value result;
+        if (VM::gate_call_stackless(ctx, this, this_value, args.data(), static_cast<uint32_t>(args.size()), result)) return result;
     }
     CallStackFrameGuard frame_guard(stack, &ctx.get_current_filename(), this);
     return call_gated(ctx, args, this_value);

@@ -5127,8 +5127,7 @@ inline QUANTA_JIT_ABI uint64_t helper_call_fn(VM::Frame* f, uint64_t fn_bits, ui
         const bool direct_ok = g_config_storage.direct && (fn->fast_callable() || (g_config_storage.env_direct && fn->fast_env_callable() && env_direct_allowed(fn))) && unit_call_direct(*f, fn, th, args, argc, r);
         if (!direct_ok) {
             if (const FunctionExecutable* e = fn->get_executable().get(); e && e->bytecode_chunk && !e->bytecode_chunk->unit_callee) note_unit_callee(*e->bytecode_chunk);
-            static const bool stackless = std::getenv("QUANTA_NATIVE_STACKLESS") != nullptr;
-            if (!(stackless && VM::native_call_stackless(ctx, fn, th, args, argc, r))) {
+            if (!VM::native_call_stackless(ctx, fn, th, args, argc, r)) {
                 const std::span<const Value> call_args(args, argc);
                 r = fn->fast_callable() ? fn->call_fast_gate(ctx, call_args, th) : fn->call_register_args(ctx, call_args, th);
             }

@@ -84,6 +84,11 @@ void jit_print_stats();
 // switched on are not in the chain, so a trace made then lacks their positions.
 void set_position_tracking(bool on, bool exact_calls = false);
 
+// Runs a callee the interpreter could enter stackless, for a caller outside it. False, with nothing done, when it is not one.
+bool native_call_stackless(Context& ctx, Function* fn, const Value& this_value, const Value* argv, uint32_t argc, Value& out);
+// The same for Function::call_fast_gate, whose callee is already known to be one of them.
+bool gate_call_stackless(Context& ctx, Function* fn, const Value& this_value, const Value* argv, uint32_t argc, Value& out);
+
 // Executes a chunk to completion. The register file lives on the C++ stack
 // so the conservative GC scan covers it for free (and generator fibers
 // freeze it along with the rest of their stack). Exceptions are reported
