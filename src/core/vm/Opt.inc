@@ -3272,7 +3272,7 @@ inline bool Builder::setup_func(int32_t fi, size_t max_insns) {
     if (c.handlers && !c.handlers->empty()) {
         // The root may have them (a for-of loop has one, to close its iterator): whatever throws leaves the unit with every register written back, and the
         // interpreter finds the handler. An inlined callee may not: its frame would have to be rebuilt around the exception.
-        if (fi != 0 || g_.native_thunk || g_.fn_entry) return fail("has try regions");       // (a thunk or a function-entry unit would have to hand the exception to its caller instead)
+        if (fi != 0 || g_.native_thunk) return fail("has try regions");       // (a thunk would have to hand the exception to its caller instead)
         F().handlers = true;
         g_.root_handlers = true;
     }

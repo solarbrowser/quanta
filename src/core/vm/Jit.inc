@@ -3534,7 +3534,7 @@ int opt_unit_exit(Frame& f, const BytecodeChunk& chunk, JitCode* jc, long ui, ui
 
 [[gnu::always_inline]] inline int opt_run_unit(Frame& f, const BytecodeChunk& chunk, JitCode* jc, long ui, uint32_t target, uint32_t offset) {
     JitCode::OptUnit& u = jc->opt_units[ui];
-    if (target == 0 && ui < 0xFFFF && !(chunk.handlers && !chunk.handlers->empty())) {       // (a unit whose chunk has try regions is entered by the interpreter only: it hands its exceptions to the frame's handlers)
+    if (target == 0 && ui < 0xFFFF) {
         if (!u.direct) {
             u.direct = std::make_unique<BytecodeChunk::DirectCall>();
             u.direct->entry = reinterpret_cast<void*>(u.entry);
@@ -3563,10 +3563,40 @@ int opt_unit_exit(Frame& f, const BytecodeChunk& chunk, JitCode* jc, long ui, ui
     return opt_unit_exit(f, chunk, chunk.jit.get(), ui, target, rt, status);
 }
 
+// (1: finished, with the exception pending if nothing here handles it. 2: the interpreter carries on at the handler.)
+[[gnu::noinline]] static int opt_unit_catch(Frame& f, uint64_t status) {
+    Context& ctx = *f.ctx;
+    if (status == opt::kStatusRethrow) {
+        std::exception_ptr ep = std::move(g_pending_exc);
+        g_pending_exc = nullptr;
+        try {
+            if (ep) std::rethrow_exception(ep);
+        } catch (const YieldException&) {
+            throw;
+        } catch (const GeneratorReturnException&) {
+            throw;
+        } catch (const std::exception& e) {
+            if (!ctx.has_exception()) ctx.throw_exception(Value(std::string(e.what())));
+        } catch (...) {
+            if (!ctx.has_exception()) ctx.throw_exception(Value(std::string("Error: Unknown error")));
+        }
+    }
+    if (!ctx.has_exception()) return 1;
+    const int32_t handler_pc = find_handler(*f.chunk, f.instr_pc);
+    if (handler_pc < 0) { f.acc = Value(); return 1; }
+    f.acc = ctx.get_exception();
+    ctx.clear_exception();
+    f.pc = static_cast<uint32_t>(handler_pc);
+    return 2;
+}
+
 // What is left to do when a unit did not simply finish: an exception to rethrow, or a guard that failed (learned from; the
 // interpreter takes the frame on from there). Same results as opt_osr.
 int opt_unit_exit(Frame& f, const BytecodeChunk& chunk, JitCode* jc, long ui, uint32_t target, JitRt* rt, uint64_t status) {
     auto& refused = opt_refused();
+    // An exception that left the unit of a chunk with try regions goes to the frame's handlers, as one thrown under run() would: a unit entered straight from
+    // another unit has no run() around it to do that.
+    if (UNLIKELY((status == opt::kStatusThrew || status == opt::kStatusRethrow) && chunk.handlers && !chunk.handlers->empty())) return opt_unit_catch(f, status);
     if (status == opt::kStatusFinished || status == opt::kStatusThrew) return 1;
     if (status == opt::kStatusRethrow) {
         std::exception_ptr ep = std::move(g_pending_exc);
@@ -4210,9 +4240,6 @@ QUANTA_JIT_ABI int32_t bl_call_fast(Frame* f, uint32_t pc, uint32_t kind, BlSite
         // stackless call enters it: the frame has the call environment, and the unit runs in it.
         if (verdict & kInlineEnv) { if (!opt::config().env_direct || !fn->fast_env_callable()) return false; }
         else if (!fn->fast_callable()) return false;
-        if (d && d->leaf && unit_leaf_call(caller, fn, *exe, verdict, *d, this_value, argv, argc, out)) return true;
-        if (CallStack::established().depth() > kEntryMaxDepth) return false;
-        if (!inline_call_enter<false>(caller, fn, argv, argc, this_value, 0, cf)) return false;
         // What a later call of this chunk need not ask again: a unit of a function that is not an arrow (an arrow reads the `this` it was created with), on this
         // thread, in an ordinary frame. The same for every closure of the declaration site.
         if (d && d->owner == &g_thread_marker && !fn->is_arrow() && !(verdict & kInlineEnv) && chunk.jit && chunk.jit->owner_thread == &g_thread_marker &&
@@ -4240,6 +4267,9 @@ QUANTA_JIT_ABI int32_t bl_call_fast(Frame* f, uint32_t pc, uint32_t kind, BlSite
             m.osr_one = (verdict & kInlineHasOpt) && !chunk.opt_loops;
             m.fast = true;
         }
+        if (d && d->leaf && unit_leaf_call(caller, fn, *exe, verdict, *d, this_value, argv, argc, out)) return true;
+        if (CallStack::established().depth() > kEntryMaxDepth) return false;
+        if (!inline_call_enter<false>(caller, fn, argv, argc, this_value, 0, cf)) return false;
     }
     return unit_run_entered<false>(caller, cf, chunk, d, out);
 }
@@ -4948,10 +4978,10 @@ void opt_note_call(const BytecodeChunk& chunk, Frame& callee) {
     if (chunk.opt_entry == 0) {
         if (++chunk.opt_calls < opt::config().entry_arm_at) return;
         init_once();
-        if (!g_cfg.opt || !opt::config().enabled || !opt::config().entry || (chunk.handlers && !chunk.handlers->empty()) || chunk.code.size() == 0 ||
+        if (!g_cfg.opt || !opt::config().enabled || !opt::config().entry || chunk.code.size() == 0 ||
             chunk.code.size() > opt::config().max_insns * 8u) {
             chunk.opt_entry = 2;
-            if (opt::config().log) std::fprintf(stderr, "[opt] not armed chunk %p (%zu bytes): %s\n", static_cast<const void*>(&chunk), chunk.code.size(), (chunk.handlers && !chunk.handlers->empty()) ? "has try regions" : chunk.code.size() > opt::config().max_insns * 8u ? "too big" : "tier off");
+            if (opt::config().log) std::fprintf(stderr, "[opt] not armed chunk %p (%zu bytes): %s\n", static_cast<const void*>(&chunk), chunk.code.size(), chunk.code.size() > opt::config().max_insns * 8u ? "too big" : "tier off");
             if (!chunk_has_loop(chunk)) chunk.inline_state &= ~kInlineHasOpt;
             return;
         }
