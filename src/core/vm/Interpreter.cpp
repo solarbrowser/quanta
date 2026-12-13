@@ -3180,14 +3180,20 @@ template <bool NoteCall = true>
         if (UNLIKELY(!rebuild && (fn->has_internal_slot(kArrowNewTarget) || (fn->get_closure_context() && fn->get_closure_context()->this_needs_super())))) return false;
         if (exe.fast_uses_this && fn->has_arrow_this()) { arrow_this = fn->arrow_this(); tv = &arrow_this; }
     }
-    // A call that needs a boxed `this`, or runs in another realm is the general path's. (this_needs_super, a derived constructor before super():
-    // a plain function gets a state of its own that says no; an arrow reads that constructor's `this`, and an environment-mode call does not bring a
-    // state yet.)
-    if (UNLIKELY((ctx.this_needs_super() && (arrow || (verdict & kInlineEnv))) ||
-                 (!arrow && (verdict & (kInlineWantsThis | kInlineStrict)) == kInlineWantsThis && !this_value.is_object() &&
-                  !this_value.is_function()) ||
-                 exe.owner_realm() != g_current_realm)) {
-        return false;
+    // A callee of another realm is the general path's. (this_needs_super, a derived constructor before super(): a plain function gets a state of its
+    // own that says no; an arrow reads that constructor's `this`.)
+    if (UNLIKELY((ctx.this_needs_super() && arrow) || exe.owner_realm() != g_current_realm)) return false;
+    // OrdinaryCallBindThis for a sloppy callee that reads `this` (the realm is the caller's, checked above).
+    Value bound_this;
+    if (UNLIKELY(!arrow && (verdict & (kInlineWantsThis | kInlineStrict)) == kInlineWantsThis && !this_value.is_object() && !this_value.is_function())) {
+        if (this_value.is_undefined() || this_value.is_null()) {
+            Object* global = ctx.get_global_this();
+            if (!global) return false;
+            bound_this = Value(global);
+        } else {
+            bound_this = ObjectFactory::box_primitive_this_sloppy(ctx, this_value);
+        }
+        tv = &bound_this;
     }
     // A callee that reads differently from its caller (the other strictness, or no pending super()) runs with a state of its own until it is popped.
     const bool callee_strict = (verdict & kInlineStrict) != 0;
