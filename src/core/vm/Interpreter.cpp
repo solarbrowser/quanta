@@ -2992,7 +2992,9 @@ inline bool super_frame_ok(const FunctionExecutable& exe, const BytecodeChunk& c
         // interned by the first call through the ordinary path, so until then: not decided.
         if (!chunk.env->env_keys_ready) return 0;
         // (Parameters with defaults start uninitialized and the body's own instructions fill them in: nothing to lay down by index either.)
-        if (chunk.env->env_seed_ok || (chunk.env_params_tdz && !chunk.lex_scope_split)) v = kInlineOk | kInlineEnv | (strict ? kInlineStrict : 0);
+        // (A direct eval needs a context of its own: the general path.)
+        if (chunk.needs_own_context && chunk.needs_arguments) v = kInlineNever;
+        else if (chunk.needs_arguments ? chunk.env->env_seed_ok : chunk.env->env_seed_ok || (chunk.env_params_tdz && !chunk.lex_scope_split)) v = kInlineOk | kInlineEnv | (strict ? kInlineStrict : 0);
     }
     v |= chunk.inline_state & kInlineKeepBits;
     // With the optimizing tier on every function that runs stackless is watched for becoming hot.
@@ -3076,11 +3078,30 @@ inline bool super_frame_ok(const FunctionExecutable& exe, const BytecodeChunk& c
     const auto& plan = chunk.env->env_seed_plan;
     // `existing`: the environment an optimized unit made for this call before it left (the frame is being rebuilt around it).
     Environment* call_env = existing ? existing : Environment::create(Environment::Type::Function, outer_env, chunk.env->env_slot_total, 4);
-    if (UNLIKELY(!existing && chunk.env->env_seed_ok && !call_env->fresh_with_room(plan.size()))) {
+    // A body that wants `arguments` has it bound ahead of everything else (the compiler laid the slots out so), and the object made once the frame stands.
+    const bool wants_arguments = UNLIKELY(chunk.needs_arguments) && !fn->is_arrow();
+    static const std::string* const k_arguments = Shape::intern("arguments");
+    if (UNLIKELY(!existing && !wants_arguments && chunk.env->env_seed_ok && !call_env->fresh_with_room(plan.size()))) {
         Collector::release_env(call_env);
         return false;
     }
-    if (!existing && !chunk.env->env_seed_ok) {
+    if (!existing && wants_arguments) {
+        call_env->create_binding_interned(k_arguments, Value(), true);
+        for (size_t i = 0; i < chunk.env->env_param_keys.size(); i++) {
+            const Value v = i < argc ? argv[i] : Value();
+            if (!call_env->create_binding_interned(chunk.env->env_param_keys[i], v, true)) call_env->initialize_binding_interned(chunk.env->env_param_keys[i], v);
+        }
+        for (size_t li = 0; li < chunk.env->env_locals.size(); li++) {
+            const auto& loc = chunk.env->env_locals[li];
+            const std::string* lk = chunk.env->env_local_keys[li];
+            if (loc.is_lexical) {
+                call_env->create_uninitialized_binding_interned(lk, !loc.is_const);
+                if (loc.is_const) call_env->mark_const_binding(loc.name);
+            } else {
+                call_env->create_binding_interned(lk, Value(), true);
+            }
+        }
+    } else if (!existing && !chunk.env->env_seed_ok) {
         for (const auto* k : chunk.env->env_param_keys) call_env->create_uninitialized_binding_interned(k, true);
     } else if (!existing) {
         size_t at = 0;
@@ -3169,6 +3190,7 @@ inline bool super_frame_ok(const FunctionExecutable& exe, const BytecodeChunk& c
 
     if (fp) base->active = callee;
     stack.push_frame_unchecked(&ctx.get_current_filename(), fn);
+    if (wants_arguments && !existing) call_env->initialize_binding_interned(k_arguments, fn->make_arguments_object(ctx, call_env, std::span<const Value>(argv, argc)));
     out = callee;
     return true;
 }

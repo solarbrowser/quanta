@@ -2425,7 +2425,7 @@ inline bool Builder::inline_targets(int32_t fi, const Insn& in, std::vector<Func
             if (c.uses_super && (c.super_via_ctx || !fn->class_slots().home_object || fn->is_arrow() || fn->is_class_constructor())) return no(8);
             if (v & kInlineEnv) {
                 // An environment-mode callee the unit can make the environment of itself: seedable by index, a few bindings.
-                if (!config().callee_envmode || g_.native_thunk || !fn->fast_env_callable() || !c.env || !c.env->env_seed_ok || !c.env->env_keys_ready || c.env->env_seed_plan.size() > 24 || c.env_params_tdz) return no(8);
+                if (!config().callee_envmode || g_.native_thunk || !fn->fast_env_callable() || !c.env || !c.env->env_seed_ok || !c.env->env_keys_ready || c.env->env_seed_plan.size() > 24 || c.env_params_tdz || c.needs_arguments) return no(8);
             }
             const bool strict = (v & kInlineLeaf) ? (fn->is_strict() || exe->fast_strict) : (v & kInlineStrict) != 0;
             if (!(v & kInlineLeaf) && g_.frame->ctx->is_strict_mode() != strict && !(config().mixed_strict && mixed_strict_ok(c))) return no(9);
@@ -2969,6 +2969,7 @@ inline int32_t Builder::make_instance(int32_t fi, const Insn& call, Function* ta
     if (!is_ctor || generic) inline_scan(target, c, n);
     const uint32_t nregs = std::max<uint32_t>(c.register_count, c.parameter_count);
     const bool env_callee = !is_ctor && (c.inline_state & kInlineEnv) != 0;
+    if (env_callee && c.needs_arguments) return false;      // (its frame makes the object; an inlined copy has none)
     // A body that opens block scopes but has no call environment of its own (its bindings are all in blocks): it runs in the scope its function captured, and its blocks are made inside it.
     const bool block_callee = !g_.native_thunk && !env_callee && !is_ctor && c.env_mode && c.env && !c.env->loop_envs.empty() && config().callee_envmode;
     const uint32_t nextra = (env_callee || block_callee) ? 5 : 3;      // (registers, the accumulator, `this`, the function, and for an environment-mode callee its environment)

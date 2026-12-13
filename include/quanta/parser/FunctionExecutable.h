@@ -521,7 +521,7 @@ public:
         fast_gate = !vm_incompatible && bytecode_chunk && !bytecode_chunk->env_mode &&
                     strict_directive_state >= 0 && closure_props_state == 0;
         fast_env_gate = !vm_incompatible && bytecode_chunk && bytecode_chunk->env_mode &&
-                        !bytecode_chunk->needs_arguments && strict_directive_state >= 0 &&
+                        strict_directive_state >= 0 &&
                         closure_props_state == 0;
         fast_strict = strict_directive_state == 1;
         fast_uses_this = bytecode_chunk && bytecode_chunk->uses_this;

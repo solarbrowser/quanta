@@ -2369,6 +2369,8 @@ public:
     // is put to, so the answer is the object's own.
     // `plain_elements`: every element is the argument itself, none left for a parameter mapping to answer (the object of a body whose
     // `arguments` was elided has no mapping behind it: its parameters are never written, so each one is its argument).
+    // The `arguments` object of a call whose environment is not the context's (a stackless frame).
+    Value make_arguments_object(Context& fn_ctx, class Environment* call_env, std::span<const Value> args);
     std::unique_ptr<Object> build_arguments_object(Context& fn_ctx, std::span<const Value> args, bool plain_elements = false);
 
 protected:
@@ -2378,7 +2380,7 @@ protected:
     // this is how it learns which names are already bound in the environment.
     std::vector<std::string> parameter_bound_names() const;
     // ES2015 9.4.4.7: wires live getter/setter accessors so arguments[i] aliases parameter i.
-    void setup_mapped_arguments(Context& fn_ctx, std::span<const Value> args, class Object* arguments_obj);
+    void setup_mapped_arguments(Context& fn_ctx, std::span<const Value> args, class Object* arguments_obj, class Environment* call_env = nullptr);
     // build_arguments_object, mapped where the parameter list calls for it,
     // bound as "arguments" in fn_ctx.
     void create_arguments_object(Context& fn_ctx, std::span<const Value> args);

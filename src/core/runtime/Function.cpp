@@ -319,7 +319,7 @@ Function::~Function() {
     else delete static_cast<NonNativeInstanceData*>(instance_data_);
 }
 
-void Function::setup_mapped_arguments(Context& fn_ctx, std::span<const Value> args, Object* arguments_obj) {
+void Function::setup_mapped_arguments(Context& fn_ctx, std::span<const Value> args, Object* arguments_obj, Environment* call_env) {
     const FunctionExecutable* exe = executable_.get();
     static const ParamNames kNone;
     const ParamNames& param_names = exe ? exe->parameters : kNone;
@@ -343,7 +343,9 @@ void Function::setup_mapped_arguments(Context& fn_ctx, std::span<const Value> ar
     // delegate to -- and pin it via the standard closure_environment_
     // mechanism (Function::trace already visits it), exactly like a real JS
     // closure capturing its defining scope.
-    Environment* env_ptr = capture_closure_environment(&fn_ctx);
+    // (A stackless frame's environment is its own, not the context's.)
+    if (call_env) call_env->mark_escaped();
+    Environment* env_ptr = call_env ? call_env : capture_closure_environment(&fn_ctx);
     for (size_t mi = 0; mi < map_count; mi++) {
         if (!param_gets_mapped_accessor(param_names, mi)) continue;
         auto name = std::make_shared<std::string>(param_names[mi]);
@@ -373,6 +375,12 @@ void Function::setup_mapped_arguments(Context& fn_ctx, std::span<const Value> ar
         getter_fn.release(); setter_fn.release();
         arguments_obj->set_property_descriptor(std::to_string(mi), map_desc);
     }
+}
+
+Value Function::make_arguments_object(Context& fn_ctx, Environment* call_env, std::span<const Value> args) {
+    auto arguments_obj = build_arguments_object(fn_ctx, args);
+    setup_mapped_arguments(fn_ctx, args, arguments_obj.get(), call_env);
+    return Value(arguments_obj.release());
 }
 
 void Function::create_arguments_object(Context& fn_ctx, std::span<const Value> args) {
