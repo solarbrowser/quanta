@@ -11972,6 +11972,26 @@ Value RepeatCall::operator()(std::span<const Value> args) {
     Frame* run_target = &frame;
     Value out;
     bool first = true;
+    // A body with a unit of its own runs in it, on this frame; the interpreter has what the unit does not finish.
+    if (const BytecodeChunk::DirectCall* d = chunk.direct; d && chunk.opt_entry == 3 && (d->plain || d->fast) && d->owner == &jit::g_thread_marker) {
+        JitRt* const rt = static_cast<JitRt*>(d->rt);
+        rt->opt_runs++;
+        frame.code = chunk.code.data();
+        frame.inline_ok = false;
+        const uint64_t status = reinterpret_cast<uint64_t (QUANTA_JIT_ABI *)(void*, JitRt*, const void*)>(d->entry)(&frame, rt, d->target);
+        frame.inline_ok = true;
+        if (LIKELY(status == jit::opt::kStatusFinished)) {
+            Object::current_context_ = prev_context;
+            return ctx_.has_exception() ? Value() : frame.acc;
+        }
+        const int r = jit::opt_unit_exit(frame, chunk, chunk.jit.get(), d->ix, 0, rt, status);
+        if (r == 1) {
+            Object::current_context_ = prev_context;
+            return ctx_.has_exception() ? Value() : frame.acc;
+        }
+        if (r == 3) run_target = g_osr_target;
+        first = false;
+    }
     for (;;) {
         try {
             const Value result = first ? run_entry(frame) : run_dispatch(*run_target);
