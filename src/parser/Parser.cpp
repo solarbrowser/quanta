@@ -1427,6 +1427,20 @@ std::unique_ptr<ASTNode> Parser::parse_postfix_expression() {
     return expr;
 }
 
+// A string key that reads the same after a dot: not an index (the named paths do not look at elements), not spelled like a private name.
+static bool is_dot_key(std::string_view key) {
+    return !key.empty() && key[0] != '#' && !(key[0] >= '0' && key[0] <= '9');
+}
+
+// `a['b']` is `a.b`, and built as it, so it gets the same caches and tiers. Obfuscated code writes nearly every access the first way.
+static bool fold_string_key(std::unique_ptr<ASTNode>& property) {
+    if (!property || property->get_type() != ASTNode::Type::STRING_LITERAL) return true;
+    const std::string& key = static_cast<const StringLiteral*>(property.get())->get_value();
+    if (!is_dot_key(key)) return true;
+    property = std::make_unique<Identifier>(key, property->get_start(), property->get_end());
+    return false;
+}
+
 std::unique_ptr<ASTNode> Parser::parse_call_expression() {
     if (auto cached = take_cached_node(CacheKind::Chain)) return cached;
     std::unique_ptr<ASTNode> expr;
@@ -1583,8 +1597,9 @@ std::unique_ptr<ASTNode> Parser::parse_call_expression() {
                     return nullptr;
                 }
                 Position end = get_current_position();
+                const bool computed = fold_string_key(computed_prop);
                 constructor = std::make_unique<MemberExpression>(
-                    std::move(constructor), std::move(computed_prop), true, ctor_start, end
+                    std::move(constructor), std::move(computed_prop), computed, ctor_start, end
                 );
             }
         }
@@ -1727,8 +1742,9 @@ std::unique_ptr<ASTNode> Parser::parse_call_expression() {
             }
             
             Position end = get_current_position();
+            const bool computed = fold_string_key(property);
             expr = std::make_unique<MemberExpression>(
-                std::move(expr), std::move(property), true, start, end
+                std::move(expr), std::move(property), computed, start, end
             );
         } else if (match(TokenType::OPTIONAL_CHAINING)) {
             advance();
@@ -1748,8 +1764,9 @@ std::unique_ptr<ASTNode> Parser::parse_call_expression() {
                 }
                 
                 Position end = get_current_position();
+                const bool computed = fold_string_key(property);
                 expr = std::make_unique<OptionalChainingExpression>(
-                    std::move(expr), std::move(property), true, start, end
+                    std::move(expr), std::move(property), computed, start, end
                 );
             } else if (match(TokenType::LEFT_PAREN)) {
                 advance();
@@ -1957,8 +1974,9 @@ std::unique_ptr<ASTNode> Parser::parse_member_expression() {
                 }
                 
                 Position end = get_current_position();
+                const bool computed = fold_string_key(property);
                 expr = std::make_unique<OptionalChainingExpression>(
-                    std::move(expr), std::move(property), true, start, end
+                    std::move(expr), std::move(property), computed, start, end
                 );
             } else if (match(TokenType::IDENTIFIER) || is_keyword_token(current_token().get_type())) {
                 const Token& token = current_token();
@@ -1991,8 +2009,9 @@ std::unique_ptr<ASTNode> Parser::parse_member_expression() {
             }
             
             Position end = get_current_position();
+            const bool computed = fold_string_key(property);
             expr = std::make_unique<MemberExpression>(
-                std::move(expr), std::move(property), true, start, end
+                std::move(expr), std::move(property), computed, start, end
             );
         }
     }
@@ -5914,6 +5933,7 @@ bool Parser::try_tape_call_or_member_inner(ExprTape& tape) {
         }
         if (match(TokenType::LEFT_BRACKET)) {
             advance();
+            const size_t key_idx = tape.size();
             if (!try_tape_assignment(tape)) return false;
             // Anything other than the closing bracket right here -- most
             // notably a comma, which the real grammar reads as a full
@@ -5922,6 +5942,16 @@ bool Parser::try_tape_call_or_member_inner(ExprTape& tape) {
             // be silently mis-parsed as just the key it already has.
             if (!match(TokenType::RIGHT_BRACKET)) return false;
             advance();
+            if (tape.size() == key_idx + 1 && tape.back().tag == TapeTag::String) {
+                const std::string_view key = std::string_view(source_text()).substr(tape.back().name_id, tape.back().str_len);
+                if (is_dot_key(key)) {
+                    const uint32_t name_id = NamePool::intern(key);
+                    tape.pop_back();
+                    tape.insert(tape.begin() + start_idx,
+                                TapeEntry::named(TapeTag::Member, static_cast<uint32_t>(tape.size() - start_idx + 1), name_id));
+                    continue;
+                }
+            }
             uint32_t span = static_cast<uint32_t>(tape.size() - start_idx + 1);
             tape.insert(tape.begin() + start_idx,
                         TapeEntry::with_argc(TapeTag::Member, span, /*computed=*/1));
