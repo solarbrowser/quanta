@@ -9,6 +9,7 @@
 #include <optional>
 #include "quanta/core/engine/Context.h"
 #include "quanta/core/vm/Interpreter.h"
+#include "quanta/core/vm/Bytecode.h"
 #include "quanta/core/engine/Engine.h"
 #include "quanta/core/gc/Collector.h"
 #include "quanta/parser/Parser.h"
@@ -1095,6 +1096,7 @@ void register_array_builtins(Context& ctx, Object* function_prototype) {
 
     find_fn->set_property("name", Value(std::string("find")), static_cast<PropertyAttributes>(PropertyAttributes::Configurable));
 
+    find_fn->set_intrinsic(kArrayMethodIntrinsic + static_cast<uint8_t>(InlineArrayMethod::Find));
     PropertyDescriptor find_desc(Value(find_fn.release()),
         PropertyAttributes::BuiltinFunction);
     array_prototype->set_property_descriptor("find", find_desc);
@@ -2245,6 +2247,7 @@ void register_array_builtins(Context& ctx, Object* function_prototype) {
             }
             return Value(true);
         }, 1);
+    every_fn->set_intrinsic(kArrayMethodIntrinsic + static_cast<uint8_t>(InlineArrayMethod::Every));
     PropertyDescriptor every_desc(Value(every_fn.release()),
         PropertyAttributes::BuiltinFunction);
     array_prototype->set_property_descriptor("every", every_desc);
@@ -2299,6 +2302,7 @@ void register_array_builtins(Context& ctx, Object* function_prototype) {
             if (!ok) { ctx.throw_type_error("Cannot set property 'length'"); return Value(); }
             return result_val;
         }, 1);
+    filter_fn->set_intrinsic(kArrayMethodIntrinsic + static_cast<uint8_t>(InlineArrayMethod::Filter));
     PropertyDescriptor filter_desc(Value(filter_fn.release()),
         PropertyAttributes::BuiltinFunction);
     array_prototype->set_property_descriptor("filter", filter_desc);
@@ -2339,6 +2343,7 @@ void register_array_builtins(Context& ctx, Object* function_prototype) {
             }
             return Value();
         }, 1);
+    forEach_fn->set_intrinsic(kArrayMethodIntrinsic + static_cast<uint8_t>(InlineArrayMethod::ForEach));
     PropertyDescriptor forEach_desc(Value(forEach_fn.release()),
         PropertyAttributes::BuiltinFunction);
     array_prototype->set_property_descriptor("forEach", forEach_desc);
@@ -2462,6 +2467,7 @@ void register_array_builtins(Context& ctx, Object* function_prototype) {
             }
             return result_val;
         }, 1);
+    map_fn->set_intrinsic(kArrayMethodIntrinsic + static_cast<uint8_t>(InlineArrayMethod::Map));
     PropertyDescriptor map_desc(Value(map_fn.release()),
         PropertyAttributes::BuiltinFunction);
     array_prototype->set_property_descriptor("map", map_desc);
@@ -2530,6 +2536,7 @@ void register_array_builtins(Context& ctx, Object* function_prototype) {
 
             return accumulator;
         }, 1);
+    reduce_fn->set_intrinsic(kArrayMethodIntrinsic + static_cast<uint8_t>(InlineArrayMethod::Reduce));
     PropertyDescriptor reduce_desc(Value(reduce_fn.release()),
         PropertyAttributes::BuiltinFunction);
     array_prototype->set_property_descriptor("reduce", reduce_desc);
@@ -2572,6 +2579,7 @@ void register_array_builtins(Context& ctx, Object* function_prototype) {
 
             return Value(false);
         }, 1);
+    some_fn->set_intrinsic(kArrayMethodIntrinsic + static_cast<uint8_t>(InlineArrayMethod::Some));
     PropertyDescriptor some_desc(Value(some_fn.release()),
         PropertyAttributes::BuiltinFunction);
     array_prototype->set_property_descriptor("some", some_desc);
@@ -2606,6 +2614,7 @@ void register_array_builtins(Context& ctx, Object* function_prototype) {
 
             return Value(-1.0);
         }, 1);
+    findIndex_fn->set_intrinsic(kArrayMethodIntrinsic + static_cast<uint8_t>(InlineArrayMethod::FindIndex));
     PropertyDescriptor findIndex_desc(Value(findIndex_fn.release()),
         PropertyAttributes::BuiltinFunction);
     array_prototype->set_property_descriptor("findIndex", findIndex_desc);

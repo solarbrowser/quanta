@@ -636,6 +636,8 @@ private:
     bool loop_env_needs_fresh(int idx) const { return loop_env_needs_fresh_[static_cast<size_t>(idx)]; }
 
     size_t emit_jump(Op op);
+    // `array.forEach(x => ...)` and its relatives: the loop in place of the call, behind a check that it is the built-in's (see InlineArrayMethod).
+    void emit_array_method_loop(InlineArrayMethod kind, int func_reg, int obj_reg, int args_start, uint8_t argc, uint16_t name_idx);
     bool patch_jump(size_t operand_pos);
     bool emit_jump_back(Op op, size_t target_pc);
 

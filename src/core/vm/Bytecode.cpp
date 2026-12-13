@@ -275,7 +275,7 @@ const OpInfo& op_info(Op op) {
         {"LinkExports", 2, 'z'},
         {"LdaEnvSlotAt", 4, 'D'}, {"StaEnvSlotAt", 4, 'D'},
         {"ForInKeyPresent", 3, 'r'},
-        {"LdaArgLength", 0, '-'}, {"LdaArgAt", 0, '-'}, {"LdaFrameArgsMarker", 0, '-'}, {"CreateArguments", 0, '-'},
+        {"LdaArgLength", 0, '-'}, {"LdaArgAt", 0, '-'}, {"LdaFrameArgsMarker", 0, '-'}, {"CreateArguments", 0, '-'}, {"TestArrayMethod", 3, '-'},
         {"CreateObjectT", 2, 'h'},
         {"JumpLong", 4, 'd'},
         {"CreateArrayConst", 4, 't'}

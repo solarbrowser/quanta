@@ -17,6 +17,8 @@
 #include <sstream>
 
 namespace Quanta {
+static InlineArrayMethod inline_array_method(const std::string& method, uint8_t argc, const ASTNode* first);
+
 
 // ---- What a call that finds no function says of its callee (V8's words) ----
 // `o.foo is not a function`, `a.b.c is not a function`, `o[k] is not a function`, `f(...).x is not a function`, `(intermediate value).foo is not a function`: the text of the callee as V8's call
@@ -9550,6 +9552,153 @@ size_t BytecodeCompiler::emit_jump(Op op) {
     return pos;
 }
 
+// Which of the array methods a call of `method` with `first` as its first argument is compiled as, if any: a function written in place, no thisArg to carry
+// over, and reduce taken with its initial value.
+static InlineArrayMethod inline_array_method(const std::string& method, uint8_t argc, const ASTNode* first) {
+    if (!first || (first->get_type() != ASTNode::Type::ARROW_FUNCTION_EXPRESSION && first->get_type() != ASTNode::Type::FUNCTION_EXPRESSION)) return InlineArrayMethod::None;
+    using M = InlineArrayMethod;
+    static constexpr std::pair<std::string_view, M> kMethods[] = {{"forEach", M::ForEach}, {"map", M::Map}, {"filter", M::Filter}, {"reduce", M::Reduce},
+                                                                  {"some", M::Some}, {"every", M::Every}, {"find", M::Find}, {"findIndex", M::FindIndex}};
+    for (const auto& [name, kind] : kMethods) {
+        if (method == name && argc == (kind == M::Reduce ? 2 : 1)) return kind;
+    }
+    return M::None;
+}
+
+void BytecodeCompiler::emit_array_method_loop(InlineArrayMethod kind, int func_reg, int obj_reg, int args_start, uint8_t argc, uint16_t name_idx) {
+    using M = InlineArrayMethod;
+    const int k = alloc_temp(), len = alloc_temp(), element = alloc_temp(), result = alloc_temp(), count = alloc_temp();
+    const int a0 = alloc_temp(), a1 = alloc_temp(), a2 = alloc_temp(), a3 = alloc_temp();
+    if (failed_) return;
+    auto reg = [this](int r) { emit_u8(static_cast<uint8_t>(r)); };
+    auto star = [&](int r) { emit(Op::Star); reg(r); };
+    auto ldar = [&](int r) { emit(Op::Ldar); reg(r); };
+    auto mov = [&](int from, int to) { emit(Op::Mov); reg(from); reg(to); };
+    emit(Op::TestArrayMethod);
+    reg(func_reg);
+    reg(obj_reg);
+    emit_u8(static_cast<uint8_t>(kind));
+    const size_t ordinary = emit_jump(Op::JumpIfFalse);
+    const int callback = args_start;
+    // The length as it is now: what is appended meanwhile is not visited.
+    emit_named_ic(Op::GetNamed, Op::GetNamedWide, static_cast<uint8_t>(obj_reg), add_name("length"), alloc_feedback_slot());
+    star(len);
+    if (kind == M::Reduce) mov(args_start + 1, result);
+    if (kind == M::Map || kind == M::Filter) {
+        emit(Op::CreateArray);
+        emit_u16(0);
+        star(result);
+        if (kind == M::Filter) {
+            emit(Op::LdaZero);
+            star(count);
+        }
+    }
+    emit(Op::LdaZero);
+    star(k);
+    const size_t top = code_.size();
+    ldar(len);
+    emit(Op::TestLt);
+    reg(k);
+    const size_t finished = emit_jump(Op::JumpIfFalse);
+    ldar(k);
+    emit_keyed_ic(Op::GetKeyed, Op::GetKeyedWide, static_cast<uint8_t>(obj_reg), alloc_keyed_feedback());
+    star(element);
+    // A hole, or an index a shortened array no longer has, is passed over (find and findIndex see it as undefined). Only an undefined element asks.
+    size_t absent = 0;
+    if (kind != M::Find && kind != M::FindIndex) {
+        emit(Op::LdaUndefined);
+        emit(Op::TestStrictEq);
+        reg(element);
+        const size_t there = emit_jump(Op::JumpIfFalse);
+        ldar(obj_reg);
+        emit(Op::TestIn);
+        reg(k);
+        absent = emit_jump(Op::JumpIfFalse);
+        patch_jump(there);
+    }
+    int n = 3;
+    if (kind == M::Reduce) {
+        mov(result, a0);
+        mov(element, a1);
+        mov(k, a2);
+        mov(obj_reg, a3);
+        n = 4;
+    } else {
+        mov(element, a0);
+        mov(k, a1);
+        mov(obj_reg, a2);
+    }
+    emit(Op::Call);
+    reg(callback);
+    reg(a0);
+    emit_u8(static_cast<uint8_t>(n));
+    emit_u16(name_idx);
+    size_t stop = 0;
+    switch (kind) {
+        case M::Reduce:
+            star(result);
+            break;
+        case M::Map:
+            emit_keyed_ic2(Op::SetKeyed, Op::SetKeyedWide, static_cast<uint8_t>(result), static_cast<uint8_t>(k), alloc_keyed_feedback());
+            break;
+        case M::Filter: {
+            const size_t skip = emit_jump(Op::JumpIfFalse);
+            ldar(element);
+            emit_keyed_ic2(Op::SetKeyed, Op::SetKeyedWide, static_cast<uint8_t>(result), static_cast<uint8_t>(count), alloc_keyed_feedback());
+            ldar(count);
+            emit(Op::Inc);
+            star(count);
+            patch_jump(skip);
+            break;
+        }
+        case M::Some: case M::Find: case M::FindIndex: {
+            const size_t on = emit_jump(Op::JumpIfFalse);
+            if (kind == M::Some) emit(Op::LdaTrue);
+            else ldar(kind == M::Find ? element : k);
+            stop = emit_jump(Op::Jump);
+            patch_jump(on);
+            break;
+        }
+        case M::Every: {
+            const size_t on = emit_jump(Op::JumpIfTrue);
+            emit(Op::LdaFalse);
+            stop = emit_jump(Op::Jump);
+            patch_jump(on);
+            break;
+        }
+        default: break;
+    }
+    if (absent) patch_jump(absent);
+    ldar(k);
+    emit(Op::Inc);
+    star(k);
+    emit_jump_back(Op::Jump, top);
+    patch_jump(finished);
+    switch (kind) {
+        case M::Map:
+            // The elements went in one after the other, which keeps the array dense; the length covers any hole left at the end.
+            ldar(len);
+            emit_named_ic(Op::SetNamed, Op::SetNamedWide, static_cast<uint8_t>(result), add_name("length"), alloc_feedback_slot());
+            ldar(result);
+            break;
+        case M::Reduce: case M::Filter: ldar(result); break;
+        case M::Some: emit(Op::LdaFalse); break;
+        case M::Every: emit(Op::LdaTrue); break;
+        case M::FindIndex: emit(Op::LdaSmi); emit_u8(static_cast<uint8_t>(-1)); break;
+        default: emit(Op::LdaUndefined); break;
+    }
+    if (stop) patch_jump(stop);
+    const size_t done = emit_jump(Op::Jump);
+    patch_jump(ordinary);
+    emit(Op::CallResolved);
+    reg(func_reg);
+    reg(obj_reg);
+    reg(args_start);
+    emit_u8(argc);
+    emit_u16(name_idx);
+    patch_jump(done);
+}
+
 bool BytecodeCompiler::patch_jump(size_t operand_pos) {
     if (operand_pos & kLongJump) {
         operand_pos &= ~kLongJump;
@@ -12945,12 +13094,20 @@ bool BytecodeCompiler::compile_expression(const ASTNode* node, bool discard) {
                     }
                 }
 
-                emit(Op::CallResolved);
-                emit_u8(static_cast<uint8_t>(func_reg));
-                emit_u8(static_cast<uint8_t>(obj_reg));
-                emit_u8(static_cast<uint8_t>(args_start));
-                emit_u8(argc);
-                emit_u16(add_name(callee_text_ast(callee)));
+                InlineArrayMethod inlined = InlineArrayMethod::None;
+                if (!super_mem && !mem_computed && !mem_private && !mem_optional && !call->is_optional() && !call->is_tagged_template() && argc >= 1) {
+                    inlined = inline_array_method(method_name, argc, call_args[0].get());
+                }
+                if (inlined != InlineArrayMethod::None) {
+                    emit_array_method_loop(inlined, func_reg, obj_reg, args_start, argc, add_name(callee_text_ast(callee)));
+                } else {
+                    emit(Op::CallResolved);
+                    emit_u8(static_cast<uint8_t>(func_reg));
+                    emit_u8(static_cast<uint8_t>(obj_reg));
+                    emit_u8(static_cast<uint8_t>(args_start));
+                    emit_u8(argc);
+                    emit_u16(add_name(callee_text_ast(callee)));
+                }
                 free_temp(temp_base);
                 return !failed_;
             }
@@ -13953,12 +14110,20 @@ size_t BytecodeCompiler::compile_tape_expr(TapeView tape, size_t index, bool dis
                 emit_u8(static_cast<uint8_t>(func_reg));
                 int args_start = next_register_;
                 if (!compile_args()) return 0;
-                emit(Op::CallResolved);
-                emit_u8(static_cast<uint8_t>(func_reg));
-                emit_u8(static_cast<uint8_t>(obj_reg));
-                emit_u8(static_cast<uint8_t>(args_start));
-                emit_u8(e.call_argc);
-                emit_u16(add_name(callee_text_tape(tape, callee_idx, tape_source_)));
+                InlineArrayMethod inlined = InlineArrayMethod::None;
+                if (!computed && e.call_argc >= 1 && tape[args_idx].tag == TapeTag::Node) {
+                    inlined = inline_array_method(prop, e.call_argc, (*tape_embedded_)[tape[args_idx].name_id].get());
+                }
+                if (inlined != InlineArrayMethod::None) {
+                    emit_array_method_loop(inlined, func_reg, obj_reg, args_start, e.call_argc, add_name(callee_text_tape(tape, callee_idx, tape_source_)));
+                } else {
+                    emit(Op::CallResolved);
+                    emit_u8(static_cast<uint8_t>(func_reg));
+                    emit_u8(static_cast<uint8_t>(obj_reg));
+                    emit_u8(static_cast<uint8_t>(args_start));
+                    emit_u8(e.call_argc);
+                    emit_u16(add_name(callee_text_tape(tape, callee_idx, tape_source_)));
+                }
                 free_temp(temp_base);
                 return failed_ ? 0 : index + e.span;
             }

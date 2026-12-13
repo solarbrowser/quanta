@@ -44,6 +44,10 @@ struct JitCodeDeleter {
 // Register-based, accumulator-centric instruction set (V8 Ignition model).
 // Encoding: u8 opcode + fixed operands -- r: u8 register, k: u16 constant-
 // pool index, o: i16 jump offset relative to the pc after the instruction.
+// The array methods whose call with a function written in place is compiled into the loop itself. The built-in carries kArrayMethodIntrinsic plus this.
+enum class InlineArrayMethod : uint8_t { None, ForEach, Map, Filter, Reduce, Some, Every, Find, FindIndex };
+constexpr uint8_t kArrayMethodIntrinsic = 10;
+
 enum class Op : uint8_t {
     LdaConst,     // k
     LdaZero,
@@ -497,6 +501,9 @@ enum class Op : uint8_t {
     LdaFrameArgsMarker,
     // acc = the frame's `arguments` object, for a body where nothing about it can alias a parameter (strict, or no parameters) and it lives in a register.
     CreateArguments,
+    // acc = whether regs[operand 0] is the built-in array method of kind operand 2 and regs[operand 1] a receiver the loop compiled in place of the call
+    // serves (InlineArrayMethod).
+    TestArrayMethod,
 
     // CreateObject for an object literal whose properties are all plain static keys with plain
     // values: its operand names a LiteralTemplate, which once the literal has run learns the

@@ -9683,6 +9683,34 @@ QUANTA_HANDLER Value h_LdaArgLength(HANDLER_PARAMS) {
     DISPATCH();
 }
 
+// Whether the array a `map` or `filter` of `array` makes is a plain Array of this realm (ArraySpeciesCreate asks nothing that could run script).
+static bool plain_species(Object* array) {
+    static const std::string kConstructor = "constructor";
+    // (The loop writes the result's elements as assignments: nothing up the chain may have an index of its own to intercept one.)
+    if (array->has_own_property(kConstructor) || !array->proto_chain_has_no_indices()) return false;
+    Object* proto = array->get_prototype_raw();
+    if (!proto || proto->get_type() != Object::ObjectType::Array) return false;
+    const PropertyDescriptor desc = proto->get_property_descriptor(kConstructor);
+    if (!desc.is_data_descriptor() || !desc.get_value().is_function()) return false;
+    Function* ctor = desc.get_value().as_function();
+    if (ctor->intrinsic() != 3) return false;
+    const PropertyDescriptor species = ctor->get_property_descriptor(Symbol::SPECIES);
+    Object* getter = species.is_accessor_descriptor() ? species.get_getter() : nullptr;
+    return getter && getter->is_function() && static_cast<Function*>(getter)->is_native();
+}
+
+[[gnu::noinline]] QUANTA_HANDLER Value h_TestArrayMethod(HANDLER_PARAMS) {
+    const Value& method = regs[code[pc + 1]];
+    const Value& receiver = regs[code[pc + 2]];
+    const uint8_t kind = code[pc + 3];
+    bool ok = method.is_function() && method.as_function()->intrinsic() == kArrayMethodIntrinsic + kind && receiver.is_object() &&
+              receiver.as_object()->get_type() == Object::ObjectType::Array;
+    if (ok && (kind == static_cast<uint8_t>(InlineArrayMethod::Map) || kind == static_cast<uint8_t>(InlineArrayMethod::Filter))) ok = plain_species(receiver.as_object());
+    acc = Value(ok);
+    pc += 4;
+    DISPATCH();
+}
+
 // See Op::LdaFrameArgsMarker: consumed by the very next CallViaFunctionApply.
 QUANTA_HANDLER Value h_LdaFrameArgsMarker(HANDLER_PARAMS) {
     acc = Value::vm_tdz_sentinel();
@@ -11264,6 +11292,7 @@ constexpr std::array<Handler, 256> make_handler_table() {
     t[static_cast<uint8_t>(Op::LdaArgLength)] = &h_LdaArgLength;
     t[static_cast<uint8_t>(Op::LdaFrameArgsMarker)] = &h_LdaFrameArgsMarker;
     t[static_cast<uint8_t>(Op::CreateArguments)] = &h_CreateArguments;
+    t[static_cast<uint8_t>(Op::TestArrayMethod)] = &h_TestArrayMethod;
     t[static_cast<uint8_t>(Op::LdaArgAt)] = &h_LdaArgAt;
     t[static_cast<uint8_t>(Op::Neg)] = &h_gen_Neg;
     t[static_cast<uint8_t>(Op::LogicalNot)] = &h_LogicalNotFast;
