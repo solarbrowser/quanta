@@ -5310,6 +5310,12 @@ inline QUANTA_JIT_ABI uint64_t helper_rt_getnamed(VM::Frame* f, uint64_t recv, u
     // What the interpreter's read handler answers from the site's cache before it asks the general path.
     const Value rv = std::bit_cast<Value>(recv);
     if (d->is_length && rv.is_string()) return std::bit_cast<uint64_t>(Value(static_cast<double>(rv.as_string()->utf16_length())));
+    // A method read from String.prototype, from what the site has learned (the interpreter's read handler asks this first too).
+    if (rv.is_string()) {
+        if (const FeedbackBody* fb = d->slot->peek(); fb && fb->prim_valid() && !fb->prim_is_getter() && fb->prim_desc_epoch() == Object::descriptor_epoch() &&
+            fb->prim_proto() == Context::primitive_prototype(Context::PrimitiveKind::String))
+            return std::bit_cast<uint64_t>(fb->prim_value());
+    }
     // `F.prototype` of a function whose prototype is the field (what the interpreter's read handler answers first): no name checks, no descriptor walk.
     if (d->is_prototype && rv.is_function() && rv.as_function()->has_plain_prototype()) return std::bit_cast<uint64_t>(rv.as_function()->constructor_prototype());
     if (rv.is_object_like()) {
@@ -5343,7 +5349,13 @@ inline QUANTA_JIT_ABI uint64_t helper_rt_getnamed(VM::Frame* f, uint64_t recv, u
     // A site the optimized code reaches before the interpreter ever did still learns here. The owner is the running frame's own, or an inlined callee's, which the unit keeps
     // alive (jit_trace marks it, and with it the executable whose feedback this site is in), so what the site learns is traced.
     const bool rooted = d->owner && (d->owner != f->owner || f->feedback_rooted);
-    return rt_run(f, d->pc, [&](Context& ctx) { return VM::get_named(ctx, rv, *d->name, d->slot, d->owner, rooted); });
+    return rt_run(f, d->pc, [&](Context& ctx) {
+        Value r = VM::get_named(ctx, rv, *d->name, d->slot, d->owner, rooted);
+        // The shared cache is filled from here too (as the interpreter's read does): a site only units run would miss it for good.
+        if (const FeedbackBody* fb = d->slot->peek(); fb && (fb->mega || fb->proto_mega) && rv.is_object_like() && !ctx.has_exception())
+            VM::mega_learn(rv.is_function() ? static_cast<Object*>(rv.as_function()) : rv.as_object(), d->name);
+        return r;
+    });
 }
 inline QUANTA_JIT_ABI uint64_t helper_rt_setnamed(VM::Frame* f, uint64_t recv, uint64_t val, uint64_t desc) noexcept {
     const auto* d = reinterpret_cast<const JitCode::OptUnit::RtDesc*>(desc);
