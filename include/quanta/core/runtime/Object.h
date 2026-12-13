@@ -2327,7 +2327,7 @@ public:
     // Whether `new` of this class runs on stackless frames: its own body, or the one it stands in for.
     bool class_frame_constructible() { Function* body = construct_body(); return body == this ? derived_frame_ok() : body->super_frame_parent(); }
     // ... and one of those above it, entered for its super() call.
-    bool super_frame_parent() const { return stackless_constructible() || (plain_class_ctor() && executable_ && executable_->fast_gate) || derived_frame_ok(); }
+    bool super_frame_parent() const { return (is_class_constructor() ? plain_class_ctor() && executable_ && executable_->fast_gate : stackless_constructible()) || derived_frame_ok(); }
     bool plain_class_ctor() const { return is_class_constructor() && !is_derived_ctor() && pm_brand_slot().empty() && !field_initializers(); }
     // A base class constructor whose fields are all public literals, with the shapes they give an instance learned (init_const_fields_fast).
     bool const_fields_class() const {
