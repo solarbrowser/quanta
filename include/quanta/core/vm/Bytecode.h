@@ -495,6 +495,8 @@ enum class Op : uint8_t {
     // the object is never built on the path that can skip it. It never reaches
     // any other consumer.
     LdaFrameArgsMarker,
+    // acc = the frame's `arguments` object, for a body where nothing about it can alias a parameter (strict, or no parameters) and it lives in a register.
+    CreateArguments,
 
     // CreateObject for an object literal whose properties are all plain static keys with plain
     // values: its operand names a LiteralTemplate, which once the literal has run learns the

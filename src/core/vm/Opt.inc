@@ -2995,6 +2995,7 @@ inline bool Builder::inline_scan(const Function* scan_fn, const BytecodeChunk& c
         if (code[pc] >= static_cast<uint8_t>(Op::kCount)) return false;
         const Op op = static_cast<Op>(code[pc]);
         if (op_unsupported(op)) { if (config().log) std::fprintf(stderr, "[scan] op %s in %s\n", op_name(op), scan_fn ? scan_fn->get_name().c_str() : "?"); return false; }      // (a throw is allowed: the block that ends in one is a cold block, see make_instance)
+        if (op == Op::CreateArguments) return false;      // (it reads the frame's own arguments: an inlined copy has no frame)
         const uint32_t len = 1 + static_cast<uint32_t>(op_operand_bytes(op));
         const int pos = branch_offset_pos(op);
         if (pos >= 0 && read_i16(code, pc + pos) < 0 && !config().inline_loops) { if (config().log) std::fprintf(stderr, "[scan] loop\n"); return false; }      // no loops
@@ -5401,7 +5402,7 @@ inline QUANTA_JIT_ABI uint64_t helper_rt_getkeyed(VM::Frame* f, uint64_t recv_bi
     TypedArrayBase* typed;
     // (The plain element reads cannot throw or run script: answered without the runtime wrapper.)
     if (array_index_key(key, index)) {
-        if (dense_element_slot(recv, index, dense)) return std::bit_cast<uint64_t>(dense->get_element_unchecked(index));
+        if (dense_element_slot(recv, index, dense) || plain_element_slot(recv, index, dense)) return std::bit_cast<uint64_t>(dense->get_element_unchecked(index));
         if (typed_element_slot(recv, index, typed)) return std::bit_cast<uint64_t>(typed->get_element_unchecked(index));
         if (recv.is_string() && recv.as_string()->is_ascii() && index < recv.as_string()->str().size())
             return std::bit_cast<uint64_t>(Value(String::single_char(static_cast<unsigned char>(recv.as_string()->str()[index]))));

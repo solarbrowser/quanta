@@ -2878,6 +2878,8 @@ void register_array_builtins(Context& ctx, Object* function_prototype) {
 
             double n = 0;
             bool slice_fast = dense_fast(this_obj);
+            // `slice.call(arguments)`: an arguments object with nothing mapped onto an index holds them as plain elements.
+            const bool plain_arguments = this_obj->get_type() == Object::ObjectType::Arguments && !this_obj->has_index_descriptor();
             if (slice_fast && length == static_cast<double>(this_obj->element_count()) &&
                 fresh_dense_target(result)) {
                 const uint32_t cnt = static_cast<uint32_t>(count);
@@ -2888,7 +2890,7 @@ void register_array_builtins(Context& ctx, Object* function_prototype) {
             for (double k = start; k < end; k++) {
                 bool present;
                 Value elem;
-                if (slice_fast && k < this_obj->element_count()) {
+                if ((slice_fast || (plain_arguments && !this_obj->element_is_hole(static_cast<uint32_t>(k)))) && k < this_obj->element_count()) {
                     present = true;
                     elem = this_obj->get_element_unchecked(static_cast<uint32_t>(k));
                 } else {

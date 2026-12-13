@@ -5338,6 +5338,12 @@ std::unique_ptr<BytecodeChunk> BytecodeCompiler::compile_attempt(
         needs_arguments = false;
         if (attempted_elision) *attempted_elision = true;
     }
+    // An `arguments` object that cannot alias a parameter (strict code, or no parameters) is an ordinary value: it goes in a register, made on entry, and the
+    // body needs no environment for it.
+    const bool arguments_in_register = !elide_this_body && needs_arguments && !arguments_is_var && !arguments_is_lexical && !is_arrow && !suspendable && !has_rest &&
+        !has_closures && !has_complex_params && !an_op.opaque() && !has_delegated_expr && !has_destructuring && !contains_with(body) && !outer_with &&
+        (is_strict || params.size() == 0);
+    if (arguments_in_register) needs_arguments = false;
     bool full_env = has_rest || needs_arguments ||
                     an_op.opaque() || contains_with(body);
 
@@ -5665,7 +5671,7 @@ std::unique_ptr<BytecodeChunk> BytecodeCompiler::compile_attempt(
         }
     }
     if (compiler.failed_) return nullptr;
-    compiler.allow_arguments_ = needs_arguments || allow_arguments;
+    compiler.allow_arguments_ = needs_arguments || allow_arguments || arguments_in_register;
     compiler.elide_arguments_ = elide_this_body;
     compiler.eval_in_body_ = an_op.saw_eval;
     // A direct eval anywhere in this body can introduce a sloppy-mode `var`
@@ -5981,6 +5987,12 @@ std::unique_ptr<BytecodeChunk> BytecodeCompiler::compile_attempt(
                 compiler.lexical_registers_.insert(compiler.lookup_local(info.name));
             }
         }
+    }
+    if (arguments_in_register) {
+        if (!compiler.declare_local("arguments")) return nullptr;
+        compiler.emit(Op::CreateArguments);
+        compiler.emit(Op::Star);
+        compiler.emit_u8(static_cast<uint8_t>(compiler.lookup_local("arguments")));
     }
     // A destructuring parameter has no name of its own, so its bound names are
     // absent from param_names (which is positional). Declaring them here is

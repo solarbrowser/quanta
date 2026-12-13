@@ -1065,6 +1065,11 @@ Value get_named(Context& ctx, const Value& receiver, const std::string& name,
     Object* obj = as_object_like(receiver);
     if (!obj) return get_primitive_named(ctx, receiver, name, fb_slot, owner, rooted);
 
+    // An arguments object's own `length`, read where it is instead of up the chain of general lookups.
+    if (obj->get_type() == Object::ObjectType::Arguments && name.size() == 6 && name == "length") {
+        if (const PropertyDescriptor* d = obj->find_descriptor_override(name); d && d->is_data_descriptor()) return d->get_value();
+    }
+
     // A typed array's `length` is an accessor on the prototype chain; while that is still the original getter the length is
     // read straight off the array.
     if (obj->get_type() == Object::ObjectType::TypedArray && name.size() == 6 && name == "length" && typed_length_ok(obj)) {
@@ -2038,7 +2043,9 @@ inline bool dense_element_slot(const Value& receiver, uint32_t index, Object*& o
 inline bool plain_element_slot(const Value& receiver, uint32_t index, Object*& out) {
     if (!receiver.is_object()) return false;
     Object* obj = receiver.as_object();
-    if ((obj->get_type() != Object::ObjectType::Ordinary && obj->get_type() != Object::ObjectType::Array) || obj->has_index_descriptor() || index >= obj->element_count()) return false;
+    // (An arguments object with no parameter mapped onto an index holds its arguments as plain elements too.)
+    if ((obj->get_type() != Object::ObjectType::Ordinary && obj->get_type() != Object::ObjectType::Array && obj->get_type() != Object::ObjectType::Arguments) ||
+        obj->has_index_descriptor() || index >= obj->element_count()) return false;
     if (obj->element_is_hole(index)) return false;
     out = obj;
     return true;
@@ -9667,6 +9674,15 @@ QUANTA_HANDLER Value h_LdaArgLength(HANDLER_PARAMS) {
     DISPATCH();
 }
 
+// Op::CreateArguments: unmapped, so the elements are plain values.
+[[gnu::noinline]] QUANTA_HANDLER Value h_CreateArguments(HANDLER_PARAMS) {
+    f.instr_pc = pc;
+    acc = Value(f.owner->build_arguments_object(*f.ctx, f.args, true).release());
+    if (UNLIKELY(f.ctx->has_exception())) [[clang::musttail]] return h_ExceptionAt(f, pc, Value(), regs, code);
+    pc += 1;
+    DISPATCH();
+}
+
 // See Op::LdaFrameArgsMarker: consumed by the very next CallViaFunctionApply.
 QUANTA_HANDLER Value h_LdaFrameArgsMarker(HANDLER_PARAMS) {
     acc = Value::vm_tdz_sentinel();
@@ -11247,6 +11263,7 @@ constexpr std::array<Handler, 256> make_handler_table() {
     t[static_cast<uint8_t>(Op::ForInKeyPresent)] = &h_gen_ForInKeyPresent;
     t[static_cast<uint8_t>(Op::LdaArgLength)] = &h_LdaArgLength;
     t[static_cast<uint8_t>(Op::LdaFrameArgsMarker)] = &h_LdaFrameArgsMarker;
+    t[static_cast<uint8_t>(Op::CreateArguments)] = &h_CreateArguments;
     t[static_cast<uint8_t>(Op::LdaArgAt)] = &h_LdaArgAt;
     t[static_cast<uint8_t>(Op::Neg)] = &h_gen_Neg;
     t[static_cast<uint8_t>(Op::LogicalNot)] = &h_LogicalNotFast;
