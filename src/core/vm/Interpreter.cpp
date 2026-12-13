@@ -5128,14 +5128,14 @@ QUANTA_HANDLER Value h_gen_StaLookup(HANDLER_PARAMS) {
                         break;
                     }
                     bool ok = bobj->set_property(name, acc);
-                    if (!ok && (ctx.is_strict_mode() || ctx.is_strict_const(name))) {
+                    if (!ok && (ctx.is_strict_mode() || env->is_const_binding(name))) {
                         ctx.throw_type_error("Assignment to constant variable.");
                     } else if (ok) {
                         cache_store_binding(f, env, name, sta_name_idx);
                     }
                 } else {
                     bool ok = env->set_binding(name, acc);
-                    if (!ok && (ctx.is_strict_mode() || ctx.is_strict_const(name))) {
+                    if (!ok && (ctx.is_strict_mode() || env->is_const_binding(name))) {
                         ctx.throw_type_error("Assignment to constant variable.");
                     } else if (ok) {
                         cache_store_binding(f, env, name, sta_name_idx);
@@ -5205,14 +5205,14 @@ QUANTA_HANDLER Value h_StaLookupWide(HANDLER_PARAMS) {
                     break;
                 }
                 bool ok = bobj->set_property(name, acc);
-                if (!ok && (ctx.is_strict_mode() || ctx.is_strict_const(name))) {
+                if (!ok && (ctx.is_strict_mode() || env->is_const_binding(name))) {
                     ctx.throw_type_error("Assignment to constant variable.");
                 } else if (ok) {
                     cache_store_binding(f, env, name, sta_name_idx);
                 }
             } else {
                 bool ok = env->set_binding(name, acc);
-                if (!ok && (ctx.is_strict_mode() || ctx.is_strict_const(name))) {
+                if (!ok && (ctx.is_strict_mode() || env->is_const_binding(name))) {
                     ctx.throw_type_error("Assignment to constant variable.");
                 } else if (ok) {
                     cache_store_binding(f, env, name, sta_name_idx);
@@ -5305,13 +5305,13 @@ QUANTA_HANDLER Value h_gen_StaResolvedEnv(HANDLER_PARAMS) {
                 break;
             }
             if (!bobj->set_property(name, acc) &&
-                (ctx.is_strict_mode() || ctx.is_strict_const(name))) {
+                (ctx.is_strict_mode() || env->is_const_binding(name))) {
                 ctx.throw_type_error("Assignment to constant variable.");
             }
             break;
         }
         if (!env->set_binding(name, acc) &&
-            (ctx.is_strict_mode() || ctx.is_strict_const(name))) {
+            (ctx.is_strict_mode() || env->is_const_binding(name))) {
             ctx.throw_type_error("Assignment to constant variable.");
         }
     } while (0);
@@ -5581,7 +5581,7 @@ QUANTA_HANDLER Value h_gen_StaLookupChecked(HANDLER_PARAMS) {
                 CHECK_EXC();
                 if (env) {
                     bool ok = env->set_binding(name, acc);
-                    if (!ok && (ctx.is_strict_mode() || ctx.is_strict_const(name))) {
+                    if (!ok && (ctx.is_strict_mode() || env->is_const_binding(name))) {
                         ctx.throw_type_error("Assignment to constant variable.");
                     } else if (ok) {
                         cache_store_binding(f, env, name, name_idx);
@@ -5828,7 +5828,7 @@ QUANTA_HANDLER Value h_gen_StaEnv(HANDLER_PARAMS) {
                 }
                 if (env) {
                     if (!env->set_binding_direct_interned(key, acc, &ctx) &&
-                        (ctx.is_strict_mode() || ctx.is_strict_const(name))) {
+                        (ctx.is_strict_mode() || env->is_const_binding(name))) {
                         ctx.throw_type_error("Assignment to constant variable.");
                         CHECK_EXC();
                     }
@@ -5966,7 +5966,7 @@ QUANTA_HANDLER Value h_gen_StaEnvSlot(HANDLER_PARAMS) {
                     // The refusal used to be spelled as a silent skip, so a
                     // const write here vanished instead of raising.
                     if (!e->slot.mutable_flag) {
-                        if (ctx.is_strict_mode() || ctx.is_strict_const(name)) {
+                        if (ctx.is_strict_mode() || e->slot.const_binding) {
                             ctx.throw_type_error("Assignment to constant variable.");
                             CHECK_EXC();
                         }
@@ -5991,7 +5991,7 @@ QUANTA_HANDLER Value h_gen_StaEnvSlot(HANDLER_PARAMS) {
                 }
                 if (env) {
                     if (!env->set_binding_direct_interned(key, acc, &ctx) &&
-                        (ctx.is_strict_mode() || ctx.is_strict_const(name))) {
+                        (ctx.is_strict_mode() || env->is_const_binding(name))) {
                         ctx.throw_type_error("Assignment to constant variable.");
                         CHECK_EXC();
                     }
@@ -6133,7 +6133,7 @@ QUANTA_HANDLER Value h_gen_StaEnvSlotAt(HANDLER_PARAMS) {
                             break;
                         }
                         if (!e->slot.mutable_flag) {
-                            if (ctx.is_strict_mode() || ctx.is_strict_const(name)) {
+                            if (ctx.is_strict_mode() || e->slot.const_binding) {
                                 ctx.throw_type_error("Assignment to constant variable.");
                                 CHECK_EXC();
                             }
@@ -6158,7 +6158,7 @@ QUANTA_HANDLER Value h_gen_StaEnvSlotAt(HANDLER_PARAMS) {
                 }
                 if (found) {
                     if (!found->set_binding_direct_interned(key, acc, &ctx) &&
-                        (ctx.is_strict_mode() || ctx.is_strict_const(name))) {
+                        (ctx.is_strict_mode() || found->is_const_binding(name))) {
                         ctx.throw_type_error("Assignment to constant variable.");
                         CHECK_EXC();
                     }
@@ -6201,7 +6201,7 @@ QUANTA_HANDLER Value h_gen_BindEnvLocals(HANDLER_PARAMS) {
                     const std::string* key = chunk.env->env_local_keys[li];
                     if (loc.is_lexical) {
                         env->create_uninitialized_binding_interned(key, !loc.is_const);
-                        // is_strict_const() wants the const SET, not just the cleared mutable
+                        // The "Assignment to constant variable" checks ask for the const mark, not just the cleared mutable
                         // flag, and every "Assignment to constant variable" check gates on
                         // it -- without this they are all inert in sloppy mode for a binding
                         // the VM created.
@@ -10875,7 +10875,7 @@ QUANTA_HANDLER Value h_gen_StaWithResolved(HANDLER_PARAMS) {
                 break;
             }
             if (!found->set_binding_direct(name, acc, &ctx) &&
-                (ctx.is_strict_mode() || ctx.is_strict_const(name))) {
+                (ctx.is_strict_mode() || found->is_const_binding(name))) {
                 ctx.throw_type_error("Assignment to constant variable.");
             }
             break;
@@ -11735,7 +11735,7 @@ template <bool Fast>
                 if (chunk.lex_scope_split && !loc.is_lexical) continue;
                 if (loc.is_lexical) {
                         lex_env->create_uninitialized_binding_interned(lk, !loc.is_const);
-                        // is_strict_const() wants the const SET, not just the cleared mutable
+                        // The "Assignment to constant variable" checks ask for the const mark, not just the cleared mutable
                         // flag, and every "Assignment to constant variable" check gates on
                         // it -- without this they are all inert in sloppy mode for a binding
                         // the VM created.
