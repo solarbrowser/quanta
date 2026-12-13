@@ -309,12 +309,53 @@ inline bool add_strings_fast(const Value& l, const Value& r, Value& out) {
     return false;
 }
 
+// The operand pairs that need no conversion able to run script or throw, answered without apply_operator: two strings compared
+// for equality, and numbers mixed with booleans, null and undefined in arithmetic and ordering.
+[[gnu::always_inline]] inline bool binary_primitive_quick(BinOp op, const Value& l, const Value& r, Value& out) {
+    switch (op) {
+    case BinOp::STRICT_EQUAL: case BinOp::STRICT_NOT_EQUAL: case BinOp::EQUAL: case BinOp::NOT_EQUAL: {
+        if (!l.is_string() || !r.is_string()) return false;
+        const bool equal = l.as_string() == r.as_string() || l.as_string()->str() == r.as_string()->str();
+        out = Value(equal == (op == BinOp::STRICT_EQUAL || op == BinOp::EQUAL));
+        return true;
+    }
+    case BinOp::ADD: case BinOp::SUBTRACT: case BinOp::MULTIPLY:
+    case BinOp::LESS_THAN: case BinOp::GREATER_THAN: case BinOp::LESS_EQUAL: case BinOp::GREATER_EQUAL: {
+        auto number = [](const Value& v, double& n) {
+            if (v.is_number()) n = v.as_number();
+            else if (v.is_boolean()) n = v.as_boolean() ? 1.0 : 0.0;
+            else if (v.is_null()) n = 0.0;
+            else if (v.is_undefined()) n = std::numeric_limits<double>::quiet_NaN();
+            else return false;
+            return true;
+        };
+        double a, b;
+        if (!number(l, a) || !number(r, b)) return false;
+        double result;
+        switch (op) {
+        case BinOp::ADD: result = a + b; break;
+        case BinOp::SUBTRACT: result = a - b; break;
+        case BinOp::MULTIPLY: result = a * b; break;
+        case BinOp::LESS_THAN: out = Value(a < b); return true;
+        case BinOp::GREATER_THAN: out = Value(a > b); return true;
+        case BinOp::LESS_EQUAL: out = Value(a <= b); return true;
+        default: out = Value(a >= b); return true;
+        }
+        out = std::isnan(result) ? Value::nan() : std::isinf(result) ? (result > 0 ? Value::positive_infinity() : Value::negative_infinity()) : Value(result);
+        return true;
+    }
+    default:
+        return false;
+    }
+}
+
 // Routes through the shared apply_operator so VM and tree-walker semantics can't drift.
 inline Value binary_slow(Context& ctx, BinOp op, const Value& l, const Value& r) {
     if (op == BinOp::ADD) {
         Value sum;
         if (add_strings_fast(l, r, sum)) return sum;
     }
+    if (Value quick; binary_primitive_quick(op, l, r, quick)) return quick;
     if (op == BinOp::STRICT_EQUAL || op == BinOp::STRICT_NOT_EQUAL) {
         const int q = strict_equal_quick(l, r);
         if (q != 2) return Value((q == 1) == (op == BinOp::STRICT_EQUAL));

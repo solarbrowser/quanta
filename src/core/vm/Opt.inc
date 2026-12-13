@@ -2471,7 +2471,7 @@ inline bool Builder::inline_targets(int32_t fi, const Insn& in, std::vector<Func
 
 // The Math functions the tier computes itself (kMathFns), by name and arity.
 constexpr struct { const char* name; uint8_t arity; } kMathNames[] = {
-    {"floor", 1}, {"ceil", 1}, {"trunc", 1}, {"round", 1}, {"sqrt", 1}, {"abs", 1}, {"min", 2}, {"max", 2}, {"pow", 2}};
+    {"floor", 1}, {"ceil", 1}, {"trunc", 1}, {"round", 1}, {"sqrt", 1}, {"abs", 1}, {"min", 2}, {"max", 2}, {"pow", 2}, {"imul", 2}};
 constexpr uint32_t kMathCount = sizeof(kMathNames) / sizeof(kMathNames[0]);
 
 // Natives a unit calls without a frame, and what each may be given. The helper checks these before it calls, and
@@ -4960,10 +4960,20 @@ inline QUANTA_JIT_ABI double math_pow(double x, double y) noexcept {
     if ((x == 1 || x == -1) && std::isinf(y)) return std::numeric_limits<double>::quiet_NaN();
     return std::pow(x, y);
 }
+// ToInt32 of each side (a double is taken modulo 2^32), and the low half of the product read as signed.
+inline QUANTA_JIT_ABI double math_imul(double x, double y) noexcept {
+    auto bits = [](double d) -> uint32_t {
+        if (std::fabs(d) < 9223372036854775808.0) return static_cast<uint32_t>(static_cast<int64_t>(d));
+        if (!std::isfinite(d)) return 0;
+        return static_cast<uint32_t>(static_cast<int64_t>(std::fmod(d, 4294967296.0)));
+    };
+    return static_cast<double>(static_cast<int32_t>(bits(x) * bits(y)));
+}
 inline const void* const kMathFns[] = {
     reinterpret_cast<const void*>(&math_floor), reinterpret_cast<const void*>(&math_ceil), reinterpret_cast<const void*>(&math_trunc),
     reinterpret_cast<const void*>(&math_round), reinterpret_cast<const void*>(&math_sqrt), reinterpret_cast<const void*>(&math_abs),
-    reinterpret_cast<const void*>(&math_min), reinterpret_cast<const void*>(&math_max), reinterpret_cast<const void*>(&math_pow)};
+    reinterpret_cast<const void*>(&math_min), reinterpret_cast<const void*>(&math_max), reinterpret_cast<const void*>(&math_pow),
+    reinterpret_cast<const void*>(&math_imul)};
 
 // A whitelisted native called with its arguments in a small array (see kNativeRules). All ones is "no": the receiver or
 // an argument is not one it may be given, or the call threw; the exception is dropped and the unit deoptimizes to the
@@ -5281,6 +5291,7 @@ inline QUANTA_JIT_ABI uint64_t helper_rt_binary(VM::Frame* f, uint64_t l, uint64
             return std::bit_cast<uint64_t>(Value(bop == BinaryExpression::Operator::STRICT_EQUAL ? eq : !eq));
         }
     }
+    if (Value quick; VM::binary_primitive_quick(bop, std::bit_cast<Value>(l), std::bit_cast<Value>(r), quick)) return std::bit_cast<uint64_t>(quick);
     if (bop == BinaryExpression::Operator::INSTANCEOF) {
         // The common `instanceof` (an object, an unbound function, no Proxy, no Symbol.hasInstance anywhere): a walk up the prototype chain, as the interpreter's handler does it.
         bool res;
@@ -5291,7 +5302,8 @@ inline QUANTA_JIT_ABI uint64_t helper_rt_binary(VM::Frame* f, uint64_t l, uint64
     });
 }
 inline QUANTA_JIT_ABI uint64_t helper_rt_typeof(VM::Frame* f, uint64_t v, uint64_t, uint64_t) noexcept {
-    return rt_run(f, f->instr_pc, [&](Context&) { return std::bit_cast<Value>(v).typeof_op(); });
+    (void)f;   // typeof cannot throw or run script
+    return std::bit_cast<uint64_t>(std::bit_cast<Value>(v).typeof_op());
 }
 inline QUANTA_JIT_ABI uint64_t helper_rt_getnamed(VM::Frame* f, uint64_t recv, uint64_t, uint64_t desc) noexcept {
     const auto* d = reinterpret_cast<const JitCode::OptUnit::RtDesc*>(desc);
