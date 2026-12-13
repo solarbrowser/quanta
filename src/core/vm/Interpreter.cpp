@@ -5438,6 +5438,28 @@ bool refill_global_entry(Frame& f, uint32_t idx) {
     return false;
 }
 
+// The same for any name a unit reads: a captured binding of a scope that outlives the frame is kept by its slot's address, under the rule Op::LdaLookup keeps
+// (found at or beyond the frame's entry environment, not at it in a function, not in a scope built anew per call); anything else is the global object's.
+bool refill_binding_entry(Frame& f, uint32_t idx) {
+    const BytecodeChunk& chunk = *f.chunk;
+    if (idx >= chunk.names.size() || idx >= chunk.lookup_cache.size() || !f.lookup_cache_data) return false;
+    const std::string* key = chunk.names[idx];
+    bool beyond_frame = false;
+    for (Environment* env = frame_lexical_env(f); env; env = env->get_outer()) {
+        if (env == f.entry_env) beyond_frame = true;
+        if (env->is_with_environment()) return false;
+        if (env->get_type() == Environment::Type::Object) break;
+        bool bound = false, writable = false;
+        Value* slot = env->stable_binding_slot_interned(key, bound, writable);
+        if (!bound) continue;
+        if (!slot || !beyond_frame || (env == f.entry_env && !chunk.script_mode) || env->is_per_call_scope()) return false;
+        env->mark_referenced();
+        f.lookup_cache_data[idx] = BytecodeChunk::LookupCacheEntry::make_slot(env, slot, writable, Environment::binding_shadow_epoch());
+        return true;
+    }
+    return refill_global_entry(f, idx);
+}
+
 template <bool Fused>
 QUANTA_HANDLER Value h_LdaLookupFast(HANDLER_PARAMS) {
     const auto& entry = f.lookup_cache_data[read_u16(code, pc + 1)];

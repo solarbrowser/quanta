@@ -1022,6 +1022,14 @@ public:
         in_tdz = !slot->initialized;
         return true;
     }
+    // stable_binding_slot() of a declarative environment by the interned key, in one lookup: `bound` says whether the name is this environment's at all.
+    Value* stable_binding_slot_interned(const std::string* key, bool& bound, bool& writable) {
+        BindingSlot* slot = slots_.find_interned(key);
+        bound = slot != nullptr;
+        if (!slot || slot->indirect || slot->deletable || !slot->initialized) return nullptr;
+        writable = slot->mutable_flag;
+        return &slot->value;
+    }
     // What a read needs from one environment, in a single lookup: the two
     // chain walks it replaces asked for the binding's value and its TDZ state
     // separately, and landed on the same slot both times.

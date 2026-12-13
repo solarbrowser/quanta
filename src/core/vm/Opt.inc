@@ -5753,7 +5753,7 @@ inline QUANTA_JIT_ABI uint64_t helper_lookup_refresh(VM::Frame* f, uint64_t byte
             return 1;
         }
     }
-    return refill_global_entry(*f, static_cast<uint32_t>(idx)) ? 1 : 0;
+    return refill_binding_entry(*f, static_cast<uint32_t>(idx)) ? 1 : 0;
 }
 // What a unit's global or captured load reads when its guards do not hold: the name looked up again, with nothing that would have to run to answer. The TDZ
 // marker (which no load answers with) leaves it to the interpreter.
@@ -5762,9 +5762,10 @@ inline QUANTA_JIT_ABI uint64_t helper_lookup_value(VM::Frame* f, uint64_t byte_o
     const BytecodeChunk& chunk = *f->chunk;
     if (idx >= chunk.names.size() || frame_is_in_tdz_interned(*f, chunk.names[idx])) return kTdzBits;
     Value v;
-    if (refill_global_entry(*f, idx)) {
+    if (refill_binding_entry(*f, idx)) {
         const auto& e = f->lookup_cache_data[idx];
-        if (e.dict_desc()) v = e.dict_desc()->get_value();
+        if (e.slot()) v = *e.slot();
+        else if (e.dict_desc()) v = e.dict_desc()->get_value();
         else {
             const Value* slot = e.env->get_binding_object()->get_shape_slot_unchecked(e.obj_slot_index);
             if (!slot) return kTdzBits;
