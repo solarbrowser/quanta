@@ -151,6 +151,10 @@ public:
     // Remembered set membership (write barrier dedup): returns the previous
     // state, setting the bit as a side effect.
     bool test_and_set_remembered(const void* p);
+    bool test_remembered(const void* p) const {
+        const size_t idx = slot_index(p);
+        return idx != SIZE_MAX && ((h_.remembered_bitmap[idx / 64] >> (idx % 64)) & 1);
+    }
     // Inline: the major collection's trace calls this for every cell it visits.
     void clear_remembered(const void* p) {
         const size_t idx = slot_index(p);

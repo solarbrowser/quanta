@@ -2082,6 +2082,8 @@ void Collector::write_barrier_value(const void* cell, const Value& value) {
     // that dirties this container: this is the half that keeps an in-progress
     // mark from losing the edge.
     if (Collector::major_in_progress_) mark_visitor().visit(value);
+    // A container already remembered is traced whole at the next minor, whatever is stored into it until then: nothing more to ask.
+    else if (__builtin_expect(!Heap::any_large_cell().load(std::memory_order_relaxed), 1) && HeapBlock::from_cell(cell)->test_remembered(cell)) return;
     // A young container needs no record at all -- a minor reaches every live
     // young cell from the roots.
     Heap::ProbeResult p = Heap::exact_cell_base(cell);
