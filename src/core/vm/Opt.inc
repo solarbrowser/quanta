@@ -2520,7 +2520,8 @@ constexpr struct { const char* name; uint8_t recv; bool any_arg; uint8_t max_arg
     {"toLowerCase", 1, false, 0}, {"toUpperCase", 1, false, 0}, {"trim", 1, false, 0}, {"startsWith", 1, false, 2},
     {"endsWith", 1, false, 2}, {"includes", 1, false, 2}, {"fromCharCode", 8, false, 2}, {"isArray", 8, true, 1},
     {"hasOwnProperty", 4, false, 1}, {"push", 2, true, 1}, {"pop", 2, false, 0}, {"sin", 8, false, 1}, {"cos", 8, false, 1},
-    {"tan", 8, false, 1}, {"atan", 8, false, 1}, {"atan2", 8, false, 2}, {"exp", 8, false, 1}, {"log", 8, false, 1}};
+    {"tan", 8, false, 1}, {"atan", 8, false, 1}, {"atan2", 8, false, 2}, {"exp", 8, false, 1}, {"log", 8, false, 1},
+    {"hasOwn", 8, true, 2}};
 
 inline bool Builder::generic_op(const Insn& in) {
     if (F().no_light) return false;
@@ -2701,6 +2702,14 @@ inline bool Builder::native_call(const Insn& in) {
         d->recv = rule.recv;
         d->any_arg = rule.any_arg;
         d->special = name == "charCodeAt" ? 1 : name == "push" ? 2 : 0;
+        if (name == "hasOwn") {
+            // Object.hasOwn(o, key) is answered in place for an ordinary object and a string key; it must be the real one for that.
+            Object* global = g_.frame->ctx->get_global_object();
+            const Value oc = global ? global->get_property("Object") : Value();
+            const Value ho = oc.is_function() ? oc.as_function()->get_property("hasOwn") : Value();
+            if (argc != 2 || !ho.is_function() || ho.as_function() != fn) continue;
+            d->special = 3;
+        }
         JitCode::OptUnit::NativeDesc* dp = d.get();
         g_.natives.push_back(std::move(d));
         guarded(K::CheckFn, Rep::None, tagged(value(callee_r)), -1, 1, reinterpret_cast<uint64_t>(fn));
@@ -5043,6 +5052,11 @@ inline QUANTA_JIT_ABI uint64_t helper_call_native(VM::Frame* f, const JitCode::O
             }
         }
     }
+    if (d->special == 3 && args[0].is_object() && args[1].is_string()) {
+        // Object.hasOwn(o, "key") for an object that is not a proxy: [[GetOwnProperty]] with the key as it stands (a string is its own property key).
+        Object* o = args[0].as_object();
+        if (o->get_type() != Object::ObjectType::Proxy) return std::bit_cast<uint64_t>(Value(o->has_own_property(args[1].as_string()->str())));
+    }
     // (A push that the dense case did not take is the interpreter's: its argument may be anything, and the call is not made twice.)
     if (d->special == 2) return kNo;
     Context& ctx = *f->ctx;
@@ -5739,16 +5753,8 @@ inline QUANTA_JIT_ABI uint64_t helper_new_object(uint64_t fn_bits, const JitCode
 }
 // An object literal whose shape the interpreter has learned (Op::CreateObjectT): 0 when the template has lost it.
 inline QUANTA_JIT_ABI uint64_t helper_new_literal(const BytecodeChunk::IcFeedback::LiteralTemplate* t, Context* ctx) noexcept {
-    if (!t->shape) return 0;
-    Object* obj;
-    if (t->count <= 16) {
-        obj = ObjectFactory::create_object_with_slots((t->count + 1u) & ~1u).release();
-    } else {
-        obj = ObjectFactory::create_object().release();
-        obj->reserve_property_slots(t->count);
-    }
-    obj->adopt_literal_shape(t->shape, t->count);
-    Engine::fixup_new_object_realm(obj, ctx);
+    Object* obj = new_literal_object(*t, ctx);
+    if (!obj) return 0;
     const Value r(obj);
     uint64_t bits;
     std::memcpy(&bits, &r, 8);

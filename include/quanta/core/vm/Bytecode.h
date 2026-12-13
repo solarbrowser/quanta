@@ -1032,6 +1032,13 @@ struct BytecodeChunk {
             bool refused = false;               // the sites did not form the chain a template needs
             Shape* shape = nullptr;             // the shape the object ends with, once learned
             std::vector<uint32_t> sites;        // each property's DefineOwn feedback slot, in order
+            // The cell a literal of this template starts as, word by word (header, butterfly core, slots all undefined), copied for each new one instead of
+            // constructing it: made from the first object built under `shape` with `count` properties and the prototype in `image_proto`, and used only
+            // while all three are still what it was made from.
+            mutable const Shape* image_shape = nullptr;
+            mutable const void* image_proto = nullptr;
+            mutable uint16_t image_count = 0;
+            mutable std::vector<uint64_t> image;
         };
         std::vector<LiteralTemplate> literal_templates;
         // What each call site has called, recorded while the optimizing tier is on and the chunk is warming up.

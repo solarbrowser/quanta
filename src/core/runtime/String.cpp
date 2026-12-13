@@ -522,9 +522,19 @@ bool String::is_ascii() const {
         return true;
     }
     const std::string& s = str();
+    // Eight bytes at a time: a byte at or above 0x80 sets its top bit.
     bool plain = true;
-    for (unsigned char c : s) {
-        if (c >= 0x80) { plain = false; break; }
+    const char* p = s.data();
+    size_t n = s.size(), i = 0;
+    for (; i + 8 <= n; i += 8) {
+        uint64_t w;
+        std::memcpy(&w, p + i, 8);
+        if (w & 0x8080808080808080ull) { plain = false; break; }
+    }
+    if (plain) {
+        for (; i < n; i++) {
+            if (static_cast<unsigned char>(p[i]) >= 0x80) { plain = false; break; }
+        }
     }
     ascii_ = plain ? 1 : 2;
     if (plain && s.size() < UINT32_MAX) utf16_len_ = static_cast<uint32_t>(s.size());

@@ -2210,13 +2210,14 @@ void Collector::safepoint_slow() {
 
     if (Heap::gc_requested()) {
         // Majors must keep coming -- minors never reclaim old-generation garbage -- and what says one is due is how much has been allocated since the last:
-        // half of what that one left live, and never less than a floor. A count of collections asked for said it too (one in eight), which marked a small heap
+        // twice what that one left live, and never less than a floor of 64 MB. Half of it re-marked a live set that only grows (a parser building its tree)
+        // whole again every few dozen megabytes: four majors in place of seven over the same run, with the same peak memory there. A count of collections asked for said it too (one in eight), which marked a small heap
         // whole again after every few megabytes: most of the collector's work in a program that allocates steadily over a modest live set, and memory that
         // only that marking's own timing decided. A major that freed little while the live set stood still raises the share (note_major_yield), and the floor
         // only twice over, so a heap that has backed off does not sit on garbage many times its size.
         const size_t live = Heap::live_after_major();
-        static const size_t growth_percent = [] { const char* e = std::getenv("QUANTA_GC_GROWTH"); return e ? static_cast<size_t>(std::atoi(e)) : size_t(50); }();
-        static const size_t min_growth = [] { const char* e = std::getenv("QUANTA_GC_MIN_GROWTH_KB"); return (e ? static_cast<size_t>(std::atoi(e)) : size_t(32768)) * 1024; }();
+        static const size_t growth_percent = [] { const char* e = std::getenv("QUANTA_GC_GROWTH"); return e ? static_cast<size_t>(std::atoi(e)) : size_t(200); }();
+        static const size_t min_growth = [] { const char* e = std::getenv("QUANTA_GC_MIN_GROWTH_KB"); return (e ? static_cast<size_t>(std::atoi(e)) : size_t(65536)) * 1024; }();
         const size_t backoff = major_interval() / kMajorIntervalFloor;
         const size_t growth_needed = std::max(live / 100 * growth_percent * backoff, min_growth * std::min<size_t>(backoff, 2));
         if (!barriers_disabled() && Heap::bytes_since_major() < growth_needed) {

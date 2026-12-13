@@ -2912,11 +2912,13 @@ bool chunk_has_loop(const BytecodeChunk& chunk) noexcept {
     compile_chunk(chunk);
 }
 
-// How many times a native thunk whose guards failed is built again: QUANTA_THUNK_REBUILDS for one thunk (4), QUANTA_THUNK_REBUILD_TOTAL for the process (10). A rebuild gives Richards -5%,
+// How many times a native thunk whose guards failed is built again: QUANTA_THUNK_REBUILDS for one thunk (4), QUANTA_THUNK_REBUILD_TOTAL for the process (40). A rebuild gives Richards -5%,
 // DeltaBlue -5.6%, RayTrace -1.6% (instructions a score), but a 3 MB bundled parser-and-printer script peaks at 246 MB instead of 208 with every rebuild it makes (67): the first ten cost
 // nothing (206 MB), 12 cost 226, all of them 242, and the cause is not found (not the thunk's own memory: 3 MB over 99 builds; not the roots it holds, not the collector's cadence,
 // not the safepoint count; a rebuilt unit's generic string `+` and the collector's phase are what it follows).
-inline const uint32_t g_thunk_rebuild_total = [] { const char* e = std::getenv("QUANTA_THUNK_REBUILD_TOTAL"); return static_cast<uint32_t>(e ? std::atoi(e) : 10); }();
+// Since then the collector's trigger has changed and the same script stays at 196 MB with 40, which takes 280M instructions (1.8%) off it: callees whose budget
+// ran out were going through the generic call path, over 400k calls.
+inline const uint32_t g_thunk_rebuild_total = [] { const char* e = std::getenv("QUANTA_THUNK_REBUILD_TOTAL"); return static_cast<uint32_t>(e ? std::atoi(e) : 40); }();
 inline uint32_t g_thunk_rebuilt_total = 0;
 inline const uint8_t g_thunk_rebuild_limit = [] { const char* e = std::getenv("QUANTA_THUNK_REBUILDS"); return static_cast<uint8_t>(e ? std::atoi(e) : 4); }();
 struct NativeThunk {

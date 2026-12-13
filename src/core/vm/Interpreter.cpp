@@ -11139,6 +11139,45 @@ int learn_literal_template(const BytecodeChunk& chunk, BytecodeChunk::IcFeedback
 
 QUANTA_HANDLER Value h_CreateObjectT(HANDLER_PARAMS);
 
+// An object literal's object for a template that knows its shape: the object the template's image says, copied, or built and the image taken from it.
+// Null when the template has no shape.
+[[gnu::noinline]] static Object* new_literal_object_slow(const BytecodeChunk::IcFeedback::LiteralTemplate& t, Context* ctx) {
+    if (!t.shape) return nullptr;
+    Object* obj;
+    if (t.count <= 16) {
+        obj = ObjectFactory::create_object_with_slots((t.count + 1u) & ~1u).release();
+    } else {
+        obj = ObjectFactory::create_object().release();
+        obj->reserve_property_slots(t.count);
+    }
+    obj->adopt_literal_shape(t.shape, t.count);
+    Engine::fixup_new_object_realm(obj, ctx);
+    if (t.count <= 16 && !Engine::multi_engine() && obj->butterfly_is_inline()) {
+        const size_t bytes = sizeof(Object) + Object::inline_butterfly_bytes((t.count + 1u) & ~1u);
+        if (bytes % 8 == 0) {
+            t.image.assign(reinterpret_cast<const uint64_t*>(obj), reinterpret_cast<const uint64_t*>(obj) + bytes / 8);
+            t.image_shape = t.shape;
+            t.image_count = t.count;
+            t.image_proto = obj->get_prototype();
+        }
+    }
+    return obj;
+}
+inline Object* new_literal_object(const BytecodeChunk::IcFeedback::LiteralTemplate& t, Context* ctx) {
+    if (LIKELY(t.image_shape == t.shape && t.image_count == t.count && t.shape && !Engine::multi_engine() &&
+               t.image_proto == ObjectFactory::get_object_prototype())) {
+        const size_t words = t.image.size();
+        void* cell = Object::operator new(sizeof(Object), words * 8 - sizeof(Object), Object::PureTag{});
+        const uint64_t* src = t.image.data();
+        uint64_t* dst = static_cast<uint64_t*>(cell);
+        for (size_t i = 0; i < words; i++) dst[i] = src[i];
+        Object* copy = static_cast<Object*>(cell);
+        copy->adopt_copied_inline_butterfly(sizeof(Object));
+        return copy;
+    }
+    return new_literal_object_slow(t, ctx);
+}
+
 [[gnu::noinline]] QUANTA_HANDLER Value h_CreateObjectTSlow(HANDLER_PARAMS) {
     const BytecodeChunk& chunk = *f.chunk;
     BytecodeChunk::IcFeedback::LiteralTemplate& t = chunk.ic_feedback->literal_templates[read_u16(code, pc + 1)];
@@ -11164,16 +11203,7 @@ QUANTA_HANDLER Value h_CreateObjectT(HANDLER_PARAMS);
 QUANTA_HANDLER Value h_CreateObjectT(HANDLER_PARAMS) {
     const BytecodeChunk::IcFeedback::LiteralTemplate& t = f.chunk->ic_feedback->literal_templates[read_u16(code, pc + 1)];
     if (UNLIKELY(!t.shape)) [[clang::musttail]] return h_CreateObjectTSlow(f, pc, acc, regs, code);
-    Object* obj;
-    if (t.count <= 16) {
-        obj = ObjectFactory::create_object_with_slots((t.count + 1u) & ~1u).release();
-    } else {
-        obj = ObjectFactory::create_object().release();
-        obj->reserve_property_slots(t.count);
-    }
-    obj->adopt_literal_shape(t.shape, t.count);
-    Engine::fixup_new_object_realm(obj, f.ctx);
-    acc = Value(obj);
+    acc = Value(new_literal_object(t, f.ctx));
     pc += 3;
     DISPATCH();
 }
