@@ -133,7 +133,7 @@ static_assert(sizeof(JitIC) == 64, "generated code scales an IC index by 64");
 
 // The cache of one call site of generated code (K::CallFn): the callee it last found a native entry for (the Value's bits) and that entry. Filled by helper_call_fn.
 struct JitCallIC {
-    static constexpr int kWays = 4;
+    static constexpr int kWays = 8;
     uint64_t fn_bits[kWays] = {};     // the callees it has found a native entry for (the Values' bits; 0 for none)
     void* entry[kWays] = {};
     uint32_t any = 0;                 // nonzero once a way is bound: a site that never found a native entry skips the compares
