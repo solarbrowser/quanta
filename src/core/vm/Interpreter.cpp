@@ -2689,6 +2689,8 @@ extern const std::array<Handler, 256> kHandlers;
 namespace {
 
 constexpr uint32_t kInlineMaxRegs = 32;
+// A stackless frame lies on the side stack, so it may be larger than what compiled callers keep on the native one (those check nregs themselves).
+constexpr uint32_t kStacklessMaxRegs = 128;
 // QUANTA_BL_ENVFRAMES=0: a stackless call of an environment-mode function whose chunk is compiled stays in the interpreter.
 const bool g_bl_env_frames = [] { const char* e = std::getenv("QUANTA_BL_ENVFRAMES"); return !(e && e[0] == '0'); }();
 
@@ -2961,10 +2963,10 @@ inline bool super_frame_ok(const FunctionExecutable& exe, const BytecodeChunk& c
     const bool strict = fn->is_strict() || exe.fast_strict;
     uint8_t v = kInlineNever;
     const bool declined = chunk.jit_state == 2 || undecided_loop || baseline_compiled || chunk.bl_compiled;      // (a chunk the baseline compiler has: the verdict is what a direct call of it needs)
-    if (declined && !chunk.env_mode && chunk.register_count <= kInlineMaxRegs &&
+    if (declined && !chunk.env_mode && chunk.register_count <= kStacklessMaxRegs &&
         (!exe.fast_uses_super || super_frame_ok(exe, chunk, fn)) && !exe.fast_leaf) {
         v = kInlineOk | (strict ? kInlineStrict : 0) | (exe.fast_uses_this ? kInlineWantsThis : 0);
-    } else if (declined && chunk.env_mode && chunk.env && chunk.register_count <= kInlineMaxRegs &&
+    } else if (declined && chunk.env_mode && chunk.env && chunk.register_count <= kStacklessMaxRegs &&
                exe.fast_env_gate && (exe.fast_no_closures || exe.fast_shared_ctx) && (!fn->is_arrow() || arrow_env_ok(fn)) &&
                !exe.fast_uses_super) {
         // An environment-mode function whose bindings can be laid down by index. The keys are
