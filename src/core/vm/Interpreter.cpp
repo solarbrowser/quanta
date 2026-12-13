@@ -3423,19 +3423,23 @@ inline bool inline_construct_result(Frame& f, Value& acc) {
     return true;
 }
 
+// The frame a `new` of a class that derives runs in: its own body, or the one it stands in for (Function::construct_body), with `this` as that body expects it.
+bool inline_enter_class(Frame* fp, Context& ctx, Function* body, const Value* argv, uint32_t argc, Object* self, const Value& new_target, uint32_t return_pc, Frame*& out) {
+    if (body->is_class_constructor() && body->is_derived_ctor()) return inline_enter_derived(fp, ctx, body, argv, argc, self, new_target, return_pc, out);
+    if (!inline_call_enter_p<false>(fp, ctx, body, argv, argc, Value(self), return_pc, out, nullptr, false, true)) return false;
+    inline_construct_begin(ctx, *out, body, nullptr, new_target);
+    return true;
+}
+
 // The frame super() of a derived constructor's frame runs in: the parent, on the same object. False, with nothing done, for one that does not qualify.
 [[gnu::noinline]] bool inline_enter_super(Frame& f, const Value* argv, uint32_t argc, uint32_t return_pc, Frame*& out) {
     Context& ctx = *f.ctx;
     Function* parent = f.owner->class_slots().super_ctor;
-    if (!parent || !f.this_value.is_object() || !parent->super_frame_parent()) return false;
-    Object* self = f.this_value.as_object();
+    if (!parent || !f.this_value.is_object()) return false;
+    parent = parent->construct_body();
+    if (!parent->super_frame_parent()) return false;
     const Value new_target = ctx.get_new_target();
-    if (parent->is_class_constructor() && parent->is_derived_ctor()) {
-        if (!inline_enter_derived(&f, ctx, parent, argv, argc, self, new_target, return_pc, out)) return false;
-    } else {
-        if (!inline_call_enter_p<false>(&f, ctx, parent, argv, argc, Value(self), return_pc, out, nullptr, false, true)) return false;
-        inline_construct_begin(ctx, *out, parent, nullptr, new_target);
-    }
+    if (!inline_enter_class(&f, ctx, parent, argv, argc, f.this_value.as_object(), new_target, return_pc, out)) return false;
     reinterpret_cast<InlineSlot*>(out)->construct.super_parent = true;
     return true;
 }
@@ -7833,7 +7837,7 @@ QUANTA_HANDLER Value h_ConstructPlain(HANDLER_PARAMS);
     const Value proto_value = fn->constructor_prototype();
     Object* proto = proto_value.is_function() ? static_cast<Object*>(proto_value.as_function()) : proto_value.is_object() ? proto_value.as_object() : nullptr;
     Frame* callee;
-    if (proto && inline_enter_derived(&f, ctx, fn, regs + code[pc + 2], code[pc + 3], fn->new_construct_object(proto), Value(static_cast<Object*>(fn)), pc + 6, callee))
+    if (proto && inline_enter_class(&f, ctx, fn->construct_body(), regs + code[pc + 2], code[pc + 3], fn->new_construct_object(proto), Value(static_cast<Object*>(fn)), pc + 6, callee))
         [[clang::musttail]] return kHandlers[callee->code[0]](*callee, 0, Value(), callee->regs, callee->code);
     [[clang::musttail]] return h_ConstructPlain(f, pc, acc, regs, code);
 }
@@ -7842,7 +7846,7 @@ QUANTA_HANDLER Value h_ConstructLean(HANDLER_PARAMS) {
     const Value& callee = regs[code[pc + 1]];
     if (LIKELY(callee.is_function() && f.inline_ok && callee.as_function()->stackless_constructible()))
         [[clang::musttail]] return h_ConstructInlineGo(f, pc, acc, regs, code);
-    if (callee.is_function() && f.inline_ok && callee.as_function()->derived_frame_ok())
+    if (callee.is_function() && f.inline_ok && callee.as_function()->is_class_constructor() && callee.as_function()->class_frame_constructible())
         [[clang::musttail]] return h_ConstructDerived(f, pc, acc, regs, code);
     [[clang::musttail]] return h_ConstructPlain(f, pc, acc, regs, code);
 }
@@ -12037,13 +12041,14 @@ Value RepeatCall::operator()(std::span<const Value> args) {
 }
 
 bool construct_derived_stackless(Context& ctx, Function* fn, const Value& this_value, const Value* argv, uint32_t argc, Value& out) {
+    Function* const body = fn->construct_body();
     if (!inline_calls_enabled() || g_track_positions || Function::is_borrowed_ctx(&ctx) || !this_value.is_object() || thread_stack_low()) return false;
     if (const char* floor = current_stack_floor()) {
         const char probe = 0;
         if (&probe < floor) return false;
     }
     Frame* root = nullptr;
-    if (!inline_enter_derived(nullptr, ctx, fn, argv, argc, this_value.as_object(), ctx.get_new_target(), 0, root)) return false;
+    if (!inline_enter_class(nullptr, ctx, body, argv, argc, this_value.as_object(), ctx.get_new_target(), 0, root)) return false;
     struct Giveback {
         Frame* root; Context* prev_context;
         ~Giveback() {

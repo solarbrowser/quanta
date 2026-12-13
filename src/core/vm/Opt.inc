@@ -204,6 +204,7 @@ struct Func {
     bool gctor = false;                  // a constructor of no plan: the object is made plain and the body is inlined as a function's
     bool ctor = false;                   // a constructor run for `new`: private to the new object, so a deoptimization leaves through the `new` itself
     bool derived = false;                // ... of a derived class: its super() is a call site too
+    Function* ctor_body = nullptr;       // the constructor whose body this is (not fnp when fnp has none of its own)
     int32_t plan = -1;                   // its entry in Graph::ctors
     bool sloppy_this = false;            // reads a sloppy `this`: only an object may reach it as it is
     bool mixed_strict = false;           // runs in the other strictness than the unit's context: what would ask the context which (a store the runtime makes) is not compiled
@@ -255,9 +256,10 @@ struct Graph {
     std::vector<Block> b;
     struct CtorPlan {
         std::vector<std::pair<uint32_t, uint32_t>> stores;
-        // A derived class constructor: the stores of the body its super() runs, which is inlined into it on the same object.
-        const BytecodeChunk* parent_chunk = nullptr;
-        std::vector<std::pair<uint32_t, uint32_t>> parent_stores;
+        // A class that derives: the stores of each body its super() chain runs, inlined on the same object; and, for `class B extends A {}`, the body that
+        // stands in for the empty one.
+        std::vector<std::pair<const BytecodeChunk*, std::vector<std::pair<uint32_t, uint32_t>>>> supers;
+        Function* through = nullptr;
         uint64_t proto_epoch = 0;
         JitCode::OptUnit::NewDesc* desc = nullptr;
         // A constructor that only forwards to `this.<name>.apply(this, arguments)` (Prototype.js's Class.create):
@@ -1864,7 +1866,9 @@ inline bool Builder::translate_fast(const Insn& in, bool& ended) {
             uint32_t slot = 0;
             bool found = false;
             const Graph::CtorPlan& cp = g_.ctors[F().plan];
-            for (auto& [spc, sslot] : F().chunk == cp.parent_chunk ? cp.parent_stores : cp.stores) if (spc == pc) { slot = sslot; found = true; }
+            const std::vector<std::pair<uint32_t, uint32_t>>* list = &cp.stores;
+            for (const auto& [chunk, stores] : cp.supers) if (chunk == F().chunk) list = &stores;
+            for (auto& [spc, sslot] : *list) if (spc == pc) { slot = sslot; found = true; }
             if (!found || resolve(value(rcv)) != resolve(value(static_cast<uint32_t>(F().this_var)))) return false;
             const int32_t obj = guarded(K::CheckObj, Rep::Ptr, tagged(value(rcv)));
             const int32_t val = tagged(value(acc()));
@@ -2400,7 +2404,9 @@ inline bool Builder::inline_targets(int32_t fi, const Insn& in, std::vector<Func
         for (uint8_t t = 0; t < cs.n; t++) {
             Function* fn = cs.fns[t];
             if (!fn || fn->get_function_kind() != Function::FunctionKind::Plain) return no(4);
-            const FunctionExecutable* exe = fn->get_executable().get();
+            // (`new` of a class with no body of its own runs the one it stands in for.)
+            Function* const runs = static_cast<Op>(in.op) == Op::Construct && fn->is_class_constructor() ? fn->construct_body() : fn;
+            const FunctionExecutable* exe = runs->get_executable().get();
             if (!exe || !exe->bytecode_chunk || exe->owner_realm() != g_current_realm) return no(5);
             // An arrow has no `this`, `arguments`, `new.target` or `super` of its own, and a call does not give it any: one whose body reads none of them is
             // a plain function as far as the call goes, and inlines as one. (What it closes over is read the way a function's is.)
@@ -2425,7 +2431,7 @@ inline bool Builder::inline_targets(int32_t fi, const Insn& in, std::vector<Func
                 Graph::CtorPlan plan;
                 uint32_t n = 0;
                 const bool sc = fn->stackless_constructible() && (!fn->is_class_constructor() || fn->plain_class_ctor());
-                const bool ok = (sc || fn->derived_frame_ok()) && ctor_plan(fn, plan, n, false);
+                const bool ok = (sc || (fn->is_class_constructor() && fn->class_frame_constructible())) && ctor_plan(fn, plan, n, false);
                 // A class with literal fields: its object is made with them (helper_new_object), and its body inlined as a function's.
                 const bool gsc = sc || (fn->stackless_constructible() && fn->const_fields_class());
                 if (config().log) std::fprintf(stderr, "[opt] new at pc %u: constructible=%d plan=%d (%s, plan.inner %s)\n", in.pc, sc, ok, fn->get_name().c_str(), plan.inner ? plan.inner->get_name().c_str() : "-");
@@ -2892,21 +2898,19 @@ inline bool Builder::ctor_plan(Function* fn, Graph::CtorPlan& plan, uint32_t& in
     const Value pv = fn->constructor_prototype();
     Object* proto = pv.is_function() ? static_cast<Object*>(pv.as_function()) : pv.is_object() ? pv.as_object() : nullptr;
     if (!proto) return fail_plan(2);
-    if (!resolve_forwarder(fn, proto, plan)) return false;
-    const bool derived = fn->is_class_constructor() && fn->is_derived_ctor();
-    Function* parent = nullptr;
-    if (derived) {
-        if (!fn->derived_frame_ok() || plan.inner) return fail_plan(1);
-        parent = fn->class_slots().super_ctor;
-        if (parent->is_derived_ctor() || (parent->is_class_constructor() ? !parent->plain_class_ctor() : !parent->stackless_constructible())) return fail_plan(1);
-        if (!parent->get_executable() || !parent->get_executable()->bytecode_chunk || parent->get_executable()->owner_realm() != g_current_realm) return fail_plan(1);
-    }
+    plan.inner = nullptr;
+    // `class B extends A {}` runs A's body; a body that derives runs its parent's at super().
+    Function* const own = fn->is_class_constructor() ? fn->construct_body() : fn;
+    plan.through = own != fn ? own : nullptr;
+    if (own == fn && !resolve_forwarder(fn, proto, plan)) return false;      // (a class with no body of its own has nothing that could forward)
+    const bool derived = own->is_class_constructor() && own->is_derived_ctor();
+    if (derived ? !own->derived_frame_ok() || plan.inner : plan.through && (plan.inner || !own->super_frame_parent())) return fail_plan(1);
+    if (plan.through && (!own->get_executable() || !own->get_executable()->bytecode_chunk || own->get_executable()->owner_realm() != g_current_realm)) return fail_plan(1);
     Shape* from = nullptr;
     Shape* cur = nullptr;
     insns = 0;
     plan.stores.clear();
-    plan.parent_stores.clear();
-    plan.parent_chunk = nullptr;
+    plan.supers.clear();
     plan.proto_epoch = Object::proto_epoch();
     // One body's stores, in the order they happen. `super_of`: the body is a derived constructor's, whose one super() runs its parent's here.
     auto walk = [&](auto& self, const BytecodeChunk& c, std::vector<std::pair<uint32_t, uint32_t>>& stores, Function* super_of) -> bool {
@@ -2926,8 +2930,14 @@ inline bool Builder::ctor_plan(Function* fn, Graph::CtorPlan& plan, uint32_t& in
             if (op == Op::SuperCall) {
                 if (!super_of || supered || branched) return fail_plan(4);
                 supered = true;
-                plan.parent_chunk = super_of->get_executable()->bytecode_chunk.get();
-                if (!self(self, *plan.parent_chunk, plan.parent_stores, nullptr)) return false;
+                Function* up = super_of->class_slots().super_ctor->construct_body();
+                const bool up_derived = up->is_class_constructor() && up->is_derived_ctor();
+                if (up_derived ? !up->derived_frame_ok() : up->is_class_constructor() ? !up->plain_class_ctor() : !up->stackless_constructible()) return fail_plan(1);
+                if (!up->get_executable() || !up->get_executable()->bytecode_chunk || up->get_executable()->owner_realm() != g_current_realm || plan.supers.size() >= 4) return fail_plan(1);
+                std::vector<std::pair<uint32_t, uint32_t>> theirs;
+                const BytecodeChunk& uc = *up->get_executable()->bytecode_chunk;
+                if (!self(self, uc, theirs, up_derived ? up : nullptr)) return false;
+                plan.supers.push_back({&uc, std::move(theirs)});
             }
             // Forward branches only (a conditional expression computing a value): the code between a branch and its target runs
             // on some paths and not on others, and a store there would add its property on some paths only.
@@ -2960,7 +2970,8 @@ inline bool Builder::ctor_plan(Function* fn, Graph::CtorPlan& plan, uint32_t& in
         }
         return returned && (!super_of || supered) ? true : fail_plan(9);
     };
-    if (!walk(walk, plan.inner ? *plan.inner->get_executable()->bytecode_chunk : *exe->bytecode_chunk, plan.stores, parent)) return false;
+    Function* const run = plan.inner ? plan.inner : own;
+    if (!walk(walk, *run->get_executable()->bytecode_chunk, plan.stores, derived ? own : nullptr)) return false;
     if (!cur) return fail_plan(9);
     if (make_desc) {
         auto d = std::make_unique<JitCode::OptUnit::NewDesc>();
@@ -3008,10 +3019,10 @@ inline int32_t Builder::make_instance(int32_t fi, const Insn& call, Function* ta
         generic = true;
     }
     // The function whose body is inlined: the callee, or the method a forwarding constructor calls.
-    Function* body = plan.inner ? plan.inner : target;
+    Function* body = plan.inner ? plan.inner : plan.through ? plan.through : target;
     const FunctionExecutable* exe = body->get_executable().get();
     const BytecodeChunk& c = *exe->bytecode_chunk;
-    if (!is_ctor || generic) inline_scan(target, c, n);
+    if (!is_ctor || generic || is_super) inline_scan(target, c, n);
     const uint32_t nregs = std::max<uint32_t>(c.register_count, c.parameter_count);
     const bool env_callee = !is_ctor && (c.inline_state & kInlineEnv) != 0;
     if (env_callee && c.needs_arguments) return false;      // (its frame makes the object; an inlined copy has none)
@@ -3040,7 +3051,7 @@ inline int32_t Builder::make_instance(int32_t fi, const Insn& call, Function* ta
     f.leaf = leaf;
     f.exe = exe;
     f.fnp = target;          // what the call site is checked against: the forwarder itself, not the method it forwards to
-    f.by_identity = c.uses_lookup_cache || plan.inner || c.uses_super;
+    f.by_identity = c.uses_lookup_cache || plan.inner || plan.through || c.uses_super;
     f.lookup = c.lookup_cache.data();
     if (c.uses_lookup_cache) {
         PrivateFeedback* unused = nullptr;
@@ -3056,10 +3067,11 @@ inline int32_t Builder::make_instance(int32_t fi, const Insn& call, Function* ta
     }
     if (is_ctor && !generic) {
         f.ctor = true;
+        f.ctor_body = body;
+        f.derived = body->is_class_constructor() && body->is_derived_ctor();
         if (is_super) {
-            f.plan = g_.funcs[fi].plan;      // (one object, one plan: the parent's stores are the second list of it)
+            f.plan = g_.funcs[fi].plan;      // (one object, one plan: each parent's stores are a list of it)
         } else {
-            f.derived = target->is_class_constructor() && target->is_derived_ctor();
             f.plan = static_cast<int32_t>(g_.ctors.size());
             g_.ctors.push_back(plan);
         }
@@ -3131,7 +3143,8 @@ inline bool Builder::expand_inline(int32_t blk, std::vector<int32_t>& added) {
     {
         uint32_t insns = 0, vars = 0;
         for (Function* t : targets) {
-            const BytecodeChunk& c = *t->get_executable()->bytecode_chunk;
+            Function* const runs = static_cast<Op>(call.op) == Op::Construct && t->is_class_constructor() ? t->construct_body() : t;
+            const BytecodeChunk& c = *runs->get_executable()->bytecode_chunk;
             uint32_t n = 0;
             if (static_cast<Op>(call.op) == Op::Construct) { Graph::CtorPlan plan; if (!ctor_plan(t, plan, n, false) && !ctor_generic_ok(t, n)) return false; }
             else inline_scan(t, c, n);
@@ -3363,7 +3376,7 @@ inline bool Builder::setup_func(int32_t fi, size_t max_insns) {
         }
         // super() of an inlined derived constructor: the parent is the class's own, so nothing is checked at run time.
         if (F().derived) for (const Insn& in : F().insns)
-            if (static_cast<Op>(in.op) == Op::SuperCall) F().cand.push_back({in.pc, F().fnp->class_slots().super_ctor});
+            if (static_cast<Op>(in.op) == Op::SuperCall) F().cand.push_back({in.pc, F().ctor_body->class_slots().super_ctor->construct_body()});
     }
 
     // ---- leaders and loop headers ----

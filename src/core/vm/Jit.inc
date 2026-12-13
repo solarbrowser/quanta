@@ -3596,7 +3596,7 @@ int opt_unit_exit(Frame& f, const BytecodeChunk& chunk, JitCode* jc, long ui, ui
 bool compiled_construct(Frame& caller, Function* fn, const Value* argv, uint32_t argc, Value& out) {
     if (!fn->stackless_constructible()) {
         // A derived class constructor runs on a frame of its own, with `this` out of reach until its super().
-        if (!fn->derived_frame_ok()) return false;
+        if (!fn->is_class_constructor() || !fn->class_frame_constructible()) return false;
         Context& ctx = *caller.ctx;
         const Value proto_value = fn->constructor_prototype();
         Object* proto = proto_value.is_function() ? static_cast<Object*>(proto_value.as_function()) : proto_value.is_object() ? proto_value.as_object() : nullptr;

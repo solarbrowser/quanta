@@ -520,13 +520,23 @@ bool Function::has_closure_props() const {
     return has_closure_props_hint_;
 }
 
+Function* Function::construct_body() {
+    Function* f = this;
+    for (int depth = 0; depth < 8; depth++) {
+        if (f->is_native_ || !f->is_class_constructor_ || !f->is_derived_ctor() || !f->is_default_ctor() || f->field_initializers() || !f->pm_brand_slot().empty() ||
+            !f->has_empty_default_body() || !f->class_slots().super_ctor) break;
+        f = f->class_slots().super_ctor;
+    }
+    return f;
+}
+
 bool Function::derived_frame_ok() const {
     if (is_native_ || !executable_ || !executable_->fast_gate || get_function_kind() != FunctionKind::Plain) return false;
     if (!is_class_constructor_ || !is_derived_ctor() || is_default_ctor() || field_initializers() || !pm_brand_slot().empty()) return false;
     const BytecodeChunk& chunk = *executable_->bytecode_chunk;
     if (chunk.has_nested_closures || chunk.needs_own_context) return false;
-    const Function* parent = class_slots().super_ctor;
-    return parent && parent->super_frame_parent();
+    Function* parent = class_slots().super_ctor;
+    return parent && parent->construct_body()->super_frame_parent();
 }
 
 bool Function::param_is_rest(size_t i) const {
