@@ -84,6 +84,26 @@ void jit_print_stats();
 // switched on are not in the chain, so a trace made then lacks their positions.
 void set_position_tracking(bool on, bool exact_calls = false);
 
+// One function called again and again by a builtin (map, reduce, sort): its frame is made once and each call only lays the arguments down and runs it.
+// Whatever does not qualify for that is called the ordinary way.
+class RepeatCall {
+public:
+    RepeatCall(Context& ctx, Function* fn, const Value& this_value);
+    ~RepeatCall();
+    RepeatCall(const RepeatCall&) = delete;
+    RepeatCall& operator=(const RepeatCall&) = delete;
+    // As Function::call_register_args: an exception is left pending on the context.
+    Value operator()(std::span<const Value> args);
+
+private:
+    Context& ctx_;
+    Function* fn_;
+    Value this_value_;
+    void* frame_ = nullptr;
+    Environment* outer_ = nullptr;
+    uint32_t registers_ = 0;
+};
+
 // Runs a callee the interpreter could enter stackless, for a caller outside it. False, with nothing done, when it is not one.
 bool native_call_stackless(Context& ctx, Function* fn, const Value& this_value, const Value* argv, uint32_t argc, Value& out);
 // The same for Function::call_fast_gate, whose callee is already known to be one of them.

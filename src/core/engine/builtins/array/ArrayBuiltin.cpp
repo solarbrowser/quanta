@@ -6,7 +6,9 @@
 #include "quanta/core/runtime/StableSort.h"
 #include "quanta/core/engine/builtins/ArrayBuiltin.h"
 #include <span>
+#include <optional>
 #include "quanta/core/engine/Context.h"
+#include "quanta/core/vm/Interpreter.h"
 #include "quanta/core/engine/Engine.h"
 #include "quanta/core/gc/Collector.h"
 #include "quanta/parser/Parser.h"
@@ -1071,10 +1073,11 @@ void register_array_builtins(Context& ctx, Object* function_prototype) {
             Function* callback = args[0].as_function();
             Value thisArg = args.size() > 1 ? args[1] : Value();
 
+            VM::RepeatCall again(ctx, callback, thisArg);
             for (uint32_t i = 0; i < length; i++) {
                 Value element = this_obj->get_element(i);
                 const Value callback_args[] = {element, Value(static_cast<double>(i)), Value(this_obj)};
-                Value result = callback->call_register_args(ctx, callback_args, thisArg);
+                Value result = again(callback_args);
                 if (ctx.has_exception()) return Value();
 
                 if (result.to_boolean()) {
@@ -1123,10 +1126,11 @@ void register_array_builtins(Context& ctx, Object* function_prototype) {
 
             Function* callback_fn = callback.as_function();
             Value thisArg = args.size() > 1 ? args[1] : Value();
+            VM::RepeatCall again(ctx, callback_fn, thisArg);
             for (int64_t i = static_cast<int64_t>(length) - 1; i >= 0; i--) {
                 Value element = this_obj->get_element(static_cast<uint32_t>(i));
                 const Value callback_args[] = {element, Value(static_cast<double>(i)), Value(this_obj)};
-                Value result = callback_fn->call_register_args(ctx, callback_args, thisArg);
+                Value result = again(callback_args);
                 if (ctx.has_exception()) return Value();
                 if (result.to_boolean()) {
                     return element;
@@ -1167,10 +1171,11 @@ void register_array_builtins(Context& ctx, Object* function_prototype) {
             Function* callback_fn = callback.as_function();
             Value thisArg = args.size() > 1 ? args[1] : Value();
             if (ctx.has_exception()) return Value();
+            VM::RepeatCall again(ctx, callback_fn, thisArg);
             for (int64_t i = static_cast<int64_t>(length) - 1; i >= 0; i--) {
                 Value element = this_obj->get_element(static_cast<uint32_t>(i));
                 const Value callback_args[] = {element, Value(static_cast<double>(i)), Value(this_obj)};
-                Value result = callback_fn->call_register_args(ctx, callback_args, thisArg);
+                Value result = again(callback_args);
                 if (ctx.has_exception()) return Value();
                 if (result.to_boolean()) {
                     return Value(static_cast<double>(i));
@@ -1803,6 +1808,7 @@ void register_array_builtins(Context& ctx, Object* function_prototype) {
                 }
             }
 
+            VM::RepeatCall again(ctx, callback_func, Value());
             for (; k >= 0; k--) {
                 Value element;
                 // Re-asked every iteration, like reduce: the callback is user
@@ -1818,7 +1824,7 @@ void register_array_builtins(Context& ctx, Object* function_prototype) {
                     if (ctx.has_exception()) return Value();
                 }
                 const Value callback_args[] = { accumulator, element, Value(k), Value(this_obj) };
-                accumulator = callback_func->call_register_args(ctx, callback_args, Value());
+                accumulator = again(callback_args);
                 if (ctx.has_exception()) return Value();
             }
 
@@ -1968,13 +1974,16 @@ void register_array_builtins(Context& ctx, Object* function_prototype) {
             }
 
             bool sort_error = false;
+            std::optional<VM::RepeatCall> again;
+            if (compareFn) again.emplace(ctx, compareFn, Value());
             auto compare = [&](const Value& a, const Value& b) -> int {
                 if (sort_error) return 0;
                 if (a.is_undefined() && b.is_undefined()) return 0;
                 if (a.is_undefined()) return 1;
                 if (b.is_undefined()) return -1;
                 if (compareFn) {
-                    Value cmp_result = compareFn->call(ctx, {a, b});
+                    const Value pair[2] = {a, b};
+                    Value cmp_result = (*again)(pair);
                     if (ctx.has_exception()) { sort_error = true; return 0; }
                     double cmp = cmp_result.to_number();
                     if (std::isnan(cmp)) return 0;
@@ -2219,6 +2228,7 @@ void register_array_builtins(Context& ctx, Object* function_prototype) {
             Function* callback = args[0].as_function();
             Value thisArg = args.size() > 1 ? args[1] : Value();
 
+            VM::RepeatCall again(ctx, callback, thisArg);
             for (uint32_t i = 0; i < length; i++) {
                 Value element;
                 if (dense_fast(this_obj) && i < this_obj->element_count()) {
@@ -2229,7 +2239,7 @@ void register_array_builtins(Context& ctx, Object* function_prototype) {
                     if (ctx.has_exception()) return Value();
                 }
                 const Value callback_args[] = { element, Value(static_cast<double>(i)), Value(this_obj) };
-                Value result = callback->call_register_args(ctx, callback_args, thisArg);
+                Value result = again(callback_args);
                 if (ctx.has_exception()) return Value();
                 if (!result.to_boolean()) return Value(false);
             }
@@ -2263,6 +2273,7 @@ void register_array_builtins(Context& ctx, Object* function_prototype) {
             if (!result) { ctx.throw_type_error("Species constructor did not return an object"); return Value(); }
 
             double to = 0;
+            VM::RepeatCall again(ctx, callback, thisArg);
             for (double k = 0; k < length; k++) {
                 Value element;
                 if (dense_fast(this_obj) && k < this_obj->element_count()) {
@@ -2276,7 +2287,7 @@ void register_array_builtins(Context& ctx, Object* function_prototype) {
                     if (ctx.has_exception()) return Value();
                 }
                 const Value callback_args[] = { element, Value(k), Value(this_obj) };
-                Value test_result = callback->call_register_args(ctx, callback_args, thisArg);
+                Value test_result = again(callback_args);
                 if (ctx.has_exception()) return Value();
                 if (test_result.to_boolean()) {
                     if (!create_indexed_data_property(ctx, result, to, element)) return Value();
@@ -2311,6 +2322,7 @@ void register_array_builtins(Context& ctx, Object* function_prototype) {
             Function* callback = args[0].as_function();
             Value this_arg = args.size() > 1 ? args[1] : Value();
 
+            VM::RepeatCall again(ctx, callback, this_arg);
             for (uint32_t i = 0; i < length; i++) {
                 Value element;
                 if (dense_fast(this_obj) && i < this_obj->element_count()) {
@@ -2322,7 +2334,7 @@ void register_array_builtins(Context& ctx, Object* function_prototype) {
                     element = this_obj->get_element(i);
                 }
                 const Value callback_args[] = {element, Value(static_cast<double>(i)), Value(this_obj)};
-                callback->call_register_args(ctx, callback_args, this_arg);
+                again(callback_args);
                 if (ctx.has_exception()) return Value();
             }
             return Value();
@@ -2422,6 +2434,7 @@ void register_array_builtins(Context& ctx, Object* function_prototype) {
                 result->reserve_elements(static_cast<uint32_t>(length));
             }
 
+            VM::RepeatCall again(ctx, callback, thisArg);
             for (double k = 0; k < length; k++) {
                 // Re-asked every turn: the callback may have punched a hole,
                 // shortened the array or given an index attributes.
@@ -2442,7 +2455,7 @@ void register_array_builtins(Context& ctx, Object* function_prototype) {
                 }
                 if (present) {
                     const Value callback_args[] = { element, Value(k), Value(this_obj) };
-                    Value mapped = callback->call_register_args(ctx, callback_args, thisArg);
+                    Value mapped = again(callback_args);
                     if (ctx.has_exception()) return Value();
                     if (!create_indexed_data_property(ctx, result, k, mapped)) return Value();
                 }
@@ -2497,6 +2510,7 @@ void register_array_builtins(Context& ctx, Object* function_prototype) {
                 }
             }
 
+            VM::RepeatCall again(ctx, callback, Value());
             for (; k < length; k++) {
                 Value element;
                 if (dense_fast(this_obj) && k < this_obj->element_count()) {
@@ -2510,7 +2524,7 @@ void register_array_builtins(Context& ctx, Object* function_prototype) {
                     if (ctx.has_exception()) return Value();
                 }
                 const Value callback_args[] = { accumulator, element, Value(k), Value(this_obj) };
-                accumulator = callback->call_register_args(ctx, callback_args, Value());
+                accumulator = again(callback_args);
                 if (ctx.has_exception()) return Value();
             }
 
@@ -2537,6 +2551,7 @@ void register_array_builtins(Context& ctx, Object* function_prototype) {
             Function* callback = args[0].as_function();
             Value thisArg = args.size() > 1 ? args[1] : Value();
 
+            VM::RepeatCall again(ctx, callback, thisArg);
             for (uint32_t i = 0; i < length; i++) {
                 Value element;
                 if (dense_fast(this_obj) && i < this_obj->element_count()) {
@@ -2548,7 +2563,7 @@ void register_array_builtins(Context& ctx, Object* function_prototype) {
                     element = this_obj->get_element(i);
                 }
                 const Value callback_args[] = { element, Value(static_cast<double>(i)), Value(this_obj) };
-                Value result = callback->call_register_args(ctx, callback_args, thisArg);
+                Value result = again(callback_args);
                 if (ctx.has_exception()) return Value();
                 if (result.to_boolean()) {
                     return Value(true);
@@ -2578,10 +2593,11 @@ void register_array_builtins(Context& ctx, Object* function_prototype) {
             Function* callback = args[0].as_function();
             Value thisArg = args.size() > 1 ? args[1] : Value();
 
+            VM::RepeatCall again(ctx, callback, thisArg);
             for (uint32_t i = 0; i < length; i++) {
                 Value element = this_obj->get_element(i);
                 const Value callback_args[] = { element, Value(static_cast<double>(i)), Value(this_obj) };
-                Value result = callback->call_register_args(ctx, callback_args, thisArg);
+                Value result = again(callback_args);
                 if (ctx.has_exception()) return Value();
                 if (result.to_boolean()) {
                     return Value(static_cast<double>(i));
@@ -2920,6 +2936,8 @@ void register_array_builtins(Context& ctx, Object* function_prototype) {
             if (ctx.has_exception()) return Value();
             if (length <= 1) return Value(this_obj);
 
+            std::optional<VM::RepeatCall> again;
+            if (compareFn) again.emplace(ctx, compareFn, Value());
             auto compare = [&](const Value& a, const Value& b) -> int {
                 if (a.is_undefined() && b.is_undefined()) return 0;
                 if (a.is_undefined()) return 1;
@@ -2931,8 +2949,8 @@ void register_array_builtins(Context& ctx, Object* function_prototype) {
                     // times, and both values are rooted where they already sit
                     // (see call_register_args).
                     const Value compare_args[2] = { a, b };
-                    Value result = compareFn->call_register_args(
-                        ctx, std::span<const Value>(compare_args, 2), Value());
+                    Value result = (*again)(
+                        std::span<const Value>(compare_args, 2));
                     if (ctx.has_exception()) return 0;
                     double cmp = result.to_number();
                     if (std::isnan(cmp)) return 0;

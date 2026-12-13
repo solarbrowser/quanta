@@ -11815,6 +11815,108 @@ bool native_call_stackless(Context& ctx, Function* fn, const Value& this_value, 
     return stackless_root(ctx, fn, this_value, argv, argc, out, false);
 }
 
+RepeatCall::RepeatCall(Context& ctx, Function* fn, const Value& this_value) : ctx_(ctx), fn_(fn), this_value_(this_value) {
+    if (!inline_calls_enabled() || g_track_positions || Function::is_borrowed_ctx(&ctx) || !fn->fast_callable()) return;
+    const FunctionExecutable& exe = *fn->get_executable().get();
+    const BytecodeChunk& chunk = *exe.bytecode_chunk;
+    const bool strict = fn->is_strict() || exe.fast_strict;
+    // The frame stays while the builtin runs, so the callee must read the context as the builtin does, and `this` must be the same object each time.
+    if (ctx.is_strict_mode() != strict || ctx.this_needs_super() || !ctx.call_state().new_target.is_undefined() || fn->is_arrow() && fn->has_internal_slot(kArrowNewTarget)) return;
+    if (!strict && exe.fast_uses_this && !fn->is_arrow() && !this_value.is_object() && !this_value.is_function() && !this_value.is_undefined()) return;
+    if (const char* floor = current_stack_floor()) {
+        const char probe = 0;
+        if (&probe < floor) return;
+    }
+    if (thread_stack_low()) return;
+    Frame* frame = nullptr;
+    if (!inline_call_enter_p<false>(nullptr, ctx, fn, nullptr, 0, this_value, 0, frame)) return;
+    if (frame->rare_pop) {
+        inline_frame_pop(*frame);
+        return;
+    }
+    frame_ = frame;
+    outer_ = frame->entry_env;
+    registers_ = std::max<uint32_t>(chunk.register_count, chunk.parameter_count);
+}
+
+RepeatCall::~RepeatCall() {
+    if (!frame_) return;
+    Frame& root = *static_cast<Frame*>(frame_);
+    while (root.active) inline_frame_pop(*root.active);
+    inline_frame_pop(root);
+}
+
+Value RepeatCall::operator()(std::span<const Value> args) {
+    if (UNLIKELY(!frame_)) return fn_->call_register_args(ctx_, args, this_value_);
+    Frame& frame = *static_cast<Frame*>(frame_);
+    const BytecodeChunk& chunk = *frame.chunk;
+    init_register_bank(reinterpret_cast<unsigned char*>(frame.regs), registers_);
+    const uint32_t argc = static_cast<uint32_t>(args.size());
+    const uint32_t copy = std::min<uint32_t>(chunk.parameter_count, argc);
+#pragma clang loop vectorize(disable) interleave(disable) unroll(disable)
+    for (uint32_t i = 0; i < copy; i++) {
+        frame.regs[i] = args[i];
+        __asm__ volatile("" ::: "memory");
+    }
+    frame.args = args;
+    frame.pc = 0;
+    frame.acc = Value();
+    frame.instr_pc = 0;
+    frame.env_save_top = 0;
+    frame.current_lexical_env = outer_;
+    frame.current_variable_env = outer_;
+    frame.code = chunk.code.data();
+    if (UNLIKELY(chunk.opt_entry != 2) && g_stackless_osr_budget != INT32_MAX) opt_note_call(chunk, frame);
+    frame.inline_ok = !(chunk.jit && chunk.jit->entry && !chunk.jit->disabled);
+    Context* const prev_context = Object::current_context_;
+    Object::current_context_ = &ctx_;
+    Frame* run_target = &frame;
+    Value out;
+    bool first = true;
+    for (;;) {
+        try {
+            const Value result = first ? run_entry(frame) : run_dispatch(*run_target);
+            first = false;
+            if (LIKELY(frame.active == nullptr)) { out = result; break; }
+        } catch (const YieldException&) {
+            throw;
+        } catch (const GeneratorReturnException&) {
+            throw;
+        } catch (const std::exception& e) {
+            if (!ctx_.has_exception()) ctx_.throw_exception(Value(std::string(e.what())));
+        } catch (...) {
+            if (!ctx_.has_exception()) ctx_.throw_exception(Value(std::string("Error: Unknown error")));
+        }
+        first = false;
+        Frame* cur = frame.active ? frame.active : &frame;
+        if (!ctx_.has_exception()) {
+            // (Only reachable if a catch left no exception pending: resume at the instruction that was executing.)
+            cur->pc = cur->instr_pc;
+            run_target = cur;
+            continue;
+        }
+        bool handled = false;
+        for (;;) {
+            const int32_t handler_pc = jit::find_handler(*cur->chunk, cur->instr_pc);
+            if (handler_pc >= 0) {
+                cur->acc = ctx_.get_exception();
+                ctx_.clear_exception();
+                cur->pc = static_cast<uint32_t>(handler_pc);
+                run_target = cur;
+                handled = true;
+                break;
+            }
+            if (cur == &frame) break;
+            Frame* const up = cur->caller;
+            inline_frame_pop(*cur);
+            cur = up;
+        }
+        if (!handled) break;
+    }
+    Object::current_context_ = prev_context;
+    return out;
+}
+
 bool gate_call_stackless(Context& ctx, Function* fn, const Value& this_value, const Value* argv, uint32_t argc, bool constructing, Value& out) {
     return stackless_root(ctx, fn, this_value, argv, argc, out, constructing);
 }
