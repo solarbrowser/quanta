@@ -5092,6 +5092,7 @@ inline QUANTA_JIT_ABI uint64_t helper_call_fn(VM::Frame* f, uint64_t fn_bits, ui
             }
         }
     }
+    if (nc0 && nc0->direct && (!g_native_test || !config().native_calls || (nc0->native_off & 1))) const_cast<BytecodeChunk::DirectCall*>(nc0->direct)->no_thunk = true;
     Value r;
     if (__builtin_expect(meta & 0x10, 0)) {
         // `new Array()` and `new Array(length)` of the one realm there is: the array the Array constructor makes, without the construct's own object and the lookups behind it.

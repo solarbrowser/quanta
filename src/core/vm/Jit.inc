@@ -4379,6 +4379,8 @@ static const void* build_compiled_call() {
     a.jcc(CC_E, miss);
     a.cmp8_mem_imm(D(offsetof(DC, fast)), 1);
     a.jcc(CC_NE, miss);
+    a.cmp8_mem_imm(D(offsetof(DC, no_thunk)), 0);   // (a thunk inlines the callee: it is asked for first)
+    a.jcc(CC_E, miss);
     a.cmp8_mem_imm(mem(RAX, static_cast<int32_t>(offsetof(BytecodeChunk, opt_entry))), 3);
     a.jcc(CC_NE, miss);
     a.mov_imm64(RAX, reinterpret_cast<uint64_t>(&g_thread_marker));

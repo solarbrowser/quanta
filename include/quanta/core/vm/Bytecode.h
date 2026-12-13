@@ -1165,6 +1165,7 @@ struct BytecodeChunk {
         LookupCacheEntry* lookup = nullptr;     // the chunk's own, for a callee that reads no name of its own
         uint32_t nparams = 0;
         bool osr_one = false;           // a frame starts with a budget of one back edge
+        bool no_thunk = false;          // no native thunk is to be had for this callee: the stub takes its calls
     };
     static_assert(sizeof(LookupCacheEntry) == 32, "a lookup cache entry is 32 bytes (a chunk has one per name)");
     // What a call reads of a chunk, kept together so that a call touches one or two of its cache lines instead of one per field (jit_state, inline_state, register_count and
