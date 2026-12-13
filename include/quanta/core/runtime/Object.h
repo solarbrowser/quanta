@@ -518,6 +518,8 @@ public:
     ObjectType get_type() const { return shape_.type(); }
     void set_type(ObjectType type) { shape_.set_type(type); }
     bool is_array() const { return get_type() == ObjectType::Array; }
+    // Few enough elements and properties that tracing all of them costs next to nothing (see Collector::write_barrier_value).
+    bool holds_few() const;
     bool is_function() const { return get_type() == ObjectType::Function; }
     bool is_primitive_wrapper() const {
         return get_type() == ObjectType::String ||
@@ -1582,6 +1584,13 @@ inline Value* Object::private_field_slot(const PrivateKey& key, uint32_t& hint) 
         if (fields[i].key == key) { hint = i; return &fields[i].value; }
     }
     return nullptr;
+}
+
+inline bool Object::holds_few() const {
+    constexpr uint32_t kFew = 64;
+    if (is_array()) return elements_length() <= kFew;
+    const Shape* shape = get_shape();
+    return shape && shape->slot_count() <= kFew && elements_length() <= kFew;
 }
 
 inline HybridDescriptorMap* Object::descriptors() const {

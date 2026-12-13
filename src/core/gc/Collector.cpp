@@ -2091,10 +2091,14 @@ void Collector::write_barrier_value(const void* cell, const Value& value) {
     if (!Collector::major_in_progress_ && !Heap::any_large_cell().load(std::memory_order_relaxed)) {
         if (Object* o = value.as_object_or_null(); o && HeapBlock::from_cell(o)->test_mark(o)) return;
     }
-    // Old container, so the edge has to survive to the next minor. Record the
-    // edge rather than the container: handing back the container makes the
-    // minor walk every element it holds to find the one that changed, which
-    // is the whole array on every append.
+    // Old container, so the edge has to survive to the next minor. A small object is remembered itself, once: the minor then traces what it holds
+    // now. Recording the value instead roots every value a slot held since the last minor, and a slot written over and over (`o.s += x`) keeps them all.
+    if (p.kind == CellKind::Object && static_cast<const Object*>(p.cell)->holds_few()) {
+        write_barrier(p.cell);
+        return;
+    }
+    // A large one records the edge: handing back the container makes the minor walk everything it holds to find the one value that changed,
+    // which is the whole array on every append.
     remembered_values().push_back(value);
 }
 
