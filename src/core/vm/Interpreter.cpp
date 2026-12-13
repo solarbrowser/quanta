@@ -8658,8 +8658,9 @@ QUANTA_HANDLER Value h_gen_SuperCall(HANDLER_PARAMS) {
     Context& ctx = *f.ctx;
     uint32_t& instr_pc = f.instr_pc;
     instr_pc = pc;
-    const bool derived_frame = f.inline_ok && f.construct_call && reinterpret_cast<InlineSlot*>(&f)->construct.derived;
-    if (derived_frame && !ctx.was_super_called()) {
+    // (Compiled code runs this with stackless calls off: the general super() then, and the frame's `this` follows all the same.)
+    const bool derived_frame = f.construct_call && reinterpret_cast<InlineSlot*>(&f)->construct.derived;
+    if (derived_frame && f.inline_ok && !ctx.was_super_called()) {
         Frame* parent_frame;
         if (inline_enter_super(f, regs + code[pc + 1], code[pc + 2], pc + 3, parent_frame))
             [[clang::musttail]] return kHandlers[parent_frame->code[0]](*parent_frame, 0, Value(), parent_frame->regs, parent_frame->code);

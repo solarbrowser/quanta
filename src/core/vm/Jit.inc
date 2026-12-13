@@ -111,7 +111,7 @@ struct Config {
     bool trace = false;
     bool debug = false;           // stats || trace: the one flag the hot helpers test
     int32_t safepoint_reload = 64;
-    uint32_t max_chunk_bytes = 16384;  // larger bytecode is not attempted at all
+    uint32_t max_chunk_bytes = 1u << 20;  // larger bytecode is not attempted at all
     uint32_t max_step_percent = 10;   // refuse a chunk that is more than this share plain steps
     uint32_t max_call_percent = 6;    // refuse a chunk whose calls are more than this share of its instructions
     uint32_t mode = 1;             // 1: functions with loops only (default), 0: any hot function
@@ -1651,7 +1651,8 @@ bool Compiler::decode() {
         const uint8_t raw = code[pc];
         if (raw >= static_cast<uint8_t>(Op::kCount)) return fail("invalid opcode");
         const Op op = static_cast<Op>(raw);
-        if (op_unsupported(op)) return fail("suspending opcode");
+        // (Suspending opcodes are compiled as a way out: the interpreter carries on there.)
+        if (op == Op::JumpLong) return fail("a function too long for the tiers");
         const uint32_t len = 1 + static_cast<uint32_t>(op_operand_bytes(op));
         if (pc + len > code_size_) return fail("truncated instruction");
         insn_at_[pc] = static_cast<int32_t>(insns_.size());
@@ -1674,7 +1675,10 @@ bool Compiler::decode() {
     }
     if (chunk_.handlers) {
         for (const HandlerEntry& h : *chunk_.handlers) {
-            if (h.genreturn_pc >= 0) return fail("generator return pad");
+            if (h.genreturn_pc >= 0) {
+                if (h.genreturn_pc >= static_cast<int32_t>(code_size_) || insn_at_[h.genreturn_pc] < 0) return fail("bad handler target");
+                is_target_[h.genreturn_pc] = 1;
+            }
             if (h.handler_pc >= code_size_ || insn_at_[h.handler_pc] < 0) return fail("bad handler target");
             is_target_[h.handler_pc] = 1;
         }
@@ -2331,6 +2335,12 @@ void Compiler::emit_insn(size_t idx) {
     const bool bool_known = was_bool && !is_target_[in.pc];
 
     auto step_only = [&]() { emit_step(in); };
+    if (op_unsupported(op)) {
+        spill_acc();
+        a_.mov_imm32(RAX, in.pc);
+        a_.jmp(exit_bail_pc_);
+        return;
+    }
     switch (op) {
     case Op::StaLookup:
         emit_fast_inline(in, reinterpret_cast<const void*>(&fast_sta_lookup), 0, false, -1);
@@ -2359,8 +2369,8 @@ void Compiler::emit_insn(size_t idx) {
     case Op::Star: if (!reg_ok(code[in.pc + 1])) { fail("register"); return; } a_.mov_store(reg_mem(code[in.pc + 1]), R13); break;
     case Op::Mov:
         if (!reg_ok(code[in.pc + 1]) || !reg_ok(code[in.pc + 2])) { fail("register"); return; }
-        a_.mov_load(RAX, reg_mem(code[in.pc + 2]));
-        a_.mov_store(reg_mem(code[in.pc + 1]), RAX);
+        a_.mov_load(RAX, reg_mem(code[in.pc + 1]));
+        a_.mov_store(reg_mem(code[in.pc + 2]), RAX);
         break;
     case Op::LdarStar:
         if (!reg_ok(code[in.pc + 1]) || !reg_ok(code[in.pc + 2])) { fail("register"); return; }
