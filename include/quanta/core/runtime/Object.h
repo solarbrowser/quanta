@@ -140,6 +140,9 @@ public:
     // through the iterator protocol (an iterator object plus a result object
     // and a next() call per element). See Object.cpp for what clears it.
     static bool array_iterator_protector_intact();
+    // Whether closing an iterator that is this array does nothing: true when it is an Array of the running realm whose
+    // `return` is nowhere to be found, neither on it nor on the chain an Array Iterator would look it up on.
+    static bool array_close_is_noop(const Object* a);
     // Registered once per realm by Iterator's setup so a later write to its
     // %ArrayIteratorPrototype%.next can be recognised as invalidating.
     static void watch_array_iterator_prototype(Object* proto);

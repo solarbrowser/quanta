@@ -108,6 +108,9 @@ public:
     // and instanceof keep thread-wide flags instead, because their fast paths do not
     // check which realm an object came from.
     Object* watched_array_iterator_proto = nullptr;
+    // %ArrayIteratorPrototype%, %IteratorPrototype%, %Array.prototype% and %Object.prototype%, once they were seen to hold no
+    // "return" (see Object::array_close_is_noop): a write of that name to any of them clears the thread-wide flag.
+    Object* return_watch[4] = {};
     Object* watched_regexp_proto = nullptr;
     Object* watched_regexp_ctor = nullptr;      // %RegExp%: its Symbol.species is read by split (and watched with the prototype)
     // What the watched prototype holds under Symbol.match, matchAll, replace, search and split while regexp_proto_intact: a String method given a pattern reads these
