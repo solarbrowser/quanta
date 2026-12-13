@@ -647,6 +647,8 @@ private:
     bool ctor_plan(Function* fn, Graph::CtorPlan& plan, uint32_t& insns, bool make_desc);
     bool block_is_cold(int32_t fi, int32_t blk) const;
     bool native_call(const Insn& in);
+    void map_scopes(Func& fx);
+    int scope_slot(Func& fx, uint32_t pc, const std::string* key);
     int typed_kind(uint32_t fb_pc) const;
     bool plain_keyed(uint32_t fb_pc) const;
     bool call_fn(const Insn& in);
@@ -1241,6 +1243,34 @@ inline bool Builder::translate(const Insn& in, bool& ended) {
     return config().rt && generic_op(in);
 }
 
+// Which block scope each instruction runs in, by walking the code in order (the scopes nest as the code does; a name looked up in the wrong one is told by the
+// key check at run time).
+inline void Builder::map_scopes(Func& fx) {
+    fx.scope_of.assign(fx.insns.size(), -1);
+    std::vector<int16_t> st;
+    for (size_t k = 0; k < fx.insns.size(); k++) {
+        fx.scope_of[k] = st.empty() ? int16_t(-1) : st.back();
+        const Op o = static_cast<Op>(fx.insns[k].op);
+        if (o == Op::EnterLoopEnv) st.push_back(static_cast<int16_t>(read_u16(fx.chunk->code.data(), fx.insns[k].pc + 1)));
+        else if (o == Op::ExitLoopEnv && !st.empty()) st.pop_back();
+    }
+}
+
+// The entry of `key` in the scope the instruction at `pc` runs in, as the compiler laid that scope's names out, or -1. Whoever uses it compares the entry's key.
+inline int Builder::scope_slot(Func& fx, uint32_t pc, const std::string* key) {
+    if (!fx.chunk->env) return -1;
+    if (fx.scope_of.empty()) map_scopes(fx);
+    const int32_t sc = fx.scope_of[fx.insn_at[pc]];
+    if (sc >= 0) {
+        const auto& keys = loop_env_keys_for(*fx.chunk, static_cast<uint16_t>(sc));
+        for (size_t i = 0; i < keys.size() && i < JitEnvLayout::kMaxSlots; i++) if (keys[i] == key) return static_cast<int>(i);
+    } else {
+        const auto& plan = fx.chunk->env->env_seed_plan;
+        for (size_t i = 0; i < plan.size() && i < JitEnvLayout::kMaxSlots; i++) if (plan[i].key == key) return static_cast<int>(i);
+    }
+    return -1;
+}
+
 inline bool Builder::translate_fast(const Insn& in, bool& ended) {
     const uint8_t* code = F().chunk->code.data();
     const Op op = static_cast<Op>(in.op);
@@ -1564,7 +1594,10 @@ inline bool Builder::translate_fast(const Insn& in, bool& ended) {
         const bool fused = op == Op::LdaEnvStar;
         const uint32_t nidx = u16(pc + 1), dst = fused ? reg(pc + 3) : 0;
         if ((fused && !ok_reg(dst)) || nidx >= F().chunk->names.size()) return false;
-        const int32_t v = guarded(K::LoadEnvName, Rep::Tagged, eo ? tagged(value(static_cast<uint32_t>(F().cur_env_var))) : -1, -1, 0, reinterpret_cast<uint64_t>(F().chunk->names[nidx]));
+        // The name's place in the innermost scope is where the compiler laid that scope's names out, whether or not it predicted a slot for the name (one bound
+        // in several blocks gets none). The entry's key is compared, so a wrong place costs a lookup by name and nothing else; an outer scope is not guessed at.
+        const int slot = cf_ == 0 ? scope_slot(F(), pc, F().chunk->names[nidx]) : -1;
+        const int32_t v = guarded(slot >= 0 ? K::LoadEnv : K::LoadEnvName, Rep::Tagged, eo ? tagged(value(static_cast<uint32_t>(F().cur_env_var))) : -1, -1, slot >= 0 ? static_cast<uint32_t>(slot) : 0, reinterpret_cast<uint64_t>(F().chunk->names[nidx]));
         set(acc(), v);
         if (fused) set(dst, v);
         return true;
@@ -1583,7 +1616,10 @@ inline bool Builder::translate_fast(const Insn& in, bool& ended) {
             // (the root's own current environment, whichever it is: by name, since a block scope may be open)
             const uint32_t nidx0 = u16(pc + 1);
             if (nidx0 >= F().chunk->names.size()) return false;
-            guarded(K::InitEnvName, Rep::None, tagged(value(acc())), -1, 0, reinterpret_cast<uint64_t>(F().chunk->names[nidx0]));
+            const std::string* key0 = F().chunk->names[nidx0];
+            const int at = scope_slot(F(), pc, key0);
+            if (at >= 0) guarded(K::StoreEnv, Rep::None, tagged(value(acc())), -1, static_cast<uint32_t>(at) | 0x20000u, reinterpret_cast<uint64_t>(key0));
+            else guarded(K::InitEnvName, Rep::None, tagged(value(acc())), -1, 0, reinterpret_cast<uint64_t>(key0));
             return true;
         }
         if (cf_ == 0 || F().cur_env_var < 0 || !F().chunk->env) { if (config().log) std::fprintf(stderr, "[opt] StaEnvInit: cf %d env_var %d\n", cf_, F().env_var); return false; }
@@ -3086,15 +3122,7 @@ inline int32_t Builder::make_instance(int32_t fi, const Insn& call, Function* ta
     g_.funcs[ci].entry_block = g_.funcs[ci].block_at[0];
     if (env_callee || block_callee) {
         // Which block scope each instruction runs in, by walking the code in order (the scopes nest as the code does; a name looked up in the wrong one is told by the key check at run time).
-        Func& fx = g_.funcs[ci];
-        fx.scope_of.assign(fx.insns.size(), -1);
-        std::vector<int16_t> st;
-        for (size_t k = 0; k < fx.insns.size(); k++) {
-            fx.scope_of[k] = st.empty() ? int16_t(-1) : st.back();
-            const Op o = static_cast<Op>(fx.insns[k].op);
-            if (o == Op::EnterLoopEnv) st.push_back(static_cast<int16_t>(read_u16(fx.chunk->code.data(), fx.insns[k].pc + 1)));
-            else if (o == Op::ExitLoopEnv && !st.empty()) st.pop_back();
-        }
+        map_scopes(g_.funcs[ci]);
     }
     // Returns continue after the call.
     for (size_t bi = first; bi < g_.b.size(); bi++) {
@@ -3959,10 +3987,11 @@ inline void Builder::hoist_invariants() {
                 if (nd.dead) continue;
                 switch (nd.op) {
                 case K::Step: case K::StepExit: case K::CallNative: case K::CallFn: case K::Rt: case K::FrameOp: case K::LoadElemPlain: case K::StoreElemPlain: case K::NewLiteral: case K::NewObject: case K::NewArray: case K::NewArrayConst: opaque = true; break;
-                case K::StoreEnv: env_store = true; break;
+                case K::StoreEnv: case K::NewBlockEnv: case K::AdvanceEnv: env_store = true; break;      // (a new block environment answers the next read with other bindings)
                 case K::StoreLookup: env_store = true; slot_store = true; if (nd.imm2) lookup_names.push_back(nd.imm2); else named_store = true; break;
                 case K::StoreSlot: case K::StoreTrans: slot_store = true; named_store = true; break;
-                case K::StoreEnvName: case K::InitEnvName: case K::LoadEnvName: case K::IterElem: case K::Trap: named_store = true; break;
+                case K::StoreEnvName: case K::InitEnvName: env_store = true; named_store = true; break;
+                case K::LoadEnvName: case K::IterElem: case K::Trap: named_store = true; break;
                 case K::StoreElem: case K::StoreTyped: case K::DefineElem: elem_store = true; break;
                 case K::StoreReg: case K::StoreAcc: reg_store = true; break;
                 default: break;
@@ -4782,8 +4811,8 @@ inline void Builder::cse() {
         default: return 0;
         }
     };
-    auto breaks_bindings = [](K op) {   // what can assign to an environment slot or run script that can
-        return op == K::Step || op == K::StoreEnv || op == K::StoreLookup || op == K::CallNative || op == K::CallFn || op == K::Rt || op == K::FrameOp || op == K::LoadElemPlain || op == K::StoreElemPlain;
+    auto breaks_bindings = [](K op) {   // what can assign to an environment slot, change which environment a slot is read from, or run script that can
+        return op == K::Step || op == K::StoreEnv || op == K::StoreEnvName || op == K::InitEnvName || op == K::NewBlockEnv || op == K::AdvanceEnv || op == K::StoreLookup || op == K::CallNative || op == K::CallFn || op == K::Rt || op == K::FrameOp || op == K::LoadElemPlain || op == K::StoreElemPlain;
     };
     auto breaks_guards = [](K op) {   // what can change an object's shape, density or prototype
         return op == K::Step || op == K::CallNative || op == K::CallFn || op == K::Rt || op == K::FrameOp || op == K::LoadElemPlain || op == K::StoreElemPlain;
@@ -8005,7 +8034,11 @@ inline void Emitter::emit_node(int32_t id) {
         Label& dl = deopt_label(n.state);
         Label& via_ctx = new_label();
         Label& have = new_label();
-        Label& slow = (store || from_fn) ? dl : new_label();   // a load that misses its slot asks the runtime to find the binding
+        // aux bit 17: the store initializes the binding (it may be uninitialized, or a constant)
+        const bool init_store = store && (n.aux & 0x20000) != 0;
+        // A load that misses its slot asks the runtime to find the binding, and so does the first store into the running scope, whose slot is only laid out.
+        const bool soft_init = init_store && !from_fn;
+        Label& slow = ((store && !soft_init) || from_fn) ? dl : new_label();
         Label& done = new_label();
         const Reg v = store ? use_g(n.a, RDX) : RDX;
         if (from_fn) {
@@ -8052,8 +8085,6 @@ inline void Emitter::emit_node(int32_t id) {
         a_.mov_imm64(R11, n.imm);
         a_.cmp_load(R11, mem(base, disp + static_cast<int32_t>(JitEnvLayout::key())));
         a_.jcc(CC_NE, slow);
-        // aux bit 17: the store initializes the binding (it may be uninitialized, or a constant)
-        const bool init_store = store && (n.aux & 0x20000) != 0;
         if (!init_store) {
             a_.cmp8_mem_imm(mem(base, disp + static_cast<int32_t>(JitEnvLayout::initialized())), 0);
             a_.jcc(CC_E, slow);
@@ -8066,6 +8097,22 @@ inline void Emitter::emit_node(int32_t id) {
             a_.mov_store(mem(base, disp + static_cast<int32_t>(JitEnvLayout::value())), v);
             if (init_store) a_.mov_store8_imm(mem(base, disp + static_cast<int32_t>(JitEnvLayout::initialized())), 1);
             emit_env_barrier_check(n.a, v);
+            if (soft_init) {
+                a_.bind(done);
+                const uint64_t key = n.imm;
+                cold_.push_back([this, &slow, &done, key, v]() {
+                    a_.bind(slow);
+                    int32_t bytes;
+                    save_live(bytes);
+                    a_.mov(abi::A3, v);
+                    a_.mov_imm64(abi::A2, key);
+                    a_.mov_imm64(abi::A1, 0);
+                    a_.mov(abi::A0, RBX);
+                    call_c(reinterpret_cast<const void*>(&helper_env_init_by));
+                    restore_live(bytes);
+                    a_.jmp(done);
+                });
+            }
         } else {
             const Reg d = def_g(id, RDX);
             a_.mov_load(d, mem(base, disp + static_cast<int32_t>(JitEnvLayout::value())));
