@@ -2634,9 +2634,12 @@ int osr_try(Frame& f, uint32_t target_pc, const Value& acc);
 void opt_note_call(const BytecodeChunk& chunk, Frame& callee);
 int opt_fn_enter(Frame& f);
 constexpr uint8_t kOptEntryOp = 0xFE;
+// In JitCode::resume_code, the instruction after a call: the compiled code takes the frame back (h_JitResume, Jit.inc).
+constexpr uint8_t kJitResumeOp = 0xFD;
 // osr_try answered 3: the frame the interpreter goes on in (the optimizing tier rebuilt the frames of the callees it had inlined).
 inline thread_local Frame* g_osr_target = nullptr;
 
+QUANTA_HANDLER Value h_JitResume(HANDLER_PARAMS);      // (Jit.inc)
 extern const std::array<Handler, 256> kHandlers;
 
 // Sets the first `used` registers of a 32-register bank to undefined, four at a time (the
@@ -11233,6 +11236,7 @@ constexpr std::array<Handler, 256> make_handler_table() {
     for (auto& e : t) e = &h_invalid;
     t[static_cast<uint8_t>(Op::Ldar)]          = &h_Ldar;
     t[kOptEntryOp] = &h_OptEntry;
+    t[kJitResumeOp] = &h_JitResume;
     t[static_cast<uint8_t>(Op::Star)]          = &h_Star;
     t[static_cast<uint8_t>(Op::Mov)]           = &h_Mov;
     t[static_cast<uint8_t>(Op::LdarStar)]      = &h_LdarStar;
@@ -11513,6 +11517,7 @@ Value run_entered_frame(Frame& cf, Frame* start) {
 #ifndef QUANTA_JIT_ENABLED
 // No baseline JIT for this target: every chunk stays with the interpreter.
 QUANTA_HANDLER Value h_RunCompiledFrame(HANDLER_PARAMS) { [[clang::musttail]] return kHandlers[code[pc]](f, pc, acc, regs, code); }
+QUANTA_HANDLER Value h_JitResume(HANDLER_PARAMS) { [[clang::musttail]] return kHandlers[f.chunk->code[pc]](f, pc, acc, regs, code); }
 namespace jit {
 inline void consider(const BytecodeChunk& chunk) noexcept { chunk.jit_state = 2; }
 inline Value run(Frame& f, JitCode*) { return run_dispatch(f); }
@@ -11526,6 +11531,7 @@ int opt_fn_enter(Frame&) { return 0; }
 void bl_consider(const BytecodeChunk& chunk) noexcept { jit::consider(chunk); }
 #ifdef QUANTA_JIT_ENABLED
 QUANTA_HANDLER Value h_RunCompiledFrame(HANDLER_PARAMS) { [[clang::musttail]] return jit::run_compiled_frame(f, pc, acc, regs, code); }
+QUANTA_HANDLER Value h_JitResume(HANDLER_PARAMS) { [[clang::musttail]] return jit::resume_compiled_frame(f, pc, acc, regs, code); }
 #endif
 
 // Where a frame starts or resumes: in generated code when the chunk has any.

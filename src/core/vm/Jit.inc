@@ -113,8 +113,8 @@ struct Config {
     int32_t safepoint_reload = 64;
     uint32_t max_chunk_bytes = 1u << 20;  // larger bytecode is not attempted at all
     uint32_t max_step_percent = 10;   // refuse a chunk that is more than this share plain steps
-    uint32_t max_call_percent = 6;    // refuse a chunk whose calls are more than this share of its instructions
-    uint32_t mode = 1;             // 1: functions with loops only (default), 0: any hot function
+    uint32_t max_call_percent = 100;  // refuse a chunk whose calls are more than this share of its instructions
+    uint32_t mode = 0;             // 0: any hot function (default), 1: functions with loops only
     uint32_t max_slow_per_entry = 10;
     uint32_t threshold = 6;        // calls before a loop-free function is compiled
     const char* dump_dir = nullptr;
@@ -1639,6 +1639,7 @@ private:
     void emit_set_keyed(const Insn& in, size_t idx);
     void emit_get_keyed(const Insn& in, size_t idx);
     void emit_this(const Insn& in, size_t idx, bool fused);
+    bool suspends_ = false;      // the body has a yield or an await
 };
 
 bool Compiler::decode() {
@@ -1653,6 +1654,7 @@ bool Compiler::decode() {
         const Op op = static_cast<Op>(raw);
         // (Suspending opcodes are compiled as a way out: the interpreter carries on there.)
         if (op == Op::JumpLong) return fail("a function too long for the tiers");
+        if (op_unsupported(op)) suspends_ = true;
         const uint32_t len = 1 + static_cast<uint32_t>(op_operand_bytes(op));
         if (pc + len > code_size_) return fail("truncated instruction");
         insn_at_[pc] = static_cast<int32_t>(insns_.size());
@@ -1672,6 +1674,10 @@ bool Compiler::decode() {
         const int64_t target = static_cast<int64_t>(in.pc) + in.len + i16(in.pc + pos);
         if (target < 0 || target >= code_size_ || insn_at_[target] < 0) return fail("bad branch target");
         is_target_[target] = 1;
+    }
+    for (const Insn& in : insns_) {
+        const Op op = static_cast<Op>(in.op);
+        if ((op == Op::Call || op == Op::CallResolved || op == Op::CallViaFunctionCall) && in.pc + in.len < code_size_) is_target_[in.pc + in.len] = 1;
     }
     if (chunk_.handlers) {
         for (const HandlerEntry& h : *chunk_.handlers) {
@@ -2196,6 +2202,18 @@ void Compiler::emit_set_keyed(const Insn& in, size_t idx) {
 
 void Compiler::emit_call(const Insn& in, uint32_t kind) {
     const uint32_t next = in.pc + in.len;
+    // The interpreter makes the call, the way it makes its own (no C++ between the two frames), and comes back in at the next instruction. Not in a body that
+    // can be suspended: its frame is saved and restored around a yield, which the way back does not survive.
+    if (next < code_size_ && !suspends_) {
+        jc_->resume_code[next] = kJitResumeOp;
+        spill_acc();
+        a_.mov_store32_imm(mem(RBX, kOffPc), in.pc);
+        a_.mov_imm64(RAX, reinterpret_cast<uint64_t>(jc_->resume_code.data()));
+        a_.mov_store(mem(RBX, static_cast<int32_t>(offsetof(Frame, code))), RAX);
+        a_.mov_store8_imm(mem(RBX, static_cast<int32_t>(offsetof(Frame, inline_ok))), 1);
+        a_.jmp(exit_bail_);
+        return;
+    }
     spill_acc();
     a_.mov(abi::A0, RBX);
     a_.mov_imm32(abi::A1, in.pc);
@@ -2708,6 +2726,7 @@ std::unique_ptr<JitCode, JitCodeDeleter> Compiler::compile(const char*& why) {
 
     lbl_.resize(insns_.size());
     for (auto& l : lbl_) l = &new_label();
+    jc->resume_code.assign(chunk_.code.data(), chunk_.code.data() + code_size_);
 
     emit_prologue();
     for (size_t i = 0; i < insns_.size(); i++) {
@@ -2969,6 +2988,7 @@ bool tally(JitCode* jc) noexcept {
 // the rest to the interpreter.
 [[gnu::always_inline]] inline Value run(Frame& f, JitCode* jc) {
     if (__builtin_expect(jc->disabled || !jc->entry, 0)) return run_dispatch(f);
+    if (f.pc == 0 && f.code != f.chunk->code.data()) return run_dispatch(f);      // (the optimizing tier's entry stop comes first)
     if (__builtin_expect(((++jc->entries) & 1023) == 0, 0) && tally(jc)) return run_dispatch(f);
     if (__builtin_expect(f.pc == 0 && jc->owner_thread == &g_thread_marker, 1)) {
         const uint64_t status = jc->entry(&f, jc, jc->rt.base + jc->start_off);
@@ -2989,9 +3009,37 @@ bool tally(JitCode* jc) noexcept {
 // A stackless frame the interpreter has just made for a chunk that has generated code (the callee of an interpreter call): its code runs on that frame, as it does on the
 // one run() makes. Whatever the code leaves to the interpreter, the interpreter carries on with, since the frame is an ordinary stackless one: it returns to its caller
 // through h_ReturnInline either way.
+QUANTA_HANDLER Value run_compiled_frame(HANDLER_PARAMS);
+
+// kJitResumeOp: a call generated code handed to the interpreter has returned, and the code takes the frame back.
+QUANTA_HANDLER Value resume_compiled_frame(HANDLER_PARAMS) {
+    JitCode* cj = f.chunk->jit.get();
+    if (UNLIKELY(!cj || !cj->entry || cj->disabled || cj->owner_thread != &g_thread_marker || cj->native_off[pc] == 0))
+        [[clang::musttail]] return kHandlers[f.chunk->code[pc]](f, pc, acc, regs, code);
+    f.pc = pc;
+    f.acc = acc;
+    f.inline_ok = false;
+    const uint64_t status = cj->entry(&f, cj, cj->rt.base + cj->native_off[pc]);
+    f.inline_ok = true;
+    if (LIKELY(status == kExitFinished)) {
+        if (UNLIKELY(f.ctx->has_exception()) && f.caller) {
+            Frame* const caller = f.caller;
+            inline_frame_pop(f);
+            [[clang::musttail]] return h_ExceptionAt(*caller, caller->instr_pc, Value(), caller->regs, caller->code);
+        }
+        [[clang::musttail]] return h_Return(f, 0, f.acc, f.regs, f.code);
+    }
+    if (status == kExitRethrow) {
+        rethrow_pending_exception();
+        [[clang::musttail]] return h_Return(f, 0, Value(), f.regs, f.code);
+    }
+    [[clang::musttail]] return kHandlers[f.code[f.pc]](f, f.pc, f.acc, f.regs, f.code);       // kExitBail
+}
+
 QUANTA_HANDLER Value run_compiled_frame(HANDLER_PARAMS) {
     JitCode* cj = f.chunk->jit.get();
-    if (UNLIKELY(!cj || !cj->entry || cj->disabled || cj->owner_thread != &g_thread_marker || ((++cj->entries) & 1023) == 0 && tally(cj)))
+    // (A frame whose code is not the chunk's own starts at the optimizing tier's entry stop: the tier is watching this function, or has a unit for it.)
+    if (UNLIKELY(code != f.chunk->code.data() || !cj || !cj->entry || cj->disabled || cj->owner_thread != &g_thread_marker || ((++cj->entries) & 1023) == 0 && tally(cj)))
         [[clang::musttail]] return kHandlers[code[pc]](f, pc, acc, regs, code);
     f.pc = 0;
     f.acc = Value();

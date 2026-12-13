@@ -151,6 +151,8 @@ struct JitCode {
     // identical to the chunk's own, except that a stop byte is written over the
     // instruction the step must end at (see jit_step).
     std::vector<uint8_t> code_copy;
+    // The bytecode the interpreter runs after generated code has handed it a call: the instruction after each call is kJitResumeOp, which goes back in.
+    std::vector<uint8_t> resume_code;
     std::vector<uint32_t> native_off;
     std::vector<JitIC> ics;
     std::vector<uint32_t> handler_pcs;
