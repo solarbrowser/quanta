@@ -29,6 +29,17 @@ class Environment;
 class Error;
 class ExecContextScope;
 
+// What belongs to the call that is running rather than to the realm: whose `this` it is, what it was constructed with, how its code is to be read.
+// A Context points at the one in force; a call that changes any of it brings its own and puts the pointer back (CallStateScope).
+struct CallState {
+    Value this_value;
+    Value new_target;
+    bool strict = false;
+    bool arrow = false;                 // an arrow's body: no `arguments`, `super` and new.target of its own
+    bool this_needs_super = false;      // derived class constructor: reading `this` before super() throws
+    bool in_constructor_call = false;
+};
+
 class Context {
     friend struct JitEnvLayout;   // the baseline JIT reads lexical_environment_ directly
     friend struct JitCallLayout;  // ... and the flag bits and the file name a direct call of generated code asks of it
@@ -66,9 +77,7 @@ private:
     bool has_return_value_ : 1 = false;
     bool has_break_ : 1 = false;
     bool has_continue_ : 1 = false;
-    bool is_in_constructor_call_ : 1 = false;
     bool super_called_ : 1 = false;
-    bool this_needs_super_ : 1 = false;  // derived class ctor: accessing 'this' before super() throws
     // Set when a native call reused this exact context (Function.cpp's
     // is_native_ branch), or when this context was captured as a Generator's
     // outer_context_ / an AsyncFunction's Promise::context_ -- both bypass
@@ -84,11 +93,9 @@ private:
     // function, so call() can tell "I'm the construct invocation" apart from a plain call
     // made from inside that constructor's body (which must see new.target == undefined).
     bool pending_construct_call_ : 1 = false;
-    bool strict_mode_ : 1 = false;
     bool in_param_eval_ : 1 = false;
     bool is_direct_eval_call_ : 1 = false;
     bool eval_arguments_conflict_ : 1 = false;
-    bool is_arrow_function_context_ : 1 = false;
     bool in_class_field_init_ : 1 = false;
     bool last_construct_explicit_return_ : 1 = false;  // see last_construct_explicit_return()
     bool last_super_override_needs_reparent_ : 1 = false;  // see last_super_override_needs_reparent()
@@ -106,7 +113,8 @@ private:
 
     Environment* lexical_environment_;
     Environment* variable_environment_;
-    Value this_value_;
+    CallState own_call_;
+    CallState* call_ = &own_call_;
 
     mutable int execution_depth_;
     static const int max_execution_depth_ = 500;
@@ -169,7 +177,6 @@ private:
 
     Object* last_super_override_ = nullptr;  // comparison-only, see last_super_override()
     Environment* owned_env_ = nullptr;  // see set_owned_env()
-    Value new_target_;
 
     // The realm's own persistent GlobalEnvironmentRecord declarative part
     // (Type::Global only; null on every other Context type -- see
@@ -251,16 +258,17 @@ public:
         type_ = Type::Function;
         state_ = State::Running;
         has_exception_ = false; has_return_value_ = false; has_break_ = false;
-        has_continue_ = false; is_in_constructor_call_ = false; super_called_ = false;
-        this_needs_super_ = false; exposed_to_escape_ = false;
-        pending_construct_call_ = false; strict_mode_ = false; in_param_eval_ = false;
+        has_continue_ = false; super_called_ = false;
+        exposed_to_escape_ = false;
+        pending_construct_call_ = false; in_param_eval_ = false;
         is_direct_eval_call_ = false; eval_arguments_conflict_ = false;
-        is_arrow_function_context_ = false; in_class_field_init_ = false;
-        this_value_ = parent->this_value_;
+        in_class_field_init_ = false;
+        own_call_ = CallState{};
+        own_call_.this_value = parent->call_->this_value;
+        call_ = &own_call_;
         global_object_ = parent->global_object_;
         current_exception_ = Value();
         return_value_ = Value();
-        new_target_ = Value();
         import_meta_ = Value();
         engine_ = engine;
         current_filename_ = parent->current_filename_;
@@ -293,8 +301,8 @@ public:
     void set_in_param_eval(bool v) { in_param_eval_ = v; }
     bool is_direct_eval_call() const { return is_direct_eval_call_; }
     void set_direct_eval_call(bool v) { is_direct_eval_call_ = v; }
-    bool is_arrow_function_context() const { return is_arrow_function_context_; }
-    void set_arrow_function_context(bool v) { is_arrow_function_context_ = v; }
+    bool is_arrow_function_context() const { return call_->arrow; }
+    void set_arrow_function_context(bool v) { call_->arrow = v; }
     bool has_eval_arguments_conflict() const { return eval_arguments_conflict_; }
     void set_eval_arguments_conflict(bool v) { eval_arguments_conflict_ = v; }
     const std::unordered_set<std::string>& get_eval_param_names() const {
@@ -316,8 +324,8 @@ public:
     const std::string& get_current_filename() const { return *current_filename_; }
     void set_current_filename(const std::string& filename) { current_filename_ = Shape::intern(filename); }
     
-    bool is_strict_mode() const { return strict_mode_; }
-    void set_strict_mode(bool strict) { strict_mode_ = strict; }
+    bool is_strict_mode() const { return call_->strict; }
+    void set_strict_mode(bool strict) { call_->strict = strict; }
 
     Object* get_global_object() const { return global_object_; }
     // The global `this` value: the realm's WindowProxy if the host gave it one, otherwise the global object.
@@ -328,17 +336,23 @@ public:
     void set_global_object(Object* global);
 
     Object* get_this_binding() const {
-        return (this_value_.is_object() || this_value_.is_function())
-            ? this_value_.as_object() : nullptr;
+        return (call_->this_value.is_object() || call_->this_value.is_function())
+            ? call_->this_value.as_object() : nullptr;
     }
     void set_this_binding(Object* this_obj) {
-        this_value_ = this_obj ? Value(this_obj) : Value();
+        call_->this_value = this_obj ? Value(this_obj) : Value();
     }
     // The receiver as it really is, primitive included. `this` is a frame's
     // own state, not a scope-chain binding, so the binding API below routes
     // the name straight here.
-    const Value& get_this_value() const { return this_value_; }
-    void set_this_value(const Value& v) { this_value_ = v; }
+    const Value& get_this_value() const { return call_->this_value; }
+    void set_this_value(const Value& v) { call_->this_value = v; }
+    CallState& call_state() { return *call_; }
+    CallState* swap_call_state(CallState* next) {
+        CallState* was = call_;
+        call_ = next;
+        return was;
+    }
 
     Environment* get_lexical_environment() const { return lexical_environment_; }
     // The env created FOR this context (function/eval env); dies with the
@@ -488,12 +502,12 @@ public:
         ensure_loop_labels().next_statement_label = label;
     }
 
-    bool is_in_constructor_call() const { return is_in_constructor_call_; }
-    void set_in_constructor_call(bool value) { is_in_constructor_call_ = value; }
+    bool is_in_constructor_call() const { return call_->in_constructor_call; }
+    void set_in_constructor_call(bool value) { call_->in_constructor_call = value; }
     bool was_super_called() const { return super_called_; }
     void set_super_called(bool value) { super_called_ = value; }
-    bool this_needs_super() const { return this_needs_super_; }
-    void set_this_needs_super(bool v) { this_needs_super_ = v; }
+    bool this_needs_super() const { return call_->this_needs_super; }
+    void set_this_needs_super(bool v) { call_->this_needs_super = v; }
     // Identity of the object super() swapped `this` to (return-override), used
     // only for pointer comparison in Function::construct -- never dereferenced,
     // so it needs no GC trace.
@@ -528,8 +542,8 @@ public:
     bool last_super_override_needs_reparent() const { return last_super_override_needs_reparent_; }
     void set_last_super_override_needs_reparent(bool v) { last_super_override_needs_reparent_ = v; }
 
-    Value get_new_target() const { return new_target_; }
-    void set_new_target(const Value& val) { new_target_ = val; }
+    Value get_new_target() const { return call_->new_target; }
+    void set_new_target(const Value& val) { call_->new_target = val; }
 
     void set_pending_construct_call(bool v) { pending_construct_call_ = v; }
     bool has_pending_construct_call() const { return pending_construct_call_; }

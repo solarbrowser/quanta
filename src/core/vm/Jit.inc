@@ -222,19 +222,12 @@ bool selfcheck() {
     }
     // Layout of Context's this_needs_super_ bitfield: set it on a zeroed
     // buffer and see which single bit moved.
-    {
-        alignas(Context) unsigned char buf[sizeof(Context)];
-        std::memset(buf, 0, sizeof(buf));
-        Context* c = reinterpret_cast<Context*>(buf);
-        c->set_this_needs_super(true);
-        size_t where = 0; int changed = 0; uint8_t mask = 0;
-        for (size_t i = 0; i < sizeof(buf); i++) if (buf[i]) { changed++; where = i; mask = buf[i]; }
-        if (changed == 1 && mask != 0 && (mask & (mask - 1)) == 0) {
-            g_cfg.this_needs_super_inline = true;
-            g_cfg.this_needs_super_off = where;
-            g_cfg.this_needs_super_mask = mask;
-        }
-    }
+    // The flags of the call in force are bytes of its CallState, which the context points at.
+    g_cfg.this_needs_super_inline = true;
+    g_cfg.this_needs_super_off = offsetof(CallState, this_needs_super);
+    g_cfg.this_needs_super_mask = 1;
+    g_cfg.strict_off = offsetof(CallState, strict);
+    g_cfg.strict_mask = 1;
     // The same for the other flags a direct call of generated code looks at.
     {
         auto probe = [](auto&& set, size_t& off, uint8_t& mask) {
@@ -246,10 +239,9 @@ bool selfcheck() {
             for (size_t i = 0; i < sizeof(buf); i++) if (buf[i]) { changed++; off = i; mask = buf[i]; }
             return changed == 1 && mask != 0 && (mask & (mask - 1)) == 0;
         };
-        const bool a = probe([](Context& c) { c.set_strict_mode(true); }, g_cfg.strict_off, g_cfg.strict_mask);
         const bool b = probe([](Context& c) { c.set_pending_construct_call(true); }, g_cfg.pending_off, g_cfg.pending_mask);
         const bool d = probe([](Context& c) { JitCallLayout::probe_set_exception(c); }, g_cfg.exc_off, g_cfg.exc_mask);
-        g_cfg.ctx_bits_ok = a && b && d && g_cfg.this_needs_super_inline;
+        g_cfg.ctx_bits_ok = b && d;
     }
     return true;
 }
@@ -1608,11 +1600,12 @@ bool build_stubs() {
         // The context and the callee.
         a.mov_load(R9, mem(RCX, static_cast<int32_t>(offsetof(BlSite, plan))));
         a.mov_load(R10, mem(RBX, static_cast<int32_t>(kOffCtx)));
-        a.test8_mem_imm(mem(R10, static_cast<int32_t>(g_cfg.this_needs_super_off)), g_cfg.this_needs_super_mask);
+        a.mov_load(R11, mem(R10, static_cast<int32_t>(JitCallLayout::ctx_call_state())));
+        a.test8_mem_imm(mem(R11, static_cast<int32_t>(g_cfg.this_needs_super_off)), g_cfg.this_needs_super_mask);
         a.jcc(CC_NE, miss);
         a.test8_mem_imm(mem(R10, static_cast<int32_t>(g_cfg.pending_off)), g_cfg.pending_mask);
         a.jcc(CC_NE, miss);
-        a.movzx8_load(R11, mem(R10, static_cast<int32_t>(g_cfg.strict_off)));
+        a.movzx8_load(R11, mem(R11, static_cast<int32_t>(g_cfg.strict_off)));
         a.and32_imm(R11, g_cfg.strict_mask);
         a.cmp32_load(R11, mem(R9, static_cast<int32_t>(offsetof(BlPlan, strict_expect))));
         a.jcc(CC_NE, miss);
@@ -2612,6 +2605,7 @@ void Compiler::emit_this(const Insn& in, size_t idx, bool fused) {
     a_.cmp8_mem_imm(mem(RBX, kOffThisResolved), 0);
     a_.jcc(CC_E, slow);
     a_.mov_load(RAX, mem(RBX, kOffCtx));
+    a_.mov_load(RAX, mem(RAX, static_cast<int32_t>(JitCallLayout::ctx_call_state())));
     a_.test8_mem_imm(mem(RAX, static_cast<int32_t>(g_cfg.this_needs_super_off)), g_cfg.this_needs_super_mask);
     a_.jcc(CC_NE, slow);
     a_.mov_load(R13, mem(RBX, kOffThisValue));

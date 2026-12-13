@@ -285,6 +285,7 @@ void jit_trace(const JitCode* code, Visitor& v);
 struct JitCallLayout {
     static size_t ctx_lexical_env() { return offsetof(Context, lexical_environment_); }
     static size_t ctx_filename() { return offsetof(Context, current_filename_); }          // const std::string* (what the call stack's frame names)
+    static size_t ctx_call_state() { return offsetof(Context, call_); }                    // CallState*: strict and this_needs_super are bytes of it
     static size_t function_closure_context() { return offsetof(Function, closure_context_); }
     static size_t stack_frames() { return offsetof(CallStack, frames_); }                   // the vector's first word: the frames
     static size_t stack_depth() { return offsetof(CallStack, depth_); }

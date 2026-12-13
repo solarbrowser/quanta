@@ -7836,6 +7836,7 @@ inline void Emitter::emit_node(int32_t id) {
         a_.cmp8_mem_imm(mem(RBX, static_cast<int32_t>(kOffThisResolved)), 0);
         a_.jcc(CC_E, dl);
         a_.mov_load(RCX, mem(RBX, static_cast<int32_t>(kOffCtx)));
+        a_.mov_load(RCX, mem(RCX, static_cast<int32_t>(JitCallLayout::ctx_call_state())));
         a_.test8_mem_imm(mem(RCX, static_cast<int32_t>(g_cfg.this_needs_super_off)), g_cfg.this_needs_super_mask);
         a_.jcc(CC_NE, dl);
         a_.mov_load(d, mem(RBX, static_cast<int32_t>(kOffThisValue)));

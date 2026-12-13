@@ -51,7 +51,7 @@
 namespace Quanta {
 
 #if defined(__GLIBCXX__)
-static_assert(sizeof(Context) == 168);
+static_assert(sizeof(Context) == 184);
 static_assert(sizeof(Environment) == 208);
 #else
 static_assert(sizeof(Context) <= 896);
@@ -99,7 +99,8 @@ void Context::gc_trace(Visitor& v) const {
     // to it.
     v.visit_environment(script_global_lexical_env_);
     v.visit_environment(owned_env_);
-    v.visit(this_value_);
+    v.visit(call_->this_value);
+    v.visit(own_call_.this_value);
     v.visit_object(global_object_);
     if (builtins_) {
         if (builtins_->realm) builtins_->realm->trace(v);
@@ -109,7 +110,8 @@ void Context::gc_trace(Visitor& v) const {
     }
     v.visit(current_exception_);
     v.visit(return_value_);
-    v.visit(new_target_);
+    v.visit(call_->new_target);
+    v.visit(own_call_.new_target);
     v.visit(import_meta_);
 }
 
@@ -189,8 +191,7 @@ Environment* Environment::create(Object* binding_object, Environment* outer, int
 Context::Context(Engine* engine, Type type)
     : type_(type), state_(State::Running),
       has_exception_(false), has_return_value_(false), has_break_(false), has_continue_(false),
-      is_in_constructor_call_(false), super_called_(false), this_needs_super_(false),
-      strict_mode_(false),
+      super_called_(false),
       lexical_environment_(nullptr), variable_environment_(nullptr),
       execution_depth_(0), global_object_(nullptr), current_exception_(),
       return_value_(),
@@ -204,10 +205,9 @@ Context::Context(Engine* engine, Type type)
 Context::Context(Engine* engine, Context* parent, Type type)
     : type_(type), state_(State::Running),
       has_exception_(false), has_return_value_(false), has_break_(false), has_continue_(false),
-      is_in_constructor_call_(false), super_called_(false), this_needs_super_(false),
-      strict_mode_(parent && type != Type::Function ? parent->strict_mode_ : false),
+      super_called_(false),
       lexical_environment_(nullptr), variable_environment_(nullptr),
-      this_value_(parent ? parent->this_value_ : Value()),
+      own_call_{parent ? parent->call_->this_value : Value(), Value(), parent && type != Type::Function ? parent->call_->strict : false},
       execution_depth_(0), global_object_(parent ? parent->global_object_ : nullptr),
       current_exception_(), return_value_(),
       engine_(engine), current_filename_(parent ? parent->current_filename_ : Shape::intern("<unknown>")) {
@@ -290,7 +290,7 @@ bool Context::has_binding(const std::string& name) const {
 }
 
 Value Context::get_binding(const std::string& name) const {
-    if (name == "this") return this_value_;
+    if (name == "this") return call_->this_value;
     if (!check_execution_depth()) {
         const_cast<Context*>(this)->throw_exception(Value(std::string("execution depth exceeded")));
         return Value();
@@ -310,7 +310,7 @@ Value Context::get_binding(const std::string& name) const {
 }
 
 bool Context::set_binding(const std::string& name, const Value& value) {
-    if (name == "this") { this_value_ = value; return true; }
+    if (name == "this") { call_->this_value = value; return true; }
     if (lexical_environment_) {
         return lexical_environment_->set_binding(name, value);
     }
@@ -399,7 +399,7 @@ bool Context::is_strict_const(const std::string& name) const {
 }
 
 bool Context::create_binding(const std::string& name, const Value& value, bool mutable_binding, bool deletable, bool enumerable) {
-    if (name == "this") { this_value_ = value; return true; }
+    if (name == "this") { call_->this_value = value; return true; }
     if (variable_environment_) {
         return variable_environment_->create_binding(name, value, mutable_binding, deletable, enumerable);
     }
@@ -407,7 +407,7 @@ bool Context::create_binding(const std::string& name, const Value& value, bool m
 }
 
 void Context::create_binding_force(const std::string& name, const Value& value) {
-    if (name == "this") { this_value_ = value; return; }
+    if (name == "this") { call_->this_value = value; return; }
     if (variable_environment_) {
         variable_environment_->force_set_binding(name, value);
     }
@@ -894,7 +894,7 @@ void Context::initialize_global_context() {
     // Set before any builtin exists: each native made from here on names it.
     if (builtins_->realm) builtins_->realm->global_ctx = this;
     global_object_ = ObjectFactory::create_object().release();
-    this_value_ = global_object_ ? Value(global_object_) : Value();
+    call_->this_value = global_object_ ? Value(global_object_) : Value();
 
     lexical_environment_ = Environment::create(global_object_, nullptr, 8);
     variable_environment_ = lexical_environment_;
