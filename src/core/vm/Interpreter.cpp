@@ -4683,6 +4683,11 @@ QUANTA_HANDLER Value h_gen_BuildTemplateString(HANDLER_PARAMS) {
                 for (uint8_t i = 0; i < count; i++) {
                     total += regs[start + i].as_string()->str().size();
                 }
+                if (total > String::kMaxBytes) {
+                    ctx.throw_range_error("Invalid string length");
+                    CHECK_EXC();
+                    break;
+                }
                 std::string buf;
                 buf.reserve(total);
                 for (uint8_t i = 0; i < count; i++) {

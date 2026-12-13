@@ -31,6 +31,7 @@ static bool regexp_get_substitution(Context& ctx, const std::string& replacement
         size_t match_start, size_t match_end, const std::string& matched, const std::vector<std::string>& captures,
         const Value& named_groups, std::string& result) {
     for (size_t i = 0; i < replacement.size(); i++) {
+        if (result.size() > String::kMaxBytes) { ctx.throw_range_error("Invalid string length"); return false; }
         if (replacement[i] != '$' || i + 1 >= replacement.size()) { result += replacement[i]; continue; }
         char next = replacement[i + 1];
         if (next == '$') { result += '$'; i++; }
@@ -1145,6 +1146,7 @@ void register_regexp_builtins(Context& ctx) {
                                 if (!regexp_get_substitution(ctx, replace_str, str16_t, ms, me, matched, caps, Value(), repl)) return Value();
                             }
                             if (ms >= last_end) {
+                                if (result.size() + repl.size() + str.size() > String::kMaxBytes) { ctx.throw_range_error("Invalid string length"); return Value(); }
                                 result += cut(last_end, ms);
                                 result += repl;
                                 last_end = me;
@@ -1417,6 +1419,7 @@ void register_regexp_builtins(Context& ctx) {
                     if (!regexp_get_substitution(ctx, replace_str, str16, mi, m_end, mr.matched, caps_str, groups_v, repl))
                         return Value();
                 }
+                if (result.size() + repl.size() > String::kMaxBytes) { ctx.throw_range_error("Invalid string length"); return Value(); }
                 result += repl;
                 last_end = std::min(mi + matched_units, str16.size());
             }

@@ -25,7 +25,7 @@ class String {
     // other, which is why the copy/move/destroy below are all hand-written.
     union {
         mutable std::string data_;
-        struct { String* left; String* right; } cons_;
+        struct { String* left; String* right; size_t bytes; } cons_;
         // A link that carries the rope's last few bytes itself instead of
         // pointing at a cell for them. `s += piece` in a loop appends a
         // handful of bytes at a time and a plain link costs a whole cell no
@@ -34,7 +34,7 @@ class String {
         // cell per append but only starts a new link once the bytes fill up,
         // so the live link count follows the TEXT rather than the number of
         // appends. Sized to fill the union the flat form already needs.
-        struct { String* left; uint8_t len; char bytes[23]; } tail_;
+        struct { String* left; uint32_t left_bytes; uint8_t len; char bytes[19]; } tail_;
         // A view of a byte range of another (flat) string. Cutting a token out
         // of a source, or handing back most of a file with `s.slice(i)`, used
         // to copy the range: for a parser that does it once per function body
@@ -132,7 +132,15 @@ class String {
 
 public:
     // Bytes a link can carry inline; see the tail_ member above.
-    static constexpr size_t kInlineTail = 23;
+    static constexpr size_t kInlineTail = 19;
+    // The longest string there is, in bytes: a longer one is refused with a RangeError where it would be made, instead of taking the machine's memory.
+    static constexpr size_t kMaxBytes = size_t{1} << 29;
+    // The bytes the text has, without flattening a link to count them (a seam that joins two surrogates into one sequence makes the flat text two bytes shorter).
+    [[nodiscard]] size_t byte_size() const noexcept {
+        if (!is_cons_) return data_.size();
+        if (is_slice_) return slice_.length;
+        return is_tail_ ? size_t{tail_.left_bytes} + tail_.len : cons_.bytes;
+    }
 
     // GC cell protocol (see Object.h): heap strings are String-kind cells;
     // stack/value instances never touch these. Rope cons nodes are cells too.
@@ -162,7 +170,7 @@ public:
     explicit String(std::string_view sv);
     explicit String(const char* str);
     // Link nodes — created only via make_concat
-    String(String* left, String* right) noexcept : cons_{left, right} { is_cons_ = true; }
+    String(String* left, String* right) noexcept : cons_{left, right, left->byte_size() + right->byte_size()} { is_cons_ = true; }
     // Slice node -- created only via make_slice, which guarantees a flat
     // parent and a range inside it.
     String(String* parent, uint32_t offset, uint32_t length) noexcept {
@@ -174,6 +182,7 @@ public:
     }
     String(String* left, const char* bytes, size_t len) noexcept {
         tail_.left = left;
+        tail_.left_bytes = static_cast<uint32_t>(left->byte_size());
         tail_.len = static_cast<uint8_t>(len);
         for (size_t i = 0; i < len; ++i) tail_.bytes[i] = bytes[i];
         is_cons_ = true;

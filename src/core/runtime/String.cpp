@@ -4,6 +4,8 @@
  * file, You can obtain one at http://mozilla.org/MPL/2.0/.
  */
 
+#include "quanta/core/runtime/Object.h"
+#include "quanta/core/engine/Context.h"
 #include "quanta/core/runtime/String.h"
 
 namespace Quanta {
@@ -446,6 +448,10 @@ String* String::make_flat_string(std::string&& s) {
 String* String::make_concat(String* a, String* b) {
     if (!a || a->empty()) return b;
     if (!b || b->empty()) return a;
+    if (__builtin_expect(a->byte_size() + b->byte_size() > kMaxBytes, 0) && Object::current_context_) {
+        Object::current_context_->throw_range_error("Invalid string length");
+        return a;
+    }
     // Flatten immediately only when BOTH sides are already flat and combined size is small.
     // Don't call str() on a cons node here — that would defeat the whole purpose.
     if (!a->is_cons_ && !b->is_cons_ && a->data_.size() + b->data_.size() <= CONS_THRESHOLD) {

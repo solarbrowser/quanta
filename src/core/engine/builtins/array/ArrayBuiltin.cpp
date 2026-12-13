@@ -2649,6 +2649,7 @@ void register_array_builtins(Context& ctx, Object* function_prototype) {
                     result += sort_default_to_string(ctx, element);
                     if (ctx.has_exception()) return Value();
                 }
+                if (result.size() > String::kMaxBytes) { ctx.throw_range_error("Invalid string length"); return Value(); }
             }
             return Value(result);
         }, 1);

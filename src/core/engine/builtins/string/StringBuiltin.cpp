@@ -25,6 +25,13 @@
 
 namespace Quanta {
 
+// Whether a result of `bytes` is past the longest string there is; the RangeError is thrown when it is.
+static bool string_too_long(Context& ctx, size_t bytes) {
+    if (bytes <= String::kMaxBytes) return false;
+    ctx.throw_range_error("Invalid string length");
+    return true;
+}
+
 // GetSubstitution: process $$ / $& / $` / $' / $n in a replacement string.
 static std::string apply_substitution(const std::string& replacement, const std::string& str,
         size_t match_pos, const std::string& matched,
@@ -47,6 +54,7 @@ static std::string apply_substitution(const std::string& replacement, const std:
             if (n >= 1 && n <= captures.size()) { result += captures[n-1]; i++; }
             else result += replacement[i];
         } else { result += replacement[i]; }
+        if (result.size() > String::kMaxBytes) break;   // (the caller sees the size and throws)
     }
     return result;
 }
@@ -393,6 +401,7 @@ void register_string_builtins(Context& ctx) {
             size_t str_len = bytes_utf16_length(receiver, str), target = static_cast<size_t>(tl);
             if (target <= str_len) return Value(str);
             size_t pad_need = target - str_len;
+            if (tl > static_cast<double>(String::kMaxBytes) || string_too_long(ctx, pad_need + str.size())) return string_too_long(ctx, String::kMaxBytes + 1), Value();
             std::string padding = build_pad_string(pad_string, pad_need);
             return Value(padding + str);
         }, 1);
@@ -423,6 +432,7 @@ void register_string_builtins(Context& ctx) {
             size_t str_len = bytes_utf16_length(receiver, str), target = static_cast<size_t>(tl);
             if (target <= str_len) return Value(str);
             size_t pad_need = target - str_len;
+            if (tl > static_cast<double>(String::kMaxBytes) || string_too_long(ctx, pad_need + str.size())) return string_too_long(ctx, String::kMaxBytes + 1), Value();
             std::string padding = build_pad_string(pad_string, pad_need);
             return Value(str + padding);
         }, 1);
@@ -882,6 +892,7 @@ void register_string_builtins(Context& ctx) {
                 replacement = apply_substitution(replace_str, str, pos, search);
             }
 
+            if (string_too_long(ctx, str.size() + replacement.size())) return Value();
             return Value(str.substr(0, pos) + replacement + str.substr(pos + search.length()));
         }, 2);
     PropertyDescriptor replace_desc(Value(replace_fn.release()),
@@ -993,6 +1004,7 @@ void register_string_builtins(Context& ctx) {
                 } else {
                     replacement = apply_substitution(replace_str, str, p, search);
                 }
+                if (string_too_long(ctx, result.size() + replacement.size() + str.size() - p)) return Value();
                 result += replacement;
                 end_of_last_match = p + search_len;
             }
@@ -1569,6 +1581,7 @@ void register_string_builtins(Context& ctx) {
             for (const auto& arg : args) {
                 std::string s = obj_to_string(ctx, arg);
                 if (ctx.has_exception()) return Value();
+                if (string_too_long(ctx, result.size() + s.size())) return Value();
                 result += s;
             }
 
@@ -1967,8 +1980,10 @@ void register_string_builtins(Context& ctx) {
             if (std::isnan(count_d)) count_d = 0;
             count_d = std::floor(count_d);
             if (count_d < 0 || std::isinf(count_d)) { ctx.throw_range_error("Invalid count value: " + args[0].to_string()); return Value(); }
+            if (str.empty()) return Value(std::string(""));
+            if (count_d * static_cast<double>(str.size()) > static_cast<double>(String::kMaxBytes)) { ctx.throw_range_error("Invalid string length"); return Value(); }
             int count = static_cast<int>(count_d);
-            if (count == 0 || str.empty()) return Value(std::string(""));
+            if (count == 0) return Value(std::string(""));
             std::string result;
             result.reserve(str.length() * static_cast<size_t>(count));
             for (int i = 0; i < count; i++) result += str;

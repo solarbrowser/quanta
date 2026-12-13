@@ -1147,6 +1147,12 @@ std::string JSON::Stringifier::stringify_object(const Object* obj) {
         result += ":";
         if (!options_.indent.empty()) result += " ";
         result += serialized;
+        if (result.size() > String::kMaxBytes && context_) {
+            context_->throw_range_error("Invalid string length");
+            visited_.erase(obj);
+            depth_--;
+            return "";
+        }
     }
 
     if (!options_.indent.empty() && !first) {
@@ -1206,6 +1212,12 @@ std::string JSON::Stringifier::stringify_array(const Object* arr) {
         std::string serialized = stringify_value(element);
         if (serialized == "undefined_sentinel") serialized = "null";
         result += serialized;
+        if (result.size() > String::kMaxBytes && context_) {
+            context_->throw_range_error("Invalid string length");
+            visited_.erase(arr);
+            depth_--;
+            return "";
+        }
     }
     
     if (!options_.indent.empty() && !first) {
