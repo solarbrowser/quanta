@@ -2991,7 +2991,8 @@ inline bool super_frame_ok(const FunctionExecutable& exe, const BytecodeChunk& c
         // An environment-mode function whose bindings can be laid down by index. The keys are
         // interned by the first call through the ordinary path, so until then: not decided.
         if (!chunk.env->env_keys_ready) return 0;
-        if (chunk.env->env_seed_ok) v = kInlineOk | kInlineEnv | (strict ? kInlineStrict : 0);
+        // (Parameters with defaults start uninitialized and the body's own instructions fill them in: nothing to lay down by index either.)
+        if (chunk.env->env_seed_ok || (chunk.env_params_tdz && !chunk.lex_scope_split)) v = kInlineOk | kInlineEnv | (strict ? kInlineStrict : 0);
     }
     v |= chunk.inline_state & kInlineKeepBits;
     // With the optimizing tier on every function that runs stackless is watched for becoming hot.
@@ -3075,11 +3076,13 @@ inline bool super_frame_ok(const FunctionExecutable& exe, const BytecodeChunk& c
     const auto& plan = chunk.env->env_seed_plan;
     // `existing`: the environment an optimized unit made for this call before it left (the frame is being rebuilt around it).
     Environment* call_env = existing ? existing : Environment::create(Environment::Type::Function, outer_env, chunk.env->env_slot_total, 4);
-    if (UNLIKELY(!existing && !call_env->fresh_with_room(plan.size()))) {
+    if (UNLIKELY(!existing && chunk.env->env_seed_ok && !call_env->fresh_with_room(plan.size()))) {
         Collector::release_env(call_env);
         return false;
     }
-    if (!existing) {
+    if (!existing && !chunk.env->env_seed_ok) {
+        for (const auto* k : chunk.env->env_param_keys) call_env->create_uninitialized_binding_interned(k, true);
+    } else if (!existing) {
         size_t at = 0;
         for (const auto& se : plan) {
             Environment::BindingSlot slot{Value(), true, true, false};
