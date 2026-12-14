@@ -3457,7 +3457,7 @@ int opt_unit_exit(Frame& f, const BytecodeChunk& chunk, JitCode* jc, long ui, ui
             while (cu.inl[k].parent > 0) k = cu.inl[k].parent;
             site_pc = cu.inl[k].call_pc;
             gpc = site_pc;
-            if (evar != -2) evar = -1;       // (a moved epoch is no reason to stop inlining the callee: the next build reads the new one)
+            if (evar != -2 && evar != -4) evar = -1;       // (a moved epoch is no reason to stop inlining the callee: the next build reads the new one)
         }
         if (opt::config().log)
             std::fprintf(stderr, "[opt] deoptimized at pc %u [%s] (entered at %u, chunk %p): %s%s\n", gpc, gpc < chunk.code.size() ? op_name(static_cast<Op>(chunk.code[gpc])) : "?", target, static_cast<const void*>(&chunk),
@@ -3487,6 +3487,9 @@ int opt_unit_exit(Frame& f, const BytecodeChunk& chunk, JitCode* jc, long ui, ui
             // (Forced failures say nothing.)
         } else if (hoisted_fail) {
             learned = av.nohoist.insert(raw_pc).second;        // a check taken out of a loop failed before the loop was entered
+        } else if (evar == -4) {
+            learned = !av.no_global_split;          // a guard of a split global read failed (a global was added, or a binding came to shadow one): globals are read through their entries from now on
+            av.no_global_split = true;
         } else if (evar == -2) {
             learned = av.epoch_rebuilds++ < opt::config().max_epoch_rebuilds;      // a global epoch moved: the next build reads the new one
         } else if (!std::strcmp(kind, "CheckPlainElems")) {
@@ -3499,6 +3502,8 @@ int opt_unit_exit(Frame& f, const BytecodeChunk& chunk, JitCode* jc, long ui, ui
                 learned = !kf->plain_failed;
                 kf->plain_failed = true;
             }
+        } else if ((!std::strcmp(kind, "LoadProtoPoly") || !std::strcmp(kind, "LoadPoly")) && av.poly_retry[{sc, site_in_sc}]++ < opt::config().poly_retries) {
+            learned = true;          // (a new receiver shape: the site's feedback now holds it, and the next build speculates on it too)
         } else if (call_guard && opt::config().fallback) {
             learned = av.fallback.insert({sc, site_in_sc}).second || !av.fallback_all;
             av.fallback_all = true;

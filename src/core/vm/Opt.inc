@@ -345,6 +345,10 @@ struct Avoid {
     std::set<uint32_t> nohoist;                                      // pcs of loop headers whose hoisted checks failed before entering the loop: nothing is hoisted out of those
     bool fallback_all = false;                                       // one did: every inlined call of this chunk's units is built that way (the profile was too short for this chunk's callees)
     uint32_t epoch_rebuilds = 0;                        // builds made again for a moved epoch
+    // Polymorphic loads (chunk, pc) that met a receiver shape their unit did not know: the interpreter has added it to the site's feedback, so the next build
+    // speculates on the larger set. Counted, so that a site that keeps meeting new shapes is given up on (made generic) after a few.
+    std::map<std::pair<const BytecodeChunk*, uint32_t>, uint8_t> poly_retry;
+    bool no_global_split = false;        // a unit's guard on the global object's shape failed: its globals are read through their cache entries again
     // A chunk that has had units die waits a little longer for each before the next is made: `wait` offers are turned away (the interpreter goes on
     // and meets more of what the next build will guess at).
     uint32_t deaths = 0, wait = 0;
@@ -389,6 +393,9 @@ struct Config {
     uint32_t max_insns = 65536;
     uint32_t stress = 0;              // QUANTA_OPT_DEOPT_STRESS=N: every Nth guard evaluation deoptimizes (testing)
     uint32_t skip = 0, limit = 0xFFFFFFFFu, seen = 0;   // QUANTA_OPT_SKIP / QUANTA_OPT_LIMIT: bisect which compiles are allowed
+    bool global_split = true;         // QUANTA_OPT_GLOBAL_SPLIT=0: a global on the object read through its cache entry, instead of guards a region shares and a slot read
+    bool cse_merge = true;            // QUANTA_OPT_CSE_MERGE=0: blocks where paths meet start with nothing known, and polymorphic reads stay so after a shape guard
+    uint32_t poly_retries = 2;        // QUANTA_OPT_POLY_RETRIES: builds made again for a polymorphic load that met a new receiver shape before the site is made generic
     bool soft_env_store = true;       // QUANTA_OPT_SOFT_ENV_STORE=0: a store into the running scope that misses its slot leaves the unit instead of storing by name
     uint32_t soft_after = 2, soft_bytes = 1000;   // QUANTA_OPT_SOFT_AFTER, _BYTES: rebuilds of a chunk of this size before its units are made cautious
     uint32_t max_epoch_rebuilds = 48;  // QUANTA_OPT_EPOCH_REBUILDS: a chunk's units built again because a global epoch moved
@@ -489,6 +496,9 @@ inline void config_init() {
         if (const char* e = std::getenv("QUANTA_OPT_MAXHELPERCALLS")) c.max_helper_calls = static_cast<uint32_t>(std::atoi(e));
         if (const char* e = std::getenv("QUANTA_OPT_MAXSTEPS")) c.max_step_percent = static_cast<uint32_t>(std::atoi(e));
         if (const char* e = std::getenv("QUANTA_OPT_SOFT_ENV_STORE")) c.soft_env_store = e[0] != '0';
+        if (const char* e = std::getenv("QUANTA_OPT_GLOBAL_SPLIT")) c.global_split = e[0] != '0';
+        if (const char* e = std::getenv("QUANTA_OPT_CSE_MERGE")) c.cse_merge = e[0] != '0';
+        if (const char* e = std::getenv("QUANTA_OPT_POLY_RETRIES")) c.poly_retries = static_cast<uint32_t>(std::atoi(e));
         if (const char* e = std::getenv("QUANTA_OPT_SOFT_AFTER")) c.soft_after = static_cast<uint32_t>(std::atoi(e));
         if (const char* e = std::getenv("QUANTA_OPT_SOFT_BYTES")) c.soft_bytes = static_cast<uint32_t>(std::atoi(e));
         if (const char* e = std::getenv("QUANTA_OPT_EPOCH_REBUILDS")) c.max_epoch_rebuilds = static_cast<uint32_t>(std::atoi(e));
@@ -730,10 +740,11 @@ private:
     // A check of one of the global epochs. Its state is a copy marked edge_var -2: failing it only means the world
     // changed since the unit was built, so the unit is rebuilt (the epoch it checks is read again) instead of the
     // site being given up on.
-    void epoch_guard(uint32_t which, uint64_t value) {
+    // (edge_var -4 instead: a guard of a global read split into guards and a slot read, see LdaLookup -- its failure turns the split off for the unit)
+    void epoch_guard(uint32_t which, uint64_t value, int32_t evar = -2) {
         const int32_t id = emit(K::CheckEpoch, Rep::None, -1, -1, which, value);
         State s = g_.states[snapshot()];
-        s.edge_var = -2;
+        s.edge_var = evar;
         g_.states.push_back(std::move(s));
         g_.n[id].state = static_cast<int32_t>(g_.states.size() - 1);
     }
@@ -1766,6 +1777,36 @@ inline bool Builder::translate_fast(const Insn& in, bool& ended) {
         } else if (const BytecodeChunk::LookupCacheEntry* sh = F().chunk->uses_lookup_cache ? &F().chunk->lookup_cache.data()[nidx] : nullptr;
                    root && sh && sh->shadow_epoch == cur_epoch && (sh->dict_desc() || sh->obj_shape())) {
             form = sh->dict_desc() ? 2 : 1;
+        }
+        // A global that lives in a slot of the global object (the entry, the frame's or the chunk's, says so now): the facts the entry is checked against at run
+        // time become guards of their own -- no binding has come to shadow it (the shadow epoch), no descriptor has been defined (the descriptor epoch), the object
+        // has the shape it has now -- which every global the region reads shares, and the value is that slot of that object.
+        if (form == 1 && config().global_split && !(avoid_ && avoid_->no_global_split)) {
+            const BytecodeChunk::LookupCacheEntry* src = nullptr;
+            if (ep->shadow_epoch == cur_epoch && ep->obj_shape()) src = ep;
+            else if (root && F().chunk->uses_lookup_cache && F().chunk->lookup_cache.data()[nidx].shadow_epoch == cur_epoch && F().chunk->lookup_cache.data()[nidx].obj_shape()) src = &F().chunk->lookup_cache.data()[nidx];
+            Object* bo = src && src->env ? src->env->get_binding_object() : nullptr;
+            if (bo && bo->get_shape() == src->obj_shape() && src->descriptor_epoch == Object::descriptor_epoch() && bo->get_shape_slot_unchecked(src->obj_slot_index) &&
+                bo->get_type() != Object::ObjectType::Function) {
+                uint64_t word;
+                std::memcpy(&word, reinterpret_cast<const uint8_t*>(bo) + JitObjectLayout::shape(), 8);
+                // (aux 0x10 marks them: they are not merged with the unit's other epoch guards, whose failures are learned from another way)
+                epoch_guard(3 | 0x10, cur_epoch, -4);
+                epoch_guard(1 | 0x10, Object::descriptor_epoch(), -4);
+                const int32_t po = guarded(K::CheckObj, Rep::Ptr, const_of(Value(bo)), -1, 0);
+                const int32_t sg = emit(K::CheckShape, Rep::None, po, -1, 1, word);
+                State st = g_.states[snapshot()];
+                st.edge_var = -4;
+                g_.states.push_back(std::move(st));
+                g_.n[sg].state = static_cast<int32_t>(g_.states.size() - 1);
+                const int32_t v = emit(K::LoadSlot, Rep::Tagged, po, -1, src->obj_slot_index);
+                // (marked: what writes or reshapes a property of the global object -- a store by name at run time included -- is what moves them, see cse)
+                g_.n[sg].imm2 = 1;
+                g_.n[v].imm2 = 1;
+                set(acc(), v);
+                if (fused) set(dst, v);
+                return true;
+            }
         }
         const BytecodeChunk::LookupCacheEntry& e = *ep;
         const int32_t v = guarded(K::LoadLookup, Rep::Tagged, -1, -1, form | (root ? 0x100u : 0u) | (refresh ? 0x200u : 0u),
@@ -4275,6 +4316,7 @@ inline void Builder::hoist_invariants() {
                 default: movable = false; break;
                 }
                 if (movable && !(config().hoist_mask & cls)) movable = false;
+                if (nd.op == K::CheckShape && nd.imm2 == 1 && named_store) movable = false;   // (the global object's shape: a loop that can add a global keeps it)
                 if (!movable) continue;
                 guard = guard || nd.state >= 0;       // (a load of an environment variable leaves when there is no such slot)
                 if (guard && nd.state < 0) continue;
@@ -4949,6 +4991,8 @@ inline void Builder::cse() {
         // property -- by a store to a named slot, by an assignment to a name, by what runs script -- so it has an epoch of its own (5) that those move, and not the
         // stores to elements (of an array or a typed array) a loop over globals is full of, which never reach a named property.
         if (op == K::LoadLookup) return (nd.aux & 3) == 0 ? 3 : 5;
+        // The guard on the global object's shape and the read of its slot a global was split into go with what can write a global, not only with memory.
+        if ((op == K::LoadSlot || op == K::CheckShape) && nd.imm2 == 1) return 5;
         switch (op) {
         case K::ConstTagged: case K::ConstF64: case K::ConstBool: case K::ConstI32:
         case K::CheckNum: case K::BoxF64: case K::BoxBool: case K::ToI32: case K::I32ToF64: case K::U32ToF64:
@@ -4986,7 +5030,35 @@ inline void Builder::cse() {
         return op == K::Step || op == K::StoreSlot || op == K::StoreTrans || op == K::StoreElem || op == K::StoreElemPlain || op == K::StoreEnv || op == K::StoreLookup || op == K::StoreReg || op == K::StoreAcc ||
                op == K::CallNative || op == K::CallFn || op == K::Rt || op == K::FrameOp || op == K::LoadElemPlain || op == K::StoreTyped || op == K::DefineElem;
     };
-    struct Frame2 { int32_t blk; size_t kid; std::vector<Key> added; };
+    // What each block can break (bit 0 memory, 1 bindings, 2 guards, 3 globals): a block where paths meet again keeps what its dominator knew of every
+    // kind that nothing on the way from the dominator breaks.
+    std::vector<uint8_t> breaks(nb, 0);
+    for (int32_t blk : g_.rpo)
+        for (int32_t id : g_.b[blk].nodes) {
+            const K op = g_.n[id].op;
+            breaks[blk] |= (breaks_memory(op) ? 1 : 0) | (breaks_bindings(op) ? 2 : 0) | (breaks_guards(op) ? 4 : 0) | (breaks_globals(op) ? 8 : 0);
+        }
+    std::vector<int32_t> seen_mark(nb, -1);
+    auto merged_breaks = [&](int32_t blk, int32_t d) -> uint8_t {
+        // The blocks on the paths from d to blk (d and blk excluded): those that reach blk going backwards without passing d. A path that does not go
+        // through d at all, or a loop on the way, breaks everything.
+        uint8_t acc = 0;
+        std::vector<int32_t> work(g_.b[blk].preds.begin(), g_.b[blk].preds.end());
+        while (!work.empty()) {
+            const int32_t x = work.back();
+            work.pop_back();
+            if (x == d || seen_mark[x] == blk) continue;
+            if (x == blk || g_.b[x].loop_header || g_.b[x].preds.empty() || rpo_num[x] < 0 || rpo_num[x] <= rpo_num[d]) return 0xF;
+            seen_mark[x] = blk;
+            acc |= breaks[x];
+            if (acc == 0xF) return acc;
+            for (int32_t p : g_.b[x].preds) work.push_back(p);
+        }
+        return acc;
+    };
+    // The shape a CheckShape has established for an object, and under which guard epoch: a polymorphic read of that object is then a plain slot read.
+    std::unordered_map<int32_t, std::pair<uint64_t, uint64_t>> known_shape;
+    struct Frame2 { int32_t blk; size_t kid; std::vector<Key> added; std::vector<std::pair<int32_t, std::pair<uint64_t, uint64_t>>> shapes; };
     std::vector<Frame2> stack;
     auto enter = [&](int32_t blk) {
         // Epochs at the start of the block.
@@ -4996,25 +5068,54 @@ inline void Builder::cse() {
         uint64_t oepoch = next_epoch++;
         const Block& B = g_.b[blk];
         if (B.preds.size() == 1 && idom[blk] == B.preds[0]) { epoch = end_epoch[B.preds[0]]; bepoch = end_bepoch[B.preds[0]]; gepoch = end_gepoch[B.preds[0]]; oepoch = end_oepoch[B.preds[0]]; }
-        stack.push_back({blk, 0, {}});
+        else if (B.preds.size() > 1 && !B.loop_header && idom[blk] >= 0 && idom[blk] < kRoot && config().cse_merge) {
+            const int32_t d = idom[blk];
+            const uint8_t br = merged_breaks(blk, d);
+            if (!(br & 1)) epoch = end_epoch[d];
+            if (!(br & 2)) bepoch = end_bepoch[d];
+            if (!(br & 4)) gepoch = end_gepoch[d];
+            if (!(br & 8)) oepoch = end_oepoch[d];
+        }
+        stack.push_back({blk, 0, {}, {}});
         Frame2& fr = stack.back();
+        auto note_shape = [&](int32_t obj, uint64_t word, uint64_t ep) {
+            auto it = known_shape.find(obj);
+            fr.shapes.push_back({obj, it == known_shape.end() ? std::pair<uint64_t, uint64_t>{0, 0} : it->second});
+            known_shape[obj] = {word, ep};
+        };
         for (int32_t id : g_.b[blk].nodes) {
             Node& nd = g_.n[id];
             if (nd.dead) continue;
             nd.a = resolve(nd.a); nd.b = resolve(nd.b); nd.c = resolve(nd.c);
+            // A polymorphic read of an object whose shape a guard has already settled: the slot of that shape, with nothing to check.
+            if (nd.op == K::LoadPoly && config().cse_merge) {
+                auto it = known_shape.find(nd.a);
+                if (it != known_shape.end() && it->second.second == gepoch && it->second.first) {
+                    const Graph::Poly& p = g_.polys[nd.aux];
+                    for (uint8_t k = 0; k < p.n; k++)
+                        if (p.word[k] == it->second.first) { nd.op = K::LoadSlot; nd.aux = p.slot[k]; nd.state = -1; nd.imm = 0; break; }
+                }
+            }
             const int kind = kind_of(nd);
             if (kind) {
                 Key k{nd.op, nd.a, nd.b, nd.c, nd.aux, nd.imm, kind == 2 ? epoch : kind == 3 ? bepoch : kind == 4 ? gepoch : kind == 5 ? oepoch : 0};
                 auto it = table.find(k);
                 // A dense array is also dense enough for a store.
                 if (nd.op == K::CheckDenseSt && it == table.end()) it = table.find(Key{K::CheckDense, nd.a, nd.b, nd.c, nd.aux, nd.imm, gepoch});
+                // An object, or a function, is an object or a function.
+                if (nd.op == K::CheckObj && nd.aux == 4 && it == table.end()) {
+                    it = table.find(Key{K::CheckObj, nd.a, nd.b, nd.c, 0, nd.imm, 0});
+                    if (it == table.end()) it = table.find(Key{K::CheckObj, nd.a, nd.b, nd.c, 3, nd.imm, 0});
+                }
                 if (it != table.end() && !g_.n[it->second].dead) {
                     g_.repl[id] = it->second;
                     nd.dead = true;
                     continue;
                 }
                 if (it == table.end()) { table.emplace(k, id); fr.added.push_back(k); }
+                if (nd.op == K::CheckShape && nd.aux == 0) note_shape(nd.a, nd.imm, gepoch);
             }
+            if (nd.op == K::StoreTrans) note_shape(nd.a, 0, 0);
             if (breaks_memory(nd.op)) epoch = next_epoch++;
             if (breaks_bindings(nd.op)) bepoch = next_epoch++;
             if (breaks_guards(nd.op)) gepoch = next_epoch++;
@@ -5034,6 +5135,10 @@ inline void Builder::cse() {
                 enter(child);
             } else {
                 for (const Key& k : fr.added) table.erase(k);
+                for (auto it = fr.shapes.rbegin(); it != fr.shapes.rend(); ++it) {
+                    if (it->second.first || it->second.second) known_shape[it->first] = it->second;
+                    else known_shape.erase(it->first);
+                }
                 stack.pop_back();
             }
         }
@@ -6331,6 +6436,10 @@ inline QUANTA_JIT_ABI void helper_barrier_value(Object* obj, uint64_t bits) noex
     // record or to shade, and the collector's own probe for the cell's block is not needed to say so.
     if (__builtin_expect(!Collector::major_in_progress() && !Heap::any_large_cell().load(std::memory_order_relaxed) && !HeapBlock::from_cell(obj)->test_mark(obj), 1)) return;
     Collector::write_barrier_value(obj, v);
+    // (Remembered now: the next store into it, until the next cycle, has nothing to do. Only then: a store of a number, or of an old object, records
+    // nothing, and the next one may be of a young object that has to be.)
+    if (!Collector::major_in_progress() && Collector::majors_open_addr()->load(std::memory_order_relaxed) == 0 && !Heap::any_large_cell().load(std::memory_order_relaxed) &&
+        HeapBlock::from_cell(obj)->test_remembered(obj)) Collector::note_barrier_seen(obj);
 }
 // The store half of an assignment to a name, through the name's cache entry (what the interpreter's fast handler does once it has checked the epoch and that the binding
 // is writable): 1 when it stored, 0 with nothing done.
@@ -7145,12 +7254,20 @@ inline void Emitter::emit_barrier_filter(Reg o, Reg v, Label& back) {
     else return;
     Label& call = new_label();
     Label& skip = new_label();
+    Label& seen = new_label();
     a_.mov_imm64(R11, reinterpret_cast<uint64_t>(&Heap::any_large_cell()));
     a_.cmp8_mem_imm(mem(R11), 0);
     a_.jcc(CC_NE, call);
     a_.mov_imm64(R11, reinterpret_cast<uint64_t>(Collector::majors_open_addr()));
     a_.cmp32_mem_imm(mem(R11), 0);
     a_.jcc(CC_NE, call);
+    // A container the table knows (one this filter or the helper has settled since the last cycle): nothing to do.
+    a_.mov(RCX, o);
+    a_.shr_imm(RCX, 4);
+    a_.and_imm(RCX, static_cast<int32_t>(Collector::kBarrierSeen - 1));
+    a_.mov_imm64(R11, reinterpret_cast<uint64_t>(Collector::barrier_seen_addr()));
+    a_.cmp_load(o, mem_idx(R11, RCX, 8, 0));
+    a_.jcc(CC_E, back);
     a_.push(t);
     a_.mov(R11, o);
     a_.and_imm(R11, static_cast<int32_t>(~static_cast<int64_t>(HeapBlock::kBlockSize - 1)));
@@ -7179,11 +7296,17 @@ inline void Emitter::emit_barrier_filter(Reg o, Reg v, Label& back) {
     a_.mov_load(RCX, mem_idx(R11, RCX, 8, static_cast<int32_t>(HeapBlock::jit_remembered_offset())));
     a_.bt(RCX, t);
     a_.pop(t);
-    a_.jcc(CC_B, back);
-    a_.jmp(call);                                             // marked and not remembered: the full barrier
+    a_.jcc(CC_AE, call);                                      // marked and not remembered: the full barrier
+    a_.bind(seen);
+    a_.mov(RCX, o);
+    a_.shr_imm(RCX, 4);
+    a_.and_imm(RCX, static_cast<int32_t>(Collector::kBarrierSeen - 1));
+    a_.mov_imm64(R11, reinterpret_cast<uint64_t>(Collector::barrier_seen_addr()));
+    a_.mov_store(mem_idx(R11, RCX, 8, 0), o);
+    a_.jmp(back);
     a_.bind(skip);
     a_.pop(t);
-    a_.jmp(back);
+    a_.jmp(seen);
     a_.bind(call);
 }
 
@@ -9506,7 +9629,8 @@ inline void Emitter::emit_node(int32_t id) {
     }
     case K::CheckEpoch: {
         Label& dl = deopt_label(n.state);
-        if (n.aux == 2) {
+        const uint32_t eaux = n.aux & 0xF;      // (0x10: a global split's own, see LdaLookup)
+        if (eaux == 2) {
             auto* guard = reinterpret_cast<HeldPropertyGuard*>(n.imm);
             Label& moved = new_label();
             Label& back = new_label();
@@ -9531,7 +9655,15 @@ inline void Emitter::emit_node(int32_t id) {
             });
             return;
         }
-        a_.mov_imm64(RCX, reinterpret_cast<uint64_t>(n.aux ? JitObjectLayout::descriptor_epoch_addr() : JitObjectLayout::proto_epoch_addr()));
+        if (eaux == 3) {
+            // The binding shadow epoch (32 bits).
+            a_.mov_imm64(RCX, reinterpret_cast<uint64_t>(JitEnvLayout::shadow_epoch_addr()));
+            a_.mov_load32(RCX, mem(RCX));
+            a_.cmp32_imm(RCX, static_cast<int32_t>(n.imm));
+            a_.jcc(CC_NE, dl);
+            return;
+        }
+        a_.mov_imm64(RCX, reinterpret_cast<uint64_t>(eaux ? JitObjectLayout::descriptor_epoch_addr() : JitObjectLayout::proto_epoch_addr()));
         a_.mov_load(RCX, mem(RCX));
         a_.mov_imm64(RDX, n.imm);
         a_.cmp(RCX, RDX);
@@ -9600,6 +9732,7 @@ inline void Emitter::emit_node(int32_t id) {
         a_.mov_imm64(RDX, n.imm);
         a_.cmp(RCX, RDX);
         a_.jcc(CC_NE, dl);
+        if (n.aux & 1) return;       // (the global object's guard: its descriptors are the descriptor epoch's)
         a_.test8_mem_imm(mem(o, static_cast<int32_t>(JitObjectLayout::proto())), static_cast<uint8_t>(JitObjectLayout::kHasDescriptors));
         a_.jcc(CC_NE, dl);
         return;

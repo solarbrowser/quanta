@@ -1477,6 +1477,9 @@ void visit_retired_contexts(MarkVisitor& v) {
 
 void run_minor_collection() {
     ++Collector::sweep_generation_;
+    // (Survivors are marked and the remembered set emptied: what the table says of a container no longer holds.)
+    Collector::clear_barrier_seen();
+    struct SeenScope { ~SeenScope() { Collector::clear_barrier_seen(); } } seen_scope;
     static thread_local uint32_t minors = 0;
     if (++minors == 0) ++minors;
     struct SerialScope { ~SerialScope() { Collector::atomic_trace_serial_ = 0; } } serial_scope;
@@ -1876,6 +1879,7 @@ void finish_major_cycle(MarkVisitor& v) {
 
     if (Collector::major_in_progress_) Collector::majors_open_.fetch_sub(1, std::memory_order_relaxed);
     Collector::major_in_progress_ = false;
+    Collector::clear_barrier_seen();
 }
 
 // If allocation keeps outpacing an open cycle's marking progress this long,
@@ -1915,6 +1919,7 @@ Collector::SliceResult run_major_slice(std::chrono::microseconds budget) {
         if (++g_major_epoch == 0) ++g_major_epoch;
         Collector::major_in_progress_ = true;
         Collector::majors_open_.fetch_add(1, std::memory_order_relaxed);
+        Collector::clear_barrier_seen();
         g_major_cycle_start = std::chrono::steady_clock::now();
         g_major_slice_count = 0;
         cycle_opened = true;
