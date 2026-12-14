@@ -41,6 +41,7 @@
 #include "quanta/core/runtime/Symbol.h"
 #include "quanta/core/runtime/TypedArray.h"
 #include "quanta/parser/AST.h"
+#include <climits>
 #include <cmath>
 #include <charconv>
 #include <cstdio>

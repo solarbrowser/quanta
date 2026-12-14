@@ -15,6 +15,7 @@
 #include "quanta/core/runtime/RegExp.h"
 #include "quanta/core/engine/builtins/RegExpBuiltin.h"
 #include "quanta/core/runtime/String.h"
+#include <climits>
 #include <cmath>
 #include <limits>
 #include <sstream>
