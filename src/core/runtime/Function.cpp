@@ -43,6 +43,27 @@ const std::string kBoundTargetKey = "__bound_target__";
 
 namespace Quanta {
 
+namespace {
+// std::optional for the scopes a call sets up only sometimes, with its storage zeroed. A disengaged std::optional leaves
+// its bytes as the stack held them, and a frame that calls into script stays on the stack for as long as that script
+// runs: the stack scan, which is conservative, then reads whatever pointer last lay there as a root for the whole time
+// -- in Octane's Splay a node unlinked long ago, which held on to a growing heap of older ones (see GcEntry in
+// Collector.cpp).
+template <class T>
+class ZeroedOptional {
+public:
+    ZeroedOptional() = default;
+    ZeroedOptional(const ZeroedOptional&) = delete;
+    ZeroedOptional& operator=(const ZeroedOptional&) = delete;
+    ~ZeroedOptional() { if (on_) reinterpret_cast<T*>(buf_)->~T(); }
+    template <class... A> void emplace(A&&... a) { new (buf_) T(std::forward<A>(a)...); on_ = true; }
+private:
+    alignas(T) unsigned char buf_[sizeof(T)] = {};
+    bool on_ = false;
+};
+}
+
+
 // IsAnonymousFunctionDefinition, for the NamedEvaluation a default parameter
 // performs on its initializer.
 static bool is_anon_func_def(const ASTNode* node) {
@@ -655,12 +676,12 @@ Value Function::call_default_impl(Context& ctx, std::span<const Value> args, Val
     // A vector's storage is malloc'd and invisible to the stack scan, so it
     // has to be rooted for the whole call. Register-resident arguments are
     // already covered by the caller's own frame and need nothing.
-    std::optional<ValueVectorRoot> args_root;
+    ZeroedOptional<ValueVectorRoot> args_root;
     if (args_vec) args_root.emplace(args_vec);
     // Consumed immediately so a nested call triggered from inside this invocation
     // (e.g. a native function calling another function) doesn't inherit it.
     bool is_construct_invocation = ctx.consume_pending_construct_call();
-    std::optional<CallStateScope> no_new_target;      // (as in call_fast_gate)
+    ZeroedOptional<CallStateScope> no_new_target;      // (as in call_fast_gate)
     if (!is_construct_invocation && !own_context && !is_native_ && !ctx.call_state().new_target.is_undefined()) {
         no_new_target.emplace(ctx);
         ctx.set_new_target(Value());

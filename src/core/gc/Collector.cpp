@@ -1059,6 +1059,86 @@ void main_thread_stack_bounds(const char** lo, const char** hi) {
     *hi = cached_hi;
 }
 
+// Where the mutator stood when it called into the collector, and the registers it held there.
+//
+// The stack is scanned conservatively, so every word in [sp, top] that looks like a cell keeps that cell. Scanned
+// from the scanner's own frame, that range takes in the collector's frames too: locals not yet written, padding, and
+// spill slots that still hold what deeper calls left behind -- the nodes of a tree the program has since unlinked.
+// One such word keeps a dead node, and a dead node keeps whatever it pointed to when it was unlinked, which in a tree
+// that is rebuilt as it runs is older dead nodes, so what one stale word keeps grows from one collection to the next
+// (Octane's Splay climbed from 250 MB to over 500 in some runs, depending on how the marking threads' frames happened
+// to lie). Nothing the mutator holds is below the point where it called in, so the scan starts there, with the
+// registers as they were at that point; and once the collection is over, the stack it used is cleared, so its leftovers
+// do not turn up later in the uninitialized slots of the mutator's own frames.
+struct GcEntry {
+    const char* sp = nullptr;
+    const char* deepest = nullptr;   // lowest scanner sp seen while inside
+    uint32_t depth = 0;
+#ifdef _WIN32
+    CONTEXT regs;
+#elif defined(__APPLE__) && defined(__aarch64__)
+    uint64_t regs[12];
+#else
+    ucontext_t regs;
+#endif
+};
+thread_local GcEntry g_gc_entry;
+
+[[gnu::noinline]] void capture_entry_registers(GcEntry& e) {
+#ifdef _WIN32
+    RtlCaptureContext(&e.regs);
+#elif defined(__APPLE__) && defined(__aarch64__)
+    __asm__ volatile(
+        "stp x19, x20, [%0, #0]\n"
+        "stp x21, x22, [%0, #16]\n"
+        "stp x23, x24, [%0, #32]\n"
+        "stp x25, x26, [%0, #48]\n"
+        "stp x27, x28, [%0, #64]\n"
+        "stp x29, x30, [%0, #80]\n"
+        : : "r"(e.regs) : "memory");
+#else
+    getcontext(&e.regs);
+#endif
+}
+
+// Zeroes the stack below the caller's frame, `bytes` deep: what the collection just used.
+void main_thread_stack_bounds(const char** lo, const char** hi);
+[[gnu::noinline]] void clear_stack_below(size_t bytes) {
+    // Bounded: a collection's own frames are a few kilobytes; this is only where they were.
+    char* p = static_cast<char*>(__builtin_alloca(bytes));
+    std::memset(p, 0, bytes);
+    __asm__ volatile("" : : "r"(p) : "memory");
+}
+
+// How much of the stack below the entry a collection is taken to have used.
+constexpr size_t kGcStackClear = 16 * 1024;
+
+class GcEntryScope {
+public:
+    [[gnu::always_inline]] GcEntryScope() {
+        if (g_gc_entry.depth++ != 0) return;
+        g_gc_entry.sp = reinterpret_cast<const char*>(this);
+        g_gc_entry.deepest = g_gc_entry.sp;
+        capture_entry_registers(g_gc_entry);
+    }
+    [[gnu::always_inline]] ~GcEntryScope() {
+        if (--g_gc_entry.depth != 0) return;
+        const char* entry = g_gc_entry.sp;
+        const bool scanned = g_gc_entry.deepest != entry;
+        g_gc_entry.sp = g_gc_entry.deepest = nullptr;
+        // Not only down to where the scan stood: marking goes deeper than that, and what it leaves there is the most
+        // harmful kind of leftover -- the addresses of the very cells it was tracing, dead ones among them.
+        if (scanned) {
+            const char* lo;
+            const char* hi;
+            main_thread_stack_bounds(&lo, &hi);
+            if (entry > lo + 2 * kGcStackClear && entry < hi) clear_stack_below(kGcStackClear);
+        }
+    }
+    GcEntryScope(const GcEntryScope&) = delete;
+    GcEntryScope& operator=(const GcEntryScope&) = delete;
+};
+
 template <class V>
 __attribute__((no_sanitize("address")))
 void scan_stacks_t(V& v) {
@@ -1097,8 +1177,19 @@ void scan_stacks_t(V& v) {
     char probe;
     const char* sp = &probe;
     if (sp >= main_lo && sp < main_hi) {
-        // Running on the host stack: live region is [sp, top].
+        // Running on the host stack: live region is [sp, top] -- or, entered through a GcEntryScope on this stack,
+        // [where the mutator called in, top] and the registers it held there (see GcEntry).
+        const GcEntry& e = g_gc_entry;
+        if constexpr (std::is_same_v<V, MarkVisitor>) {
+            if (e.depth && e.sp >= sp && e.sp < main_hi) {
+                if (sp < e.deepest) g_gc_entry.deepest = sp;
+                scan_range(v, &e.regs, &e.regs + 1);
+                scan_range(v, e.sp, main_hi);
+                goto main_stack_scanned;
+            }
+        }
         scan_range(v, sp, main_hi);
+        main_stack_scanned:;
     } else {
         // Running inside a fiber: the host stack is suspended somewhere at or
         // below its deepest recorded fiber-enter point.
@@ -1990,7 +2081,9 @@ bool barriers_disabled() {
 // before the resume point runs, which needs the same care as this
 // session's write-barrier/epoch designs, not a quick chunked-loop patch.
 std::chrono::microseconds default_major_slice_budget() {
-    return std::chrono::microseconds(500);
+    // QUANTA_GC_SLICE_US=n: a slice's budget in microseconds (diagnosis; -1 marks a cycle whole in one slice).
+    static const long us = [] { const char* e = std::getenv("QUANTA_GC_SLICE_US"); return e ? std::atol(e) : 500L; }();
+    return std::chrono::microseconds(us);
 }
 
 // QUANTA_GC_SLICE_STRESS=1: an artificially tiny per-slice budget (mark_step
@@ -2006,6 +2099,7 @@ std::chrono::microseconds next_slice_budget() {
 }
 
 void Collector::retire_heap(Heap* heap) {
+    GcEntryScope gc_entry;
     ++sweep_generation_;
     Heap::set_retiring(heap);
     jit_forget_heap(heap);
@@ -2014,10 +2108,12 @@ void Collector::retire_heap(Heap* heap) {
 }
 
 void Collector::collect() {
+    GcEntryScope gc_entry;
     run_major_slice(std::chrono::microseconds(-1));
 }
 
 void Collector::collect_minor() {
+    GcEntryScope gc_entry;
     if (barriers_disabled()) {
         run_major_slice(std::chrono::microseconds(-1));
     } else {
@@ -2172,6 +2268,7 @@ bool Collector::collect_if_pending() {
 }
 
 void Collector::safepoint_slow() {
+    GcEntryScope gc_entry;
     // Inside a pause nothing is freed, and a request stays asked for until it is over.
     if (no_collect_depth_ != 0) return;
     if (full_pending_) {
