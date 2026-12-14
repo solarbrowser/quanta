@@ -126,6 +126,11 @@ public:
     void mov_store8_imm(Mem m, uint8_t imm) { mov_imm_to(kScratchData, imm); access(1, false, kScratchData, m); }
     void mov_store32_imm(Mem m, uint32_t imm) { mov_imm_to(kScratchData, imm); access(4, false, kScratchData, m); }
     void movzx8_load(Reg dst, Mem m) { access(1, true, phys(dst), m); }
+    // Typed-array elements: 16-bit and sign-extending loads, a 16-bit store, single-precision accesses (as access() addresses them).
+    void movzx16_load(Reg dst, Mem m) { access_op(2, 0x79400000u, 0x78400000u, 0x78600800u, phys(dst), m); }      // ldrh w
+    void movsx8_load(Reg dst, Mem m) { access_op(1, 0x39C00000u, 0x38C00000u, 0x38E00800u, phys(dst), m); }       // ldrsb w
+    void movsx16_load(Reg dst, Mem m) { access_op(2, 0x79C00000u, 0x78C00000u, 0x78E00800u, phys(dst), m); }      // ldrsh w
+    void mov_store16(Mem m, Reg src) { access_op(2, 0x79000000u, 0x78000000u, 0x78200800u, phys(src), m); }       // strh w
     void movzx8(Reg dst, Reg src) { emit(0x53001C00u | (phys(src) << 5) | phys(dst)); }   // uxtb dst, src
     void lea(Reg dst, Mem m) {
         const uint32_t d = phys(dst);
@@ -310,6 +315,10 @@ public:
         else emit(0x6E201C00u | (fp(s) << 16) | (fp(d) << 5) | fp(d));               // eor vD.16b, vD.16b, vS.16b
     }
     void movsd_load(Xmm d, Mem m) { access_fp(true, fp(d), m); }
+    void movss_load(Xmm d, Mem m) { access_op(4, 0xBD400000u, 0xBC400000u, 0xBC600800u, fp(d), m); }             // ldr s
+    void movss_store(Mem m, Xmm src) { access_op(4, 0xBD000000u, 0xBC000000u, 0xBC200800u, fp(src), m); }        // str s
+    void cvtss2sd(Xmm d, Xmm src) { emit(0x1E22C000u | (fp(src) << 5) | fp(d)); }                               // fcvt dD, sS
+    void cvtsd2ss(Xmm d, Xmm src) { emit(0x1E624000u | (fp(src) << 5) | fp(d)); }                               // fcvt sD, dS
     void movsd_store(Mem m, Xmm s) { access_fp(false, fp(s), m); }
     // Truncating conversion to 64 bits. fcvtzs saturates (and answers 0 for NaN) where x86 answers
     // 0x8000000000000000 for everything out of range: callers test for both ends.
@@ -471,6 +480,32 @@ private:
         } else {
             mov_imm_to(kScratchAddr, static_cast<uint64_t>(disp));
             emit(reg_offset_op(size, load) | (kScratchAddr << 16) | (3u << 13) | (rn << 5) | rt);   // [base, x16]
+        }
+    }
+    // access() with the three encodings of one instruction given: [base, #uimm*size], [base, #simm9], [base, xM{, lsl #log2 size}].
+    void access_op(int size, uint32_t uns, uint32_t unsc, uint32_t regf, uint32_t rt, const Mem& m) {
+        uint32_t rn = phys(m.base);
+        int64_t disp = m.disp;
+        if (m.index >= 0) {
+            const uint32_t rm = phys(static_cast<Reg>(m.index));
+            if (disp == 0 && (m.scale == size || m.scale == 1)) {
+                const uint32_t sh = (m.scale == 1 || size == 1) ? 0u : 1u;
+                emit(regf | (rm << 16) | (3u << 13) | (sh << 12) | (rn << 5) | rt);
+                return;
+            }
+            emit(0x8B000000u | (rm << 16) | (log2_scale(m.scale) << 10) | (rn << 5) | kScratchAddr);
+            rn = kScratchAddr;
+        }
+        const int64_t scaled = disp / size;
+        if (disp >= 0 && disp % size == 0 && scaled <= 4095) {
+            emit(uns | (static_cast<uint32_t>(scaled) << 10) | (rn << 5) | rt);
+        } else if (disp >= -256 && disp <= 255) {
+            emit(unsc | ((static_cast<uint32_t>(disp) & 0x1FFu) << 12) | (rn << 5) | rt);
+        } else if (rn == kScratchAddr) {
+            failed_ = true;
+        } else {
+            mov_imm_to(kScratchAddr, static_cast<uint64_t>(disp));
+            emit(regf | (kScratchAddr << 16) | (3u << 13) | (rn << 5) | rt);
         }
     }
     static uint32_t unsigned_op(int size, bool load) {

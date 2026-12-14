@@ -2656,10 +2656,6 @@ inline bool Builder::plain_keyed(uint32_t fb_pc) const {
 }
 
 inline int Builder::typed_kind(uint32_t fb_pc) const {
-#ifdef QUANTA_JIT_ARCH_A64
-    (void)fb_pc;
-    return -1;
-#else
     if (!config().typed) return -1;
     const auto* ic = F().chunk->ic_feedback.get();
     if (!ic) return -1;
@@ -2675,7 +2671,6 @@ inline int Builder::typed_kind(uint32_t fb_pc) const {
     default:
         return -1;
     }
-#endif
 }
 
 inline bool Builder::native_call(const Insn& in) {
@@ -7663,7 +7658,6 @@ inline void Emitter::emit_node(int32_t id) {
         return;
     }
     case K::LoadTyped: case K::StoreTyped: {
-#ifndef QUANTA_JIT_ARCH_A64
         const bool store = n.op == K::StoreTyped;
         const Reg o = use_g(n.a, RAX);
         const Reg i = use_g(n.b, RCX);
@@ -7736,16 +7730,18 @@ inline void Emitter::emit_node(int32_t id) {
             a_.mov_imm64(R11, 0x8000000000000000ull);
             a_.cmp(RAX, R11);
             a_.jcc(CC_E, dl);
+#ifdef QUANTA_JIT_ARCH_A64
+            // fcvtzs saturates where x86 answers the one indefinite value: the top end (2^63 and up, +Infinity) goes the general way too.
+            a_.mov_imm64(R11, 0x7FFFFFFFFFFFFFFFull);
+            a_.cmp(RAX, R11);
+            a_.jcc(CC_E, dl);
+#endif
             if (scale == 1) a_.mov_store8(at, RAX);
             else if (scale == 2) a_.mov_store16(at, RAX);
             else a_.mov_store32(at, RAX);
             break;
         }
         return;
-#else
-        fail("typed arrays are not compiled on this target");
-        return;
-#endif
     }
     case K::Rt: {
         const int32_t area = native_args_ * 8;
