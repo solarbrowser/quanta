@@ -30,7 +30,9 @@ jobs:
             arch_flags: '-march=x86-64 -msse4.2 -mavx -mavx2 -mtune=haswell'
           - name: Linux (AArch64)
             os: ubuntu-24.04-arm
-            arch_flags: '-mcpu=generic'
+            # (Neoverse N1, the oldest core these runners have: the counterpart of the x86 job's Haswell. -mcpu=generic is
+            # ARMv8.0, without the atomics and the rest of what every server ARM core of the last six years has.)
+            arch_flags: '-mcpu=neoverse-n1'
     name: ${{ matrix.name }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 120
