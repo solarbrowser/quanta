@@ -5535,6 +5535,19 @@ inline QUANTA_JIT_ABI uint64_t helper_rt_typeof(VM::Frame* f, uint64_t v, uint64
     (void)f;   // typeof cannot throw or run script
     return std::bit_cast<uint64_t>(std::bit_cast<Value>(v).typeof_op());
 }
+// (Out of line, like helper_rt_getkeyed_slow: the runtime wrapper would lengthen every call's prologue.)
+[[gnu::noinline]] inline uint64_t helper_rt_getnamed_slow(VM::Frame* f, uint64_t recv, uint64_t desc) noexcept {
+    const auto* d = reinterpret_cast<const JitCode::OptUnit::RtDesc*>(desc);
+    const Value rv = std::bit_cast<Value>(recv);
+    const bool rooted = d->owner && (d->owner != f->owner || f->feedback_rooted);
+    return rt_run(f, d->pc, [&](Context& ctx) {
+        Value r = VM::get_named(ctx, rv, *d->name, d->slot, d->owner, rooted);
+        // The shared cache is filled from here too (as the interpreter's read does): a site only units run would miss it for good.
+        if (const FeedbackBody* fb = d->slot->peek(); fb && (fb->mega || fb->proto_mega) && rv.is_object_like() && !ctx.has_exception())
+            VM::mega_learn(rv.is_function() ? static_cast<Object*>(rv.as_function()) : rv.as_object(), d->name);
+        return r;
+    });
+}
 inline QUANTA_JIT_ABI uint64_t helper_rt_getnamed(VM::Frame* f, uint64_t recv, uint64_t, uint64_t desc) noexcept {
     const auto* d = reinterpret_cast<const JitCode::OptUnit::RtDesc*>(desc);
     // What the interpreter's read handler answers from the site's cache before it asks the general path.
@@ -5578,14 +5591,12 @@ inline QUANTA_JIT_ABI uint64_t helper_rt_getnamed(VM::Frame* f, uint64_t recv, u
     }
     // A site the optimized code reaches before the interpreter ever did still learns here. The owner is the running frame's own, or an inlined callee's, which the unit keeps
     // alive (jit_trace marks it, and with it the executable whose feedback this site is in), so what the site learns is traced.
+    return helper_rt_getnamed_slow(f, recv, desc);
+}
+[[gnu::noinline]] inline uint64_t helper_rt_setnamed_slow(VM::Frame* f, uint64_t recv, uint64_t val, uint64_t desc) noexcept {
+    const auto* d = reinterpret_cast<const JitCode::OptUnit::RtDesc*>(desc);
     const bool rooted = d->owner && (d->owner != f->owner || f->feedback_rooted);
-    return rt_run(f, d->pc, [&](Context& ctx) {
-        Value r = VM::get_named(ctx, rv, *d->name, d->slot, d->owner, rooted);
-        // The shared cache is filled from here too (as the interpreter's read does): a site only units run would miss it for good.
-        if (const FeedbackBody* fb = d->slot->peek(); fb && (fb->mega || fb->proto_mega) && rv.is_object_like() && !ctx.has_exception())
-            VM::mega_learn(rv.is_function() ? static_cast<Object*>(rv.as_function()) : rv.as_object(), d->name);
-        return r;
-    });
+    return rt_run(f, d->pc, [&](Context& ctx) { VM::set_named(ctx, std::bit_cast<Value>(recv), *d->name, std::bit_cast<Value>(val), d->slot, d->owner, rooted); return Value(); });
 }
 inline QUANTA_JIT_ABI uint64_t helper_rt_setnamed(VM::Frame* f, uint64_t recv, uint64_t val, uint64_t desc) noexcept {
     const auto* d = reinterpret_cast<const JitCode::OptUnit::RtDesc*>(desc);
@@ -5634,8 +5645,7 @@ inline QUANTA_JIT_ABI uint64_t helper_rt_setnamed(VM::Frame* f, uint64_t recv, u
             }
         }
     }
-    const bool rooted = d->owner && (d->owner != f->owner || f->feedback_rooted);
-    return rt_run(f, d->pc, [&](Context& ctx) { VM::set_named(ctx, std::bit_cast<Value>(recv), *d->name, std::bit_cast<Value>(val), d->slot, d->owner, rooted); return Value(); });
+    return helper_rt_setnamed_slow(f, recv, val, desc);
 }
 // super.name in an inlined method (its frame would have run Op::GetSuper with the method's home object and `this`).
 inline QUANTA_JIT_ABI uint64_t helper_rt_getsuper(VM::Frame* f, uint64_t thisv, uint64_t fnv, uint64_t desc) noexcept {
@@ -5648,6 +5658,29 @@ inline QUANTA_JIT_ABI uint64_t helper_rt_getsuper(VM::Frame* f, uint64_t thisv, 
     });
 }
 // h_gen_GetKeyed as a function of values, in its order.
+// (Kept out of line: its runtime wrapper and string work would give the fast paths above a long prologue at every call.)
+[[gnu::noinline]] inline uint64_t helper_rt_getkeyed_slow(VM::Frame* f, uint64_t recv_bits, uint64_t key_bits, uint64_t desc) noexcept {
+    const auto* d = reinterpret_cast<const JitCode::OptUnit::RtDesc*>(desc);
+    const Value recv = std::bit_cast<Value>(recv_bits), key = std::bit_cast<Value>(key_bits);
+    return rt_run(f, d->pc, [&](Context& ctx) -> Value {
+        if (recv.is_null() || recv.is_undefined()) {
+            std::string message = std::string("Cannot read properties of ") + (recv.is_null() ? "null" : "undefined");
+            if (key.is_string() || key.is_number()) message += " (reading '" + key.to_string() + "')";
+            ctx.throw_type_error(message);
+            return Value();
+        }
+        uint32_t i;
+        if (array_index_key(key, i)) {
+            if (Object* host = as_object_like(recv); host && is_host_object(host)) return host->get_element(i);
+        }
+        const bool rooted = d->owner && (d->owner != f->owner || f->feedback_rooted);
+        if (key.is_string()) return get_keyed(ctx, recv, key.as_string()->str(), d->kf, d->owner, rooted);
+        if (key.is_symbol()) return get_keyed(ctx, recv, key.as_symbol()->property_key(), d->kf, d->owner, rooted);
+        std::string name = key.to_property_key();
+        if (ctx.has_exception()) return Value();
+        return get_keyed(ctx, recv, name, d->kf, d->owner, rooted);
+    });
+}
 inline QUANTA_JIT_ABI uint64_t helper_rt_getkeyed(VM::Frame* f, uint64_t recv_bits, uint64_t key_bits, uint64_t desc) noexcept {
     const auto* d = reinterpret_cast<const JitCode::OptUnit::RtDesc*>(desc);
     const Value recv = std::bit_cast<Value>(recv_bits), key = std::bit_cast<Value>(key_bits);
@@ -5700,24 +5733,7 @@ inline QUANTA_JIT_ABI uint64_t helper_rt_getkeyed(VM::Frame* f, uint64_t recv_bi
             }
         }
     }
-    return rt_run(f, d->pc, [&](Context& ctx) -> Value {
-        if (recv.is_null() || recv.is_undefined()) {
-            std::string message = std::string("Cannot read properties of ") + (recv.is_null() ? "null" : "undefined");
-            if (key.is_string() || key.is_number()) message += " (reading '" + key.to_string() + "')";
-            ctx.throw_type_error(message);
-            return Value();
-        }
-        uint32_t i;
-        if (array_index_key(key, i)) {
-            if (Object* host = as_object_like(recv); host && is_host_object(host)) return host->get_element(i);
-        }
-        const bool rooted = d->owner && (d->owner != f->owner || f->feedback_rooted);
-        if (key.is_string()) return get_keyed(ctx, recv, key.as_string()->str(), d->kf, d->owner, rooted);
-        if (key.is_symbol()) return get_keyed(ctx, recv, key.as_symbol()->property_key(), d->kf, d->owner, rooted);
-        std::string name = key.to_property_key();
-        if (ctx.has_exception()) return Value();
-        return get_keyed(ctx, recv, name, d->kf, d->owner, rooted);
-    });
+    return helper_rt_getkeyed_slow(f, recv_bits, key_bits, desc);
 }
 inline QUANTA_JIT_ABI uint64_t helper_rt_regexp(VM::Frame* f, uint64_t, uint64_t, uint64_t desc) noexcept {
     const auto* d = reinterpret_cast<const JitCode::OptUnit::RtDesc*>(desc);
@@ -5753,6 +5769,25 @@ inline QUANTA_JIT_ABI uint64_t helper_rt_iterclose(VM::Frame* f, uint64_t it_bit
 
 // Op::SetKeyed as h_gen_SetKeyed does it, the value in the frame's accumulator. An own data property or a property-adding transition the site's cache knows
 // (set_keyed's first two answers) is written without the runtime wrapper, which a write that cannot throw or run script does not need.
+[[gnu::noinline]] inline uint64_t helper_rt_setkeyed_slow(VM::Frame* f, uint64_t recv_bits, uint64_t key_bits, uint64_t desc) noexcept {
+    const auto* d = reinterpret_cast<const JitCode::OptUnit::RtDesc*>(desc);
+    const Value recv = std::bit_cast<Value>(recv_bits), key = std::bit_cast<Value>(key_bits);
+    const Value v = f->acc;
+    return rt_run(f, d->pc, [&](Context& ctx) -> Value {
+        if (recv.is_null() || recv.is_undefined()) {
+            ctx.throw_type_error(set_on_nullish_message(recv, key.is_object() || key.is_function() ? std::string("[object Object]") : key.to_string()));
+            return Value();
+        }
+        if (key.is_string()) set_keyed(ctx, recv, key.as_string()->str(), v, d->kf, d->owner);
+        else if (key.is_symbol()) set_keyed(ctx, recv, key.as_symbol()->property_key(), v, d->kf, d->owner);
+        else {
+            std::string name = key.to_property_key();
+            if (ctx.has_exception()) return Value();
+            set_keyed(ctx, recv, name, v, d->kf, d->owner);
+        }
+        return Value();
+    });
+}
 inline QUANTA_JIT_ABI uint64_t helper_rt_setkeyed(VM::Frame* f, uint64_t recv_bits, uint64_t key_bits, uint64_t desc) noexcept {
     const auto* d = reinterpret_cast<const JitCode::OptUnit::RtDesc*>(desc);
     const Value recv = std::bit_cast<Value>(recv_bits), key = std::bit_cast<Value>(key_bits);
@@ -5791,20 +5826,7 @@ inline QUANTA_JIT_ABI uint64_t helper_rt_setkeyed(VM::Frame* f, uint64_t recv_bi
             }
         }
     }
-    return rt_run(f, d->pc, [&](Context& ctx) -> Value {
-        if (recv.is_null() || recv.is_undefined()) {
-            ctx.throw_type_error(set_on_nullish_message(recv, key.is_object() || key.is_function() ? std::string("[object Object]") : key.to_string()));
-            return Value();
-        }
-        if (key.is_string()) set_keyed(ctx, recv, key.as_string()->str(), v, d->kf, d->owner);
-        else if (key.is_symbol()) set_keyed(ctx, recv, key.as_symbol()->property_key(), v, d->kf, d->owner);
-        else {
-            std::string name = key.to_property_key();
-            if (ctx.has_exception()) return Value();
-            set_keyed(ctx, recv, name, v, d->kf, d->owner);
-        }
-        return Value();
-    });
+    return helper_rt_setkeyed_slow(f, recv_bits, key_bits, desc);
 }
 inline const void* const kRtHelpers[] = {reinterpret_cast<const void*>(&helper_rt_binary), reinterpret_cast<const void*>(&helper_rt_typeof),
                                          reinterpret_cast<const void*>(&helper_rt_getnamed), reinterpret_cast<const void*>(&helper_rt_setnamed),
