@@ -5229,8 +5229,29 @@ inline QUANTA_JIT_ABI uint64_t helper_call_fn(VM::Frame* f, uint64_t fn_bits, ui
     // The unit wrote the receiver and the arguments as Values into its frame; they are read where they lie.
     const Value fv = std::bit_cast<Value>(fn_bits);
     if (!fv.is_function()) return kNotFn;
+    uint64_t meta = argv[kCallFnMetaSlot];
+    // `f.call(t, ...)` called as a value (`(0, f.call)(...)`, `Function.prototype.call.call(f, t, ...)`): the realm's own Function.prototype.call does
+    // nothing but call its receiver with the first argument as the receiver and the rest as the arguments, so the call is made to its receiver directly
+    // (several such layers at once), with the arguments one place along. Not a receiver that cannot be called: the native throws for that.
+    uint64_t shifted[kCallFnAreaSlots];
+    if (__builtin_expect(!(meta & 0x30), 1) && fv.as_function() == ObjectFactory::get_pristine_function_call() && std::bit_cast<Value>(this_bits).is_function()) {
+        uint32_t n = static_cast<uint32_t>(meta & 0x0F);
+        for (uint32_t i = 0; i < n; i++) shifted[i] = argv[i];
+        Function* const call_fn = fv.as_function();
+        do {
+            fn_bits = this_bits;
+            this_bits = n ? shifted[0] : std::bit_cast<uint64_t>(Value());
+            if (n) { for (uint32_t i = 1; i < n; i++) shifted[i - 1] = shifted[i]; n--; }
+        } while (std::bit_cast<Value>(fn_bits).as_function() == call_fn && std::bit_cast<Value>(this_bits).is_function());
+        meta = (meta & ~0x0Full) | n;
+        shifted[kCallFnRecvSlot] = this_bits;
+        shifted[kCallFnMetaSlot] = meta;
+        shifted[kCallFnIcSlot] = 0;          // (the site's cache is for the calls it makes to Function.prototype.call)
+        for (uint32_t i = kCallFnIcSlot + 1; i < kCallFnAreaSlots; i++) shifted[i] = argv[i];
+        argv = shifted;
+        return helper_call_fn(f, fn_bits, this_bits, argv);
+    }
     const Value th = std::bit_cast<Value>(this_bits);
-    const uint64_t meta = argv[kCallFnMetaSlot];
     const uint32_t argc = static_cast<uint32_t>(meta & 0x0F);
     const Value* args = reinterpret_cast<const Value*>(argv);
     Function* fn = fv.as_function();
