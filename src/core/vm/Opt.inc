@@ -7000,7 +7000,9 @@ private:
     void emit_phi_moves(int32_t from, int32_t to);
     void emit_box_inline(Reg d, Xmm s);      // d = boxed(s), using RCX
     // After a store of `val` into the object `o`: tells the collector unless the value cannot hold a cell.
-    void emit_barrier_check(int32_t val_node, Reg o, Reg v);
+    // `container`: the collector is told of the container itself (remembered, and traced whole at the next minor), as Collector::write_barrier tells it, and not of
+    // the value: for a big object a slot of which is written over and over (a global the program keeps assigning), where recording each value would root them all.
+    void emit_barrier_check(int32_t val_node, Reg o, Reg v, bool container = false);
     // Whether `obj` is the array a K::NewArray of this unit made with room for an element at `index`.
     bool fresh_literal(int32_t obj, uint32_t index) const {
         for (int32_t x = obj; x >= 0;) {
@@ -7380,7 +7382,7 @@ inline void Emitter::emit_box_inline(Reg d, Xmm s) {
     a_.bind(ok);
 }
 
-inline void Emitter::emit_barrier_check(int32_t val_node, Reg o, Reg v) {
+inline void Emitter::emit_barrier_check(int32_t val_node, Reg o, Reg v, bool container) {
     const Node& vn = g_.n[val_node];
     if (vn.op == K::BoxF64 || vn.op == K::BoxBool) return;      // a number or a boolean holds no cell
     if (vn.op == K::ConstTagged) {
@@ -7398,7 +7400,7 @@ inline void Emitter::emit_barrier_check(int32_t val_node, Reg o, Reg v) {
     a_.cmp32_imm(RCX, 5);
     a_.jcc(CC_BE, cold);
     a_.bind(back);
-    cold_.push_back([this, o, v, &cold, &back]() {
+    cold_.push_back([this, o, v, container, &cold, &back]() {
         a_.bind(cold);
         emit_barrier_filter(o, v, back);
         int32_t bytes;
@@ -7407,7 +7409,7 @@ inline void Emitter::emit_barrier_check(int32_t val_node, Reg o, Reg v) {
         a_.push(v);
         a_.pop(abi::A1);
         a_.pop(abi::A0);
-        call_c(reinterpret_cast<const void*>(&helper_barrier_value));
+        call_c(container ? reinterpret_cast<const void*>(&helper_barrier) : reinterpret_cast<const void*>(&helper_barrier_value));
         restore_live(bytes);
         a_.jmp(back);
     });
@@ -9735,17 +9737,16 @@ inline void Emitter::emit_node(int32_t id) {
                 std::memcpy(&c, &vn.imm, 8);
                 no_cell = c.is_undefined() || c.is_null() || c.is_number() || c.is_boolean();
             }
-            if (!no_cell) {
-                a_.mov(RAX, v);
-                a_.shr_imm(RAX, 48);
-                a_.sub32_imm(RAX, 0x7FF4);
-                a_.cmp32_imm(RAX, 5);
-                a_.jcc(CC_BE, slow);
-            }
+            // A value that may hold a cell is stored here too, and then the collector is told as a store into any environment or object tells it: the
+            // environment the binding is in, or the global object (the container is old, and once the filter has seen it the next store is a few instructions).
             a_.cmp8_mem_imm(mem(RCX, static_cast<int32_t>(JitLookupLayout::kind())), JitLookupLayout::kSlot);
             a_.jcc(CC_NE, not_slot);
             a_.mov_load(RAX, mem(RCX, static_cast<int32_t>(JitLookupLayout::slot())));
             a_.mov_store(mem(RAX), v);
+            if (!no_cell) {
+                a_.mov_load(RAX, mem(RCX, static_cast<int32_t>(JitLookupLayout::env())));
+                emit_env_barrier_check(n.a, v);
+            }
             a_.jmp(done);
             a_.bind(not_slot);
             const auto& flags = JitObjectLayout::descriptor_flags();
@@ -9777,6 +9778,10 @@ inline void Emitter::emit_node(int32_t id) {
                 a_.cmp32_imm(R11, flags.has_value);
                 a_.jcc(CC_NE, slow);                     // that holds a value no cache has copied
                 a_.mov_store(mem(RAX, static_cast<int32_t>(JitObjectLayout::descriptor_value())), v);
+                if (!no_cell) {
+                    a_.mov(RAX, R11);
+                    emit_barrier_check(n.a, RAX, v, true);
+                }
                 a_.jmp(done);
             }
             a_.bind(shape_form);
@@ -9786,13 +9791,37 @@ inline void Emitter::emit_node(int32_t id) {
             a_.jcc(CC_NE, slow);
             a_.mov_load32(RAX, mem(RCX, static_cast<int32_t>(JitLookupLayout::obj_slot_index())));
             a_.and_imm(RAX, 0xFFFF);                     // the kind and the flag lie after the index
+            if (!no_cell) a_.mov(RDX == v ? RCX : RDX, R11);       // (the global object, for the barrier: RCX is not needed past here)
             a_.mov_load(R11, mem(R11, static_cast<int32_t>(JitObjectLayout::butterfly())));
             a_.mov_store(mem_idx(R11, RAX, 8, 0), v);
+            if (!no_cell) {
+                a_.mov(RAX, RDX == v ? RCX : RDX);
+                emit_barrier_check(n.a, RAX, v, true);
+            }
             a_.jmp(done);
             a_.bind(slow);
         } else {
             a_.cmp8_mem_imm(mem(RCX, static_cast<int32_t>(JitLookupLayout::kind())), JitLookupLayout::kSlot);
             a_.jcc(CC_E, done);
+            // The object form's check made here, as the helper makes it: the global object still with the entry's shape, under the descriptor epoch the entry
+            // was made under (the same facts the store above writes under). Anything else asks the helper.
+            Label& ask = new_label();
+            a_.cmp8_mem_imm(mem(RCX, static_cast<int32_t>(JitLookupLayout::kind())), JitLookupLayout::kShape);
+            a_.jcc(CC_NE, ask);
+            a_.mov_load(R11, mem(RCX, static_cast<int32_t>(JitLookupLayout::env())));
+            a_.mov_load(R11, mem(R11, static_cast<int32_t>(JitEnvLayout::binding_object())));
+            a_.test(R11, R11);
+            a_.jcc(CC_E, ask);
+            a_.mov_imm64(RAX, reinterpret_cast<uint64_t>(JitObjectLayout::descriptor_epoch_addr()));
+            a_.mov_load(RAX, mem(RAX));
+            a_.cmp_load(RAX, mem(RCX, static_cast<int32_t>(JitLookupLayout::descriptor_epoch())));
+            a_.jcc(CC_NE, ask);
+            a_.mov_load(RAX, mem(R11, static_cast<int32_t>(JitObjectLayout::shape())));
+            a_.shr_imm(RAX, 5);
+            a_.shl_imm(RAX, 5);
+            a_.cmp_load(RAX, mem(RCX, static_cast<int32_t>(JitLookupLayout::obj_shape())));
+            a_.jcc(CC_E, done);
+            a_.bind(ask);
         }
         int32_t bytes;
         save_live(bytes);
@@ -9979,6 +10008,15 @@ inline void Emitter::emit_node(int32_t id) {
         return;
     }
     case K::CheckObj: {
+        // A known object (the global object a global split reads, a constant receiver): its tag is the one checked for, so the pointer is the constant's low 48
+        // bits and there is nothing to check.
+        if (n.aux != 4 && g_.n[n.a].op == K::ConstTagged &&
+            (g_.n[n.a].imm >> 48) == (n.aux == 2 ? 0x7FF4u : n.aux == 3 ? 0x7FF9u : 0x7FF7u)) {
+            const Reg d = def_g(id, RAX);
+            a_.mov_imm64(d, g_.n[n.a].imm & 0xFFFFFFFFFFFFull);
+            commit_g(id, d);
+            return;
+        }
         const Reg s = use_g(n.a, RAX);
         const Reg d = def_g(id, RAX);
 #ifdef QUANTA_JIT_ARCH_A64
