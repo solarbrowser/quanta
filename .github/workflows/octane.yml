@@ -89,6 +89,14 @@ jobs:
         continue-on-error: true
         run: bash tools/bench/octane.sh "$RUNNER_TEMP/quanta-branch" octane out-branch
 
+      - name: Octane (node, reference)
+        # The same benchmarks under the runner's own node: how much of a gap between the platforms is the hardware's.
+        continue-on-error: true
+        run: |
+          command -v node >/dev/null || { echo "no node on this runner"; exit 0; }
+          node --version
+          bash tools/bench/octane.sh "$(command -v node)" octane out-node
+
       - name: Backtraces of crashes
         if: always()
         run: |
@@ -110,7 +118,7 @@ jobs:
         run: |
           {
             echo "## ${{ matrix.name }}"
-            for side in base branch; do
+            for side in base branch node; do
               [ -f "out-$side/summary.tsv" ] || continue
               echo "### $side"
               echo '| benchmark | status | exit | seconds | peak RSS MB | scores |'
@@ -130,6 +138,7 @@ jobs:
             out-branch/*.out
             out-branch/*.bt
             out-branch/summary.tsv
+            out-node/summary.tsv
 
       - name: Fail on a branch benchmark that did not finish
         if: always()
