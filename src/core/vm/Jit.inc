@@ -3968,6 +3968,25 @@ static const void* build_compiled_call() {
     // The name caches (a C++ call, so the last thing that can decline).
     a.cmp8_mem_imm(D(offsetof(DC, uses_lookup)), 0);
     a.jcc(CC_E, static_lookup);
+    {
+        // Already made and big enough (every call after the first): read here, not asked of C++.
+        Label lookup_call;
+        a.mov_load(RAX, mem(R12, static_cast<int32_t>(JitObjectLayout::function_instance_data())));
+        a.test(RAX, RAX);
+        a.jcc(CC_E, lookup_call);
+        a.mov_load(RCX, mem(RAX, static_cast<int32_t>(JitObjectLayout::instance_lookup_cache() + 8)));
+        a.mov_load(RAX, mem(RAX, static_cast<int32_t>(JitObjectLayout::instance_lookup_cache())));
+        a.sub(RCX, RAX);
+        a.mov_load32(RDX, D(offsetof(DC, names)));
+        static_assert(sizeof(BytecodeChunk::LookupCacheEntry) % 8 == 0, "a lookup entry is whole words");
+        a.mov_imm32(R8, static_cast<uint32_t>(sizeof(BytecodeChunk::LookupCacheEntry)));
+        a.imul64(RDX, R8);
+        a.cmp(RCX, RDX);
+        a.jcc(CC_B, lookup_call);
+        a.mov_store(L(kLookup), RAX);
+        a.jmp(have_lookup);
+        a.bind(lookup_call);
+    }
     a.mov(abi::A0, R12);
     a.mov(abi::A1, R15);
     a.call_abs(reinterpret_cast<const void*>(&compiled_call_lookup));

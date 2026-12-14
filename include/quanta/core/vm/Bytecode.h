@@ -878,7 +878,8 @@ struct PrivateFeedback {
 // the slow path (deliberate: GetNamed's proto-cache wasn't judged worth
 // replicating here yet).
 struct KeyedFeedback {
-    struct Entry { Shape* shape = nullptr; std::string key; uint32_t slot_index = 0; };
+    // `hash`: std::hash of the key (a String's own cached hash()), so a site that already holds the key's String passes over the entries of other keys without comparing text.
+    struct Entry { Shape* shape = nullptr; std::string key; uint32_t slot_index = 0; size_t hash = 0; };
     // Bigger budget than FeedbackBody's own kMaxEntries (8): a keyed site's
     // entries are keyed on (shape, key) instead of shape alone, so a single
     // site enumerating a wider object (`for (const k in o) sum += o[k]`,

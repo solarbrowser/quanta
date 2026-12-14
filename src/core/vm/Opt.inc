@@ -5568,9 +5568,10 @@ inline QUANTA_JIT_ABI uint64_t helper_rt_getkeyed(VM::Frame* f, uint64_t recv_bi
     } else if (key.is_string() && d->kf && !d->kf->mega && (recv.is_object() || recv.is_function())) {
         // An own data property the site's cache knows (get_keyed's first answer): read without the runtime wrapper, which a read that cannot throw does not need.
         Object* obj = recv.is_function() ? static_cast<Object*>(recv.as_function()) : recv.as_object();
-        const std::string& name = key.as_string()->str();
+        const String* ks = key.as_string();
+        const std::string& name = ks->str();
         if (shape_fast_path_ok(obj->get_type()) && !obj->has_descriptor_override(name))
-            if (KeyedFeedback::Entry* e = find_keyed_entry(d->kf, obj->get_shape(), name))
+            if (KeyedFeedback::Entry* e = find_keyed_entry_hashed(d->kf, obj->get_shape(), name, ks->hash()))
                 if (const Value* slot = obj->get_shape_slot_unchecked(e->slot_index)) return std::bit_cast<uint64_t>(*slot);
     }
     return rt_run(f, d->pc, [&](Context& ctx) -> Value {
@@ -6184,6 +6185,138 @@ private:
     // ---- emission ----
     Label& deopt_label(int32_t state);
     void stress_guard(int32_t state);
+    // An object literal made in place (V8's inline allocation): the template's checks helper_new_literal makes, then a slot from the lane's active block the way
+    // HeapBlock::try_allocate picks one, the bytes accounted the way allocate_in_lane does, and the template's image copied in. Every check that can fail comes before
+    // anything is written, and each one goes to `slow` (the helper). RAX holds the boxed object at the end; false when nothing was emitted.
+    bool emit_inline_literal(uint64_t tmpl, Label& slow) {
+#if defined(QUANTA_JIT_ARCH_A64)
+        (void)tmpl; (void)slow;
+        return false;
+#else
+        using LT = BytecodeChunk::IcFeedback::LiteralTemplate;
+        static const bool off = std::getenv("QUANTA_NO_INLINE_ALLOC") != nullptr;
+        const auto* t = reinterpret_cast<const LT*>(tmpl);
+        if (off || !t || !t->shape || t->image_shape != t->shape || t->image_count != t->count) return false;
+        const size_t words = t->image.size();
+        if (words * 8 < sizeof(Object) + sizeof(ButterflyCore) || words > 64) return false;
+        const size_t size = words * 8;
+        Heap::JitAlloc ja;
+        if (!Heap::jit_pure_alloc(size, CellKind::Object, ja)) return false;
+        static_assert(sizeof(std::vector<uint64_t>) == 3 * sizeof(void*), "the image vector is begin, end, capacity");
+        const int32_t img = static_cast<int32_t>(offsetof(LT, image));
+        auto D = [](size_t v) { return static_cast<int32_t>(v); };
+        // The template still describes this object (helper_new_literal's test), in this realm, with one engine.
+        a_.mov_imm64(R11, tmpl);
+        a_.mov_load(RAX, mem(R11, D(offsetof(LT, shape))));
+        a_.test(RAX, RAX);
+        a_.jcc(CC_E, slow);
+        a_.cmp_load(RAX, mem(R11, D(offsetof(LT, image_shape))));
+        a_.jcc(CC_NE, slow);
+        a_.movzx16_load(RAX, mem(R11, D(offsetof(LT, count))));
+        a_.movzx16_load(RCX, mem(R11, D(offsetof(LT, image_count))));
+        a_.cmp32(RAX, RCX);
+        a_.jcc(CC_NE, slow);
+        a_.mov_load(RAX, mem(R11, img + 8));
+        a_.mov_load(RCX, mem(R11, img));
+        a_.sub(RAX, RCX);
+        a_.cmp_imm(RAX, D(size));
+        a_.jcc(CC_NE, slow);
+        a_.mov_imm64(RAX, reinterpret_cast<uint64_t>(&g_current_realm));
+        a_.mov_load(RAX, mem(RAX, 0));
+        a_.test(RAX, RAX);
+        a_.jcc(CC_E, slow);
+        a_.mov_load(RAX, mem(RAX, D(offsetof(Realm, object_proto))));
+        a_.cmp_load(RAX, mem(R11, D(offsetof(LT, image_proto))));
+        a_.jcc(CC_NE, slow);
+        a_.mov_imm64(RAX, reinterpret_cast<uint64_t>(&Engine::live_engines_));
+        a_.cmp_mem_imm(mem(RAX, 0), 1);
+        a_.jcc(CC_A, slow);
+        // A collection is due: the helper asks for it.
+        a_.mov_imm64(RAX, reinterpret_cast<uint64_t>(ja.bytes_since_gc));
+        a_.mov_load(RAX, mem(RAX, 0));
+        a_.add_imm(RAX, D(size));
+        a_.mov_imm64(RCX, reinterpret_cast<uint64_t>(ja.gc_budget));
+        a_.cmp_load(RAX, mem(RCX, 0));
+        a_.jcc(CC_AE, slow);
+        // The lane's active block.
+        a_.mov_imm64(RDX, reinterpret_cast<uint64_t>(ja.active));
+        a_.mov_load(RDX, mem(RDX, 0));
+        a_.test(RDX, RDX);
+        a_.jcc(CC_E, slow);
+        a_.mov_load(RDX, mem(RDX, D(ja.active_block_offset)));
+        a_.test(RDX, RDX);
+        a_.jcc(CC_E, slow);
+        const int32_t alloc_w = D(HeapBlock::jit_alloc_word_offset());
+        static_assert(HeapBlock::jit_bits_stride() == 16, "a bitmap word pair is 16 bytes");
+        Label bump, scan, found, take;
+        a_.cmp32_mem_imm(mem(RDX, D(HeapBlock::jit_free_count_offset())), 0);
+        a_.jcc(CC_E, bump);
+        a_.cmp8_mem_imm(mem(RDX, D(HeapBlock::jit_no_reuse_offset())), 0);
+        a_.jcc(CC_NE, bump);
+        // A freed slot: the first word from scan_word with a clear bit (free_count says there is one below the bump cursor).
+        a_.mov_load32(RAX, mem(RDX, D(HeapBlock::jit_scan_word_offset())));
+        a_.bind(scan);
+        a_.mov(RCX, RAX);
+        a_.shl_imm(RCX, 4);
+        a_.mov_load(R11, mem_idx(RDX, RCX, 1, alloc_w));
+        a_.cmp_imm(R11, -1);
+        a_.jcc(CC_NE, found);
+        a_.add32_imm(RAX, 1);
+        a_.jmp(scan);
+        a_.bind(found);
+        a_.mov_store32(mem(RDX, D(HeapBlock::jit_scan_word_offset())), RAX);
+        a_.sub32_mem_imm(mem(RDX, D(HeapBlock::jit_free_count_offset())), 1);
+        a_.not64(R11);
+        a_.bsf(R11, R11);
+        a_.shl32_imm(RAX, 6);
+        a_.add32(RAX, R11);
+        a_.jmp(take);
+        // A slot at the bump cursor.
+        a_.bind(bump);
+        a_.mov_load32(RAX, mem(RDX, D(HeapBlock::jit_bump_cursor_offset())));
+        a_.cmp32_load(RAX, mem(RDX, D(HeapBlock::jit_capacity_offset())));
+        a_.jcc(CC_AE, slow);
+        a_.lea(RCX, mem(RAX, 1));
+        a_.mov_store32(mem(RDX, D(HeapBlock::jit_bump_cursor_offset())), RCX);
+        a_.mov(RCX, RAX);
+        a_.shr_imm(RCX, 6);
+        a_.shl_imm(RCX, 4);
+        a_.mov(R11, RAX);
+        a_.and_imm(R11, 63);
+        // RAX: the slot, RCX: its bitmap word pair's offset, R11: its bit there.
+        a_.bind(take);
+        a_.bts_store(mem_idx(RDX, RCX, 1, alloc_w), R11);
+        a_.mov_load32(RCX, mem(RDX, D(HeapBlock::jit_cell_size_offset())));
+        a_.imul32(RAX, RCX);
+        a_.lea(RAX, mem_idx(RDX, RAX, 1, D(HeapBlock::kHeaderSize)));
+        // Accounted as allocate_in_lane does (the budget test above said no collection is due).
+        a_.mov_imm64(RCX, reinterpret_cast<uint64_t>(ja.bytes_since_gc));
+        a_.mov_load(R11, mem(RCX, 0));
+        a_.add_imm(R11, D(size));
+        a_.mov_store(mem(RCX, 0), R11);
+        a_.mov_imm64(RCX, reinterpret_cast<uint64_t>(ja.bytes_since_major));
+        a_.mov_load(R11, mem(RCX, 0));
+        a_.add_imm(R11, D(size));
+        a_.mov_store(mem(RCX, 0), R11);
+        // The image, and the butterfly pointer the cell's own (adopt_copied_inline_butterfly).
+        a_.mov_imm64(R11, tmpl);
+        a_.mov_load(R11, mem(R11, img));
+        size_t i = 0;
+        for (; i + 2 <= words; i += 2) {
+            a_.movups_load(XMM15, mem(R11, D(i * 8)));
+            a_.movups_store(mem(RAX, D(i * 8)), XMM15);
+        }
+        if (i < words) {
+            a_.mov_load(RCX, mem(R11, D(i * 8)));
+            a_.mov_store(mem(RAX, D(i * 8)), RCX);
+        }
+        a_.lea(RCX, mem(RAX, D(sizeof(Object) + sizeof(ButterflyCore))));
+        a_.mov_store(mem(RAX, D(JitObjectLayout::butterfly())), RCX);
+        a_.mov_imm64(RCX, static_cast<uint64_t>(kTopObject) << 48);
+        a_.or_(RAX, RCX);
+        return true;
+#endif
+    }
     void emit_node(int32_t id);
     void emit_term(int32_t blk, size_t layout_index);
     void emit_phi_moves(int32_t from, int32_t to);
@@ -7661,6 +7794,12 @@ inline void Emitter::emit_node(int32_t id) {
     }
     case K::NewLiteral: {
         Label& dl = deopt_label(n.state);
+        Label slow, made;
+        const bool inline_alloc = emit_inline_literal(n.imm, slow);
+        if (inline_alloc) {
+            a_.jmp(made);
+            a_.bind(slow);
+        }
         int32_t bytes;
         save_live(bytes, &cur_ls_);
         a_.mov_imm64(abi::A0, n.imm);
@@ -7669,6 +7808,7 @@ inline void Emitter::emit_node(int32_t id) {
         restore_live(bytes, &cur_ls_);
         a_.test(RAX, RAX);
         a_.jcc(CC_E, dl);
+        if (inline_alloc) a_.bind(made);
         const Reg d = def_g(id, RAX);
         if (d != RAX) a_.mov(d, RAX);
         commit_g(id, d);

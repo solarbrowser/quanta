@@ -30,6 +30,9 @@
 #include "quanta/core/engine/Context.h"
 #include "quanta/core/engine/Engine.h"
 #include "quanta/core/gc/Collector.h"
+#include "quanta/core/gc/Heap.h"
+#include "quanta/core/gc/HeapBlock.h"
+#include "quanta/core/engine/Realm.h"
 #include "quanta/core/gc/Visitor.h"
 #include "quanta/core/runtime/BigInt.h"
 #include "quanta/core/runtime/Generator.h"
@@ -2009,6 +2012,22 @@ KeyedFeedback::Entry* find_keyed_entry(KeyedFeedback* fb, Shape* shape, const st
     }
 }
 
+// The same, for a caller that has the key's hash at hand (a String caches it): an entry of another key is passed over on its hash, without comparing text.
+KeyedFeedback::Entry* find_keyed_entry_hashed(KeyedFeedback* fb, Shape* shape, const std::string& key, size_t hash) {
+    const uint8_t count = fb->count;
+    if (count == 0) return nullptr;
+    KeyedFeedback::Entry* entries = fb->entries.get();
+    for (uint8_t i = fb->hint;;) {
+        KeyedFeedback::Entry& e = entries[i];
+        if (e.shape == shape && e.hash == hash && e.key == key) {
+            fb->hint = (i + 1 == count) ? 0 : static_cast<uint8_t>(i + 1);
+            return &e;
+        }
+        if (++i == count) i = 0;
+        if (i == fb->hint) return nullptr;
+    }
+}
+
 // Dedups on (shape, key): unlike learn_feedback (FeedbackSlot, one fixed
 // name per site), the same GetKeyed/SetKeyed site can legitimately learn
 // several different keys against the same shape (e.g. `obj[k]` in a loop
@@ -2017,7 +2036,7 @@ KeyedFeedback::Entry* find_keyed_entry(KeyedFeedback* fb, Shape* shape, const st
 void learn_keyed(KeyedFeedback* fb, Shape* shape, const std::string& key, uint32_t slot_index) {
     if (find_keyed_entry(fb, shape, key)) return;
     if (KeyedFeedback::Entry* entry = fb->next_entry()) {
-        *entry = {shape, key, slot_index};
+        *entry = {shape, key, slot_index, std::hash<std::string>{}(key)};
     } else {
         fb->mega = true;
     }
