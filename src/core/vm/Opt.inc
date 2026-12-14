@@ -6250,10 +6250,6 @@ private:
     // HeapBlock::try_allocate picks one, the bytes accounted the way allocate_in_lane does, and the template's image copied in. Every check that can fail comes before
     // anything is written, and each one goes to `slow` (the helper). RAX holds the boxed object at the end; false when nothing was emitted.
     bool emit_inline_literal(uint64_t tmpl, Label& slow) {
-#if defined(QUANTA_JIT_ARCH_A64)
-        (void)tmpl; (void)slow;
-        return false;
-#else
         using LT = BytecodeChunk::IcFeedback::LiteralTemplate;
         static const bool off = std::getenv("QUANTA_NO_INLINE_ALLOC") != nullptr;
         const auto* t = reinterpret_cast<const LT*>(tmpl);
@@ -6364,8 +6360,13 @@ private:
         a_.mov_load(R11, mem(R11, img));
         size_t i = 0;
         for (; i + 2 <= words; i += 2) {
+#ifdef QUANTA_JIT_ARCH_A64
+            a_.load_pair(RCX, RDX, mem(R11, D(i * 8)));
+            a_.store_pair(mem(RAX, D(i * 8)), RCX, RDX);
+#else
             a_.movups_load(XMM15, mem(R11, D(i * 8)));
             a_.movups_store(mem(RAX, D(i * 8)), XMM15);
+#endif
         }
         if (i < words) {
             a_.mov_load(RCX, mem(R11, D(i * 8)));
@@ -6376,7 +6377,6 @@ private:
         a_.mov_imm64(RCX, static_cast<uint64_t>(kTopObject) << 48);
         a_.or_(RAX, RCX);
         return true;
-#endif
     }
     void emit_node(int32_t id);
     void emit_term(int32_t blk, size_t layout_index);

@@ -3611,16 +3611,11 @@ int opt_unit_exit(Frame& f, const BytecodeChunk& chunk, JitCode* jc, long ui, ui
 // Whether the generated call may enter an environment-mode callee of this chunk (compiled_env_enter makes the environment): one seeded by index that wants no
 // `arguments` object. The answer is the declaration site's, asked once.
 inline bool env_stub_ok(const BytecodeChunk& chunk) {
-#if defined(QUANTA_JIT_ARCH_A64)
-    (void)chunk;
-    return false;
-#else
     if (!chunk.env || !chunk.env->env_seed_ok || chunk.needs_arguments || !chunk.env->env_keys_ready) return false;
     Environment* probe = Environment::create(Environment::Type::Function, nullptr, chunk.env->env_slot_total, 4);
     const bool fits = probe->fresh_with_room(chunk.env->env_seed_plan.size());
     Collector::release_env(probe);
     return fits;
-#endif
 }
 
 [[gnu::always_inline]] inline bool unit_call_direct(Frame& caller, Function* fn, const Value& this_value, const Value* argv, uint32_t argc, Value& out) {
@@ -3837,14 +3832,17 @@ static void compiled_call_poll() noexcept {
     Collector::safepoint();
 }
 
-#if !defined(QUANTA_JIT_ARCH_A64)
 static const void* build_compiled_call() {
     if (!build_stubs() || !g_cfg.ctx_bits_ok) return nullptr;
     if (!g_arena.values && !inline_arena_init()) return nullptr;
     Assembler a;
     Label miss, inl_ok, this_ok, env_ok, static_lookup, have_lookup, filled, fill_loop, args_loop, args_done, slow, threw, done, no_poll;
     const int32_t shadow = abi::kShadow;
+#if defined(QUANTA_JIT_ARCH_A64)
+    constexpr int32_t kLookup = 0, kEnv = 8, kRt = 16, kIx = 24, kResult = 32, kThis = 40, kLocals = 48;   // (sp stays 16-aligned)
+#else
     constexpr int32_t kLookup = 0, kEnv = 8, kRt = 16, kIx = 24, kResult = 32, kThis = 40, kLocals = 56;   // (kLocals keeps the stack aligned for the calls)
+#endif
     auto L = [&](int32_t off) { return mem(RSP, shadow + off); };
     auto D = [](size_t off) { return mem(R15, static_cast<int32_t>(off)); };
     using DC = BytecodeChunk::DirectCall;
@@ -3853,12 +3851,20 @@ static const void* build_compiled_call() {
     const uint64_t arena_addr = reinterpret_cast<uint64_t>(&g_arena);
     auto restore = [&] {
         a.add_imm(RSP, kLocals + shadow);
+#if defined(QUANTA_JIT_ARCH_A64)
+        a.pop_frame();          // x19-x24, fp and lr
+#else
         if (abi::kPreservesRdiRsi) { a.pop(RSI); a.pop(RDI); }
         a.pop(R15); a.pop(R14); a.pop(R13); a.pop(R12); a.pop(RBP); a.pop(RBX);
+#endif
     };
 
+#if defined(QUANTA_JIT_ARCH_A64)
+    a.enter_frame();            // fp, lr and x19-x24 (RBX, R12-R15, RBP)
+#else
     a.push(RBX); a.push(RBP); a.push(R12); a.push(R13); a.push(R14); a.push(R15);
     if (abi::kPreservesRdiRsi) { a.push(RDI); a.push(RSI); }
+#endif
     a.sub_imm(RSP, kLocals + shadow);
     a.mov(RBX, abi::A0);        // the caller's frame
     a.mov(R12, abi::A1);        // the callee's bits, later the Function
@@ -4036,11 +4042,17 @@ static const void* build_compiled_call() {
     a.mov(RCX, R9);
     a.sub32_imm(RCX, 2);
     a.jcc(CC_E, filled);
+#if defined(QUANTA_JIT_ARCH_A64)
+    a.mov_imm64(RDX, kUndefinedBits);
+    a.bind(fill_loop);
+    for (int32_t w = 0; w < 32; w += 8) a.mov_store(mem(RDI, w), RDX);
+#else
     a.mov_imm64(RDX, reinterpret_cast<uint64_t>(&g_undefined_pair[0]));
     a.movups_load(XMM0, mem(RDX, 0));
     a.bind(fill_loop);
     a.movups_store(mem(RDI, 0), XMM0);
     a.movups_store(mem(RDI, 16), XMM0);
+#endif
     a.add_imm(RDI, 32);
     a.sub32_imm(RCX, 4);
     a.jcc(CC_G, fill_loop);
@@ -4200,6 +4212,9 @@ static const void* build_compiled_call() {
     a.jcc(CC_B, done);
     a.mov_imm64(RAX, ~0ull - 3);
     a.bind(done);
+#if defined(QUANTA_JIT_ARCH_A64)
+    a.mov(abi::A0, RAX);        // (the C result register)
+#endif
     restore();
     a.ret();
 
@@ -4226,20 +4241,18 @@ static const void* build_compiled_call() {
     a.mov_imm64(RAX, reinterpret_cast<uint64_t>(&opt::helper_call_fn));
     a.jmp_reg(RAX);
 
+    if (a.failed()) return nullptr;
     static thread_local void* mem_block = nullptr;
     static thread_local size_t mem_size = 0;
     uint8_t* start = nullptr;
     if (!alloc_exec(a.buf, mem_block, mem_size, start)) return nullptr;
     return start;
 }
-#endif
 
 const void* compiled_call_entry() {
     static thread_local const void* entry = nullptr;
     if (UNLIKELY(!entry)) {
-#if !defined(QUANTA_JIT_ARCH_A64)
-        entry = build_compiled_call();
-#endif
+        if (!std::getenv("QUANTA_NO_CALL_STUB")) entry = build_compiled_call();
         if (!entry) entry = reinterpret_cast<const void*>(&opt::helper_call_fn);
     }
     return entry;

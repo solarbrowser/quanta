@@ -217,6 +217,25 @@ public:
         emit(0xEB20C000u | (phys(d) << 16) | (phys(d) << 5) | kZr);                          // cmp xD, wD, sxtw
         emit(0x2A0003E0u | (phys(d) << 16) | phys(d));                                       // mov wD, wD
     }
+    void not64(Reg r) { emit(0xAA2003E0u | (phys(r) << 16) | phys(r)); }                        // mvn x, x
+    void bsf(Reg d, Reg s) { emit(0xDAC00000u | (phys(s) << 5) | phys(d)); emit(0xDAC01000u | (phys(d) << 5) | phys(d)); }   // rbit, clz (flags untouched)
+    // bts [m], bit: the word at m with the bit set. Unlike x86's, the bit register is left holding the mask (1 << bit).
+    void bts_store(Mem m, Reg bit) {
+        mov_imm_to(kScratchData, 1);
+        emit(0x9AC02000u | (phys(bit) << 16) | (kScratchData << 5) | phys(bit));                 // lslv bit, x17, bit
+        access(8, true, kScratchData, m);
+        emit(0xAA000000u | (phys(bit) << 16) | (kScratchData << 5) | kScratchData);              // orr x17, x17, bit
+        access(8, false, kScratchData, m);
+    }
+    // ldp / stp of two words at [base, #disp] (disp a multiple of 8 in -512..504).
+    void load_pair(Reg a, Reg b, Mem m) {
+        if (m.index >= 0 || m.disp % 8 || m.disp < -512 || m.disp > 504) { failed_ = true; return; }
+        pair(0xA9400000u, phys(a), phys(b), phys(m.base), m.disp);
+    }
+    void store_pair(Mem m, Reg a, Reg b) {
+        if (m.index >= 0 || m.disp % 8 || m.disp < -512 || m.disp > 504) { failed_ = true; return; }
+        pair(0xA9000000u, phys(a), phys(b), phys(m.base), m.disp);
+    }
     void neg32(Reg r) { emit(0x4B0003E0u | (phys(r) << 16) | phys(r)); }
     void neg64(Reg r) { emit(0xCB0003E0u | (phys(r) << 16) | phys(r)); }
     void not32(Reg r) { emit(0x2A2003E0u | (phys(r) << 16) | phys(r)); }
@@ -291,11 +310,15 @@ public:
     }
     void leave_frame() {
         mov_x0_from_rax();
+        pop_frame();
+        ret();
+    }
+    // enter_frame undone without the return (a stub that ends in a tail jump; x0-x3 untouched).
+    void pop_frame() {
         pair(0xA9400000u, 19, 20, 31, 16);         // ldp x19, x20, [sp, #16]
         pair(0xA9400000u, 21, 22, 31, 32);
         pair(0xA9400000u, 23, 24, 31, 48);
         pair(0xA8C00000u, 29, 30, 31, 80);         // ldp x29, x30, [sp], #80
-        ret();
     }
     void int3() { emit(0xD4200000u); }   // brk #0
     void ud2() { emit(0xD4200000u); }
