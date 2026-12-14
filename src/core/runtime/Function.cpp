@@ -433,7 +433,9 @@ std::unique_ptr<Object> Function::build_arguments_object(Context& fn_ctx, std::s
     const FunctionExecutable* exe = executable_.get();
     static const ParamNames kNoNames;
     const ParamNames& param_names = exe ? exe->parameters : kNoNames;
-    auto arguments_obj = ObjectFactory::create_array(args.size());
+    // Room for every argument in the cell up front: they are all about to be written.
+    auto arguments_obj = ObjectFactory::create_array_with_room(static_cast<uint32_t>(args.size()));
+    if (!args.empty()) arguments_obj->set_length(static_cast<uint32_t>(args.size()));
     // Elements for non-mapped indices; mapped ones get accessor descriptors below.
     // Only skip elements for simple param lists (no defaults/rest/destructuring).
     bool has_non_simple_params = false;
@@ -446,11 +448,19 @@ std::unique_ptr<Object> Function::build_arguments_object(Context& fn_ctx, std::s
     }
     bool pre_simple = !fn_ctx.is_strict_mode() && !param_names.empty() && !has_non_simple_params;
     size_t map_count_pre = pre_simple ? std::min(args.size(), param_names.size()) : 0;
-    for (size_t i = 0; i < args.size(); i++) {
-        if (!plain_elements && i < map_count_pre && param_gets_mapped_accessor(param_names, i)) continue; // will be set via accessor
-        arguments_obj->set_element(i, args[i]);
+    const bool all_plain = plain_elements || map_count_pre == 0;
+    if (all_plain && args.size() <= 0xFFFFFFFFu) {
+        arguments_obj->fill_fresh_elements(args.data(), static_cast<uint32_t>(args.size()));
+    } else {
+        for (size_t i = 0; i < args.size(); i++) {
+            if (!plain_elements && i < map_count_pre && param_gets_mapped_accessor(param_names, i)) continue; // will be set via accessor
+            arguments_obj->set_element(i, args[i]);
+        }
     }
-    {
+    if (all_plain && !arguments_obj->has_own_descriptors_or_order()) {
+        // Nothing was ever recorded under "length" on a fresh array (its length lives in the header): there is nothing to remove.
+        arguments_obj->set_type(Object::ObjectType::Arguments);
+    } else {
         // Stop being an Array first: an array's length is virtual and reads as
         // non-configurable, so installing the configurable one Arguments needs
         // would be rejected as an attempt to relax it.

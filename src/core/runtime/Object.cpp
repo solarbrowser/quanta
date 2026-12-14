@@ -422,6 +422,13 @@ Object* as_object_like(const Value& v) {
 
 void Object::migrate_to_dictionary_mode() {
     if (!shape_) return;
+    if (shape_->slot_count() == 0) {
+        // Nothing in the shape to carry over: the map is made, the order clock starts at zero, and that is all.
+        ensure_descriptors();
+        ensure_extras().next_order_snapshot = 0;
+        shape_ = nullptr;
+        return;
+    }
     bump_descriptor_epoch();
     HybridDescriptorMap& descs = ensure_descriptors();
     for (const auto& prop : shape_->properties_in_order()) {
@@ -4248,6 +4255,20 @@ void Object::copy_fresh_properties(const Object& from) {
     RareExtras& e = ensure_extras();
     e.extra_property_order = from.peek_extras()->extra_property_order;
     e.next_order_snapshot = from.peek_extras()->next_order_snapshot;
+}
+
+void Object::fill_fresh_elements(const Value* values, uint32_t count) {
+    if (count == 0) return;
+    Collector::write_barrier(this);
+    resize_elements(count);
+    for (uint32_t i = 0; i < count; i++) *element_ptr(i) = values[i];
+    if (get_type() == ObjectType::Array) bump_array_length(static_cast<double>(count));
+}
+
+bool Object::has_own_descriptors_or_order() const {
+    if (descriptors()) return true;
+    RareExtras* e = peek_extras();
+    return e && !e->extra_property_order.empty();
 }
 
 void Object::set_fresh_value(size_t at, const Value& value) {

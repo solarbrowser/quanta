@@ -1073,6 +1073,11 @@ public:
     // `at`th is then this object's own to set.
     void copy_fresh_properties(const Object& from);
     void set_fresh_value(size_t at, const Value& value);
+    // The elements of an array that was just made and holds none yet: written straight into its dense store, with one barrier
+    // for the run, instead of a set_element per value (which tests the receiver, probes a descriptor and bumps the length each time).
+    void fill_fresh_elements(const Value* values, uint32_t count);
+    // No descriptor and no named key on record: what a fresh array still is after fill_fresh_elements.
+    bool has_own_descriptors_or_order() const;
 private:
     bool store_in_overflow(const std::string& key, const Value& value);
 

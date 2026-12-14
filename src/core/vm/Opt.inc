@@ -2125,7 +2125,7 @@ inline bool Builder::translate_fast(const Insn& in, bool& ended) {
             if (plain_keyed(pc + 2) && object_value(value(rcv)) && numeric_value(value(acc()))) {
                 const int32_t idx = guarded(K::ToIndex, Rep::I32, num(value(acc())));
                 const int32_t obj = guarded(K::CheckObj, Rep::Ptr, tagged(value(rcv)));
-                guarded(K::CheckPlainElems, Rep::None, obj);
+                guarded(K::CheckPlainElems, Rep::None, obj, -1, 1);      // (a read: an arguments object's elements too, as plain_element_slot reads them)
                 JitCode::OptUnit::RtDesc* pdesc = nullptr;
                 {
                     auto pd = std::make_unique<JitCode::OptUnit::RtDesc>();
@@ -5917,6 +5917,12 @@ inline QUANTA_JIT_ABI uint64_t helper_rt_getnamed(VM::Frame* f, uint64_t recv, u
                     }
                 }
             }
+        }
+        // An arguments object keeps its length as an ordinary own data property in its descriptor map: read it there.
+        if (d->is_length && obj->get_type() == Object::ObjectType::Arguments) {
+            static const std::string kLength("length");
+            if (const PropertyDescriptor* p = obj->find_descriptor_override(kLength); p && p->is_data_descriptor() && p->has_value())
+                return std::bit_cast<uint64_t>(p->get_value());
         }
         if (d->is_length && obj->get_type() == Object::ObjectType::TypedArray && VM::typed_length_ok(obj))
             return std::bit_cast<uint64_t>(Value(static_cast<double>(static_cast<TypedArrayBase*>(obj)->length())));
@@ -9845,7 +9851,13 @@ inline void Emitter::emit_node(int32_t id) {
         a_.and32_imm(RCX, static_cast<int32_t>(JitObjectLayout::kShapeTypeMask));
         a_.cmp32_imm(RCX, static_cast<int32_t>(JitObjectLayout::kOrdinaryType));
         a_.jcc(CC_E, typed);
-        a_.cmp32_imm(RCX, static_cast<int32_t>(JitObjectLayout::kArrayType));
+        if (n.aux == 1) {
+            a_.cmp32_imm(RCX, static_cast<int32_t>(JitObjectLayout::kArrayType));
+            a_.jcc(CC_E, typed);
+            a_.cmp32_imm(RCX, static_cast<int32_t>(Object::ObjectType::Arguments));
+        } else {
+            a_.cmp32_imm(RCX, static_cast<int32_t>(JitObjectLayout::kArrayType));
+        }
         a_.jcc(CC_NE, dl);
         a_.bind(typed);
         a_.test8_mem_imm(mem(o, static_cast<int32_t>(JitObjectLayout::proto())), static_cast<uint8_t>(JitObjectLayout::kHasIndexDescriptor));
