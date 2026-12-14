@@ -7562,7 +7562,6 @@ inline void Emitter::emit_node(int32_t id) {
         const auto* ndesc = reinterpret_cast<const JitCode::OptUnit::NativeDesc*>(n.imm);
         Label* merge = nullptr;
         Label* slow = nullptr;
-#ifndef QUANTA_JIT_ARCH_A64
         if (slay && ndesc->special == 1 && ndesc->argc == 1 && n.a >= 0 && n.b >= 0 && config().inline_charcode) {
             merge = &new_label();
             slow = &new_label();
@@ -7624,9 +7623,6 @@ inline void Emitter::emit_node(int32_t id) {
             a_.jmp(*merge);
             a_.bind(*slow);
         }
-#else
-        (void)slay; (void)ndesc; (void)slow;
-#endif
         // Laid out in the frame (the spill slots are addressed from rsp, so rsp must not move before they are read):
         // [0] argument 0, [8] argument 1, [16] the receiver.
         const int32_t area = native_args_ * 8;
@@ -7750,7 +7746,6 @@ inline void Emitter::emit_node(int32_t id) {
         int32_t bytes;
         save_live(bytes, &cur_ls_);
         Label* rt_done = nullptr;
-#ifndef QUANTA_JIT_ARCH_A64
         {
             // Two strings: equality and `+` asked of small helpers directly (pointer-equal strings answered here), not through the generic operator.
             using BO = BinaryExpression::Operator;
@@ -7788,7 +7783,6 @@ inline void Emitter::emit_node(int32_t id) {
                 a_.bind(generic);
             }
         }
-#endif
         a_.mov(abi::A0, RBX);
         if (n.a >= 0) a_.mov_load(abi::A1, mem(RSP, bytes + area));
         if (n.b >= 0) a_.mov_load(abi::A2, mem(RSP, bytes + area + 8));
@@ -9284,7 +9278,7 @@ inline void Emitter::compute_fusion() {
         if (t.kind != T::Branch || t.cond < 0 || uses[t.cond] != 1) continue;
         const K ck = g_.n[t.cond].op;
 #ifdef QUANTA_JIT_ARCH_A64
-        const bool fusable = ck == K::CmpI;
+        const bool fusable = ck == K::CmpI || ck == K::LtF || ck == K::GtF || ck == K::LeF || ck == K::GeF || ck == K::EqF || ck == K::NeF;
 #else
         const bool fusable = ck == K::CmpI || ck == K::LtF || ck == K::GtF || ck == K::LeF || ck == K::GeF || ck == K::EqF || ck == K::NeF || ck == K::IsNullish;
 #endif
@@ -9307,7 +9301,26 @@ inline void Emitter::emit_term(int32_t blk, size_t layout_index) {
     case T::Branch: {
         if (fused_cmp_[blk] >= 0) {
             const Node& cn = g_.n[fused_cmp_[blk]];
-#ifndef QUANTA_JIT_ARCH_A64
+#ifdef QUANTA_JIT_ARCH_A64
+            if (cn.op != K::CmpI) {
+                // fcmp leaves "unordered" as C=1, V=1: each "yes" below is false for a NaN and its "no" true (as the setcc forms of these nodes read them).
+                const Xmm a = use_x(cn.a, XMM0);
+                const Xmm b = use_x(cn.b, XMM1);
+                Cond yes, no;
+                switch (cn.op) {
+                case K::LtF: yes = CC_S; no = CC_NS; break;      // MI / PL
+                case K::GtF: yes = CC_G; no = CC_LE; break;      // GT / LE
+                case K::LeF: yes = CC_BE; no = CC_A; break;      // LS / HI
+                case K::GeF: yes = CC_GE; no = CC_L; break;      // GE / LT
+                case K::EqF: yes = CC_E; no = CC_NE; break;
+                default: yes = CC_NE; no = CC_E; break;           // NeF: not equal, or unordered
+                }
+                a_.ucomisd(a, b);
+                if (t.t == next_blk) { a_.jcc(no, *blk_label_[t.f]); }
+                else { a_.jcc(yes, *blk_label_[t.t]); goto_blk(t.f); }
+                return;
+            }
+#else
             if (cn.op == K::EqF || cn.op == K::NeF) {
                 // Equal is ZF set and PF clear (a NaN sets both); not equal is the rest.
                 const Xmm a = use_x(cn.a, XMM0);
