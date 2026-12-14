@@ -216,6 +216,10 @@ ButterflyExtras& Object::ensure_butterfly_extras() {
     return *butterfly_extras();
 }
 
+void Object::note_became_prototype() {
+    Heap::note_impure(this);
+}
+
 RareExtras& Object::ensure_extras() {
     ButterflyExtras& e = ensure_butterfly_extras();
     if (!e.extras) {
@@ -312,8 +316,9 @@ bool Object::note_descriptor_value_cached(const std::string& key) {
     if (d->value_volatile()) return false;
     if (d->value_cached()) return true;
     if (const Value* slot = find_shape_slot(key)) d->set_value(*slot);
+    // No epoch move: nothing can hold a copy of a value before this marks it (every cache that copies one comes through here first), and a write to a marked
+    // one moves the epoch itself. Moving it here retired every guard on the page each time a builtin method was first cached.
     d->mark_value_cached();
-    bump_descriptor_epoch();
     return true;
 }
 

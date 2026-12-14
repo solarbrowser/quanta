@@ -1314,10 +1314,12 @@ size_t run_sweep(bool minor) {
         DOMObject::clear_dead_weak_handles();
         DOMObject::finalize_dead(dead);
     }
+    bool prototype_died = false;
     for (const Heap::DeadCell& d : dead) {
         switch (d.kind) {
             case CellKind::Object: {
                 Object* obj = static_cast<Object*>(d.cell);
+                prototype_died |= obj->used_as_prototype();
                 // Explicit per-type dispatch instead of a virtual ~Object()
                 // call -- Object carries no vtable. Function/TypedArrayBase/
                 // CustomObjectBase keep their own small vtables, so casting
@@ -1415,6 +1417,8 @@ size_t run_sweep(bool minor) {
             if (block != freed_blocks.back()) freed_blocks.push_back(block);
         }
     }
+    // Before any of these addresses can be allocated again (see Object::mark_used_as_prototype).
+    if (prototype_died) Object::note_prototype_died();
     for (HeapBlock* block : freed_blocks) {
         if (block) block->free_dead_bits();
     }

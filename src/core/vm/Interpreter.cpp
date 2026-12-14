@@ -7035,6 +7035,9 @@ QUANTA_HANDLER Value h_gen_BuildClass(HANDLER_PARAMS) {
         // Spec 15.7.14: the prototype is fixed in place, and it names the
         // constructor back. The constructor is written first so that it comes
         // first in the prototype's own-key order.
+        // Both were made just above and no script has run since, so no cache can have seen either: the descriptors written here move no epoch (moving it
+        // retired every compiled guard on the page at each class a script defined).
+        Object::DescriptorEpochHold epoch_hold;
         PropertyDescriptor proto_desc(Value(proto), static_cast<PropertyAttributes>(0));
         ctor->set_property_descriptor("prototype", proto_desc);
         PropertyDescriptor ctor_desc(Value(ctor),
