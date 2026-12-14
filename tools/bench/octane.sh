@@ -9,12 +9,16 @@ set -uo pipefail
 BIN=$1; OCT=$2; OUT=$3; shift 3
 TIMEOUT=${OCTANE_TIMEOUT:-600}
 mkdir -p "$OUT"
-declare -A FILES=(
-  [richards]="richards.js" [deltablue]="deltablue.js" [crypto]="crypto.js" [raytrace]="raytrace.js"
-  [earley-boyer]="earley-boyer.js" [regexp]="regexp.js" [splay]="splay.js" [navier-stokes]="navier-stokes.js"
-  [pdfjs]="pdfjs.js" [mandreel]="mandreel.js" [gbemu]="gbemu-part1.js gbemu-part2.js" [code-load]="code-load.js"
-  [box2d]="box2d.js" [zlib]="zlib.js zlib-data.js" [typescript]="typescript.js typescript-input.js typescript-compiler.js"
-)
+# (A function, not an associative array: macOS ships bash 3.2.)
+files_of() {
+  case $1 in
+    gbemu) echo "gbemu-part1.js gbemu-part2.js" ;;
+    zlib) echo "zlib.js zlib-data.js" ;;
+    typescript) echo "typescript.js typescript-input.js typescript-compiler.js" ;;
+    *) echo "$1.js" ;;
+  esac
+}
+now() { perl -MTime::HiRes=time -e 'printf "%.3f", time'; }
 ORDER=(richards deltablue crypto raytrace earley-boyer regexp splay navier-stokes pdfjs mandreel gbemu code-load box2d zlib typescript)
 [ $# -gt 0 ] && ORDER=("$@")
 if command -v gtimeout >/dev/null; then TO=gtimeout; elif command -v timeout >/dev/null; then TO=timeout; else TO=""; fi
@@ -26,16 +30,16 @@ for b in "${ORDER[@]}"; do
   {
     echo 'if (typeof print === "undefined") var print = function () { console.log(Array.prototype.join.call(arguments, " ")); };'
     cat "$OCT/base.js"
-    for f in ${FILES[$b]}; do cat "$OCT/$f"; done
+    for f in $(files_of "$b"); do cat "$OCT/$f"; done
     sed -n '/^var success/,$p' "$OCT/run.js"
   } > "$js"
-  start=$(date +%s.%N 2>/dev/null || date +%s)
+  start=$(now)
   if [ -n "$TO" ]; then
     /usr/bin/time $TIMEFLAG $TO "$TIMEOUT" "$BIN" "$js" > "$OUT/$b.out" 2> "$OUT/$b.time"; code=$?
   else
     /usr/bin/time $TIMEFLAG "$BIN" "$js" > "$OUT/$b.out" 2> "$OUT/$b.time"; code=$?
   fi
-  end=$(date +%s.%N 2>/dev/null || date +%s)
+  end=$(now)
   secs=$(awk -v a="$start" -v b="$end" 'BEGIN{printf "%.2f", b-a}')
   # stderr of the engine lands in .time together with time's own report; keep it next to stdout.
   grep -v -E '^\s*[0-9]+\s+[a-z ]+$|^\s*(Command being timed|User time|System time|Percent of CPU|Elapsed|Average|Maximum resident|Major|Minor|Voluntary|Involuntary|Swaps|File system|Socket|Signals|Page size|Exit status|[0-9.]+ real)' "$OUT/$b.time" >> "$OUT/$b.out" || true

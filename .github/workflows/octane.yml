@@ -132,5 +132,7 @@ jobs:
             out-branch/summary.tsv
 
       - name: Fail on a branch benchmark that did not finish
-        if: steps.branch.outcome == 'failure'
-        run: exit 1
+        if: always()
+        run: |
+          [ -f out-branch/summary.tsv ] || { echo "no summary: the branch run did not start"; exit 1; }
+          awk -F'\t' 'NR > 1 && $2 != "ok" {bad = 1; print "not ok: " $1 " (" $2 ")"} END {exit bad}' out-branch/summary.tsv
