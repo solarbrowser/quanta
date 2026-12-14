@@ -353,7 +353,7 @@ inline Avoid& deopt_feedback(const BytecodeChunk& chunk) {
 }
 
 // What an optimized unit's entry function returns.
-constexpr uint32_t kRtBinary = 0, kRtTypeof = 1, kRtGetNamed = 2, kRtSetNamed = 3, kRtGetSuper = 4, kRtGetKeyed = 5, kRtRegExp = 6, kRtNewObject = 7, kRtArgLength = 8, kRtIterClose = 9;
+constexpr uint32_t kRtBinary = 0, kRtTypeof = 1, kRtGetNamed = 2, kRtSetNamed = 3, kRtGetSuper = 4, kRtGetKeyed = 5, kRtRegExp = 6, kRtNewObject = 7, kRtArgLength = 8, kRtIterClose = 9, kRtSetKeyed = 10;
 constexpr uint64_t kStatusFinished = 0, kStatusRethrow = 1, kStatusResume = 2, kStatusDeopt = 3;
 constexpr uint64_t kStatusThrew = 4;      // (a native unit) it finished with an exception pending in the context
 
@@ -1298,8 +1298,17 @@ inline bool Builder::translate_fast(const Insn& in, bool& ended) {
             return true;
         }
     }
-    if (cf_ == 0 && avoided(pc) && !plain_site) { if (config().log) std::fprintf(stderr, "[opt] pc %u avoided\n", pc); return false; }
-    if (generic_here && !plain_site) { if (config().log) std::fprintf(stderr, "[opt] callee pc %u made generic\n", pc); return false; }
+    // `obj[k] = v` with no element store to speculate on (a string key seen, or the speculation failed) goes through the runtime store, which assumes nothing.
+    const bool can_generic_set = op == Op::SetKeyed && (config().rt_mask & 8) && !F().ctor && !F().mixed_strict && F().chunk->ic_feedback && u16(pc + 3) < F().chunk->ic_feedback->keyed_feedback.size();
+    bool generic_keyed_set = false;
+    if (can_generic_set) {
+        const KeyedFeedback* kfb = F().chunk->ic_feedback->keyed(u16(pc + 3));
+        const bool named_seen = kfb && (kfb->count || kfb->transition_count || kfb->mega || kfb->transition_mega);
+        const bool element_seen = kfb && (kfb->elem_kind || kfb->plain_elems || dense_array_receiver(pc + 3) || plain_keyed(pc + 3));
+        if ((cf_ == 0 && avoided(pc)) || generic_here || (named_seen && !element_seen)) generic_keyed_set = true;
+    }
+    if (cf_ == 0 && avoided(pc) && !plain_site && !generic_keyed_set) { if (config().log) std::fprintf(stderr, "[opt] pc %u avoided\n", pc); return false; }
+    if (generic_here && !plain_site && !generic_keyed_set) { if (config().log) std::fprintf(stderr, "[opt] callee pc %u made generic\n", pc); return false; }
     auto reg = [&](uint32_t at) -> uint32_t { return F().var_base + code[at]; };
     auto ok_reg = [&](uint32_t r) { return r < F().acc_var; };
     // Looks at a node and lets go of it before anything is emitted (emitting can move g_.n).
@@ -1316,19 +1325,20 @@ inline bool Builder::translate_fast(const Insn& in, bool& ended) {
 
     // Where the interpreter has met something that is not a number, a number is not assumed: the instruction is made through the generic operation from the start.
     static const bool use_types = !std::getenv("QUANTA_OPT_TYPES") || std::getenv("QUANTA_OPT_TYPES")[0] != '0';
-    if (use_types && F().chunk->saw_odd_operand(pc)) {
+    if (can_generic_set && use_types && F().chunk->saw_odd_operand(pc)) generic_keyed_set = true;
+    if (use_types && !generic_keyed_set && F().chunk->saw_odd_operand(pc)) {
         switch (op) {
         case Op::Add: case Op::Sub: case Op::Mul: case Op::Div: case Op::Mod: case Op::BitAnd: case Op::BitOr: case Op::BitXor: case Op::Shl: case Op::Sar: case Op::Shr:
         case Op::TestLt: case Op::TestGt: case Op::TestLe: case Op::TestGe: case Op::TestStrictEq: case Op::TestStrictNe: case Op::Inc: case Op::Dec: case Op::GetKeyed: case Op::SetKeyed: case Op::GetIterator: case Op::IteratorNextOrJump: return false;
         default: break;
         }
     }
-    if (soft() && cf_ == 0 && avoided(pc)) return false;   // (also a site with a plain form, which speculates like the one that failed)
+    if (soft() && cf_ == 0 && avoided(pc) && !generic_keyed_set) return false;   // (also a site with a plain form, which speculates like the one that failed)
     if (soft()) {
         auto known = [&](uint32_t var) { return g_.n[resolve(value(var))].rep == Rep::F64; };
         switch (op) {
         case Op::GetKeyed: if (!known(F().acc_var)) return false; break;
-        case Op::SetKeyed: if (!ok_reg(reg(pc + 2)) || !known(reg(pc + 2))) return false; break;
+        case Op::SetKeyed: if (!generic_keyed_set && (!ok_reg(reg(pc + 2)) || !known(reg(pc + 2)))) return false; break;
         default: break;
         }
     }
@@ -1988,6 +1998,25 @@ inline bool Builder::translate_fast(const Insn& in, bool& ended) {
         if (F().ctor) return false;
         const uint32_t rcv = reg(pc + 1), kreg = reg(pc + 2);
         if (!ok_reg(rcv) || !ok_reg(kreg)) return false;
+            // Any other receiver and key (`table[name] = fn`): Op::SetKeyed as the interpreter's handler does it, through helper_rt_setkeyed, the value
+            // in the frame's accumulator.
+        auto generic_set = [&]() -> bool {
+            if ((config().rt_mask & 8) && !F().mixed_strict && F().chunk->ic_feedback && read_u16(code, pc + 3) < F().chunk->ic_feedback->keyed_feedback.size()) {
+                auto d = std::make_unique<JitCode::OptUnit::RtDesc>();
+                d->owner = F().gbody ? F().gbody : (F().fnp ? F().fnp : (g_.frame ? g_.frame->owner : nullptr));
+                d->kf = F().chunk->ic_feedback->keyed(read_u16(code, pc + 3));
+                d->pc = pc;
+                for (int32_t k = cf_; k > 0; k = g_.funcs[k].parent) d->pc = g_.funcs[k].call_pc;
+                JitCode::OptUnit::RtDesc* dp = d.get();
+                g_.rtdescs.push_back(std::move(d));
+                const int32_t a = tagged(value(rcv)), b = tagged(value(kreg)), c = tagged(value(acc()));
+                if (g_.root_handlers) guarded(K::Rt, Rep::Tagged, a, b, kRtSetKeyed, reinterpret_cast<uint64_t>(dp), c);
+                else emit(K::Rt, Rep::Tagged, a, b, kRtSetKeyed, reinterpret_cast<uint64_t>(dp), c);
+                return true;
+            }
+            return false;
+        };
+        if (generic_keyed_set) return generic_set();
         if (const int kind = typed_kind(pc + 3); kind >= 0) {
             if (!object_value(value(rcv)) || !numeric_value(value(kreg)) || !numeric_value(value(acc()))) return false;
             const int32_t idx = guarded(K::ToIndex, Rep::I32, num(value(kreg)));
@@ -2013,9 +2042,10 @@ inline bool Builder::translate_fast(const Insn& in, bool& ended) {
                 guarded(K::StoreElemPlain, Rep::None, obj, idx, 0, reinterpret_cast<uint64_t>(pdesc), tagged(value(acc())));
                 return true;
             }
+            if (generic_set()) return true;
             return false;
         }
-        if (!object_value(value(rcv)) || !numeric_value(value(kreg))) return false;
+        if (!object_value(value(rcv)) || !numeric_value(value(kreg)) || avoided(pc)) return generic_set();
         const int32_t idx = guarded(K::ToIndex, Rep::I32, num(value(kreg)));
         const int32_t obj = guarded(K::CheckObj, Rep::Ptr, tagged(value(rcv)));
         guarded(K::CheckDenseSt, Rep::None, obj);
@@ -5700,11 +5730,66 @@ inline QUANTA_JIT_ABI uint64_t helper_rt_iterclose(VM::Frame* f, uint64_t it_bit
     });
 }
 
+// Op::SetKeyed as h_gen_SetKeyed does it, the value in the frame's accumulator. An own data property or a property-adding transition the site's cache knows
+// (set_keyed's first two answers) is written without the runtime wrapper, which a write that cannot throw or run script does not need.
+inline QUANTA_JIT_ABI uint64_t helper_rt_setkeyed(VM::Frame* f, uint64_t recv_bits, uint64_t key_bits, uint64_t desc) noexcept {
+    const auto* d = reinterpret_cast<const JitCode::OptUnit::RtDesc*>(desc);
+    const Value recv = std::bit_cast<Value>(recv_bits), key = std::bit_cast<Value>(key_bits);
+    const Value v = f->acc;
+    uint32_t index;
+    Object* dense;
+    TypedArrayBase* typed;
+    if (array_index_key(key, index)) {
+        if (dense_element_store_slot(recv, index, dense) && dense->store_dense_element(index, v)) return std::bit_cast<uint64_t>(Value());
+        if (typed_element_slot(recv, index, typed)) { typed->set_element_unchecked(index, v); return std::bit_cast<uint64_t>(Value()); }
+    } else if (key.is_string() && (recv.is_object() || recv.is_function()) && d->kf) {
+        Object* obj = recv.is_function() ? static_cast<Object*>(recv.as_function()) : recv.as_object();
+        const String* ks = key.as_string();
+        const std::string& name = ks->str();
+        KeyedFeedback* fb = d->kf;
+        if (shape_fast_path_ok(obj->get_type()) && !obj->has_descriptor_override(name)) {
+            Shape* shape = obj->get_shape();
+            if (!fb->mega)
+                if (KeyedFeedback::Entry* e = find_keyed_entry_hashed(fb, shape, name, ks->hash()))
+                    if (Value* slot = obj->get_shape_slot_unchecked(e->slot_index)) {
+                        write_barrier_for(obj, v);
+                        *slot = v;
+                        return std::bit_cast<uint64_t>(Value());
+                    }
+            if (!fb->transition_mega && obj->is_extensible()) {
+                Object* proto0 = obj->get_prototype_raw();
+                const uint64_t epoch = Object::proto_epoch();
+                for (uint8_t i = 0; i < fb->transition_count; i++) {
+                    const auto& te = fb->transitions[i];
+                    if (te.from_shape == shape && te.prototype == proto0 && te.proto_epoch == epoch && te.key == name) {
+                        write_barrier_for(obj, v);
+                        obj->add_shape_property_cached(name, v, te.to_shape);
+                        return std::bit_cast<uint64_t>(Value());
+                    }
+                }
+            }
+        }
+    }
+    return rt_run(f, d->pc, [&](Context& ctx) -> Value {
+        if (recv.is_null() || recv.is_undefined()) {
+            ctx.throw_type_error(set_on_nullish_message(recv, key.is_object() || key.is_function() ? std::string("[object Object]") : key.to_string()));
+            return Value();
+        }
+        if (key.is_string()) set_keyed(ctx, recv, key.as_string()->str(), v, d->kf, d->owner);
+        else if (key.is_symbol()) set_keyed(ctx, recv, key.as_symbol()->property_key(), v, d->kf, d->owner);
+        else {
+            std::string name = key.to_property_key();
+            if (ctx.has_exception()) return Value();
+            set_keyed(ctx, recv, name, v, d->kf, d->owner);
+        }
+        return Value();
+    });
+}
 inline const void* const kRtHelpers[] = {reinterpret_cast<const void*>(&helper_rt_binary), reinterpret_cast<const void*>(&helper_rt_typeof),
                                          reinterpret_cast<const void*>(&helper_rt_getnamed), reinterpret_cast<const void*>(&helper_rt_setnamed),
                                          reinterpret_cast<const void*>(&helper_rt_getsuper), reinterpret_cast<const void*>(&helper_rt_getkeyed),
                                          reinterpret_cast<const void*>(&helper_rt_regexp), reinterpret_cast<const void*>(&helper_rt_newobject), reinterpret_cast<const void*>(&helper_rt_arglength),
-                                         reinterpret_cast<const void*>(&helper_rt_iterclose)};
+                                         reinterpret_cast<const void*>(&helper_rt_iterclose), reinterpret_cast<const void*>(&helper_rt_setkeyed)};
 
 // An inlined `new`: the constructor's object, already of the shape its stores would give it. 0 when the constructor's
 // prototype or the fresh object's shape is not what the unit was built for (the caller deoptimizes to run the `new`).
@@ -7821,6 +7906,8 @@ inline void Emitter::emit_node(int32_t id) {
     }
     case K::Rt: {
         const int32_t area = native_args_ * 8;
+        // A third operand (kRtSetKeyed's value) goes to the frame's accumulator, where the helper reads it.
+        if (n.c >= 0) { const Reg r = use_g(n.c, RAX); a_.mov_store(mem(RBX, static_cast<int32_t>(kOffAcc)), r); }
         if (n.a >= 0) { const Reg r = use_g(n.a, RAX); a_.mov_store(mem(RSP, area), r); }
         if (n.b >= 0) { const Reg r = use_g(n.b, RAX); a_.mov_store(mem(RSP, area + 8), r); }
         int32_t bytes;
