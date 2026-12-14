@@ -353,7 +353,7 @@ inline Avoid& deopt_feedback(const BytecodeChunk& chunk) {
 }
 
 // What an optimized unit's entry function returns.
-constexpr uint32_t kRtBinary = 0, kRtTypeof = 1, kRtGetNamed = 2, kRtSetNamed = 3, kRtGetSuper = 4, kRtGetKeyed = 5, kRtRegExp = 6, kRtNewObject = 7, kRtArgLength = 8;
+constexpr uint32_t kRtBinary = 0, kRtTypeof = 1, kRtGetNamed = 2, kRtSetNamed = 3, kRtGetSuper = 4, kRtGetKeyed = 5, kRtRegExp = 6, kRtNewObject = 7, kRtArgLength = 8, kRtIterClose = 9;
 constexpr uint64_t kStatusFinished = 0, kStatusRethrow = 1, kStatusResume = 2, kStatusDeopt = 3;
 constexpr uint64_t kStatusThrew = 4;      // (a native unit) it finished with an exception pending in the context
 
@@ -2206,14 +2206,18 @@ inline bool Builder::translate_fast(const Insn& in, bool& ended) {
         return true;
     }
     case Op::IteratorNextOrJump: {
-        // A for-of over a dense array (the index form). The exit path must not read what the step writes only when it continues (the accumulator, the index). The element is read at the start
+        // A for-of over a dense array, or a step of an array pattern over one (the index form). The element is read at the start
         // of the block that continues (see iter_pending_): the loop's end is decided here, by the index and the length.
         if (cf_ != 0) return false;
         const uint32_t iter_r = reg(pc + 1), next_r = reg(pc + 2);
         Block& B = g_.b[cb_];
         if (!ok_reg(iter_r) || !ok_reg(next_r) || B.succs.size() != 2) return false;
         const uint32_t target_pc = static_cast<uint32_t>(static_cast<int64_t>(pc) + in.len + i16(pc + 3));
-        if (live_at(target_pc, F().acc_var) || live_at(target_pc, next_r)) return false;
+        // Neither the accumulator nor the index is written at the end (the element and the index after it are set where the loop goes on), so the
+        // exit path may read both: the next step of an array pattern reads the index behind its `done` test, and a handler around the loop counts
+        // the accumulator as live.
+        (void)target_pc;
+        if (g_.b[B.succs[1]].preds.size() != 1) return false;   // (what is set where the loop goes on must be for this step alone)
         const int32_t idxn = num(value(next_r));
         if (idxn < 0) return false;
         const int32_t arr = guarded(K::CheckObj, Rep::Ptr, tagged(value(iter_r)));
@@ -2612,6 +2616,13 @@ inline bool Builder::generic_op(const Insn& in) {
         // The home object is read from the running function, not the one the unit was built for: closures of one method (an object
         // literal made in a loop) share the unit, each with its own home object.
         set(acc(), runtime(tagged(value(static_cast<uint32_t>(F().this_var))), tagged(value(static_cast<uint32_t>(F().fn_var))), kRtGetSuper, reinterpret_cast<uint64_t>(dp)));
+        return true;
+    }
+    case Op::IteratorClose: {
+        // The normal close (mode 0) of a loop or an array pattern; the close with a pending throw belongs to a handler, which steps.
+        const uint32_t it = reg(pc + 1);
+        if (code[pc + 2] != 0 || !ok_reg(it)) return false;
+        runtime(tagged(value(it)), -1, kRtIterClose, root_pc);
         return true;
     }
     case Op::SetNamed: {
@@ -5406,7 +5417,30 @@ inline QUANTA_JIT_ABI uint64_t helper_rt_binary(VM::Frame* f, uint64_t l, uint64
         if (bop == BO::IN && lv.is_string() && (rv.is_object() || rv.is_function())) {
             Object* obj = rv.is_function() ? static_cast<Object*>(rv.as_function()) : rv.as_object();
             if (obj->get_type() != Object::ObjectType::Proxy) {
-                const std::string& name = lv.as_string()->str();
+                const String* ks = lv.as_string();
+                const std::string& name = ks->str();
+                // An ordinary object with no descriptors and a chain of ordinary objects: what it answered for this shape, this
+                // prototype and this key holds while no prototype has changed (Object::proto_epoch).
+                struct InEntry { Shape* shape; Object* proto; uint64_t epoch; size_t hash; std::string key; bool result; };
+                static thread_local InEntry in_cache[256];
+                const bool plain = obj->get_type() == Object::ObjectType::Ordinary && !obj->has_any_descriptor_override() && !name.empty() && name[0] != '#' &&
+                                   !(name[0] >= '0' && name[0] <= '9');
+                if (plain) {
+                    const size_t h = ks->hash();
+                    Shape* sh = obj->get_shape();
+                    InEntry& e = in_cache[(h ^ (reinterpret_cast<uintptr_t>(sh) >> 4)) & 255];
+                    if (e.shape == sh && e.proto == obj->get_prototype_raw() && e.epoch == Object::proto_epoch() && e.hash == h && e.key == name)
+                        return std::bit_cast<uint64_t>(Value(e.result));
+                    bool cacheable = sh != nullptr;
+                    for (Object* p = obj->get_prototype_raw(); p && cacheable; p = p->get_prototype_raw())
+                        cacheable = p->get_type() == Object::ObjectType::Ordinary || p->get_type() == Object::ObjectType::Array;
+                    if (cacheable) {
+                        const uint64_t ep = Object::proto_epoch();
+                        const bool r = obj->has_property(name);
+                        if (Object::proto_epoch() == ep) { e.shape = sh; e.proto = obj->get_prototype_raw(); e.epoch = ep; e.hash = h; e.key = name; e.result = r; }
+                        return std::bit_cast<uint64_t>(Value(r));
+                    }
+                }
                 return rt_run(f, static_cast<uint32_t>(meta >> 8), [&](Context&) { return Value(obj->has_property(name)); });
             }
         }
@@ -5633,10 +5667,21 @@ inline QUANTA_JIT_ABI uint64_t helper_rt_arglength(VM::Frame* f, uint64_t, uint6
     return std::bit_cast<uint64_t>(Value(static_cast<double>(f->args.size())));
 }
 
+// Op::IteratorClose (mode 0). An array walked by index has nothing to close while the protectors hold: answered here.
+inline QUANTA_JIT_ABI uint64_t helper_rt_iterclose(VM::Frame* f, uint64_t it_bits, uint64_t, uint64_t pc) noexcept {
+    const Value it = std::bit_cast<Value>(it_bits);
+    if (!it.is_object() || Object::array_close_is_noop(it.as_object())) return std::bit_cast<uint64_t>(Value());
+    return rt_run(f, static_cast<uint32_t>(pc), [&](Context& ctx) {
+        ForOfStatement::iterator_close(ctx, it, /*validate_result=*/true, /*is_pending=*/false, Value());
+        return Value();
+    });
+}
+
 inline const void* const kRtHelpers[] = {reinterpret_cast<const void*>(&helper_rt_binary), reinterpret_cast<const void*>(&helper_rt_typeof),
                                          reinterpret_cast<const void*>(&helper_rt_getnamed), reinterpret_cast<const void*>(&helper_rt_setnamed),
                                          reinterpret_cast<const void*>(&helper_rt_getsuper), reinterpret_cast<const void*>(&helper_rt_getkeyed),
-                                         reinterpret_cast<const void*>(&helper_rt_regexp), reinterpret_cast<const void*>(&helper_rt_newobject), reinterpret_cast<const void*>(&helper_rt_arglength)};
+                                         reinterpret_cast<const void*>(&helper_rt_regexp), reinterpret_cast<const void*>(&helper_rt_newobject), reinterpret_cast<const void*>(&helper_rt_arglength),
+                                         reinterpret_cast<const void*>(&helper_rt_iterclose)};
 
 // An inlined `new`: the constructor's object, already of the shape its stores would give it. 0 when the constructor's
 // prototype or the fresh object's shape is not what the unit was built for (the caller deoptimizes to run the `new`).

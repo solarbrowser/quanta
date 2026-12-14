@@ -1594,7 +1594,10 @@ bool Object::array_close_is_noop(const Object* a) {
     }
     if (w[0] != aip || a->get_prototype() != w[2]) return false;
     if (aip->get_prototype() != w[1] || w[1]->get_prototype() != w[3] || w[2]->get_prototype() != w[3] || w[3]->get_prototype() != nullptr) return false;
-    return !a->has_own_property("return");
+    // has_own_property for an Array, without building the key each time: "return" is no index and no "length".
+    static const std::string kReturn("return");
+    if (auto* d = a->descriptors(); d && d->find(kReturn)) return false;
+    return !a->has_shape_slot(kReturn);
 }
 bool Object::regexp_proto_protector_intact() { return current_realm().regexp_proto_intact; }
 Object* Object::watched_regexp_prototype() { return current_realm().watched_regexp_proto; }
