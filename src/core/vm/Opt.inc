@@ -9007,7 +9007,16 @@ inline void Emitter::emit_node(int32_t id) {
     case K::CheckObj: {
         const Reg s = use_g(n.a, RAX);
         const Reg d = def_g(id, RAX);
-#ifndef QUANTA_JIT_ARCH_A64
+#ifdef QUANTA_JIT_ARCH_A64
+        if (n.aux != 4) {
+            // The tag against the top 16 bits (a shifted compare), then the pointer is the low 48 (one and): the operand stays intact for the deoptimization.
+            a_.cmp_top16_imm(s, n.aux == 2 ? 0x7FF4 : n.aux == 3 ? 0x7FF9 : 0x7FF7);    // aux 2: a string, 3: a function
+            a_.jcc(CC_NE, deopt_label(n.state));
+            a_.and_low48(d, s);
+            commit_g(id, d);
+            return;
+        }
+#else
         if (n.aux != 4) {
             // Rotated, the tag is the low 16 bits (one 16-bit compare) and the pointer the high 48 (one shift): the checked value itself stays intact for the
             // deoptimization when the result goes to another register than the operand.

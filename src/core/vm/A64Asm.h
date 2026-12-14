@@ -236,6 +236,12 @@ public:
         if (m.index >= 0 || m.disp % 8 || m.disp < -512 || m.disp > 504) { failed_ = true; return; }
         pair(0xA9000000u, phys(a), phys(b), phys(m.base), m.disp);
     }
+    // The NaN-box tag check in two instructions: movz x16, #tag; cmp x16, s, lsr #48 (E when the top 16 bits of s are tag).
+    void cmp_top16_imm(Reg s, uint16_t tag) {
+        mov_imm_to(kScratchAddr, tag);
+        emit(0xEB400000u | (phys(s) << 16) | (48u << 10) | (kScratchAddr << 5) | kZr);
+    }
+    void and_low48(Reg d, Reg s) { emit(0x92400000u | (47u << 10) | (phys(s) << 5) | phys(d)); }    // and d, s, #0xFFFFFFFFFFFF
     void neg32(Reg r) { emit(0x4B0003E0u | (phys(r) << 16) | phys(r)); }
     void neg64(Reg r) { emit(0xCB0003E0u | (phys(r) << 16) | phys(r)); }
     void not32(Reg r) { emit(0x2A2003E0u | (phys(r) << 16) | phys(r)); }
@@ -480,9 +486,48 @@ private:
     // and/orr with an immediate: x86's sign-extends a 32-bit one for the 64-bit forms, so the
     // constant is built at full width and the register form used. (A64's own logical
     // immediates only cover bit patterns; none of the masks used here need to be fast to emit.)
+    // and/orr/eor/ands with an immediate: the bitmask-immediate form when the value is one (a rotated run of ones, repeated), else through x17.
     void logical_imm(uint32_t reg_form, Reg d, int64_t imm) {
+        const bool wide = (reg_form & 0x80000000u) != 0;
+        uint32_t enc = 0;
+        if (bitmask_imm(static_cast<uint64_t>(imm), wide ? 64u : 32u, enc)) {
+            emit((reg_form & 0xE0000000u) | 0x12000000u | (enc << 10) | (phys(d) << 5) | phys(d));
+            return;
+        }
         mov_imm_to(kScratchData, static_cast<uint64_t>(imm));
         emit(reg_form | (kScratchData << 16) | (phys(d) << 5) | phys(d));
+    }
+    // N:immr:imms of a logical immediate (LLVM's processLogicalImmediate), or false when the value has none.
+    static bool bitmask_imm(uint64_t imm, unsigned reg_size, uint32_t& enc) {
+        if (reg_size == 32) imm &= 0xFFFFFFFFull;
+        if (imm == 0 || imm == ~0ull || (reg_size == 32 && imm == 0xFFFFFFFFull)) return false;
+        auto is_mask = [](uint64_t v) { return v && ((v + 1) & v) == 0; };
+        auto is_shifted_mask = [&](uint64_t v) { return v && is_mask((v - 1) | v); };
+        unsigned size = reg_size;
+        do {
+            size /= 2;
+            const uint64_t m = (1ull << size) - 1;
+            if ((imm & m) != ((imm >> size) & m)) { size *= 2; break; }
+        } while (size > 2);
+        const uint64_t mask = ~0ull >> (64 - size);
+        imm &= mask;
+        unsigned i, cto;
+        if (is_shifted_mask(imm)) {
+            i = static_cast<unsigned>(__builtin_ctzll(imm));
+            cto = static_cast<unsigned>(__builtin_ctzll(~(imm >> i)));
+        } else {
+            imm |= ~mask;
+            if (!is_shifted_mask(~imm)) return false;
+            const unsigned clo = static_cast<unsigned>(__builtin_clzll(~imm));
+            i = 64 - clo;
+            cto = clo + static_cast<unsigned>(__builtin_ctzll(~imm)) - (64 - size);
+        }
+        const unsigned immr = (size - i) & (size - 1);
+        uint64_t nimms = ~(static_cast<uint64_t>(size) - 1) << 1;
+        nimms |= (cto - 1);
+        const unsigned n = static_cast<unsigned>(((nimms >> 6) & 1) ^ 1);
+        enc = (n << 12) | (immr << 6) | static_cast<uint32_t>(nimms & 0x3f);
+        return true;
     }
 
     // Loads and stores of 1, 4 or 8 bytes. `rt` is a hardware register number.
