@@ -5269,8 +5269,14 @@ inline QUANTA_JIT_ABI uint64_t helper_call_fn(VM::Frame* f, uint64_t fn_bits, ui
             uint8_t& nmade = is_new ? nch->native_new_made : nch->native_made;
             const void* id = nc0->uses_lookup_cache ? static_cast<const void*>(fn) : static_cast<const void*>(ex);
             const uint64_t key = ((reinterpret_cast<uint64_t>(id) << 3) ^ argc) ^ (is_new ? 0x8000000000000000ull : 0);
-            auto it = nstate == 1 ? g_native_thunks.find(key) : g_native_thunks.end();
-            if (it == g_native_thunks.end()) {
+            NativeThunkFront& front = native_thunk_front_slot(key);
+            auto it = g_native_thunks.end();
+            NativeThunk* fnt = nullptr;
+            if (nstate == 1) {
+                if (front.key == key && front.nt) fnt = front.nt;
+                else if ((it = g_native_thunks.find(key)) != g_native_thunks.end()) { fnt = it->second.get(); if (fnt) front = {key, fnt}; }
+            }
+            if (!fnt && it == g_native_thunks.end()) {
                 // (A thunk of a closure is no use to the next closure of the same code: a program that makes closures all the time gets a few thunks per function.)
                 if (nstate == 0 && ++ncalls >= g_native_at) {
                     ncalls = 0;
@@ -5280,6 +5286,7 @@ inline QUANTA_JIT_ABI uint64_t helper_call_fn(VM::Frame* f, uint64_t fn_bits, ui
                         nstate = 1;
                         if (!g_native_thunks.count(key)) {
                             g_native_thunks[key].reset(native_thunk_make(*f, fn, th, args, argc, is_new));
+                            native_thunk_front_clear();
                             if (!g_native_thunks[key] || !g_native_thunks[key]->ok) { nstate = 2; const_cast<BytecodeChunk*>(nc0)->native_off |= is_new ? 2 : 1; }       // (nothing to look for any more)
                         }
                     }
@@ -5287,23 +5294,23 @@ inline QUANTA_JIT_ABI uint64_t helper_call_fn(VM::Frame* f, uint64_t fn_bits, ui
                     // another closure of the code, hot as well
                     ncalls = 0;
                     nmade++;
-                    if (!g_native_thunks.count(key)) g_native_thunks[key].reset(native_thunk_make(*f, fn, th, args, argc, is_new));
+                    if (!g_native_thunks.count(key)) { g_native_thunks[key].reset(native_thunk_make(*f, fn, th, args, argc, is_new)); native_thunk_front_clear(); }
                 }
                 else if (nstate == 1 && nmade >= 3 && !is_new && nc0->direct) {
                     // Every thunk this code will have is made: a closure without one is called the stub's way from now on, not the helper's (its thunk is
                     // looked for here no more; one that has a thunk still gets it from the call sites that cached it).
                     const_cast<BytecodeChunk::DirectCall*>(nc0->direct)->no_thunk = true;
                 }
-            } else if (it->second && it->second->closed) {
+            } else if (fnt && fnt->closed) {
                 // No more rebuilds: the callee is the helper's from now on, and the thunk table is not asked again.
                 { nstate = 2; const_cast<BytecodeChunk*>(nc0)->native_off |= is_new ? 2 : 1; }
-            } else if (it->second && it->second->stale && g_thunk_rebuilt_total >= g_thunk_rebuild_total && it->second->runs_before_stale < 1000 &&
-                       ++it->second->stale_calls < g_stale_calls_limit) {
+            } else if (fnt && fnt->stale && g_thunk_rebuilt_total >= g_thunk_rebuild_total && fnt->runs_before_stale < 1000 &&
+                       ++fnt->stale_calls < g_stale_calls_limit) {
                 // (The rebuild budget is spent and the unit had not run much: this callee goes the helper's way until it has shown it is hot.)
-            } else if (it->second && it->second->stale) {
+            } else if (fnt && fnt->stale) {
                 // The unit was found wrong and learned from: build it again (a few times at most), for this call's callee.
-                if (!native_thunk_rebuild(*f, *it->second, fn, th, args, argc)) { it->second->closed = true; { nstate = 2; const_cast<BytecodeChunk*>(nc0)->native_off |= is_new ? 2 : 1; } }
-            } else if (it->second && it->second->ok) {
+                if (!native_thunk_rebuild(*f, *fnt, fn, th, args, argc)) { fnt->closed = true; { nstate = 2; const_cast<BytecodeChunk*>(nc0)->native_off |= is_new ? 2 : 1; } }
+            } else if (fnt && fnt->ok) {
                 if (JitCallIC* ic = reinterpret_cast<JitCallIC*>(argv[kCallFnIcSlot])) {
                     // Only an empty way is filled (a retired thunk empties the ones that named it). A site with more callees than ways keeps the first ones: replacing
                     // in turn missed at every call of a site that goes round its callees, and each replacement left a record behind in the thunk, without end.
@@ -5315,18 +5322,18 @@ inline QUANTA_JIT_ABI uint64_t helper_call_fn(VM::Frame* f, uint64_t fn_bits, ui
                     // run by this unit). The thunk of a code shared by closures holds up to 64 of them; more go through the helper.
                     if (!have && w < JitCallIC::kWays) {
                         bool held = false;
-                        for (const Value& h : it->second->held) if (std::bit_cast<uint64_t>(h) == fn_bits) { held = true; break; }
-                        if (!held && it->second->held.size() < 64) { it->second->held.push_back(fv); held = true; }
+                        for (const Value& h : fnt->held) if (std::bit_cast<uint64_t>(h) == fn_bits) { held = true; break; }
+                        if (!held && fnt->held.size() < 64) { fnt->held.push_back(fv); held = true; }
                         have = !held;
                     }
                     if (!have && w < JitCallIC::kWays) {
-                        ic->entry[w] = reinterpret_cast<void*>(it->second->slim);
+                        ic->entry[w] = reinterpret_cast<void*>(fnt->slim);
                         ic->fn_bits[w] = fn_bits;
-                        it->second->ics.push_back({ic, w});
+                        fnt->ics.push_back({ic, w});
                         ic->any = 1;
                     }
                 }
-                return it->second->entry(f, fn_bits, this_bits, argv);
+                return fnt->entry(f, fn_bits, this_bits, argv);
             }
         }
     }

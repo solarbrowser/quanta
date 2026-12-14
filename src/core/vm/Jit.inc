@@ -2986,6 +2986,12 @@ struct NativeThunk {
 };
 inline thread_local std::unordered_map<const BytecodeChunk*, NativeThunk*> g_native_by_chunk;
 inline thread_local std::unordered_map<uint64_t, std::unique_ptr<NativeThunk>> g_native_thunks;
+// A direct-mapped front for g_native_thunks (a call through the runtime asks it at every call of a callee no call-site cache holds): the entry's key and
+// the thunk the map held for it. Emptied whenever the map changes (an entry added, replaced or erased), so it never names a thunk the map no longer has.
+struct NativeThunkFront { uint64_t key; NativeThunk* nt; };
+inline thread_local NativeThunkFront g_native_thunk_front[256] = {};
+inline void native_thunk_front_clear() noexcept { for (auto& e : g_native_thunk_front) e = {0, nullptr}; }
+inline NativeThunkFront& native_thunk_front_slot(uint64_t key) noexcept { return g_native_thunk_front[((key >> 4) ^ (key >> 12)) & 255]; }
 inline NativeThunk* native_thunk_make(Frame& caller, Function* fn, const Value& this_value, const Value* argv, uint32_t argc, bool construct);
 // A thunk roots the functions it stands on. Those of a heap being retired are dead, and so is the thunk: nothing can call it again.
 inline void forget_thunks_of(const Heap* heap) noexcept {
@@ -2997,6 +3003,7 @@ inline void forget_thunks_of(const Heap* heap) noexcept {
         for (auto& [ic, way] : nt->ics) ic->fn_bits[way] = 0;
         std::erase_if(g_native_by_chunk, [nt](const auto& entry) { return entry.second == nt; });
         it = g_native_thunks.erase(it);
+        native_thunk_front_clear();
     }
 }
 inline QUANTA_JIT_ABI uint64_t native_exit(Frame* f, uint64_t status, JitRt* rt) noexcept;
