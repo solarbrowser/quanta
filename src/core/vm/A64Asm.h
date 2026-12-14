@@ -139,30 +139,32 @@ public:
     }
 
     // ---- ALU (64-bit unless marked) -----------------------------------
-    void add(Reg d, Reg s) { emit(0x8B000000u | (phys(s) << 16) | (phys(d) << 5) | phys(d)); }
-    void sub(Reg d, Reg s) { emit(0xCB000000u | (phys(s) << 16) | (phys(d) << 5) | phys(d)); }
-    void and_(Reg d, Reg s) { emit(0x8A000000u | (phys(s) << 16) | (phys(d) << 5) | phys(d)); }
+    // add, sub and and set the flags as x86's do (adds/subs/ands): the shared code tests them right after (an overflow, a count run down to zero, a masked
+    // bit), and an x86 add or and leaves them so. Only an add to sp, which has no flag-setting form, leaves them alone.
+    void add(Reg d, Reg s) { emit(0xAB000000u | (phys(s) << 16) | (phys(d) << 5) | phys(d)); }
+    void sub(Reg d, Reg s) { emit(0xEB000000u | (phys(s) << 16) | (phys(d) << 5) | phys(d)); }
+    void and_(Reg d, Reg s) { emit(0xEA000000u | (phys(s) << 16) | (phys(d) << 5) | phys(d)); }
     void or_(Reg d, Reg s) { emit(0xAA000000u | (phys(s) << 16) | (phys(d) << 5) | phys(d)); }
     void xor_(Reg d, Reg s) { emit(0xCA000000u | (phys(s) << 16) | (phys(d) << 5) | phys(d)); }
     void cmp(Reg d, Reg s) { emit(0xEB00001Fu | (phys(s) << 16) | (phys(d) << 5)); }
     void test(Reg d, Reg s) { emit(0xEA00001Fu | (phys(s) << 16) | (phys(d) << 5)); }
-    void add32(Reg d, Reg s) { emit(0x0B000000u | (phys(s) << 16) | (phys(d) << 5) | phys(d)); }
-    void sub32(Reg d, Reg s) { emit(0x4B000000u | (phys(s) << 16) | (phys(d) << 5) | phys(d)); }
-    void and32(Reg d, Reg s) { emit(0x0A000000u | (phys(s) << 16) | (phys(d) << 5) | phys(d)); }
+    void add32(Reg d, Reg s) { emit(0x2B000000u | (phys(s) << 16) | (phys(d) << 5) | phys(d)); }
+    void sub32(Reg d, Reg s) { emit(0x6B000000u | (phys(s) << 16) | (phys(d) << 5) | phys(d)); }
+    void and32(Reg d, Reg s) { emit(0x6A000000u | (phys(s) << 16) | (phys(d) << 5) | phys(d)); }
     void or32(Reg d, Reg s) { emit(0x2A000000u | (phys(s) << 16) | (phys(d) << 5) | phys(d)); }
     void xor32(Reg d, Reg s) { emit(0x4A000000u | (phys(s) << 16) | (phys(d) << 5) | phys(d)); }
     void cmp32(Reg d, Reg s) { emit(0x6B00001Fu | (phys(s) << 16) | (phys(d) << 5)); }
     void test32(Reg d, Reg s) { emit(0x6A00001Fu | (phys(s) << 16) | (phys(d) << 5)); }
-    void add_imm(Reg d, int32_t imm) { add_imm_to(phys(d), phys(d), imm); }
-    void sub_imm(Reg d, int32_t imm) { add_imm_to(phys(d), phys(d), -static_cast<int64_t>(imm)); }
+    void add_imm(Reg d, int32_t imm) { if (phys(d) == 31) add_imm_to(31, 31, imm); else flag_imm64(phys(d), imm); }
+    void sub_imm(Reg d, int32_t imm) { if (phys(d) == 31) add_imm_to(31, 31, -static_cast<int64_t>(imm)); else flag_imm64(phys(d), -static_cast<int64_t>(imm)); }
     void or_imm(Reg d, int32_t imm) { logical_imm(0xAA000000u, d, static_cast<int64_t>(imm)); }
-    void and_imm(Reg d, int32_t imm) { logical_imm(0x8A000000u, d, static_cast<int64_t>(imm)); }
+    void and_imm(Reg d, int32_t imm) { logical_imm(0xEA000000u, d, static_cast<int64_t>(imm)); }
     void cmp_imm(Reg d, int32_t imm) { cmp_imm_to(phys(d), imm, true); }
-    void add32_imm(Reg d, int32_t imm) { add32_imm_to(phys(d), imm); }
-    void and32_imm(Reg d, int32_t imm) { logical_imm(0x0A000000u, d, static_cast<int64_t>(static_cast<uint32_t>(imm))); }
+    void add32_imm(Reg d, int32_t imm) { flag_imm32(phys(d), imm); }
+    void and32_imm(Reg d, int32_t imm) { logical_imm(0x6A000000u, d, static_cast<int64_t>(static_cast<uint32_t>(imm))); }
     void or32_imm(Reg d, int32_t imm) { logical_imm(0x2A000000u, d, static_cast<int64_t>(static_cast<uint32_t>(imm))); }
     void xor32_imm(Reg d, int32_t imm) { logical_imm(0x4A000000u, d, static_cast<int64_t>(static_cast<uint32_t>(imm))); }
-    void sub32_imm(Reg d, int32_t imm) { add32_imm_to(phys(d), -static_cast<int64_t>(imm)); }
+    void sub32_imm(Reg d, int32_t imm) { flag_imm32(phys(d), -static_cast<int64_t>(imm)); }
     void cmp32_imm(Reg d, int32_t imm) { cmp_imm_to(phys(d), imm, false); }
     // add/sub of an immediate that sets the flags (adds/subs, 32-bit): for the overflow test that follows.
     void add32_imm_o(Reg d, int32_t imm) { flag_imm32(phys(d), imm); }
@@ -389,6 +391,18 @@ private:
             mov_imm_to(kScratchData, mag);
             // add/sub (extended register) so that sp is a legal operand
             emit((neg ? 0xCB200000u : 0x8B200000u) | (kScratchData << 16) | (3u << 13) | (rn << 5) | rd);   // uxtx
+        }
+    }
+    void flag_imm64(uint32_t rd, int64_t imm) {
+        const bool neg = imm < 0;
+        const uint64_t mag = neg ? static_cast<uint64_t>(-imm) : static_cast<uint64_t>(imm);
+        if (mag <= 4095) {
+            emit((neg ? 0xF1000000u : 0xB1000000u) | (static_cast<uint32_t>(mag) << 10) | (rd << 5) | rd);          // subs / adds x, x, #imm
+        } else if ((mag & 0xFFF) == 0 && (mag >> 12) <= 4095) {
+            emit((neg ? 0xF1000000u : 0xB1000000u) | (1u << 22) | (static_cast<uint32_t>(mag >> 12) << 10) | (rd << 5) | rd);
+        } else {
+            mov_imm_to(kScratchData, mag);
+            emit((neg ? 0xEB000000u : 0xAB000000u) | (kScratchData << 16) | (rd << 5) | rd);                        // subs / adds x, x, x
         }
     }
     void flag_imm32(uint32_t rd, int64_t imm) {

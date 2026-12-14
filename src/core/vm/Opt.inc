@@ -8892,13 +8892,14 @@ inline void Emitter::emit_node(int32_t id) {
             int32_t bytes;
             save_live(bytes);
             a_.mov(abi::A0, RBX);
-            a_.mov_load(abi::A1, mem(RSP, bytes + 8));
+            // (A push is kPushBytes: two words on arm64, where sp stays 16-aligned.)
+            a_.mov_load(abi::A1, mem(RSP, bytes + kPushBytes));
             a_.mov_load(abi::A2, mem(RSP, bytes));
             a_.mov_imm64(abi::A3, imm);
             if (store) call_c(reinterpret_cast<const void*>(&helper_plain_store));
             else call_c(reinterpret_cast<const void*>(&helper_plain_load));
             restore_live(bytes);
-            a_.add_imm(RSP, 16);
+            a_.add_imm(RSP, 2 * kPushBytes);
             a_.cmp_imm(RAX, -1);
             a_.jcc(CC_E, threw);
             a_.cmp_imm(RAX, -2);
