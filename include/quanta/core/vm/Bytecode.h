@@ -902,6 +902,13 @@ struct KeyedFeedback {
     bool mega = false;
     // Where the last hit sat, plus one: see find_keyed_entry.
     uint8_t hint = 0;
+    // The entries by (key hash, shape), open addressing: an entry's number plus one, 0 for none. A site that holds the key's hash
+    // (find_keyed_entry_hashed) finds its entry, or learns there is none, in a probe or two instead of a walk of up to 32 entries.
+    static constexpr uint32_t kIndexSlots = 64;
+    uint8_t index[kIndexSlots] = {};
+    static uint32_t index_slot(size_t hash, const Shape* shape) {
+        return static_cast<uint32_t>((hash ^ (reinterpret_cast<uintptr_t>(shape) >> 5)) & (kIndexSlots - 1));
+    }
     // What an indexed access at this site has found at its receiver: 0 nothing yet, 1 + a TypedArrayBase::ArrayType for a plain
     // typed array of that type, 0xFF anything else or more than one kind. The optimizing tier compiles an element access for the
     // kind it names.

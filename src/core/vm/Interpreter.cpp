@@ -2014,17 +2014,13 @@ KeyedFeedback::Entry* find_keyed_entry(KeyedFeedback* fb, Shape* shape, const st
 
 // The same, for a caller that has the key's hash at hand (a String caches it): an entry of another key is passed over on its hash, without comparing text.
 KeyedFeedback::Entry* find_keyed_entry_hashed(KeyedFeedback* fb, Shape* shape, const std::string& key, size_t hash) {
-    const uint8_t count = fb->count;
-    if (count == 0) return nullptr;
+    if (fb->count == 0) return nullptr;
     KeyedFeedback::Entry* entries = fb->entries.get();
-    for (uint8_t i = fb->hint;;) {
-        KeyedFeedback::Entry& e = entries[i];
-        if (e.shape == shape && e.hash == hash && e.key == key) {
-            fb->hint = (i + 1 == count) ? 0 : static_cast<uint8_t>(i + 1);
-            return &e;
-        }
-        if (++i == count) i = 0;
-        if (i == fb->hint) return nullptr;
+    for (uint32_t s = KeyedFeedback::index_slot(hash, shape);; s = (s + 1) & (KeyedFeedback::kIndexSlots - 1)) {
+        const uint8_t n = fb->index[s];
+        if (n == 0) return nullptr;
+        KeyedFeedback::Entry& e = entries[n - 1];
+        if (e.shape == shape && e.hash == hash && e.key == key) return &e;
     }
 }
 
@@ -2037,6 +2033,9 @@ void learn_keyed(KeyedFeedback* fb, Shape* shape, const std::string& key, uint32
     if (find_keyed_entry(fb, shape, key)) return;
     if (KeyedFeedback::Entry* entry = fb->next_entry()) {
         *entry = {shape, key, slot_index, std::hash<std::string>{}(key)};
+        uint32_t s = KeyedFeedback::index_slot(entry->hash, shape);
+        while (fb->index[s] != 0) s = (s + 1) & (KeyedFeedback::kIndexSlots - 1);   // (at most 32 entries in 64 slots: there is always room)
+        fb->index[s] = fb->count;     // (the entry's number plus one: next_entry has counted it)
     } else {
         fb->mega = true;
     }
