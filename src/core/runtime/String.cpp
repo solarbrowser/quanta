@@ -445,6 +445,44 @@ String* String::make_flat_string(std::string&& s) {
     return new String(std::move(s));
 }
 
+bool String::jit_layout(JitLayout& out) {
+    // Each field is set alone in a zeroed cell and the one byte that changed is the answer; anything else (a field across two bytes, no change) says no.
+    auto probe = [](auto set, uint32_t& off, uint8_t& mask) {
+        alignas(String) unsigned char buf[sizeof(String)] = {};
+        String* s = reinterpret_cast<String*>(buf);
+        set(s);
+        int found = -1;
+        for (size_t i = 0; i < sizeof(String); i++)
+            if (buf[i]) { if (found >= 0) return false; found = static_cast<int>(i); }
+        if (found < 0) return false;
+        off = static_cast<uint32_t>(found);
+        mask = buf[found];
+        return true;
+    };
+    uint8_t one_mask = 0;
+    uint32_t one_off = 0;
+    if (!probe([](String* s) { s->is_cons_ = true; }, out.cons_off, out.cons_mask)) return false;
+    if (!probe([](String* s) { s->ascii_ = 3; }, out.ascii_off, out.ascii_mask)) return false;
+    if (!probe([](String* s) { s->ascii_ = 1; }, one_off, one_mask) || one_off != out.ascii_off) return false;
+    out.ascii_one = one_mask;
+    // The std::string: its pointer first and its size next (libstdc++), checked on a short string and a long one.
+    alignas(String) unsigned char buf[sizeof(String)] = {};
+    String* s = reinterpret_cast<String*>(buf);
+    const size_t data_off = static_cast<size_t>(reinterpret_cast<unsigned char*>(&s->data_) - buf);
+    for (const char* text : {"ab", "a string long enough to live outside the small buffer"}) {
+        const std::string str(text);
+        const unsigned char* raw = reinterpret_cast<const unsigned char*>(&str);
+        const char* ptr;
+        size_t size;
+        std::memcpy(&ptr, raw, sizeof(ptr));
+        std::memcpy(&size, raw + sizeof(ptr), sizeof(size));
+        if (ptr != str.data() || size != str.size()) return false;
+    }
+    out.data_ptr_off = static_cast<uint32_t>(data_off);
+    out.data_size_off = static_cast<uint32_t>(data_off + sizeof(char*));
+    return true;
+}
+
 String* String::make_concat(String* a, String* b) {
     if (!a || a->empty()) return b;
     if (!b || b->empty()) return a;

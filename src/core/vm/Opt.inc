@@ -391,6 +391,8 @@ struct Config {
     uint32_t entry_min_insns = 24;    // smallest loop-free body a function-entry unit is built for
     uint32_t inline_insns = 250;      // largest callee (decoded instructions)
     uint32_t inline_total = 1500;      // all the callees of one unit together
+    bool inline_charcode = true;       // QUANTA_OPT_CHARCODE=0: s.charCodeAt(i) always calls the helper
+    uint32_t tiny_insns = 16;          // QUANTA_OPT_TINY: a callee this small may still go in once the unit's budgets are spent, up to twice them (a call costs more than its body)
     uint32_t hoist_mask = 15;         // QUANTA_OPT_HOIST_MASK: which kinds are moved out of loops (1 object and array checks, 2 number checks and index conversions, 4 loads of variables, 8 arithmetic)
     bool hoist_every = false;         // QUANTA_OPT_HOIST=2: from every loop, not only a hot one or one inside another (a test mode)
     bool native_calls = true;         // QUANTA_OPT_NATIVECALLS=0: a call that a native entry could take is made through the helper
@@ -494,6 +496,8 @@ inline void config_init() {
         if (const char* e = std::getenv("QUANTA_OPT_POLYINSNS")) c.poly_insns = static_cast<uint32_t>(std::atoi(e));
         if (const char* e = std::getenv("QUANTA_OPT_INSNS")) c.inline_insns = static_cast<uint32_t>(std::atoi(e));
         if (const char* e = std::getenv("QUANTA_OPT_TOTAL")) c.inline_total = static_cast<uint32_t>(std::atoi(e));
+        if (const char* e = std::getenv("QUANTA_OPT_CHARCODE")) c.inline_charcode = std::atoi(e) != 0;
+        if (const char* e = std::getenv("QUANTA_OPT_TINY")) c.tiny_insns = static_cast<uint32_t>(std::atoi(e));
         if (const char* e = std::getenv("QUANTA_OPT_VARS")) c.inline_vars = static_cast<uint32_t>(std::atoi(e));
     }
 }
@@ -2710,6 +2714,13 @@ inline bool Builder::native_call(const Insn& in) {
             if (argc != 2 || !ho.is_function() || ho.as_function() != fn) continue;
             d->special = 3;
         }
+        if (name == "isArray" && argc == 1) {
+            // Array.isArray(x) is answered in place for anything but a proxy (special 5); it must be the real one for that.
+            Object* global = g_.frame->ctx->get_global_object();
+            const Value ac = global ? global->get_property("Array") : Value();
+            const Value ia = ac.is_function() ? ac.as_function()->get_property("isArray") : Value();
+            if (ia.is_function() && ia.as_function() == fn) d->special = 5;
+        }
         if (name == "slice" && argc >= 1) {
             // String.prototype.slice is cut in place for a single-byte string and number bounds (special 4); the array one stays a call.
             Object* global = g_.frame->ctx->get_global_object();
@@ -3083,7 +3094,10 @@ inline int32_t Builder::make_instance(int32_t fi, const Insn& call, Function* ta
     // A body that opens block scopes but has no call environment of its own (its bindings are all in blocks): it runs in the scope its function captured, and its blocks are made inside it.
     const bool block_callee = !g_.native_thunk && !env_callee && !is_ctor && c.env_mode && c.env && !c.env->loop_envs.empty() && config().callee_envmode;
     const uint32_t nextra = (env_callee || block_callee) ? 5 : 3;      // (registers, the accumulator, `this`, the function, and for an environment-mode callee its environment)
-    if (inline_insns_ + n > config().inline_total || inline_vars_ + nregs + nextra > config().inline_vars) return -1;
+    {
+        const uint32_t k = n <= config().tiny_insns ? 2 : 1;
+        if (inline_insns_ + n > k * config().inline_total || inline_vars_ + nregs + nextra > k * config().inline_vars) return -1;
+    }
     inline_insns_ += n;
     inline_vars_ += nregs + nextra;
     const bool leaf = (is_ctor && !generic) || (c.inline_state & kInlineLeaf) != 0;
@@ -3197,7 +3211,8 @@ inline bool Builder::expand_inline(int32_t blk, std::vector<int32_t>& added) {
             insns += n;
             vars += std::max<uint32_t>(c.register_count, c.parameter_count) + 3;
         }
-        if (inline_insns_ + insns > config().inline_total || inline_vars_ + vars > config().inline_vars) return false;
+        const uint32_t k = insns <= config().tiny_insns ? 2 : 1;
+        if (inline_insns_ + insns > k * config().inline_total || inline_vars_ + vars > k * config().inline_vars) return false;
     }
     // A call that can also be made through the runtime is inlined behind its identity checks and calls what none of them matched, where a call the profile
     // knew too few callees of would leave the unit (and be built again, again and again as more turned up).
@@ -5378,6 +5393,45 @@ inline QUANTA_JIT_ABI uint64_t helper_rt_binary(VM::Frame* f, uint64_t l, uint64
         bool res;
         if (instanceof_quick(std::bit_cast<Value>(l), std::bit_cast<Value>(r), res)) return std::bit_cast<uint64_t>(Value(res));
     }
+    {
+        using BO = BinaryExpression::Operator;
+        const Value lv = std::bit_cast<Value>(l), rv = std::bit_cast<Value>(r);
+        // `key in object` for a string key and an object that is no proxy: [[HasProperty]] with the key as it stands (what the generic path computes, without
+        // turning the key into a primitive and a copy first). A proxy further up the chain can still run script: inside the wrapper.
+        if (bop == BO::IN && lv.is_string() && (rv.is_object() || rv.is_function())) {
+            Object* obj = rv.is_function() ? static_cast<Object*>(rv.as_function()) : rv.as_object();
+            if (obj->get_type() != Object::ObjectType::Proxy) {
+                const std::string& name = lv.as_string()->str();
+                return rt_run(f, static_cast<uint32_t>(meta >> 8), [&](Context&) { return Value(obj->has_property(name)); });
+            }
+        }
+        // Bitwise operators on numbers, booleans, null and undefined (ToInt32 cannot run script for those).
+        if (bop == BO::BITWISE_AND || bop == BO::BITWISE_OR || bop == BO::BITWISE_XOR || bop == BO::LEFT_SHIFT || bop == BO::RIGHT_SHIFT || bop == BO::UNSIGNED_RIGHT_SHIFT) {
+            auto number = [](const Value& v, double& n) {
+                if (v.is_number()) n = v.as_number();
+                else if (v.is_boolean()) n = v.as_boolean() ? 1.0 : 0.0;
+                else if (v.is_null()) n = 0.0;
+                else if (v.is_undefined()) n = std::numeric_limits<double>::quiet_NaN();
+                else return false;
+                return true;
+            };
+            double a, b;
+            if (number(lv, a) && number(rv, b)) {
+                const int32_t x = js_to_int32(a);
+                const uint32_t sh = js_to_uint32(b) & 31;
+                double res;
+                switch (bop) {
+                case BO::BITWISE_AND: res = static_cast<double>(x & static_cast<int32_t>(js_to_int32(b))); break;
+                case BO::BITWISE_OR: res = static_cast<double>(x | static_cast<int32_t>(js_to_int32(b))); break;
+                case BO::BITWISE_XOR: res = static_cast<double>(x ^ static_cast<int32_t>(js_to_int32(b))); break;
+                case BO::LEFT_SHIFT: res = static_cast<double>(static_cast<int32_t>(static_cast<uint32_t>(x) << sh)); break;
+                case BO::RIGHT_SHIFT: res = static_cast<double>(x >> sh); break;
+                default: res = static_cast<double>(static_cast<uint32_t>(x) >> sh); break;
+                }
+                return std::bit_cast<uint64_t>(Value(res));
+            }
+        }
+    }
     return rt_run(f, static_cast<uint32_t>(meta >> 8), [&](Context& ctx) {
         return VM::binary_slow(ctx, bop, std::bit_cast<Value>(l), std::bit_cast<Value>(r));
     });
@@ -5511,6 +5565,13 @@ inline QUANTA_JIT_ABI uint64_t helper_rt_getkeyed(VM::Frame* f, uint64_t recv_bi
         if (typed_element_slot(recv, index, typed)) return std::bit_cast<uint64_t>(typed->get_element_unchecked(index));
         if (recv.is_string() && recv.as_string()->is_ascii() && index < recv.as_string()->str().size())
             return std::bit_cast<uint64_t>(Value(String::single_char(static_cast<unsigned char>(recv.as_string()->str()[index]))));
+    } else if (key.is_string() && d->kf && !d->kf->mega && (recv.is_object() || recv.is_function())) {
+        // An own data property the site's cache knows (get_keyed's first answer): read without the runtime wrapper, which a read that cannot throw does not need.
+        Object* obj = recv.is_function() ? static_cast<Object*>(recv.as_function()) : recv.as_object();
+        const std::string& name = key.as_string()->str();
+        if (shape_fast_path_ok(obj->get_type()) && !obj->has_descriptor_override(name))
+            if (KeyedFeedback::Entry* e = find_keyed_entry(d->kf, obj->get_shape(), name))
+                if (const Value* slot = obj->get_shape_slot_unchecked(e->slot_index)) return std::bit_cast<uint64_t>(*slot);
     }
     return rt_run(f, d->pc, [&](Context& ctx) -> Value {
         if (recv.is_null() || recv.is_undefined()) {
@@ -7292,6 +7353,76 @@ inline void Emitter::emit_node(int32_t id) {
     }
     case K::CallNative: {
         Label& dl = deopt_label(n.state);
+        // s.charCodeAt(i) on a flat single-byte string with an index inside it: the byte, here; anything else is the helper's.
+        static const String::JitLayout* const slay = [] { static String::JitLayout l; return String::jit_layout(l) ? &l : nullptr; }();
+        const auto* ndesc = reinterpret_cast<const JitCode::OptUnit::NativeDesc*>(n.imm);
+        Label* merge = nullptr;
+        Label* slow = nullptr;
+#ifndef QUANTA_JIT_ARCH_A64
+        if (slay && ndesc->special == 1 && ndesc->argc == 1 && n.a >= 0 && n.b >= 0 && config().inline_charcode) {
+            merge = &new_label();
+            slow = &new_label();
+            const Reg r = use_g(n.a, RAX);
+            a_.mov(RCX, r);
+            a_.shr_imm(RCX, 48);
+            a_.cmp32_imm(RCX, kTopString);
+            a_.jcc(CC_NE, *slow);
+            a_.mov(RDX, r);
+            a_.shl_imm(RDX, 16);
+            a_.shr_imm(RDX, 16);
+            a_.movzx8_load(RCX, mem(RDX, static_cast<int32_t>(slay->cons_off)));
+            a_.and32_imm(RCX, slay->cons_mask);
+            a_.jcc(CC_NE, *slow);
+            a_.movzx8_load(RCX, mem(RDX, static_cast<int32_t>(slay->ascii_off)));
+            a_.and32_imm(RCX, slay->ascii_mask);
+            a_.cmp32_imm(RCX, slay->ascii_one);
+            a_.jcc(CC_NE, *slow);
+            const Reg i = use_g(n.b, RAX);
+            a_.mov(RCX, i);
+            a_.shr_imm(RCX, 52);
+            a_.cmp32_imm(RCX, 0x7FF);           // (NaN and the infinities are boxed: the helper's)
+            a_.jcc(CC_E, *slow);
+            a_.movq_to_xmm(XMM15, i);
+            a_.cvttsd2si64(RCX, XMM15);          // ToIntegerOrInfinity truncates; a negative or huge one fails the unsigned bound below
+            a_.cmp_load(RCX, mem(RDX, static_cast<int32_t>(slay->data_size_off)));
+            a_.jcc(CC_AE, *slow);
+            a_.mov_load(RDX, mem(RDX, static_cast<int32_t>(slay->data_ptr_off)));
+            a_.movzx8_load(RCX, mem_idx(RDX, RCX, 1));
+            a_.cvtsi2sd32(XMM15, RCX);
+            a_.movq_from_xmm(RAX, XMM15);
+            a_.jmp(*merge);
+            a_.bind(*slow);
+        } else if (ndesc->special == 5 && ndesc->argc == 1 && n.b >= 0 && config().inline_charcode) {
+            // Array.isArray(x): true for an array, false for anything that is no object; a proxy (and a function, which could be one) is the helper's.
+            merge = &new_label();
+            slow = &new_label();
+            Label& no = new_label();
+            const Reg x = use_g(n.b, RAX);
+            a_.mov(RCX, x);
+            a_.shr_imm(RCX, 48);
+            a_.cmp32_imm(RCX, kTopFunction);
+            a_.jcc(CC_E, *slow);
+            a_.cmp32_imm(RCX, kTopObject);
+            a_.jcc(CC_NE, no);
+            a_.mov(RDX, x);
+            a_.shl_imm(RDX, 16);
+            a_.shr_imm(RDX, 16);
+            a_.mov_load(RCX, mem(RDX, static_cast<int32_t>(JitObjectLayout::shape())));
+            a_.and32_imm(RCX, static_cast<int32_t>(JitObjectLayout::kShapeTypeMask));
+            a_.cmp32_imm(RCX, static_cast<int32_t>(Object::ObjectType::Proxy));
+            a_.jcc(CC_E, *slow);
+            a_.cmp32_imm(RCX, static_cast<int32_t>(JitObjectLayout::kArrayType));
+            a_.jcc(CC_NE, no);
+            a_.mov_imm64(RAX, kTrueBits);
+            a_.jmp(*merge);
+            a_.bind(no);
+            a_.mov_imm64(RAX, kFalseBits);
+            a_.jmp(*merge);
+            a_.bind(*slow);
+        }
+#else
+        (void)slay; (void)ndesc; (void)slow;
+#endif
         // Laid out in the frame (the spill slots are addressed from rsp, so rsp must not move before they are read):
         // [0] argument 0, [8] argument 1, [16] the receiver.
         const int32_t area = native_args_ * 8;
@@ -7316,6 +7447,7 @@ inline void Emitter::emit_node(int32_t id) {
         restore_live(bytes, &cur_ls_);
         a_.cmp_imm(RAX, -1);
         a_.jcc(CC_E, dl);
+        if (merge) a_.bind(*merge);
         const Reg d = def_g(id, RAX);
         if (d != RAX) a_.mov(d, RAX);
         commit_g(id, d);
