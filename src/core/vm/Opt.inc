@@ -5385,6 +5385,27 @@ template <typename Fn>
     const uint64_t bits = std::bit_cast<uint64_t>(r);
     return bits >= kRethrow ? kRethrow - 1 : bits;
 }
+// [[HasProperty]] for an ordinary object with no descriptors and a chain of ordinary objects or arrays, cached by (shape, prototype, key): what it
+// answered holds while no prototype has changed (Object::proto_epoch; shapes are immortal, and a prototype that dies moves the epoch). False when
+// the object or the key is not of that kind (an index, a private name); `r` is the answer otherwise. None of it can run script.
+inline bool has_property_cached(Object* obj, const String* ks, bool& r) {
+    const std::string& name = ks->str();
+    if (obj->get_type() != Object::ObjectType::Ordinary || obj->has_any_descriptor_override() || name.empty() || name[0] == '#' || (name[0] >= '0' && name[0] <= '9'))
+        return false;
+    struct InEntry { Shape* shape; Object* proto; uint64_t epoch; size_t hash; std::string key; bool result; };
+    static thread_local InEntry in_cache[256];
+    Shape* sh = obj->get_shape();
+    if (!sh) return false;
+    const size_t h = ks->hash();
+    InEntry& e = in_cache[(h ^ (reinterpret_cast<uintptr_t>(sh) >> 4)) & 255];
+    if (e.shape == sh && e.proto == obj->get_prototype_raw() && e.epoch == Object::proto_epoch() && e.hash == h && e.key == name) { r = e.result; return true; }
+    for (Object* p = obj->get_prototype_raw(); p; p = p->get_prototype_raw())
+        if (p->get_type() != Object::ObjectType::Ordinary && p->get_type() != Object::ObjectType::Array) return false;
+    const uint64_t ep = Object::proto_epoch();
+    r = obj->has_property(name);
+    if (Object::proto_epoch() == ep) { e.shape = sh; e.proto = obj->get_prototype_raw(); e.epoch = ep; e.hash = h; e.key = name; e.result = r; }
+    return true;
+}
 inline QUANTA_JIT_ABI uint64_t helper_rt_binary(VM::Frame* f, uint64_t l, uint64_t r, uint64_t meta) noexcept {
     static const bool check = std::getenv("QX_RT_CHECK") != nullptr;
     if (check) {
@@ -5419,28 +5440,7 @@ inline QUANTA_JIT_ABI uint64_t helper_rt_binary(VM::Frame* f, uint64_t l, uint64
             if (obj->get_type() != Object::ObjectType::Proxy) {
                 const String* ks = lv.as_string();
                 const std::string& name = ks->str();
-                // An ordinary object with no descriptors and a chain of ordinary objects: what it answered for this shape, this
-                // prototype and this key holds while no prototype has changed (Object::proto_epoch).
-                struct InEntry { Shape* shape; Object* proto; uint64_t epoch; size_t hash; std::string key; bool result; };
-                static thread_local InEntry in_cache[256];
-                const bool plain = obj->get_type() == Object::ObjectType::Ordinary && !obj->has_any_descriptor_override() && !name.empty() && name[0] != '#' &&
-                                   !(name[0] >= '0' && name[0] <= '9');
-                if (plain) {
-                    const size_t h = ks->hash();
-                    Shape* sh = obj->get_shape();
-                    InEntry& e = in_cache[(h ^ (reinterpret_cast<uintptr_t>(sh) >> 4)) & 255];
-                    if (e.shape == sh && e.proto == obj->get_prototype_raw() && e.epoch == Object::proto_epoch() && e.hash == h && e.key == name)
-                        return std::bit_cast<uint64_t>(Value(e.result));
-                    bool cacheable = sh != nullptr;
-                    for (Object* p = obj->get_prototype_raw(); p && cacheable; p = p->get_prototype_raw())
-                        cacheable = p->get_type() == Object::ObjectType::Ordinary || p->get_type() == Object::ObjectType::Array;
-                    if (cacheable) {
-                        const uint64_t ep = Object::proto_epoch();
-                        const bool r = obj->has_property(name);
-                        if (Object::proto_epoch() == ep) { e.shape = sh; e.proto = obj->get_prototype_raw(); e.epoch = ep; e.hash = h; e.key = name; e.result = r; }
-                        return std::bit_cast<uint64_t>(Value(r));
-                    }
-                }
+                if (bool r; has_property_cached(obj, ks, r)) return std::bit_cast<uint64_t>(Value(r));
                 return rt_run(f, static_cast<uint32_t>(meta >> 8), [&](Context&) { return Value(obj->has_property(name)); });
             }
         }
@@ -5618,14 +5618,20 @@ inline QUANTA_JIT_ABI uint64_t helper_rt_getkeyed(VM::Frame* f, uint64_t recv_bi
         if (typed_element_slot(recv, index, typed)) return std::bit_cast<uint64_t>(typed->get_element_unchecked(index));
         if (recv.is_string() && recv.as_string()->is_ascii() && index < recv.as_string()->str().size())
             return std::bit_cast<uint64_t>(Value(String::single_char(static_cast<unsigned char>(recv.as_string()->str()[index]))));
-    } else if (key.is_string() && d->kf && !d->kf->mega && (recv.is_object() || recv.is_function())) {
+    } else if (key.is_string() && (recv.is_object() || recv.is_function())) {
         // An own data property the site's cache knows (get_keyed's first answer): read without the runtime wrapper, which a read that cannot throw does not need.
         Object* obj = recv.is_function() ? static_cast<Object*>(recv.as_function()) : recv.as_object();
         const String* ks = key.as_string();
         const std::string& name = ks->str();
-        if (shape_fast_path_ok(obj->get_type()) && !obj->has_descriptor_override(name))
+        if (d->kf && !d->kf->mega && shape_fast_path_ok(obj->get_type()) && !obj->has_descriptor_override(name))
             if (KeyedFeedback::Entry* e = find_keyed_entry_hashed(d->kf, obj->get_shape(), name, ks->hash()))
                 if (const Value* slot = obj->get_shape_slot_unchecked(e->slot_index)) return std::bit_cast<uint64_t>(*slot);
+        // A site that has seen more (shape, key) pairs than it keeps (a table of handlers looked up by name): an own data property is read from the
+        // shape, which cannot run script either.
+        if (d->kf && d->kf->mega && obj->get_type() == Object::ObjectType::Ordinary && !obj->has_any_descriptor_override()) {
+            Value v;
+            if (obj->try_read_own_data_slot(name, v)) return std::bit_cast<uint64_t>(v);
+        }
     }
     return rt_run(f, d->pc, [&](Context& ctx) -> Value {
         if (recv.is_null() || recv.is_undefined()) {
