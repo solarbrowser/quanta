@@ -9848,6 +9848,10 @@ inline bool compile(const BytecodeChunk& chunk, uint32_t pc, const Frame* peek, 
     size_t size = 0;
     uint8_t* start = nullptr;
     if (!alloc_exec(bytes, mem, size, start)) return false;
+    if (perfmap::enabled()) {
+        const Function* owner = peek ? peek->owner : nullptr;
+        perfmap::note(start, bytes.size(), native ? "opt-native" : "opt", owner ? owner->get_name().c_str() : (peek ? "(top level)" : nullptr), &chunk, pc);
+    }
     g_cfg.opt_live_bytes += size;
     g_cfg.opt_made_bytes += size;
     unit.deopt = em.take_deopt_table();

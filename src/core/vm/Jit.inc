@@ -1264,6 +1264,43 @@ thread_local StubSet t_stubs;
 
 QUANTA_JIT_ABI void write_barrier(Object* obj) noexcept;
 
+// QUANTA_PERF_MAP=1: each piece of machine code made is written to /tmp/perf-<pid>.map as "start size name", the file
+// `perf report` reads to name addresses in anonymous executable memory (without it they read [unknown] or [JIT]).
+// Lines are flushed as they are written, because a page's process is ended by a signal and never closes the file.
+namespace perfmap {
+inline bool enabled() {
+#if !defined(__linux__)
+    return false;
+#else
+    static const bool on = [] { const char* e = std::getenv("QUANTA_PERF_MAP"); return e && e[0] && e[0] != '0'; }();
+    return on;
+#endif
+}
+inline void note(const void* start, size_t size, const char* kind, const char* name, const BytecodeChunk* chunk, uint32_t pc) {
+#if defined(__linux__)
+    if (!enabled() || !start || !size) return;
+    static FILE* file = nullptr;
+    static long file_pid = 0;
+    const long pid = static_cast<long>(::getpid());
+    if (!file || file_pid != pid) {   // (a forked process writes a file of its own)
+        char path[64];
+        std::snprintf(path, sizeof path, "/tmp/perf-%ld.map", pid);
+        file = std::fopen(path, "a");
+        file_pid = pid;
+        if (!file) return;
+    }
+    // Where the function starts in its source (line:column), which names an anonymous one in a minified script.
+    uint32_t line = 0, column = 0;
+    if (chunk) chunk->position_at(0, line, column);
+    std::fprintf(file, "%lx %zx %s %s %u:%u [%p@%u]\n", static_cast<unsigned long>(reinterpret_cast<uintptr_t>(start)), size, kind,
+                 name && name[0] ? name : "(anonymous)", line, column, static_cast<const void*>(chunk), pc);
+    std::fflush(file);
+#else
+    (void)start; (void)size; (void)kind; (void)name; (void)chunk; (void)pc;
+#endif
+}
+}  // namespace perfmap
+
 bool alloc_exec(const std::vector<uint8_t>& bytes, void*& mem, size_t& size, uint8_t*& start);
 
 // Loads the Object* of an object-tagged receiver in rax, or branches to `miss`.
@@ -1566,6 +1603,7 @@ bool build_stubs() {
     uint8_t* start = nullptr;
     if (!alloc_exec(a.buf, t.mem, t.size, start)) return false;
     for (int i = 0; i < kStubCount; i++) t.entry[i] = start + offs[i];
+    perfmap::note(start, a.buf.size(), "stubs", "baseline", nullptr, 0);
     return true;
 }
 
@@ -2784,6 +2822,7 @@ std::unique_ptr<JitCode, JitCodeDeleter> Compiler::compile(const char*& why) {
                                 a_.size(), chunk_.env_mode ? 1 : 0);
     uint8_t* start = nullptr;
     if (!alloc_exec(a_.buf, jc->mem, jc->mem_size, start)) { why = "out of executable memory"; return nullptr; }
+    perfmap::note(start, a_.size(), "baseline", nullptr, &chunk_, 0);
     jc->rt.sp_counter = g_cfg.safepoint_reload;
     jc->rt.ics = jc->ics.data();
     for (int i = 0; i < kStubCount; i++) jc->rt.stubs[i] = t_stubs.entry[i];
@@ -4250,6 +4289,7 @@ static const void* build_compiled_call() {
     static thread_local size_t mem_size = 0;
     uint8_t* start = nullptr;
     if (!alloc_exec(a.buf, mem_block, mem_size, start)) return nullptr;
+    perfmap::note(start, a.buf.size(), "stub", "compiled_call", nullptr, 0);
     return start;
 }
 
