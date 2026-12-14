@@ -5623,6 +5623,31 @@ inline QUANTA_JIT_ABI uint64_t helper_rt_getkeyed(VM::Frame* f, uint64_t recv_bi
             Value v;
             if (obj->try_read_own_data_slot(name, v)) return std::bit_cast<uint64_t>(v);
         }
+        // An inherited data property this site has read before under this key (the GetNamed cache get_keyed keeps for it): get_named's prototype entry, its
+        // own checks (the receiver's shape and type in one word, its prototype, the chain's epoch, nothing of the receiver's own over the key).
+        if (d->kf && !d->kf->named_reads.empty() && d->owner && (d->owner != f->owner || f->feedback_rooted)) {
+            for (const auto& r : d->kf->named_reads) {
+                if (r->key != name) continue;
+                const FeedbackBody* nb = r->slot.peek();
+                if (!nb || nb->proto_mega || obj->has_descriptor_override(name)) break;
+                const uint64_t word = obj->raw_shape_word();
+                Object* proto0 = obj->get_prototype();
+                const uint64_t epoch = Object::proto_epoch();
+                for (uint8_t i = 0; i < nb->proto_count; i++) {
+                    const auto& pe = nb->proto_entries[i];
+                    if (pe.receiver_word != word || pe.prototype != proto0 || pe.proto_epoch != epoch) continue;
+                    if (pe.is_getter || pe.is_setter) break;
+                    if (pe.absent) return std::bit_cast<uint64_t>(Value());
+                    if (pe.from_descriptor) {
+                        if (pe.desc_epoch == Object::descriptor_epoch()) return std::bit_cast<uint64_t>(pe.cached_value);
+                        break;
+                    }
+                    if (const Value* slot = pe.holder->get_shape_slot_unchecked(pe.slot_index)) return std::bit_cast<uint64_t>(*slot);
+                    break;
+                }
+                break;
+            }
+        }
     }
     return rt_run(f, d->pc, [&](Context& ctx) -> Value {
         if (recv.is_null() || recv.is_undefined()) {
@@ -5635,11 +5660,12 @@ inline QUANTA_JIT_ABI uint64_t helper_rt_getkeyed(VM::Frame* f, uint64_t recv_bi
         if (array_index_key(key, i)) {
             if (Object* host = as_object_like(recv); host && is_host_object(host)) return host->get_element(i);
         }
-        if (key.is_string()) return get_keyed(ctx, recv, key.as_string()->str(), d->kf);
-        if (key.is_symbol()) return get_keyed(ctx, recv, key.as_symbol()->property_key(), d->kf);
+        const bool rooted = d->owner && (d->owner != f->owner || f->feedback_rooted);
+        if (key.is_string()) return get_keyed(ctx, recv, key.as_string()->str(), d->kf, d->owner, rooted);
+        if (key.is_symbol()) return get_keyed(ctx, recv, key.as_symbol()->property_key(), d->kf, d->owner, rooted);
         std::string name = key.to_property_key();
         if (ctx.has_exception()) return Value();
-        return get_keyed(ctx, recv, name, d->kf);
+        return get_keyed(ctx, recv, name, d->kf, d->owner, rooted);
     });
 }
 inline QUANTA_JIT_ABI uint64_t helper_rt_regexp(VM::Frame* f, uint64_t, uint64_t, uint64_t desc) noexcept {

@@ -2174,7 +2174,7 @@ inline bool typed_element_slot(const Value& receiver, uint32_t index, TypedArray
 // of the same shape. Entries validate both. Falls through to the ordinary,
 // unmodified get_named() slow path (fb=nullptr) on any miss -- own-property
 // only, no inherited-property (proto) cache here.
-Value get_keyed(Context& ctx, const Value& receiver, const std::string& key, KeyedFeedback* fb) {
+Value get_keyed(Context& ctx, const Value& receiver, const std::string& key, KeyedFeedback* fb, Function* owner = nullptr, bool rooted = false) {
     Object* obj = as_object_like(receiver);
     if (obj && fb && !fb->mega && shape_fast_path_ok(obj->get_type()) &&
         !obj->has_descriptor_override(key)) {
@@ -2184,7 +2184,10 @@ Value get_keyed(Context& ctx, const Value& receiver, const std::string& key, Key
             if (slot) return *slot;
         }
     }
-    Value result = get_named(ctx, receiver, key, nullptr, nullptr, false);
+    // What the entries cannot answer (an inherited property, a primitive's), from a GetNamed cache this site keeps for the key: get_named reads it the way
+    // a site with that name would, its prototype and descriptor entries included. Not for an index-like key, which no GetNamed site is ever asked.
+    FeedbackSlot* named = (fb && rooted && owner && !key.empty() && !(key[0] >= '0' && key[0] <= '9')) ? fb->named_read_slot(key) : nullptr;
+    Value result = get_named(ctx, receiver, key, named, named ? owner : nullptr, named != nullptr);
     if (!ctx.has_exception() && obj && fb && !fb->mega &&
         shape_fast_path_ok(obj->get_type()) && !obj->has_descriptor_override(key)) {
         Shape* s = obj->get_shape();
@@ -9986,18 +9989,18 @@ QUANTA_HANDLER Value h_gen_GetKeyed(HANDLER_PARAMS) {
                 // would only copy it byte-for-byte out of the cell it already
                 // sits in -- read its own backing std::string directly instead.
                 if (acc.is_string()) {
-                    acc = get_keyed(ctx, recv, acc.as_string()->str(), chunk.ic_feedback->keyed(fb_idx));
+                    acc = get_keyed(ctx, recv, acc.as_string()->str(), chunk.ic_feedback->keyed(fb_idx), f.owner, f.feedback_rooted);
                     CHECK_EXC();
                     break;
                 }
                 if (acc.is_symbol()) {
-                    acc = get_keyed(ctx, recv, acc.as_symbol()->property_key(), chunk.ic_feedback->keyed(fb_idx));
+                    acc = get_keyed(ctx, recv, acc.as_symbol()->property_key(), chunk.ic_feedback->keyed(fb_idx), f.owner, f.feedback_rooted);
                     CHECK_EXC();
                     break;
                 }
                 std::string key = acc.to_property_key();
                 CHECK_EXC();
-                acc = get_keyed(ctx, recv, key, chunk.ic_feedback->keyed(fb_idx));
+                acc = get_keyed(ctx, recv, key, chunk.ic_feedback->keyed(fb_idx), f.owner, f.feedback_rooted);
                 CHECK_EXC();
                 break;
             }
@@ -10053,18 +10056,18 @@ QUANTA_HANDLER Value h_GetKeyedWide(HANDLER_PARAMS) {
                 }
             }
             if (acc.is_string()) {
-                acc = get_keyed(ctx, recv, acc.as_string()->str(), chunk.ic_feedback->keyed(fb_idx));
+                acc = get_keyed(ctx, recv, acc.as_string()->str(), chunk.ic_feedback->keyed(fb_idx), f.owner, f.feedback_rooted);
                 CHECK_EXC();
                 break;
             }
             if (acc.is_symbol()) {
-                acc = get_keyed(ctx, recv, acc.as_symbol()->property_key(), chunk.ic_feedback->keyed(fb_idx));
+                acc = get_keyed(ctx, recv, acc.as_symbol()->property_key(), chunk.ic_feedback->keyed(fb_idx), f.owner, f.feedback_rooted);
                 CHECK_EXC();
                 break;
             }
             std::string key = acc.to_property_key();
             CHECK_EXC();
-            acc = get_keyed(ctx, recv, key, chunk.ic_feedback->keyed(fb_idx));
+            acc = get_keyed(ctx, recv, key, chunk.ic_feedback->keyed(fb_idx), f.owner, f.feedback_rooted);
             CHECK_EXC();
             break;
         }

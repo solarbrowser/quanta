@@ -946,6 +946,22 @@ struct KeyedFeedback {
     uint8_t transition_capacity = 0;
     bool transition_mega = false;
 
+    // GetKeyed-only: for a key read through this site that the entries above cannot answer (an inherited method, `fn[k]` where k is
+    // "call"; a string's own `length`), a GetNamed cache of its own, so get_named learns and answers it as a site with that name would.
+    // A few keys per site: a site that reads more names than that goes on without one.
+    struct NamedRead { std::string key; FeedbackSlot slot; };
+    static constexpr uint8_t kMaxNamedReads = 4;
+    std::vector<std::unique_ptr<NamedRead>> named_reads;
+    bool named_reads_mega = false;
+    FeedbackSlot* named_read_slot(const std::string& key) {
+        for (auto& r : named_reads) if (r->key == key) return &r->slot;
+        if (named_reads_mega) return nullptr;
+        if (named_reads.size() >= kMaxNamedReads) { named_reads_mega = true; return nullptr; }
+        named_reads.push_back(std::make_unique<NamedRead>());
+        named_reads.back()->key = key;
+        return &named_reads.back()->slot;
+    }
+
     // A slot to write the next entry into, or null once the budget is spent.
     Entry* next_entry() {
         if (count == capacity) {
