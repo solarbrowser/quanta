@@ -126,6 +126,11 @@ public:
     void mov_store8_imm(Mem m, uint8_t imm) { mov_imm_to(kScratchData, imm); access(1, false, kScratchData, m); }
     void mov_store32_imm(Mem m, uint32_t imm) { mov_imm_to(kScratchData, imm); access(4, false, kScratchData, m); }
     void movzx8_load(Reg dst, Mem m) { access(1, true, phys(dst), m); }
+    // Typed-array elements: 16-bit and sign-extending loads, a 16-bit store, single-precision accesses (as access() addresses them).
+    void movzx16_load(Reg dst, Mem m) { access_op(2, 0x79400000u, 0x78400000u, 0x78600800u, phys(dst), m); }      // ldrh w
+    void movsx8_load(Reg dst, Mem m) { access_op(1, 0x39C00000u, 0x38C00000u, 0x38E00800u, phys(dst), m); }       // ldrsb w
+    void movsx16_load(Reg dst, Mem m) { access_op(2, 0x79C00000u, 0x78C00000u, 0x78E00800u, phys(dst), m); }      // ldrsh w
+    void mov_store16(Mem m, Reg src) { access_op(2, 0x79000000u, 0x78000000u, 0x78200800u, phys(src), m); }       // strh w
     void movzx8(Reg dst, Reg src) { emit(0x53001C00u | (phys(src) << 5) | phys(dst)); }   // uxtb dst, src
     void lea(Reg dst, Mem m) {
         const uint32_t d = phys(dst);
@@ -139,30 +144,32 @@ public:
     }
 
     // ---- ALU (64-bit unless marked) -----------------------------------
-    void add(Reg d, Reg s) { emit(0x8B000000u | (phys(s) << 16) | (phys(d) << 5) | phys(d)); }
-    void sub(Reg d, Reg s) { emit(0xCB000000u | (phys(s) << 16) | (phys(d) << 5) | phys(d)); }
-    void and_(Reg d, Reg s) { emit(0x8A000000u | (phys(s) << 16) | (phys(d) << 5) | phys(d)); }
+    // add, sub and and set the flags as x86's do (adds/subs/ands): the shared code tests them right after (an overflow, a count run down to zero, a masked
+    // bit), and an x86 add or and leaves them so. Only an add to sp, which has no flag-setting form, leaves them alone.
+    void add(Reg d, Reg s) { emit(0xAB000000u | (phys(s) << 16) | (phys(d) << 5) | phys(d)); }
+    void sub(Reg d, Reg s) { emit(0xEB000000u | (phys(s) << 16) | (phys(d) << 5) | phys(d)); }
+    void and_(Reg d, Reg s) { emit(0xEA000000u | (phys(s) << 16) | (phys(d) << 5) | phys(d)); }
     void or_(Reg d, Reg s) { emit(0xAA000000u | (phys(s) << 16) | (phys(d) << 5) | phys(d)); }
     void xor_(Reg d, Reg s) { emit(0xCA000000u | (phys(s) << 16) | (phys(d) << 5) | phys(d)); }
     void cmp(Reg d, Reg s) { emit(0xEB00001Fu | (phys(s) << 16) | (phys(d) << 5)); }
     void test(Reg d, Reg s) { emit(0xEA00001Fu | (phys(s) << 16) | (phys(d) << 5)); }
-    void add32(Reg d, Reg s) { emit(0x0B000000u | (phys(s) << 16) | (phys(d) << 5) | phys(d)); }
-    void sub32(Reg d, Reg s) { emit(0x4B000000u | (phys(s) << 16) | (phys(d) << 5) | phys(d)); }
-    void and32(Reg d, Reg s) { emit(0x0A000000u | (phys(s) << 16) | (phys(d) << 5) | phys(d)); }
+    void add32(Reg d, Reg s) { emit(0x2B000000u | (phys(s) << 16) | (phys(d) << 5) | phys(d)); }
+    void sub32(Reg d, Reg s) { emit(0x6B000000u | (phys(s) << 16) | (phys(d) << 5) | phys(d)); }
+    void and32(Reg d, Reg s) { emit(0x6A000000u | (phys(s) << 16) | (phys(d) << 5) | phys(d)); }
     void or32(Reg d, Reg s) { emit(0x2A000000u | (phys(s) << 16) | (phys(d) << 5) | phys(d)); }
     void xor32(Reg d, Reg s) { emit(0x4A000000u | (phys(s) << 16) | (phys(d) << 5) | phys(d)); }
     void cmp32(Reg d, Reg s) { emit(0x6B00001Fu | (phys(s) << 16) | (phys(d) << 5)); }
     void test32(Reg d, Reg s) { emit(0x6A00001Fu | (phys(s) << 16) | (phys(d) << 5)); }
-    void add_imm(Reg d, int32_t imm) { add_imm_to(phys(d), phys(d), imm); }
-    void sub_imm(Reg d, int32_t imm) { add_imm_to(phys(d), phys(d), -static_cast<int64_t>(imm)); }
+    void add_imm(Reg d, int32_t imm) { if (phys(d) == 31) add_imm_to(31, 31, imm); else flag_imm64(phys(d), imm); }
+    void sub_imm(Reg d, int32_t imm) { if (phys(d) == 31) add_imm_to(31, 31, -static_cast<int64_t>(imm)); else flag_imm64(phys(d), -static_cast<int64_t>(imm)); }
     void or_imm(Reg d, int32_t imm) { logical_imm(0xAA000000u, d, static_cast<int64_t>(imm)); }
-    void and_imm(Reg d, int32_t imm) { logical_imm(0x8A000000u, d, static_cast<int64_t>(imm)); }
+    void and_imm(Reg d, int32_t imm) { logical_imm(0xEA000000u, d, static_cast<int64_t>(imm)); }
     void cmp_imm(Reg d, int32_t imm) { cmp_imm_to(phys(d), imm, true); }
-    void add32_imm(Reg d, int32_t imm) { add32_imm_to(phys(d), imm); }
-    void and32_imm(Reg d, int32_t imm) { logical_imm(0x0A000000u, d, static_cast<int64_t>(static_cast<uint32_t>(imm))); }
+    void add32_imm(Reg d, int32_t imm) { flag_imm32(phys(d), imm); }
+    void and32_imm(Reg d, int32_t imm) { logical_imm(0x6A000000u, d, static_cast<int64_t>(static_cast<uint32_t>(imm))); }
     void or32_imm(Reg d, int32_t imm) { logical_imm(0x2A000000u, d, static_cast<int64_t>(static_cast<uint32_t>(imm))); }
     void xor32_imm(Reg d, int32_t imm) { logical_imm(0x4A000000u, d, static_cast<int64_t>(static_cast<uint32_t>(imm))); }
-    void sub32_imm(Reg d, int32_t imm) { add32_imm_to(phys(d), -static_cast<int64_t>(imm)); }
+    void sub32_imm(Reg d, int32_t imm) { flag_imm32(phys(d), -static_cast<int64_t>(imm)); }
     void cmp32_imm(Reg d, int32_t imm) { cmp_imm_to(phys(d), imm, false); }
     // add/sub of an immediate that sets the flags (adds/subs, 32-bit): for the overflow test that follows.
     void add32_imm_o(Reg d, int32_t imm) { flag_imm32(phys(d), imm); }
@@ -203,6 +210,38 @@ public:
         emit(0x6A00001Fu | (kScratchAddr << 16) | (kScratchData << 5));       // tst w17, w16
     }
     void imul32(Reg d, Reg s) { emit(0x1B007C00u | (phys(s) << 16) | (phys(d) << 5) | phys(d)); }
+    // The int32 product with its overflow test: smull into the 64-bit register, compare it with its own low half sign-extended (NE when the
+    // product does not fit), then zero the top half as an x86 32-bit result leaves it (orr does not touch the flags).
+    void imul32_o(Reg d, Reg s) {
+        emit(0x9B207C00u | (phys(s) << 16) | (phys(d) << 5) | phys(d));                      // smull xD, wD, wS
+        emit(0xEB20C000u | (phys(d) << 16) | (phys(d) << 5) | kZr);                          // cmp xD, wD, sxtw
+        emit(0x2A0003E0u | (phys(d) << 16) | phys(d));                                       // mov wD, wD
+    }
+    void not64(Reg r) { emit(0xAA2003E0u | (phys(r) << 16) | phys(r)); }                        // mvn x, x
+    void bsf(Reg d, Reg s) { emit(0xDAC00000u | (phys(s) << 5) | phys(d)); emit(0xDAC01000u | (phys(d) << 5) | phys(d)); }   // rbit, clz (flags untouched)
+    // bts [m], bit: the word at m with the bit set. Unlike x86's, the bit register is left holding the mask (1 << bit).
+    void bts_store(Mem m, Reg bit) {
+        mov_imm_to(kScratchData, 1);
+        emit(0x9AC02000u | (phys(bit) << 16) | (kScratchData << 5) | phys(bit));                 // lslv bit, x17, bit
+        access(8, true, kScratchData, m);
+        emit(0xAA000000u | (phys(bit) << 16) | (kScratchData << 5) | kScratchData);              // orr x17, x17, bit
+        access(8, false, kScratchData, m);
+    }
+    // ldp / stp of two words at [base, #disp] (disp a multiple of 8 in -512..504).
+    void load_pair(Reg a, Reg b, Mem m) {
+        if (m.index >= 0 || m.disp % 8 || m.disp < -512 || m.disp > 504) { failed_ = true; return; }
+        pair(0xA9400000u, phys(a), phys(b), phys(m.base), m.disp);
+    }
+    void store_pair(Mem m, Reg a, Reg b) {
+        if (m.index >= 0 || m.disp % 8 || m.disp < -512 || m.disp > 504) { failed_ = true; return; }
+        pair(0xA9000000u, phys(a), phys(b), phys(m.base), m.disp);
+    }
+    // The NaN-box tag check in two instructions: movz x16, #tag; cmp x16, s, lsr #48 (E when the top 16 bits of s are tag).
+    void cmp_top16_imm(Reg s, uint16_t tag) {
+        mov_imm_to(kScratchAddr, tag);
+        emit(0xEB400000u | (phys(s) << 16) | (48u << 10) | (kScratchAddr << 5) | kZr);
+    }
+    void and_low48(Reg d, Reg s) { emit(0x92400000u | (47u << 10) | (phys(s) << 5) | phys(d)); }    // and d, s, #0xFFFFFFFFFFFF
     void neg32(Reg r) { emit(0x4B0003E0u | (phys(r) << 16) | phys(r)); }
     void neg64(Reg r) { emit(0xCB0003E0u | (phys(r) << 16) | phys(r)); }
     void not32(Reg r) { emit(0x2A2003E0u | (phys(r) << 16) | phys(r)); }
@@ -277,11 +316,15 @@ public:
     }
     void leave_frame() {
         mov_x0_from_rax();
+        pop_frame();
+        ret();
+    }
+    // enter_frame undone without the return (a stub that ends in a tail jump; x0-x3 untouched).
+    void pop_frame() {
         pair(0xA9400000u, 19, 20, 31, 16);         // ldp x19, x20, [sp, #16]
         pair(0xA9400000u, 21, 22, 31, 32);
         pair(0xA9400000u, 23, 24, 31, 48);
         pair(0xA8C00000u, 29, 30, 31, 80);         // ldp x29, x30, [sp], #80
-        ret();
     }
     void int3() { emit(0xD4200000u); }   // brk #0
     void ud2() { emit(0xD4200000u); }
@@ -308,6 +351,10 @@ public:
         else emit(0x6E201C00u | (fp(s) << 16) | (fp(d) << 5) | fp(d));               // eor vD.16b, vD.16b, vS.16b
     }
     void movsd_load(Xmm d, Mem m) { access_fp(true, fp(d), m); }
+    void movss_load(Xmm d, Mem m) { access_op(4, 0xBD400000u, 0xBC400000u, 0xBC600800u, fp(d), m); }             // ldr s
+    void movss_store(Mem m, Xmm src) { access_op(4, 0xBD000000u, 0xBC000000u, 0xBC200800u, fp(src), m); }        // str s
+    void cvtss2sd(Xmm d, Xmm src) { emit(0x1E22C000u | (fp(src) << 5) | fp(d)); }                               // fcvt dD, sS
+    void cvtsd2ss(Xmm d, Xmm src) { emit(0x1E624000u | (fp(src) << 5) | fp(d)); }                               // fcvt sD, dS
     void movsd_store(Mem m, Xmm s) { access_fp(false, fp(s), m); }
     // Truncating conversion to 64 bits. fcvtzs saturates (and answers 0 for NaN) where x86 answers
     // 0x8000000000000000 for everything out of range: callers test for both ends.
@@ -321,6 +368,8 @@ public:
     // x86's cvttsd2si answers 0x80000000 for anything outside int32; fcvtzs saturates. The
     // generated code tests for that value, so it is produced here: convert to 64 bits, and
     // if that is not the sign extension of its low half the result is out of range.
+    // fcvtzs wD, dS: A64's own conversion, saturating at INT_MIN/INT_MAX (NaN gives 0). Where only an exact round trip matters this is enough.
+    void cvt_f64_to_i32_sat(Reg d, Xmm s) { emit(0x1E780000u | (fp(s) << 5) | phys(d)); }
     void cvttsd2si32(Reg d, Xmm s) {
         emit(0x9E780000u | (fp(s) << 5) | kScratchData);                                                 // fcvtzs x17, dS
         emit(0xEB20C000u | (kScratchData << 16) | (kScratchData << 5) | kZr);                             // cmp x17, w17, sxtw
@@ -391,6 +440,18 @@ private:
             emit((neg ? 0xCB200000u : 0x8B200000u) | (kScratchData << 16) | (3u << 13) | (rn << 5) | rd);   // uxtx
         }
     }
+    void flag_imm64(uint32_t rd, int64_t imm) {
+        const bool neg = imm < 0;
+        const uint64_t mag = neg ? static_cast<uint64_t>(-imm) : static_cast<uint64_t>(imm);
+        if (mag <= 4095) {
+            emit((neg ? 0xF1000000u : 0xB1000000u) | (static_cast<uint32_t>(mag) << 10) | (rd << 5) | rd);          // subs / adds x, x, #imm
+        } else if ((mag & 0xFFF) == 0 && (mag >> 12) <= 4095) {
+            emit((neg ? 0xF1000000u : 0xB1000000u) | (1u << 22) | (static_cast<uint32_t>(mag >> 12) << 10) | (rd << 5) | rd);
+        } else {
+            mov_imm_to(kScratchData, mag);
+            emit((neg ? 0xEB000000u : 0xAB000000u) | (kScratchData << 16) | (rd << 5) | rd);                        // subs / adds x, x, x
+        }
+    }
     void flag_imm32(uint32_t rd, int64_t imm) {
         const bool neg = imm < 0;
         const uint64_t mag = neg ? static_cast<uint64_t>(-imm) : static_cast<uint64_t>(imm);
@@ -427,9 +488,48 @@ private:
     // and/orr with an immediate: x86's sign-extends a 32-bit one for the 64-bit forms, so the
     // constant is built at full width and the register form used. (A64's own logical
     // immediates only cover bit patterns; none of the masks used here need to be fast to emit.)
+    // and/orr/eor/ands with an immediate: the bitmask-immediate form when the value is one (a rotated run of ones, repeated), else through x17.
     void logical_imm(uint32_t reg_form, Reg d, int64_t imm) {
+        const bool wide = (reg_form & 0x80000000u) != 0;
+        uint32_t enc = 0;
+        if (bitmask_imm(static_cast<uint64_t>(imm), wide ? 64u : 32u, enc)) {
+            emit((reg_form & 0xE0000000u) | 0x12000000u | (enc << 10) | (phys(d) << 5) | phys(d));
+            return;
+        }
         mov_imm_to(kScratchData, static_cast<uint64_t>(imm));
         emit(reg_form | (kScratchData << 16) | (phys(d) << 5) | phys(d));
+    }
+    // N:immr:imms of a logical immediate (LLVM's processLogicalImmediate), or false when the value has none.
+    static bool bitmask_imm(uint64_t imm, unsigned reg_size, uint32_t& enc) {
+        if (reg_size == 32) imm &= 0xFFFFFFFFull;
+        if (imm == 0 || imm == ~0ull || (reg_size == 32 && imm == 0xFFFFFFFFull)) return false;
+        auto is_mask = [](uint64_t v) { return v && ((v + 1) & v) == 0; };
+        auto is_shifted_mask = [&](uint64_t v) { return v && is_mask((v - 1) | v); };
+        unsigned size = reg_size;
+        do {
+            size /= 2;
+            const uint64_t m = (1ull << size) - 1;
+            if ((imm & m) != ((imm >> size) & m)) { size *= 2; break; }
+        } while (size > 2);
+        const uint64_t mask = ~0ull >> (64 - size);
+        imm &= mask;
+        unsigned i, cto;
+        if (is_shifted_mask(imm)) {
+            i = static_cast<unsigned>(__builtin_ctzll(imm));
+            cto = static_cast<unsigned>(__builtin_ctzll(~(imm >> i)));
+        } else {
+            imm |= ~mask;
+            if (!is_shifted_mask(~imm)) return false;
+            const unsigned clo = static_cast<unsigned>(__builtin_clzll(~imm));
+            i = 64 - clo;
+            cto = clo + static_cast<unsigned>(__builtin_ctzll(~imm)) - (64 - size);
+        }
+        const unsigned immr = (size - i) & (size - 1);
+        uint64_t nimms = ~(static_cast<uint64_t>(size) - 1) << 1;
+        nimms |= (cto - 1);
+        const unsigned n = static_cast<unsigned>(((nimms >> 6) & 1) ^ 1);
+        enc = (n << 12) | (immr << 6) | static_cast<uint32_t>(nimms & 0x3f);
+        return true;
     }
 
     // Loads and stores of 1, 4 or 8 bytes. `rt` is a hardware register number.
@@ -457,6 +557,32 @@ private:
         } else {
             mov_imm_to(kScratchAddr, static_cast<uint64_t>(disp));
             emit(reg_offset_op(size, load) | (kScratchAddr << 16) | (3u << 13) | (rn << 5) | rt);   // [base, x16]
+        }
+    }
+    // access() with the three encodings of one instruction given: [base, #uimm*size], [base, #simm9], [base, xM{, lsl #log2 size}].
+    void access_op(int size, uint32_t uns, uint32_t unsc, uint32_t regf, uint32_t rt, const Mem& m) {
+        uint32_t rn = phys(m.base);
+        int64_t disp = m.disp;
+        if (m.index >= 0) {
+            const uint32_t rm = phys(static_cast<Reg>(m.index));
+            if (disp == 0 && (m.scale == size || m.scale == 1)) {
+                const uint32_t sh = (m.scale == 1 || size == 1) ? 0u : 1u;
+                emit(regf | (rm << 16) | (3u << 13) | (sh << 12) | (rn << 5) | rt);
+                return;
+            }
+            emit(0x8B000000u | (rm << 16) | (log2_scale(m.scale) << 10) | (rn << 5) | kScratchAddr);
+            rn = kScratchAddr;
+        }
+        const int64_t scaled = disp / size;
+        if (disp >= 0 && disp % size == 0 && scaled <= 4095) {
+            emit(uns | (static_cast<uint32_t>(scaled) << 10) | (rn << 5) | rt);
+        } else if (disp >= -256 && disp <= 255) {
+            emit(unsc | ((static_cast<uint32_t>(disp) & 0x1FFu) << 12) | (rn << 5) | rt);
+        } else if (rn == kScratchAddr) {
+            failed_ = true;
+        } else {
+            mov_imm_to(kScratchAddr, static_cast<uint64_t>(disp));
+            emit(regf | (kScratchAddr << 16) | (3u << 13) | (rn << 5) | rt);
         }
     }
     static uint32_t unsigned_op(int size, bool load) {

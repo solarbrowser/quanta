@@ -30,6 +30,9 @@
 #include "quanta/core/engine/Context.h"
 #include "quanta/core/engine/Engine.h"
 #include "quanta/core/gc/Collector.h"
+#include "quanta/core/gc/Heap.h"
+#include "quanta/core/gc/HeapBlock.h"
+#include "quanta/core/engine/Realm.h"
 #include "quanta/core/gc/Visitor.h"
 #include "quanta/core/runtime/BigInt.h"
 #include "quanta/core/runtime/Generator.h"
@@ -2009,6 +2012,18 @@ KeyedFeedback::Entry* find_keyed_entry(KeyedFeedback* fb, Shape* shape, const st
     }
 }
 
+// The same, for a caller that has the key's hash at hand (a String caches it): an entry of another key is passed over on its hash, without comparing text.
+KeyedFeedback::Entry* find_keyed_entry_hashed(KeyedFeedback* fb, Shape* shape, const std::string& key, size_t hash) {
+    if (fb->count == 0) return nullptr;
+    KeyedFeedback::Entry* entries = fb->entries.get();
+    for (uint32_t s = KeyedFeedback::index_slot(hash, shape);; s = (s + 1) & (KeyedFeedback::kIndexSlots - 1)) {
+        const uint8_t n = fb->index[s];
+        if (n == 0) return nullptr;
+        KeyedFeedback::Entry& e = entries[n - 1];
+        if (e.shape == shape && e.hash == hash && e.key == key) return &e;
+    }
+}
+
 // Dedups on (shape, key): unlike learn_feedback (FeedbackSlot, one fixed
 // name per site), the same GetKeyed/SetKeyed site can legitimately learn
 // several different keys against the same shape (e.g. `obj[k]` in a loop
@@ -2017,7 +2032,10 @@ KeyedFeedback::Entry* find_keyed_entry(KeyedFeedback* fb, Shape* shape, const st
 void learn_keyed(KeyedFeedback* fb, Shape* shape, const std::string& key, uint32_t slot_index) {
     if (find_keyed_entry(fb, shape, key)) return;
     if (KeyedFeedback::Entry* entry = fb->next_entry()) {
-        *entry = {shape, key, slot_index};
+        *entry = {shape, key, slot_index, std::hash<std::string>{}(key)};
+        uint32_t s = KeyedFeedback::index_slot(entry->hash, shape);
+        while (fb->index[s] != 0) s = (s + 1) & (KeyedFeedback::kIndexSlots - 1);   // (at most 32 entries in 64 slots: there is always room)
+        fb->index[s] = fb->count;     // (the entry's number plus one: next_entry has counted it)
     } else {
         fb->mega = true;
     }
@@ -2551,6 +2569,15 @@ struct Frame {
 // current_lexical_env starts equal to call_info's own value and nothing
 // moves it -- so this is not a behavior change for fast_gate, only a second
 // reader added ahead of it for a call_info-bearing frame that does open one.
+// Whether a binding found exactly at the frame's entry environment may be cached. A function's own call environment is made anew on every call, so its
+// bindings may not be; a script's is the persistent script environment. A frame that made no environment of its own enters at its closure's captured one,
+// which is the same on every call of that closure -- and such a frame's lookup entries are the closure's own (a chunk that looks names up keeps them per
+// closure), never the ones the chunk shares among all of its closures.
+inline bool entry_env_cacheable(const Frame& f) {
+    if (f.chunk->script_mode) return true;
+    return f.owner && f.entry_env && f.entry_env == f.owner->get_closure_environment() &&
+           f.lookup_cache_data != f.chunk->lookup_cache.data();
+}
 inline Environment* frame_lexical_env(Frame& f) {
     return f.call_info ? f.current_lexical_env : f.ctx->get_lexical_environment();
 }
@@ -4824,7 +4851,7 @@ QUANTA_HANDLER Value h_gen_LdaLookup(HANDLER_PARAMS) {
                     // A script's entry_env is the persistent script environment,
                     // not a per-call frame like a function's -- so caching a slot
                     // found exactly there is safe too, unlike for a function chunk.
-                    if (beyond_frame && (env != entry_env || chunk.script_mode) &&
+                    if (beyond_frame && (env != entry_env || entry_env_cacheable(f)) &&
                         !env->is_per_call_scope()) {
                         uint32_t obj_slot = 0;
                         bool slot_writable = false;
@@ -4919,7 +4946,7 @@ QUANTA_HANDLER Value h_LdaLookupWide(HANDLER_PARAMS) {
             }
             CHECK_EXC();
             if (found) {
-                if (beyond_frame && (env != entry_env || chunk.script_mode) &&
+                if (beyond_frame && (env != entry_env || entry_env_cacheable(f)) &&
                     !env->is_per_call_scope()) {
                     uint32_t obj_slot = 0;
                     bool slot_writable = false;
@@ -5031,8 +5058,9 @@ QUANTA_HANDLER Value h_gen_LdaLookupTypeof(HANDLER_PARAMS) {
 inline void cache_store_binding(Frame& f, Environment* env, const std::string& name,
                                 uint32_t name_idx) {
     Environment* entry_env = f.entry_env;
-    if (!(env != entry_env || f.chunk->script_mode)) return;
-    bool beyond_frame = f.chunk->script_mode && env == entry_env;
+    const bool entry_ok = entry_env_cacheable(f);
+    if (!(env != entry_env || entry_ok)) return;
+    bool beyond_frame = entry_ok && env == entry_env;
     if (!beyond_frame) {
         for (Environment* e = entry_env->get_outer(); e; e = e->get_outer()) {
             if (e == env) { beyond_frame = true; break; }
@@ -5463,7 +5491,7 @@ bool refill_binding_entry(Frame& f, uint32_t idx) {
         bool bound = false, writable = false;
         Value* slot = env->stable_binding_slot_interned(key, bound, writable);
         if (!bound) continue;
-        if (!slot || !beyond_frame || (env == f.entry_env && !chunk.script_mode) || env->is_per_call_scope()) return false;
+        if (!slot || !beyond_frame || (env == f.entry_env && !entry_env_cacheable(f)) || env->is_per_call_scope()) return false;
         env->mark_referenced();
         f.lookup_cache_data[idx] = BytecodeChunk::LookupCacheEntry::make_slot(env, slot, writable, Environment::binding_shadow_epoch());
         return true;
@@ -7025,6 +7053,9 @@ QUANTA_HANDLER Value h_gen_BuildClass(HANDLER_PARAMS) {
         // Spec 15.7.14: the prototype is fixed in place, and it names the
         // constructor back. The constructor is written first so that it comes
         // first in the prototype's own-key order.
+        // Both were made just above and no script has run since, so no cache can have seen either: the descriptors written here move no epoch (moving it
+        // retired every compiled guard on the page at each class a script defined).
+        Object::DescriptorEpochHold epoch_hold;
         PropertyDescriptor proto_desc(Value(proto), static_cast<PropertyAttributes>(0));
         ctor->set_property_descriptor("prototype", proto_desc);
         PropertyDescriptor ctor_desc(Value(ctor),
@@ -11129,6 +11160,45 @@ int learn_literal_template(const BytecodeChunk& chunk, BytecodeChunk::IcFeedback
 
 QUANTA_HANDLER Value h_CreateObjectT(HANDLER_PARAMS);
 
+// An object literal's object for a template that knows its shape: the object the template's image says, copied, or built and the image taken from it.
+// Null when the template has no shape.
+[[gnu::noinline]] static Object* new_literal_object_slow(const BytecodeChunk::IcFeedback::LiteralTemplate& t, Context* ctx) {
+    if (!t.shape) return nullptr;
+    Object* obj;
+    if (t.count <= 16) {
+        obj = ObjectFactory::create_object_with_slots((t.count + 1u) & ~1u).release();
+    } else {
+        obj = ObjectFactory::create_object().release();
+        obj->reserve_property_slots(t.count);
+    }
+    obj->adopt_literal_shape(t.shape, t.count);
+    Engine::fixup_new_object_realm(obj, ctx);
+    if (t.count <= 16 && !Engine::multi_engine() && obj->butterfly_is_inline()) {
+        const size_t bytes = sizeof(Object) + Object::inline_butterfly_bytes((t.count + 1u) & ~1u);
+        if (bytes % 8 == 0) {
+            t.image.assign(reinterpret_cast<const uint64_t*>(obj), reinterpret_cast<const uint64_t*>(obj) + bytes / 8);
+            t.image_shape = t.shape;
+            t.image_count = t.count;
+            t.image_proto = obj->get_prototype();
+        }
+    }
+    return obj;
+}
+inline Object* new_literal_object(const BytecodeChunk::IcFeedback::LiteralTemplate& t, Context* ctx) {
+    if (LIKELY(t.image_shape == t.shape && t.image_count == t.count && t.shape && !Engine::multi_engine() &&
+               t.image_proto == ObjectFactory::get_object_prototype())) {
+        const size_t words = t.image.size();
+        void* cell = Object::operator new(sizeof(Object), words * 8 - sizeof(Object), Object::PureTag{});
+        const uint64_t* src = t.image.data();
+        uint64_t* dst = static_cast<uint64_t*>(cell);
+        std::memcpy(dst, src, words * 8);
+        Object* copy = static_cast<Object*>(cell);
+        copy->adopt_copied_inline_butterfly(sizeof(Object));
+        return copy;
+    }
+    return new_literal_object_slow(t, ctx);
+}
+
 [[gnu::noinline]] QUANTA_HANDLER Value h_CreateObjectTSlow(HANDLER_PARAMS) {
     const BytecodeChunk& chunk = *f.chunk;
     BytecodeChunk::IcFeedback::LiteralTemplate& t = chunk.ic_feedback->literal_templates[read_u16(code, pc + 1)];
@@ -11154,16 +11224,7 @@ QUANTA_HANDLER Value h_CreateObjectT(HANDLER_PARAMS);
 QUANTA_HANDLER Value h_CreateObjectT(HANDLER_PARAMS) {
     const BytecodeChunk::IcFeedback::LiteralTemplate& t = f.chunk->ic_feedback->literal_templates[read_u16(code, pc + 1)];
     if (UNLIKELY(!t.shape)) [[clang::musttail]] return h_CreateObjectTSlow(f, pc, acc, regs, code);
-    Object* obj;
-    if (t.count <= 16) {
-        obj = ObjectFactory::create_object_with_slots((t.count + 1u) & ~1u).release();
-    } else {
-        obj = ObjectFactory::create_object().release();
-        obj->reserve_property_slots(t.count);
-    }
-    obj->adopt_literal_shape(t.shape, t.count);
-    Engine::fixup_new_object_realm(obj, f.ctx);
-    acc = Value(obj);
+    acc = Value(new_literal_object(t, f.ctx));
     pc += 3;
     DISPATCH();
 }
@@ -11670,19 +11731,26 @@ template <bool Fast>
             b.env_local_keys.reserve(b.env_locals.size());
             for (const auto& l : b.env_locals) b.env_local_keys.push_back(Shape::intern(l.name));
             b.env_seed_plan.clear();
+            // Keys are interned, so the pointer is the identity. A script body can hold thousands of names: an index keeps the
+            // plan linear where a scan per name made it quadratic (a 6,000-name body cost ~120M instructions here).
+            std::unordered_map<const std::string*, int> planned;
+            planned.reserve(b.env_param_keys.size() + b.env_local_keys.size());
             auto find_planned = [&](const std::string* k) -> int {
-                for (size_t i = 0; i < b.env_seed_plan.size(); i++)
-                    if (b.env_seed_plan[i].key == k) return static_cast<int>(i);
-                return -1;
+                auto it = planned.find(k);
+                return it == planned.end() ? -1 : it->second;
             };
             for (size_t i = 0; i < b.env_param_keys.size(); i++) {
                 const int at = find_planned(b.env_param_keys[i]);
                 if (at >= 0) b.env_seed_plan[at].param_index = static_cast<int16_t>(i);
-                else b.env_seed_plan.push_back({b.env_param_keys[i], static_cast<int16_t>(i), 0});
+                else {
+                    planned.emplace(b.env_param_keys[i], static_cast<int>(b.env_seed_plan.size()));
+                    b.env_seed_plan.push_back({b.env_param_keys[i], static_cast<int16_t>(i), 0});
+                }
             }
             for (size_t i = 0; i < b.env_local_keys.size(); i++) {
                 if (find_planned(b.env_local_keys[i]) >= 0) continue;
                 const auto& l = b.env_locals[i];
+                planned.emplace(b.env_local_keys[i], static_cast<int>(b.env_seed_plan.size()));
                 b.env_seed_plan.push_back({b.env_local_keys[i], static_cast<int16_t>(-1),
                                            static_cast<uint8_t>((l.is_lexical ? 1 : 0) | (l.is_lexical && l.is_const ? 2 : 0))});
             }

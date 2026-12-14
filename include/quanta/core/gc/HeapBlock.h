@@ -245,7 +245,15 @@ public:
     static constexpr size_t jit_magic_offset() { return offsetof(Header, cell_size_magic); }
     static constexpr size_t jit_capacity_offset() { return offsetof(Header, capacity); }
     static constexpr size_t jit_mark_word_offset() { return offsetof(Header, bm) + offsetof(Header::Bits, mark); }
+    static constexpr size_t jit_remembered_offset() { return offsetof(Header, remembered_bitmap); }
     static constexpr size_t jit_bits_stride() { return sizeof(Header::Bits); }
+    // And what its inline allocation (an object literal copied from its template) reads and writes: the same steps as try_allocate.
+    static constexpr size_t jit_alloc_word_offset() { return offsetof(Header, bm) + offsetof(Header::Bits, alloc); }
+    static constexpr size_t jit_scan_word_offset() { return offsetof(Header, scan_word); }
+    static constexpr size_t jit_cell_size_offset() { return offsetof(Header, cell_size); }
+    static constexpr size_t jit_bump_cursor_offset() { return offsetof(Header, bump_cursor); }
+    static constexpr size_t jit_free_count_offset() { return offsetof(Header, free_count); }
+    static constexpr size_t jit_no_reuse_offset() { return offsetof(Header, no_reuse); }
 
 private:
     char*  payload_start()            { return reinterpret_cast<char*>(this) + kHeaderSize; }

@@ -298,6 +298,13 @@ struct JitObjectLayout {
     }
     static size_t function_closure_environment() { return offsetof(Function, closure_environment_); }
     static size_t function_executable() { return offsetof(Function, executable_); }   // FunctionExecutable* (the ref holds only it)
+    // The instance's name caches, as compiled_call_lookup finds them: instance_data_ (a NonNativeInstanceData* for a function with bytecode, or null), then the
+    // lookup_cache vector in it (begin, end, capacity).
+    static size_t function_instance_data() { return offsetof(Function, instance_data_); }
+    static size_t instance_lookup_cache() {
+        static_assert(sizeof(Function::InstanceFeedback::lookup_cache) == 3 * sizeof(void*), "the lookup cache vector is begin, end, capacity");
+        return offsetof(Function::NonNativeInstanceData, feedback) + offsetof(Function::InstanceFeedback, lookup_cache);
+    }
     static constexpr uint64_t kHasDescriptors = Object::kHasDescriptors;
     static constexpr uint64_t kHasIndexDescriptor = Object::kHasIndexDescriptor;
     static constexpr uint64_t kProtoFlagMask = 0x7;                    // flag bits below kHasDescriptors

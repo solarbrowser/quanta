@@ -147,7 +147,9 @@ void* String::operator new(size_t size) {
 }
 
 void* String::operator new(size_t size, LinkAlloc) {
-    return Heap::active().allocate(size, CellKind::String);
+    // A link owns nothing to destroy (its union holds pointers and a few bytes): it goes in a block the sweep frees by bitmap. Flattening one in place, or a side cache
+    // naming it, gives it something to destroy, and those say so (note_impure).
+    return Heap::active().allocate_pure(size, CellKind::String);
 }
 
 void* String::operator new(size_t size, PureTag) {
@@ -262,6 +264,7 @@ void String::ensure_flat() const {
     is_cons_ = false;
     is_tail_ = false;
     new (&data_) std::string(std::move(result));
+    Heap::note_impure(this);     // (a link was made in a block freed by bitmap: these bytes need the destructor)
     // The node holds its own bytes now, so it is an ordinary flat string and
     // its children are nobody's business. Keeping is_cons_ set left gc_trace
     // visiting them, which pinned the whole tree behind a rope that had
@@ -445,6 +448,44 @@ String* String::make_flat_string(std::string&& s) {
     return new String(std::move(s));
 }
 
+bool String::jit_layout(JitLayout& out) {
+    // Each field is set alone in a zeroed cell and the one byte that changed is the answer; anything else (a field across two bytes, no change) says no.
+    auto probe = [](auto set, uint32_t& off, uint8_t& mask) {
+        alignas(String) unsigned char buf[sizeof(String)] = {};
+        String* s = reinterpret_cast<String*>(buf);
+        set(s);
+        int found = -1;
+        for (size_t i = 0; i < sizeof(String); i++)
+            if (buf[i]) { if (found >= 0) return false; found = static_cast<int>(i); }
+        if (found < 0) return false;
+        off = static_cast<uint32_t>(found);
+        mask = buf[found];
+        return true;
+    };
+    uint8_t one_mask = 0;
+    uint32_t one_off = 0;
+    if (!probe([](String* s) { s->is_cons_ = true; }, out.cons_off, out.cons_mask)) return false;
+    if (!probe([](String* s) { s->ascii_ = 3; }, out.ascii_off, out.ascii_mask)) return false;
+    if (!probe([](String* s) { s->ascii_ = 1; }, one_off, one_mask) || one_off != out.ascii_off) return false;
+    out.ascii_one = one_mask;
+    // The std::string: its pointer first and its size next (libstdc++), checked on a short string and a long one.
+    alignas(String) unsigned char buf[sizeof(String)] = {};
+    String* s = reinterpret_cast<String*>(buf);
+    const size_t data_off = static_cast<size_t>(reinterpret_cast<unsigned char*>(&s->data_) - buf);
+    for (const char* text : {"ab", "a string long enough to live outside the small buffer"}) {
+        const std::string str(text);
+        const unsigned char* raw = reinterpret_cast<const unsigned char*>(&str);
+        const char* ptr;
+        size_t size;
+        std::memcpy(&ptr, raw, sizeof(ptr));
+        std::memcpy(&size, raw + sizeof(ptr), sizeof(size));
+        if (ptr != str.data() || size != str.size()) return false;
+    }
+    out.data_ptr_off = static_cast<uint32_t>(data_off);
+    out.data_size_off = static_cast<uint32_t>(data_off + sizeof(char*));
+    return true;
+}
+
 String* String::make_concat(String* a, String* b) {
     if (!a || a->empty()) return b;
     if (!b || b->empty()) return a;
@@ -522,9 +563,19 @@ bool String::is_ascii() const {
         return true;
     }
     const std::string& s = str();
+    // Eight bytes at a time: a byte at or above 0x80 sets its top bit.
     bool plain = true;
-    for (unsigned char c : s) {
-        if (c >= 0x80) { plain = false; break; }
+    const char* p = s.data();
+    size_t n = s.size(), i = 0;
+    for (; i + 8 <= n; i += 8) {
+        uint64_t w;
+        std::memcpy(&w, p + i, 8);
+        if (w & 0x8080808080808080ull) { plain = false; break; }
+    }
+    if (plain) {
+        for (; i < n; i++) {
+            if (static_cast<unsigned char>(p[i]) >= 0x80) { plain = false; break; }
+        }
     }
     ascii_ = plain ? 1 : 2;
     if (plain && s.size() < UINT32_MAX) utf16_len_ = static_cast<uint32_t>(s.size());

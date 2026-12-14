@@ -878,7 +878,8 @@ struct PrivateFeedback {
 // the slow path (deliberate: GetNamed's proto-cache wasn't judged worth
 // replicating here yet).
 struct KeyedFeedback {
-    struct Entry { Shape* shape = nullptr; std::string key; uint32_t slot_index = 0; };
+    // `hash`: std::hash of the key (a String's own cached hash()), so a site that already holds the key's String passes over the entries of other keys without comparing text.
+    struct Entry { Shape* shape = nullptr; std::string key; uint32_t slot_index = 0; size_t hash = 0; };
     // Bigger budget than FeedbackBody's own kMaxEntries (8): a keyed site's
     // entries are keyed on (shape, key) instead of shape alone, so a single
     // site enumerating a wider object (`for (const k in o) sum += o[k]`,
@@ -901,6 +902,13 @@ struct KeyedFeedback {
     bool mega = false;
     // Where the last hit sat, plus one: see find_keyed_entry.
     uint8_t hint = 0;
+    // The entries by (key hash, shape), open addressing: an entry's number plus one, 0 for none. A site that holds the key's hash
+    // (find_keyed_entry_hashed) finds its entry, or learns there is none, in a probe or two instead of a walk of up to 32 entries.
+    static constexpr uint32_t kIndexSlots = 64;
+    uint8_t index[kIndexSlots] = {};
+    static uint32_t index_slot(size_t hash, const Shape* shape) {
+        return static_cast<uint32_t>((hash ^ (reinterpret_cast<uintptr_t>(shape) >> 5)) & (kIndexSlots - 1));
+    }
     // What an indexed access at this site has found at its receiver: 0 nothing yet, 1 + a TypedArrayBase::ArrayType for a plain
     // typed array of that type, 0xFF anything else or more than one kind. The optimizing tier compiles an element access for the
     // kind it names.
@@ -1032,6 +1040,13 @@ struct BytecodeChunk {
             bool refused = false;               // the sites did not form the chain a template needs
             Shape* shape = nullptr;             // the shape the object ends with, once learned
             std::vector<uint32_t> sites;        // each property's DefineOwn feedback slot, in order
+            // The cell a literal of this template starts as, word by word (header, butterfly core, slots all undefined), copied for each new one instead of
+            // constructing it: made from the first object built under `shape` with `count` properties and the prototype in `image_proto`, and used only
+            // while all three are still what it was made from.
+            mutable const Shape* image_shape = nullptr;
+            mutable const void* image_proto = nullptr;
+            mutable uint16_t image_count = 0;
+            mutable std::vector<uint64_t> image;
         };
         std::vector<LiteralTemplate> literal_templates;
         // What each call site has called, recorded while the optimizing tier is on and the chunk is warming up.
@@ -1178,6 +1193,7 @@ struct BytecodeChunk {
         bool osr_one = false;           // a frame starts with a budget of one back edge
         bool no_thunk = false;          // no native thunk is to be had for this callee: the stub takes its calls
         bool env = false;               // the callee runs in a call environment of its own, which the stub asks C++ to make
+        bool arrow = false;             // an arrow: it runs with the `this` it was made with (compiled_arrow_this), not the receiver
     };
     static_assert(sizeof(LookupCacheEntry) == 32, "a lookup cache entry is 32 bytes (a chunk has one per name)");
     // What a call reads of a chunk, kept together so that a call touches one or two of its cache lines instead of one per field (jit_state, inline_state, register_count and

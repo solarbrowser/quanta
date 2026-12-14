@@ -1194,6 +1194,8 @@ uint32_t major_interval() { return major_interval_ref(); }
 // and the backoff below reset to the floor every time, so it never engaged.
 constexpr size_t kMajorYieldDivisor = 4;
 static const uint32_t kMajorIntervalCap = kMajorIntervalFloor * 8;
+// Below this share of what it marked (one in eight), a major is starved even while the live set grows.
+constexpr size_t kMajorStarvedDivisor = 8;
 
 void note_major_yield(size_t marked, size_t swept) {
     uint32_t& interval = major_interval_ref();
@@ -1207,7 +1209,13 @@ void note_major_yield(size_t marked, size_t swept) {
     const bool still_growing = marked > previous_marked + previous_marked / 4;
     previous_marked = marked;
     if (swept * kMajorYieldDivisor >= marked) interval = kMajorIntervalFloor;
-    else if (still_growing) return;
+    // Growing, and this major found next to nothing to free: a parse building
+    // its tree. Marking the whole tree again for every few megabytes of young
+    // allocation (which the minors already reclaim) made the collector's cost
+    // quadratic in the tree's size; the next major still comes, only after
+    // proportionally more allocation, and one that finds garbage again resets
+    // the interval to the floor above.
+    else if (still_growing && swept * kMajorStarvedDivisor >= marked) return;
     else if (interval < kMajorIntervalCap) interval *= 2;
 }
 
@@ -1306,10 +1314,12 @@ size_t run_sweep(bool minor) {
         DOMObject::clear_dead_weak_handles();
         DOMObject::finalize_dead(dead);
     }
+    bool prototype_died = false;
     for (const Heap::DeadCell& d : dead) {
         switch (d.kind) {
             case CellKind::Object: {
                 Object* obj = static_cast<Object*>(d.cell);
+                prototype_died |= obj->used_as_prototype();
                 // Explicit per-type dispatch instead of a virtual ~Object()
                 // call -- Object carries no vtable. Function/TypedArrayBase/
                 // CustomObjectBase keep their own small vtables, so casting
@@ -1407,6 +1417,8 @@ size_t run_sweep(bool minor) {
             if (block != freed_blocks.back()) freed_blocks.push_back(block);
         }
     }
+    // Before any of these addresses can be allocated again (see Object::mark_used_as_prototype).
+    if (prototype_died) Object::note_prototype_died();
     for (HeapBlock* block : freed_blocks) {
         if (block) block->free_dead_bits();
     }
@@ -2202,13 +2214,14 @@ void Collector::safepoint_slow() {
 
     if (Heap::gc_requested()) {
         // Majors must keep coming -- minors never reclaim old-generation garbage -- and what says one is due is how much has been allocated since the last:
-        // half of what that one left live, and never less than a floor. A count of collections asked for said it too (one in eight), which marked a small heap
+        // twice what that one left live, and never less than a floor of 64 MB. Half of it re-marked a live set that only grows (a parser building its tree)
+        // whole again every few dozen megabytes: four majors in place of seven over the same run, with the same peak memory there. A count of collections asked for said it too (one in eight), which marked a small heap
         // whole again after every few megabytes: most of the collector's work in a program that allocates steadily over a modest live set, and memory that
         // only that marking's own timing decided. A major that freed little while the live set stood still raises the share (note_major_yield), and the floor
         // only twice over, so a heap that has backed off does not sit on garbage many times its size.
         const size_t live = Heap::live_after_major();
-        static const size_t growth_percent = [] { const char* e = std::getenv("QUANTA_GC_GROWTH"); return e ? static_cast<size_t>(std::atoi(e)) : size_t(50); }();
-        static const size_t min_growth = [] { const char* e = std::getenv("QUANTA_GC_MIN_GROWTH_KB"); return (e ? static_cast<size_t>(std::atoi(e)) : size_t(32768)) * 1024; }();
+        static const size_t growth_percent = [] { const char* e = std::getenv("QUANTA_GC_GROWTH"); return e ? static_cast<size_t>(std::atoi(e)) : size_t(200); }();
+        static const size_t min_growth = [] { const char* e = std::getenv("QUANTA_GC_MIN_GROWTH_KB"); return (e ? static_cast<size_t>(std::atoi(e)) : size_t(65536)) * 1024; }();
         const size_t backoff = major_interval() / kMajorIntervalFloor;
         const size_t growth_needed = std::max(live / 100 * growth_percent * backoff, min_growth * std::min<size_t>(backoff, 2));
         if (!barriers_disabled() && Heap::bytes_since_major() < growth_needed) {

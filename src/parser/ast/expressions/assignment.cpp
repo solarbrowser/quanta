@@ -296,6 +296,47 @@ void DestructuringAssignment::collect_bound_names(std::vector<std::string>& out)
         nullptr);
 }
 
+static void walk_bound_identifiers(
+    const ASTNode* pattern,
+    const std::function<void(const Identifier*, const ASTNode*)>& fn) {
+    if (!pattern) return;
+    auto visit = [&](const ASTNode* t, const ASTNode* def, auto& self) -> void {
+        if (!t) return;
+        switch (t->get_type()) {
+            case ASTNode::Type::ASSIGNMENT_EXPRESSION: {
+                const auto* ae = static_cast<const AssignmentExpression*>(t);
+                self(ae->get_left(), ae->get_right(), self);
+                return;
+            }
+            case ASTNode::Type::OBJECT_LITERAL:
+            case ASTNode::Type::ARRAY_LITERAL:
+                walk_bound_identifiers(t, fn);
+                return;
+            case ASTNode::Type::SPREAD_ELEMENT:
+                self(static_cast<const SpreadElement*>(t)->get_argument(), nullptr, self);
+                return;
+            case ASTNode::Type::IDENTIFIER:
+                if (!static_cast<const Identifier*>(t)->get_name().empty())
+                    fn(static_cast<const Identifier*>(t), def);
+                return;
+            default:
+                return;
+        }
+    };
+    if (pattern->get_type() == ASTNode::Type::OBJECT_LITERAL) {
+        for (const auto& prop : static_cast<const ObjectLiteral*>(pattern)->get_properties())
+            visit(prop->value ? prop->value.get() : nullptr, nullptr, visit);
+    } else if (pattern->get_type() == ASTNode::Type::ARRAY_LITERAL) {
+        for (const auto& el : static_cast<const ArrayLiteral*>(pattern)->get_elements())
+            if (el) visit(el.get(), nullptr, visit);
+    }
+}
+
+void DestructuringAssignment::for_each_bound_identifier(
+    const std::function<void(const Identifier*, const ASTNode*)>& fn) const {
+    walk_bound_identifiers(pattern_literal_.get(), fn);
+}
+
 void DestructuringAssignment::for_each_expression(const std::function<void(const ASTNode*)>& fn) const {
     walk_pattern_targets(pattern_literal_.get(),
         [&](const ASTNode* t) {

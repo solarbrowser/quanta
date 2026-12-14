@@ -353,7 +353,7 @@ inline Avoid& deopt_feedback(const BytecodeChunk& chunk) {
 }
 
 // What an optimized unit's entry function returns.
-constexpr uint32_t kRtBinary = 0, kRtTypeof = 1, kRtGetNamed = 2, kRtSetNamed = 3, kRtGetSuper = 4, kRtGetKeyed = 5, kRtRegExp = 6, kRtNewObject = 7, kRtArgLength = 8;
+constexpr uint32_t kRtBinary = 0, kRtTypeof = 1, kRtGetNamed = 2, kRtSetNamed = 3, kRtGetSuper = 4, kRtGetKeyed = 5, kRtRegExp = 6, kRtNewObject = 7, kRtArgLength = 8, kRtIterClose = 9;
 constexpr uint64_t kStatusFinished = 0, kStatusRethrow = 1, kStatusResume = 2, kStatusDeopt = 3;
 constexpr uint64_t kStatusThrew = 4;      // (a native unit) it finished with an exception pending in the context
 
@@ -391,6 +391,8 @@ struct Config {
     uint32_t entry_min_insns = 24;    // smallest loop-free body a function-entry unit is built for
     uint32_t inline_insns = 250;      // largest callee (decoded instructions)
     uint32_t inline_total = 1500;      // all the callees of one unit together
+    bool inline_charcode = true;       // QUANTA_OPT_CHARCODE=0: s.charCodeAt(i) always calls the helper
+    uint32_t tiny_insns = 16;          // QUANTA_OPT_TINY: a callee this small may still go in once the unit's budgets are spent, up to twice them (a call costs more than its body)
     uint32_t hoist_mask = 15;         // QUANTA_OPT_HOIST_MASK: which kinds are moved out of loops (1 object and array checks, 2 number checks and index conversions, 4 loads of variables, 8 arithmetic)
     bool hoist_every = false;         // QUANTA_OPT_HOIST=2: from every loop, not only a hot one or one inside another (a test mode)
     bool native_calls = true;         // QUANTA_OPT_NATIVECALLS=0: a call that a native entry could take is made through the helper
@@ -494,6 +496,8 @@ inline void config_init() {
         if (const char* e = std::getenv("QUANTA_OPT_POLYINSNS")) c.poly_insns = static_cast<uint32_t>(std::atoi(e));
         if (const char* e = std::getenv("QUANTA_OPT_INSNS")) c.inline_insns = static_cast<uint32_t>(std::atoi(e));
         if (const char* e = std::getenv("QUANTA_OPT_TOTAL")) c.inline_total = static_cast<uint32_t>(std::atoi(e));
+        if (const char* e = std::getenv("QUANTA_OPT_CHARCODE")) c.inline_charcode = std::atoi(e) != 0;
+        if (const char* e = std::getenv("QUANTA_OPT_TINY")) c.tiny_insns = static_cast<uint32_t>(std::atoi(e));
         if (const char* e = std::getenv("QUANTA_OPT_VARS")) c.inline_vars = static_cast<uint32_t>(std::atoi(e));
     }
 }
@@ -2202,14 +2206,18 @@ inline bool Builder::translate_fast(const Insn& in, bool& ended) {
         return true;
     }
     case Op::IteratorNextOrJump: {
-        // A for-of over a dense array (the index form). The exit path must not read what the step writes only when it continues (the accumulator, the index). The element is read at the start
+        // A for-of over a dense array, or a step of an array pattern over one (the index form). The element is read at the start
         // of the block that continues (see iter_pending_): the loop's end is decided here, by the index and the length.
         if (cf_ != 0) return false;
         const uint32_t iter_r = reg(pc + 1), next_r = reg(pc + 2);
         Block& B = g_.b[cb_];
         if (!ok_reg(iter_r) || !ok_reg(next_r) || B.succs.size() != 2) return false;
         const uint32_t target_pc = static_cast<uint32_t>(static_cast<int64_t>(pc) + in.len + i16(pc + 3));
-        if (live_at(target_pc, F().acc_var) || live_at(target_pc, next_r)) return false;
+        // Neither the accumulator nor the index is written at the end (the element and the index after it are set where the loop goes on), so the
+        // exit path may read both: the next step of an array pattern reads the index behind its `done` test, and a handler around the loop counts
+        // the accumulator as live.
+        (void)target_pc;
+        if (g_.b[B.succs[1]].preds.size() != 1) return false;   // (what is set where the loop goes on must be for this step alone)
         const int32_t idxn = num(value(next_r));
         if (idxn < 0) return false;
         const int32_t arr = guarded(K::CheckObj, Rep::Ptr, tagged(value(iter_r)));
@@ -2520,7 +2528,8 @@ constexpr struct { const char* name; uint8_t recv; bool any_arg; uint8_t max_arg
     {"toLowerCase", 1, false, 0}, {"toUpperCase", 1, false, 0}, {"trim", 1, false, 0}, {"startsWith", 1, false, 2},
     {"endsWith", 1, false, 2}, {"includes", 1, false, 2}, {"fromCharCode", 8, false, 2}, {"isArray", 8, true, 1},
     {"hasOwnProperty", 4, false, 1}, {"push", 2, true, 1}, {"pop", 2, false, 0}, {"sin", 8, false, 1}, {"cos", 8, false, 1},
-    {"tan", 8, false, 1}, {"atan", 8, false, 1}, {"atan2", 8, false, 2}, {"exp", 8, false, 1}, {"log", 8, false, 1}};
+    {"tan", 8, false, 1}, {"atan", 8, false, 1}, {"atan2", 8, false, 2}, {"exp", 8, false, 1}, {"log", 8, false, 1},
+    {"hasOwn", 8, true, 2}};
 
 inline bool Builder::generic_op(const Insn& in) {
     if (F().no_light) return false;
@@ -2609,6 +2618,13 @@ inline bool Builder::generic_op(const Insn& in) {
         set(acc(), runtime(tagged(value(static_cast<uint32_t>(F().this_var))), tagged(value(static_cast<uint32_t>(F().fn_var))), kRtGetSuper, reinterpret_cast<uint64_t>(dp)));
         return true;
     }
+    case Op::IteratorClose: {
+        // The normal close (mode 0) of a loop or an array pattern; the close with a pending throw belongs to a handler, which steps.
+        const uint32_t it = reg(pc + 1);
+        if (code[pc + 2] != 0 || !ok_reg(it)) return false;
+        runtime(tagged(value(it)), -1, kRtIterClose, root_pc);
+        return true;
+    }
     case Op::SetNamed: {
         if (!(config().rt_mask & 8) || F().ctor || F().mixed_strict) return false;
         const uint32_t rcv = reg(pc + 1), nidx = read_u16(code, pc + 2), fbi = read_u16(code, pc + 4);
@@ -2640,10 +2656,6 @@ inline bool Builder::plain_keyed(uint32_t fb_pc) const {
 }
 
 inline int Builder::typed_kind(uint32_t fb_pc) const {
-#ifdef QUANTA_JIT_ARCH_A64
-    (void)fb_pc;
-    return -1;
-#else
     if (!config().typed) return -1;
     const auto* ic = F().chunk->ic_feedback.get();
     if (!ic) return -1;
@@ -2659,7 +2671,6 @@ inline int Builder::typed_kind(uint32_t fb_pc) const {
     default:
         return -1;
     }
-#endif
 }
 
 inline bool Builder::native_call(const Insn& in) {
@@ -2701,6 +2712,29 @@ inline bool Builder::native_call(const Insn& in) {
         d->recv = rule.recv;
         d->any_arg = rule.any_arg;
         d->special = name == "charCodeAt" ? 1 : name == "push" ? 2 : 0;
+        if (name == "hasOwn") {
+            // Object.hasOwn(o, key) is answered in place for an ordinary object and a string key; it must be the real one for that.
+            Object* global = g_.frame->ctx->get_global_object();
+            const Value oc = global ? global->get_property("Object") : Value();
+            const Value ho = oc.is_function() ? oc.as_function()->get_property("hasOwn") : Value();
+            if (argc != 2 || !ho.is_function() || ho.as_function() != fn) continue;
+            d->special = 3;
+        }
+        if (name == "isArray" && argc == 1) {
+            // Array.isArray(x) is answered in place for anything but a proxy (special 5); it must be the real one for that.
+            Object* global = g_.frame->ctx->get_global_object();
+            const Value ac = global ? global->get_property("Array") : Value();
+            const Value ia = ac.is_function() ? ac.as_function()->get_property("isArray") : Value();
+            if (ia.is_function() && ia.as_function() == fn) d->special = 5;
+        }
+        if (name == "slice" && argc >= 1) {
+            // String.prototype.slice is cut in place for a single-byte string and number bounds (special 4); the array one stays a call.
+            Object* global = g_.frame->ctx->get_global_object();
+            const Value sc = global ? global->get_property("String") : Value();
+            const Value sp = sc.is_function() ? sc.as_function()->get_property("prototype") : Value();
+            const Value sl = sp.is_object() ? sp.as_object()->get_property("slice") : Value();
+            if (sl.is_function() && sl.as_function() == fn) d->special = 4;
+        }
         JitCode::OptUnit::NativeDesc* dp = d.get();
         g_.natives.push_back(std::move(d));
         guarded(K::CheckFn, Rep::None, tagged(value(callee_r)), -1, 1, reinterpret_cast<uint64_t>(fn));
@@ -3066,7 +3100,10 @@ inline int32_t Builder::make_instance(int32_t fi, const Insn& call, Function* ta
     // A body that opens block scopes but has no call environment of its own (its bindings are all in blocks): it runs in the scope its function captured, and its blocks are made inside it.
     const bool block_callee = !g_.native_thunk && !env_callee && !is_ctor && c.env_mode && c.env && !c.env->loop_envs.empty() && config().callee_envmode;
     const uint32_t nextra = (env_callee || block_callee) ? 5 : 3;      // (registers, the accumulator, `this`, the function, and for an environment-mode callee its environment)
-    if (inline_insns_ + n > config().inline_total || inline_vars_ + nregs + nextra > config().inline_vars) return -1;
+    {
+        const uint32_t k = n <= config().tiny_insns ? 2 : 1;
+        if (inline_insns_ + n > k * config().inline_total || inline_vars_ + nregs + nextra > k * config().inline_vars) return -1;
+    }
     inline_insns_ += n;
     inline_vars_ += nregs + nextra;
     const bool leaf = (is_ctor && !generic) || (c.inline_state & kInlineLeaf) != 0;
@@ -3180,7 +3217,8 @@ inline bool Builder::expand_inline(int32_t blk, std::vector<int32_t>& added) {
             insns += n;
             vars += std::max<uint32_t>(c.register_count, c.parameter_count) + 3;
         }
-        if (inline_insns_ + insns > config().inline_total || inline_vars_ + vars > config().inline_vars) return false;
+        const uint32_t k = insns <= config().tiny_insns ? 2 : 1;
+        if (inline_insns_ + insns > k * config().inline_total || inline_vars_ + vars > k * config().inline_vars) return false;
     }
     // A call that can also be made through the runtime is inlined behind its identity checks and calls what none of them matched, where a call the profile
     // knew too few callees of would leave the unit (and be built again, again and again as more turned up).
@@ -4178,9 +4216,6 @@ inline void Builder::hoist_invariants() {
 // register that holds one right now; anything else (a division, a value loaded from an object or an array, a function's parameter) stays a double.
 inline void Builder::narrow_integers() {
     if (soft()) return;   // (its overflow checks are speculation too)
-#ifdef QUANTA_JIT_ARCH_A64
-    return;
-#else
     if (!config().int32) return;
     const size_t nn = g_.n.size();
     std::vector<uint8_t> isint(nn, 0), tentative(nn, 0), viaint(nn, 0);
@@ -4406,7 +4441,6 @@ inline void Builder::narrow_integers() {
             }
         }
     }
-#endif
 }
 
 // What an int32 value can be, as far as the code says: a constant, a mask, a shift, a sum of values that are themselves bounded (a loop counter that starts at
@@ -5043,6 +5077,41 @@ inline QUANTA_JIT_ABI uint64_t helper_call_native(VM::Frame* f, const JitCode::O
             }
         }
     }
+    if (d->special == 3 && args[0].is_object() && args[1].is_string()) {
+        // Object.hasOwn(o, "key") for an object that is not a proxy: [[GetOwnProperty]] with the key as it stands (a string is its own property key).
+        Object* o = args[0].as_object();
+        if (o->get_type() != Object::ObjectType::Proxy) return std::bit_cast<uint64_t>(Value(o->has_own_property(args[1].as_string()->str())));
+    }
+    if (d->special == 4 && th.is_string() && args[0].is_number() && (d->argc == 1 || args[1].is_number() || args[1].is_undefined())) {
+        // str.slice(a[, b]) on a single-byte string: the same bounds the native computes, and the same result (a view of the string
+        // for a long range, a fresh flat string otherwise), without the call through the function object.
+        String* self = th.as_string();
+        if (self->is_ascii()) {
+            const int len = static_cast<int>(self->utf16_length());
+            auto to_int = [len](double v) -> int {
+                if (std::isnan(v)) return 0;
+                if (v == std::numeric_limits<double>::infinity()) return len;
+                if (v == -std::numeric_limits<double>::infinity()) return 0;
+                return static_cast<int>(std::min(std::max(v, static_cast<double>(INT_MIN)), static_cast<double>(INT_MAX)));
+            };
+            int start = to_int(args[0].as_number());
+            int end = (d->argc == 2 && !args[1].is_undefined()) ? to_int(args[1].as_number()) : len;
+            start = start < 0 ? std::max(len + start, 0) : std::min(start, len);
+            end = end < 0 ? std::max(len + end, 0) : std::min(end, len);
+            String* out;
+            if (start >= end) {
+                out = String::make_flat("", 0);
+            } else if (static_cast<size_t>(end - start) >= String::kMinSliceBytes) {
+                out = String::make_slice(self, static_cast<size_t>(start), static_cast<size_t>(end - start));
+            } else if (end - start == 1) {
+                out = String::single_char(static_cast<unsigned char>(self->str()[static_cast<size_t>(start)]));
+            } else {
+                const std::string& bytes = self->str();
+                out = String::make_flat(bytes.data() + start, static_cast<size_t>(end - start));
+            }
+            if (out) return std::bit_cast<uint64_t>(Value(out));
+        }
+    }
     // (A push that the dense case did not take is the interpreter's: its argument may be anything, and the call is not made twice.)
     if (d->special == 2) return kNo;
     Context& ctx = *f->ctx;
@@ -5168,6 +5237,11 @@ inline QUANTA_JIT_ABI uint64_t helper_call_fn(VM::Frame* f, uint64_t fn_bits, ui
                     ncalls = 0;
                     nmade++;
                     if (!g_native_thunks.count(key)) g_native_thunks[key].reset(native_thunk_make(*f, fn, th, args, argc, is_new));
+                }
+                else if (nstate == 1 && nmade >= 3 && !is_new && nc0->direct) {
+                    // Every thunk this code will have is made: a closure without one is called the stub's way from now on, not the helper's (its thunk is
+                    // looked for here no more; one that has a thunk still gets it from the call sites that cached it).
+                    const_cast<BytecodeChunk::DirectCall*>(nc0->direct)->no_thunk = true;
                 }
             } else if (it->second && it->second->closed) {
                 // No more rebuilds: the callee is the helper's from now on, and the thunk table is not asked again.
@@ -5302,6 +5376,27 @@ template <typename Fn>
     const uint64_t bits = std::bit_cast<uint64_t>(r);
     return bits >= kRethrow ? kRethrow - 1 : bits;
 }
+// [[HasProperty]] for an ordinary object with no descriptors and a chain of ordinary objects or arrays, cached by (shape, prototype, key): what it
+// answered holds while no prototype has changed (Object::proto_epoch; shapes are immortal, and a prototype that dies moves the epoch). False when
+// the object or the key is not of that kind (an index, a private name); `r` is the answer otherwise. None of it can run script.
+inline bool has_property_cached(Object* obj, const String* ks, bool& r) {
+    const std::string& name = ks->str();
+    if (obj->get_type() != Object::ObjectType::Ordinary || obj->has_any_descriptor_override() || name.empty() || name[0] == '#' || (name[0] >= '0' && name[0] <= '9'))
+        return false;
+    struct InEntry { Shape* shape; Object* proto; uint64_t epoch; size_t hash; std::string key; bool result; };
+    static thread_local InEntry in_cache[256];
+    Shape* sh = obj->get_shape();
+    if (!sh) return false;
+    const size_t h = ks->hash();
+    InEntry& e = in_cache[(h ^ (reinterpret_cast<uintptr_t>(sh) >> 4)) & 255];
+    if (e.shape == sh && e.proto == obj->get_prototype_raw() && e.epoch == Object::proto_epoch() && e.hash == h && e.key == name) { r = e.result; return true; }
+    for (Object* p = obj->get_prototype_raw(); p; p = p->get_prototype_raw())
+        if (p->get_type() != Object::ObjectType::Ordinary && p->get_type() != Object::ObjectType::Array) return false;
+    const uint64_t ep = Object::proto_epoch();
+    r = obj->has_property(name);
+    if (Object::proto_epoch() == ep) { e.shape = sh; e.proto = obj->get_prototype_raw(); e.epoch = ep; e.hash = h; e.key = name; e.result = r; }
+    return true;
+}
 inline QUANTA_JIT_ABI uint64_t helper_rt_binary(VM::Frame* f, uint64_t l, uint64_t r, uint64_t meta) noexcept {
     static const bool check = std::getenv("QX_RT_CHECK") != nullptr;
     if (check) {
@@ -5326,9 +5421,64 @@ inline QUANTA_JIT_ABI uint64_t helper_rt_binary(VM::Frame* f, uint64_t l, uint64
         bool res;
         if (instanceof_quick(std::bit_cast<Value>(l), std::bit_cast<Value>(r), res)) return std::bit_cast<uint64_t>(Value(res));
     }
+    {
+        using BO = BinaryExpression::Operator;
+        const Value lv = std::bit_cast<Value>(l), rv = std::bit_cast<Value>(r);
+        // `key in object` for a string key and an object that is no proxy: [[HasProperty]] with the key as it stands (what the generic path computes, without
+        // turning the key into a primitive and a copy first). A proxy further up the chain can still run script: inside the wrapper.
+        if (bop == BO::IN && lv.is_string() && (rv.is_object() || rv.is_function())) {
+            Object* obj = rv.is_function() ? static_cast<Object*>(rv.as_function()) : rv.as_object();
+            if (obj->get_type() != Object::ObjectType::Proxy) {
+                const String* ks = lv.as_string();
+                const std::string& name = ks->str();
+                if (bool r; has_property_cached(obj, ks, r)) return std::bit_cast<uint64_t>(Value(r));
+                return rt_run(f, static_cast<uint32_t>(meta >> 8), [&](Context&) { return Value(obj->has_property(name)); });
+            }
+        }
+        // Bitwise operators on numbers, booleans, null and undefined (ToInt32 cannot run script for those).
+        if (bop == BO::BITWISE_AND || bop == BO::BITWISE_OR || bop == BO::BITWISE_XOR || bop == BO::LEFT_SHIFT || bop == BO::RIGHT_SHIFT || bop == BO::UNSIGNED_RIGHT_SHIFT) {
+            auto number = [](const Value& v, double& n) {
+                if (v.is_number()) n = v.as_number();
+                else if (v.is_boolean()) n = v.as_boolean() ? 1.0 : 0.0;
+                else if (v.is_null()) n = 0.0;
+                else if (v.is_undefined()) n = std::numeric_limits<double>::quiet_NaN();
+                else return false;
+                return true;
+            };
+            double a, b;
+            if (number(lv, a) && number(rv, b)) {
+                const int32_t x = js_to_int32(a);
+                const uint32_t sh = js_to_uint32(b) & 31;
+                double res;
+                switch (bop) {
+                case BO::BITWISE_AND: res = static_cast<double>(x & static_cast<int32_t>(js_to_int32(b))); break;
+                case BO::BITWISE_OR: res = static_cast<double>(x | static_cast<int32_t>(js_to_int32(b))); break;
+                case BO::BITWISE_XOR: res = static_cast<double>(x ^ static_cast<int32_t>(js_to_int32(b))); break;
+                case BO::LEFT_SHIFT: res = static_cast<double>(static_cast<int32_t>(static_cast<uint32_t>(x) << sh)); break;
+                case BO::RIGHT_SHIFT: res = static_cast<double>(x >> sh); break;
+                default: res = static_cast<double>(static_cast<uint32_t>(x) >> sh); break;
+                }
+                return std::bit_cast<uint64_t>(Value(res));
+            }
+        }
+    }
     return rt_run(f, static_cast<uint32_t>(meta >> 8), [&](Context& ctx) {
         return VM::binary_slow(ctx, bop, std::bit_cast<Value>(l), std::bit_cast<Value>(r));
     });
+}
+// Two strings compared for (strict) equality, asked straight from the unit once it has seen both tags: no conversion can run script or throw.
+inline QUANTA_JIT_ABI uint64_t helper_str_equal(uint64_t l, uint64_t r, uint64_t want) noexcept {
+    const String* a = std::bit_cast<Value>(l).as_string();
+    const String* b = std::bit_cast<Value>(r).as_string();
+    const bool eq = a == b || a->str() == b->str();
+    return std::bit_cast<uint64_t>(Value(eq == (want != 0)));
+}
+// Two strings joined, asked straight from the unit: 0 when the result would be too long (the generic path throws the RangeError).
+inline QUANTA_JIT_ABI uint64_t helper_str_concat(uint64_t l, uint64_t r) noexcept {
+    String* a = std::bit_cast<Value>(l).as_string();
+    String* b = std::bit_cast<Value>(r).as_string();
+    if (a->byte_size() + b->byte_size() > String::kMaxBytes) return 0;
+    return std::bit_cast<uint64_t>(Value(String::make_concat(a, b)));
 }
 inline QUANTA_JIT_ABI uint64_t helper_rt_typeof(VM::Frame* f, uint64_t v, uint64_t, uint64_t) noexcept {
     (void)f;   // typeof cannot throw or run script
@@ -5459,6 +5609,20 @@ inline QUANTA_JIT_ABI uint64_t helper_rt_getkeyed(VM::Frame* f, uint64_t recv_bi
         if (typed_element_slot(recv, index, typed)) return std::bit_cast<uint64_t>(typed->get_element_unchecked(index));
         if (recv.is_string() && recv.as_string()->is_ascii() && index < recv.as_string()->str().size())
             return std::bit_cast<uint64_t>(Value(String::single_char(static_cast<unsigned char>(recv.as_string()->str()[index]))));
+    } else if (key.is_string() && (recv.is_object() || recv.is_function())) {
+        // An own data property the site's cache knows (get_keyed's first answer): read without the runtime wrapper, which a read that cannot throw does not need.
+        Object* obj = recv.is_function() ? static_cast<Object*>(recv.as_function()) : recv.as_object();
+        const String* ks = key.as_string();
+        const std::string& name = ks->str();
+        if (d->kf && !d->kf->mega && shape_fast_path_ok(obj->get_type()) && !obj->has_descriptor_override(name))
+            if (KeyedFeedback::Entry* e = find_keyed_entry_hashed(d->kf, obj->get_shape(), name, ks->hash()))
+                if (const Value* slot = obj->get_shape_slot_unchecked(e->slot_index)) return std::bit_cast<uint64_t>(*slot);
+        // A site that has seen more (shape, key) pairs than it keeps (a table of handlers looked up by name): an own data property is read from the
+        // shape, which cannot run script either.
+        if (d->kf && d->kf->mega && obj->get_type() == Object::ObjectType::Ordinary && !obj->has_any_descriptor_override()) {
+            Value v;
+            if (obj->try_read_own_data_slot(name, v)) return std::bit_cast<uint64_t>(v);
+        }
     }
     return rt_run(f, d->pc, [&](Context& ctx) -> Value {
         if (recv.is_null() || recv.is_undefined()) {
@@ -5500,10 +5664,21 @@ inline QUANTA_JIT_ABI uint64_t helper_rt_arglength(VM::Frame* f, uint64_t, uint6
     return std::bit_cast<uint64_t>(Value(static_cast<double>(f->args.size())));
 }
 
+// Op::IteratorClose (mode 0). An array walked by index has nothing to close while the protectors hold: answered here.
+inline QUANTA_JIT_ABI uint64_t helper_rt_iterclose(VM::Frame* f, uint64_t it_bits, uint64_t, uint64_t pc) noexcept {
+    const Value it = std::bit_cast<Value>(it_bits);
+    if (!it.is_object() || Object::array_close_is_noop(it.as_object())) return std::bit_cast<uint64_t>(Value());
+    return rt_run(f, static_cast<uint32_t>(pc), [&](Context& ctx) {
+        ForOfStatement::iterator_close(ctx, it, /*validate_result=*/true, /*is_pending=*/false, Value());
+        return Value();
+    });
+}
+
 inline const void* const kRtHelpers[] = {reinterpret_cast<const void*>(&helper_rt_binary), reinterpret_cast<const void*>(&helper_rt_typeof),
                                          reinterpret_cast<const void*>(&helper_rt_getnamed), reinterpret_cast<const void*>(&helper_rt_setnamed),
                                          reinterpret_cast<const void*>(&helper_rt_getsuper), reinterpret_cast<const void*>(&helper_rt_getkeyed),
-                                         reinterpret_cast<const void*>(&helper_rt_regexp), reinterpret_cast<const void*>(&helper_rt_newobject), reinterpret_cast<const void*>(&helper_rt_arglength)};
+                                         reinterpret_cast<const void*>(&helper_rt_regexp), reinterpret_cast<const void*>(&helper_rt_newobject), reinterpret_cast<const void*>(&helper_rt_arglength),
+                                         reinterpret_cast<const void*>(&helper_rt_iterclose)};
 
 // An inlined `new`: the constructor's object, already of the shape its stores would give it. 0 when the constructor's
 // prototype or the fresh object's shape is not what the unit was built for (the caller deoptimizes to run the `new`).
@@ -5739,16 +5914,8 @@ inline QUANTA_JIT_ABI uint64_t helper_new_object(uint64_t fn_bits, const JitCode
 }
 // An object literal whose shape the interpreter has learned (Op::CreateObjectT): 0 when the template has lost it.
 inline QUANTA_JIT_ABI uint64_t helper_new_literal(const BytecodeChunk::IcFeedback::LiteralTemplate* t, Context* ctx) noexcept {
-    if (!t->shape) return 0;
-    Object* obj;
-    if (t->count <= 16) {
-        obj = ObjectFactory::create_object_with_slots((t->count + 1u) & ~1u).release();
-    } else {
-        obj = ObjectFactory::create_object().release();
-        obj->reserve_property_slots(t->count);
-    }
-    obj->adopt_literal_shape(t->shape, t->count);
-    Engine::fixup_new_object_realm(obj, ctx);
+    Object* obj = new_literal_object(*t, ctx);
+    if (!obj) return 0;
     const Value r(obj);
     uint64_t bits;
     std::memcpy(&bits, &r, 8);
@@ -6079,6 +6246,138 @@ private:
     // ---- emission ----
     Label& deopt_label(int32_t state);
     void stress_guard(int32_t state);
+    // An object literal made in place (V8's inline allocation): the template's checks helper_new_literal makes, then a slot from the lane's active block the way
+    // HeapBlock::try_allocate picks one, the bytes accounted the way allocate_in_lane does, and the template's image copied in. Every check that can fail comes before
+    // anything is written, and each one goes to `slow` (the helper). RAX holds the boxed object at the end; false when nothing was emitted.
+    bool emit_inline_literal(uint64_t tmpl, Label& slow) {
+        using LT = BytecodeChunk::IcFeedback::LiteralTemplate;
+        static const bool off = std::getenv("QUANTA_NO_INLINE_ALLOC") != nullptr;
+        const auto* t = reinterpret_cast<const LT*>(tmpl);
+        if (off || !t || !t->shape || t->image_shape != t->shape || t->image_count != t->count) return false;
+        const size_t words = t->image.size();
+        if (words * 8 < sizeof(Object) + sizeof(ButterflyCore) || words > 64) return false;
+        const size_t size = words * 8;
+        Heap::JitAlloc ja;
+        if (!Heap::jit_pure_alloc(size, CellKind::Object, ja)) return false;
+        static_assert(sizeof(std::vector<uint64_t>) == 3 * sizeof(void*), "the image vector is begin, end, capacity");
+        const int32_t img = static_cast<int32_t>(offsetof(LT, image));
+        auto D = [](size_t v) { return static_cast<int32_t>(v); };
+        // The template still describes this object (helper_new_literal's test), in this realm, with one engine.
+        a_.mov_imm64(R11, tmpl);
+        a_.mov_load(RAX, mem(R11, D(offsetof(LT, shape))));
+        a_.test(RAX, RAX);
+        a_.jcc(CC_E, slow);
+        a_.cmp_load(RAX, mem(R11, D(offsetof(LT, image_shape))));
+        a_.jcc(CC_NE, slow);
+        a_.movzx16_load(RAX, mem(R11, D(offsetof(LT, count))));
+        a_.movzx16_load(RCX, mem(R11, D(offsetof(LT, image_count))));
+        a_.cmp32(RAX, RCX);
+        a_.jcc(CC_NE, slow);
+        a_.mov_load(RAX, mem(R11, img + 8));
+        a_.mov_load(RCX, mem(R11, img));
+        a_.sub(RAX, RCX);
+        a_.cmp_imm(RAX, D(size));
+        a_.jcc(CC_NE, slow);
+        a_.mov_imm64(RAX, reinterpret_cast<uint64_t>(&g_current_realm));
+        a_.mov_load(RAX, mem(RAX, 0));
+        a_.test(RAX, RAX);
+        a_.jcc(CC_E, slow);
+        a_.mov_load(RAX, mem(RAX, D(offsetof(Realm, object_proto))));
+        a_.cmp_load(RAX, mem(R11, D(offsetof(LT, image_proto))));
+        a_.jcc(CC_NE, slow);
+        a_.mov_imm64(RAX, reinterpret_cast<uint64_t>(&Engine::live_engines_));
+        a_.cmp_mem_imm(mem(RAX, 0), 1);
+        a_.jcc(CC_A, slow);
+        // A collection is due: the helper asks for it.
+        a_.mov_imm64(RAX, reinterpret_cast<uint64_t>(ja.bytes_since_gc));
+        a_.mov_load(RAX, mem(RAX, 0));
+        a_.add_imm(RAX, D(size));
+        a_.mov_imm64(RCX, reinterpret_cast<uint64_t>(ja.gc_budget));
+        a_.cmp_load(RAX, mem(RCX, 0));
+        a_.jcc(CC_AE, slow);
+        // The lane's active block.
+        a_.mov_imm64(RDX, reinterpret_cast<uint64_t>(ja.active));
+        a_.mov_load(RDX, mem(RDX, 0));
+        a_.test(RDX, RDX);
+        a_.jcc(CC_E, slow);
+        a_.mov_load(RDX, mem(RDX, D(ja.active_block_offset)));
+        a_.test(RDX, RDX);
+        a_.jcc(CC_E, slow);
+        const int32_t alloc_w = D(HeapBlock::jit_alloc_word_offset());
+        static_assert(HeapBlock::jit_bits_stride() == 16, "a bitmap word pair is 16 bytes");
+        Label bump, scan, found, take;
+        a_.cmp32_mem_imm(mem(RDX, D(HeapBlock::jit_free_count_offset())), 0);
+        a_.jcc(CC_E, bump);
+        a_.cmp8_mem_imm(mem(RDX, D(HeapBlock::jit_no_reuse_offset())), 0);
+        a_.jcc(CC_NE, bump);
+        // A freed slot: the first word from scan_word with a clear bit (free_count says there is one below the bump cursor).
+        a_.mov_load32(RAX, mem(RDX, D(HeapBlock::jit_scan_word_offset())));
+        a_.bind(scan);
+        a_.mov(RCX, RAX);
+        a_.shl_imm(RCX, 4);
+        a_.mov_load(R11, mem_idx(RDX, RCX, 1, alloc_w));
+        a_.cmp_imm(R11, -1);
+        a_.jcc(CC_NE, found);
+        a_.add32_imm(RAX, 1);
+        a_.jmp(scan);
+        a_.bind(found);
+        a_.mov_store32(mem(RDX, D(HeapBlock::jit_scan_word_offset())), RAX);
+        a_.sub32_mem_imm(mem(RDX, D(HeapBlock::jit_free_count_offset())), 1);
+        a_.not64(R11);
+        a_.bsf(R11, R11);
+        a_.shl32_imm(RAX, 6);
+        a_.add32(RAX, R11);
+        a_.jmp(take);
+        // A slot at the bump cursor.
+        a_.bind(bump);
+        a_.mov_load32(RAX, mem(RDX, D(HeapBlock::jit_bump_cursor_offset())));
+        a_.cmp32_load(RAX, mem(RDX, D(HeapBlock::jit_capacity_offset())));
+        a_.jcc(CC_AE, slow);
+        a_.lea(RCX, mem(RAX, 1));
+        a_.mov_store32(mem(RDX, D(HeapBlock::jit_bump_cursor_offset())), RCX);
+        a_.mov(RCX, RAX);
+        a_.shr_imm(RCX, 6);
+        a_.shl_imm(RCX, 4);
+        a_.mov(R11, RAX);
+        a_.and_imm(R11, 63);
+        // RAX: the slot, RCX: its bitmap word pair's offset, R11: its bit there.
+        a_.bind(take);
+        a_.bts_store(mem_idx(RDX, RCX, 1, alloc_w), R11);
+        a_.mov_load32(RCX, mem(RDX, D(HeapBlock::jit_cell_size_offset())));
+        a_.imul32(RAX, RCX);
+        a_.lea(RAX, mem_idx(RDX, RAX, 1, D(HeapBlock::kHeaderSize)));
+        // Accounted as allocate_in_lane does (the budget test above said no collection is due).
+        a_.mov_imm64(RCX, reinterpret_cast<uint64_t>(ja.bytes_since_gc));
+        a_.mov_load(R11, mem(RCX, 0));
+        a_.add_imm(R11, D(size));
+        a_.mov_store(mem(RCX, 0), R11);
+        a_.mov_imm64(RCX, reinterpret_cast<uint64_t>(ja.bytes_since_major));
+        a_.mov_load(R11, mem(RCX, 0));
+        a_.add_imm(R11, D(size));
+        a_.mov_store(mem(RCX, 0), R11);
+        // The image, and the butterfly pointer the cell's own (adopt_copied_inline_butterfly).
+        a_.mov_imm64(R11, tmpl);
+        a_.mov_load(R11, mem(R11, img));
+        size_t i = 0;
+        for (; i + 2 <= words; i += 2) {
+#ifdef QUANTA_JIT_ARCH_A64
+            a_.load_pair(RCX, RDX, mem(R11, D(i * 8)));
+            a_.store_pair(mem(RAX, D(i * 8)), RCX, RDX);
+#else
+            a_.movups_load(XMM15, mem(R11, D(i * 8)));
+            a_.movups_store(mem(RAX, D(i * 8)), XMM15);
+#endif
+        }
+        if (i < words) {
+            a_.mov_load(RCX, mem(R11, D(i * 8)));
+            a_.mov_store(mem(RAX, D(i * 8)), RCX);
+        }
+        a_.lea(RCX, mem(RAX, D(sizeof(Object) + sizeof(ButterflyCore))));
+        a_.mov_store(mem(RAX, D(JitObjectLayout::butterfly())), RCX);
+        a_.mov_imm64(RCX, static_cast<uint64_t>(kTopObject) << 48);
+        a_.or_(RAX, RCX);
+        return true;
+    }
     void emit_node(int32_t id);
     void emit_term(int32_t blk, size_t layout_index);
     void emit_phi_moves(int32_t from, int32_t to);
@@ -6534,9 +6833,15 @@ inline void Emitter::emit_barrier_filter(Reg o, Reg v, Label& back) {
     a_.add(RCX, R11);
     a_.mov_load(RCX, mem(RCX, static_cast<int32_t>(HeapBlock::jit_mark_word_offset())));
     a_.bt(RCX, t);                                            // bt masks the index to the word's 64 bits
+    a_.jcc(CC_AE, skip);                                      // not marked: nothing to record
+    // Marked, but already remembered (the next minor traces it whole, whatever it holds by then): nothing more either.
+    a_.mov(RCX, t);
+    a_.shr_imm(RCX, 6);
+    a_.mov_load(RCX, mem_idx(R11, RCX, 8, static_cast<int32_t>(HeapBlock::jit_remembered_offset())));
+    a_.bt(RCX, t);
     a_.pop(t);
-    a_.jcc(CC_B, call);                                       // marked: the full barrier
-    a_.jmp(back);
+    a_.jcc(CC_B, back);
+    a_.jmp(call);                                             // marked and not remembered: the full barrier
     a_.bind(skip);
     a_.pop(t);
     a_.jmp(back);
@@ -6993,9 +7298,14 @@ inline void Emitter::emit_node(int32_t id) {
         Reg d = def_g(id, RAX);
         if (d == b && d != a) d = RAX;
         if (d != a) a_.mov32(d, a);
-        a_.imul32(d, b);
         Label& dl = deopt_label(n.state);
+#ifdef QUANTA_JIT_ARCH_A64
+        a_.imul32_o(d, b);
+        if (!no_overflow(n)) a_.jcc(CC_NE, dl);
+#else
+        a_.imul32(d, b);
         if (!no_overflow(n)) a_.jcc(CC_O, dl);
+#endif
         if (!zero_ok) {
             Label& nonzero = new_label();
             a_.test32(d, d);
@@ -7014,7 +7324,11 @@ inline void Emitter::emit_node(int32_t id) {
         // An int32 is exactly what comes back with the same bits from an integer. A tag, an infinity and NaN are NaN patterns here and become INT_MIN, a fraction
         // or a number out of range comes back another number, and -0 comes back +0: one compare refuses them all.
         a_.movq_to_xmm(XMM1, s);
+#ifdef QUANTA_JIT_ARCH_A64
+        a_.cvt_f64_to_i32_sat(RCX, XMM1);      // (saturated or 0 for NaN: none of those survives the round trip unless it was that int32)
+#else
         a_.cvttsd2si32(RCX, XMM1);
+#endif
         a_.cvtsi2sd32(XMM0, RCX);
         a_.movq_from_xmm(RDX, XMM0);
         a_.cmp(RDX, s);
@@ -7248,6 +7562,72 @@ inline void Emitter::emit_node(int32_t id) {
     }
     case K::CallNative: {
         Label& dl = deopt_label(n.state);
+        // s.charCodeAt(i) on a flat single-byte string with an index inside it: the byte, here; anything else is the helper's.
+        static const String::JitLayout* const slay = [] { static String::JitLayout l; return String::jit_layout(l) ? &l : nullptr; }();
+        const auto* ndesc = reinterpret_cast<const JitCode::OptUnit::NativeDesc*>(n.imm);
+        Label* merge = nullptr;
+        Label* slow = nullptr;
+        if (slay && ndesc->special == 1 && ndesc->argc == 1 && n.a >= 0 && n.b >= 0 && config().inline_charcode) {
+            merge = &new_label();
+            slow = &new_label();
+            const Reg r = use_g(n.a, RAX);
+            a_.mov(RCX, r);
+            a_.shr_imm(RCX, 48);
+            a_.cmp32_imm(RCX, kTopString);
+            a_.jcc(CC_NE, *slow);
+            a_.mov(RDX, r);
+            a_.shl_imm(RDX, 16);
+            a_.shr_imm(RDX, 16);
+            a_.movzx8_load(RCX, mem(RDX, static_cast<int32_t>(slay->cons_off)));
+            a_.and32_imm(RCX, slay->cons_mask);
+            a_.jcc(CC_NE, *slow);
+            a_.movzx8_load(RCX, mem(RDX, static_cast<int32_t>(slay->ascii_off)));
+            a_.and32_imm(RCX, slay->ascii_mask);
+            a_.cmp32_imm(RCX, slay->ascii_one);
+            a_.jcc(CC_NE, *slow);
+            const Reg i = use_g(n.b, RAX);
+            a_.mov(RCX, i);
+            a_.shr_imm(RCX, 52);
+            a_.cmp32_imm(RCX, 0x7FF);           // (NaN and the infinities are boxed: the helper's)
+            a_.jcc(CC_E, *slow);
+            a_.movq_to_xmm(XMM15, i);
+            a_.cvttsd2si64(RCX, XMM15);          // ToIntegerOrInfinity truncates; a negative or huge one fails the unsigned bound below
+            a_.cmp_load(RCX, mem(RDX, static_cast<int32_t>(slay->data_size_off)));
+            a_.jcc(CC_AE, *slow);
+            a_.mov_load(RDX, mem(RDX, static_cast<int32_t>(slay->data_ptr_off)));
+            a_.movzx8_load(RCX, mem_idx(RDX, RCX, 1));
+            a_.cvtsi2sd32(XMM15, RCX);
+            a_.movq_from_xmm(RAX, XMM15);
+            a_.jmp(*merge);
+            a_.bind(*slow);
+        } else if (ndesc->special == 5 && ndesc->argc == 1 && n.b >= 0 && config().inline_charcode) {
+            // Array.isArray(x): true for an array, false for anything that is no object; a proxy (and a function, which could be one) is the helper's.
+            merge = &new_label();
+            slow = &new_label();
+            Label& no = new_label();
+            const Reg x = use_g(n.b, RAX);
+            a_.mov(RCX, x);
+            a_.shr_imm(RCX, 48);
+            a_.cmp32_imm(RCX, kTopFunction);
+            a_.jcc(CC_E, *slow);
+            a_.cmp32_imm(RCX, kTopObject);
+            a_.jcc(CC_NE, no);
+            a_.mov(RDX, x);
+            a_.shl_imm(RDX, 16);
+            a_.shr_imm(RDX, 16);
+            a_.mov_load(RCX, mem(RDX, static_cast<int32_t>(JitObjectLayout::shape())));
+            a_.and32_imm(RCX, static_cast<int32_t>(JitObjectLayout::kShapeTypeMask));
+            a_.cmp32_imm(RCX, static_cast<int32_t>(Object::ObjectType::Proxy));
+            a_.jcc(CC_E, *slow);
+            a_.cmp32_imm(RCX, static_cast<int32_t>(JitObjectLayout::kArrayType));
+            a_.jcc(CC_NE, no);
+            a_.mov_imm64(RAX, kTrueBits);
+            a_.jmp(*merge);
+            a_.bind(no);
+            a_.mov_imm64(RAX, kFalseBits);
+            a_.jmp(*merge);
+            a_.bind(*slow);
+        }
         // Laid out in the frame (the spill slots are addressed from rsp, so rsp must not move before they are read):
         // [0] argument 0, [8] argument 1, [16] the receiver.
         const int32_t area = native_args_ * 8;
@@ -7272,13 +7652,13 @@ inline void Emitter::emit_node(int32_t id) {
         restore_live(bytes, &cur_ls_);
         a_.cmp_imm(RAX, -1);
         a_.jcc(CC_E, dl);
+        if (merge) a_.bind(*merge);
         const Reg d = def_g(id, RAX);
         if (d != RAX) a_.mov(d, RAX);
         commit_g(id, d);
         return;
     }
     case K::LoadTyped: case K::StoreTyped: {
-#ifndef QUANTA_JIT_ARCH_A64
         const bool store = n.op == K::StoreTyped;
         const Reg o = use_g(n.a, RAX);
         const Reg i = use_g(n.b, RCX);
@@ -7351,16 +7731,18 @@ inline void Emitter::emit_node(int32_t id) {
             a_.mov_imm64(R11, 0x8000000000000000ull);
             a_.cmp(RAX, R11);
             a_.jcc(CC_E, dl);
+#ifdef QUANTA_JIT_ARCH_A64
+            // fcvtzs saturates where x86 answers the one indefinite value: the top end (2^63 and up, +Infinity) goes the general way too.
+            a_.mov_imm64(R11, 0x7FFFFFFFFFFFFFFFull);
+            a_.cmp(RAX, R11);
+            a_.jcc(CC_E, dl);
+#endif
             if (scale == 1) a_.mov_store8(at, RAX);
             else if (scale == 2) a_.mov_store16(at, RAX);
             else a_.mov_store32(at, RAX);
             break;
         }
         return;
-#else
-        fail("typed arrays are not compiled on this target");
-        return;
-#endif
     }
     case K::Rt: {
         const int32_t area = native_args_ * 8;
@@ -7368,11 +7750,50 @@ inline void Emitter::emit_node(int32_t id) {
         if (n.b >= 0) { const Reg r = use_g(n.b, RAX); a_.mov_store(mem(RSP, area + 8), r); }
         int32_t bytes;
         save_live(bytes, &cur_ls_);
+        Label* rt_done = nullptr;
+        {
+            // Two strings: equality and `+` asked of small helpers directly (pointer-equal strings answered here), not through the generic operator.
+            using BO = BinaryExpression::Operator;
+            const auto bop = static_cast<BO>(n.imm & 0xFF);
+            const bool eq_op = bop == BO::STRICT_EQUAL || bop == BO::EQUAL || bop == BO::STRICT_NOT_EQUAL || bop == BO::NOT_EQUAL;
+            if (n.aux == 0 && n.a >= 0 && n.b >= 0 && config().inline_charcode && (eq_op || bop == BO::ADD)) {
+                const bool want = bop == BO::STRICT_EQUAL || bop == BO::EQUAL;
+                Label& generic = new_label();
+                rt_done = &new_label();
+                a_.mov_load(abi::A0, mem(RSP, bytes + area));
+                a_.mov_load(abi::A1, mem(RSP, bytes + area + 8));
+                a_.mov(RAX, abi::A0);
+                a_.shr_imm(RAX, 48);
+                a_.cmp32_imm(RAX, kTopString);
+                a_.jcc(CC_NE, generic);
+                a_.mov(RAX, abi::A1);
+                a_.shr_imm(RAX, 48);
+                a_.cmp32_imm(RAX, kTopString);
+                a_.jcc(CC_NE, generic);
+                if (eq_op) {
+                    Label& diff = new_label();
+                    a_.cmp(abi::A0, abi::A1);
+                    a_.jcc(CC_NE, diff);
+                    a_.mov_imm64(RAX, want ? kTrueBits : kFalseBits);
+                    a_.jmp(*rt_done);
+                    a_.bind(diff);
+                    a_.mov_imm32(abi::A2, want ? 1u : 0u);
+                    call_c(reinterpret_cast<const void*>(&helper_str_equal));
+                    a_.jmp(*rt_done);
+                } else {
+                    call_c(reinterpret_cast<const void*>(&helper_str_concat));
+                    a_.test(RAX, RAX);
+                    a_.jcc(CC_NE, *rt_done);
+                }
+                a_.bind(generic);
+            }
+        }
         a_.mov(abi::A0, RBX);
         if (n.a >= 0) a_.mov_load(abi::A1, mem(RSP, bytes + area));
         if (n.b >= 0) a_.mov_load(abi::A2, mem(RSP, bytes + area + 8));
         a_.mov_imm64(abi::A3, n.imm);
         call_c(kRtHelpers[n.aux]);
+        if (rt_done) a_.bind(*rt_done);
         restore_live(bytes, &cur_ls_);
         emit_rt_exits(n.state);
         const Reg d = def_g(id, RAX);
@@ -7485,6 +7906,12 @@ inline void Emitter::emit_node(int32_t id) {
     }
     case K::NewLiteral: {
         Label& dl = deopt_label(n.state);
+        Label slow, made;
+        const bool inline_alloc = emit_inline_literal(n.imm, slow);
+        if (inline_alloc) {
+            a_.jmp(made);
+            a_.bind(slow);
+        }
         int32_t bytes;
         save_live(bytes, &cur_ls_);
         a_.mov_imm64(abi::A0, n.imm);
@@ -7493,6 +7920,7 @@ inline void Emitter::emit_node(int32_t id) {
         restore_live(bytes, &cur_ls_);
         a_.test(RAX, RAX);
         a_.jcc(CC_E, dl);
+        if (inline_alloc) a_.bind(made);
         const Reg d = def_g(id, RAX);
         if (d != RAX) a_.mov(d, RAX);
         commit_g(id, d);
@@ -8459,13 +8887,14 @@ inline void Emitter::emit_node(int32_t id) {
             int32_t bytes;
             save_live(bytes);
             a_.mov(abi::A0, RBX);
-            a_.mov_load(abi::A1, mem(RSP, bytes + 8));
+            // (A push is kPushBytes: two words on arm64, where sp stays 16-aligned.)
+            a_.mov_load(abi::A1, mem(RSP, bytes + kPushBytes));
             a_.mov_load(abi::A2, mem(RSP, bytes));
             a_.mov_imm64(abi::A3, imm);
             if (store) call_c(reinterpret_cast<const void*>(&helper_plain_store));
             else call_c(reinterpret_cast<const void*>(&helper_plain_load));
             restore_live(bytes);
-            a_.add_imm(RSP, 16);
+            a_.add_imm(RSP, 2 * kPushBytes);
             a_.cmp_imm(RAX, -1);
             a_.jcc(CC_E, threw);
             a_.cmp_imm(RAX, -2);
@@ -8582,7 +9011,16 @@ inline void Emitter::emit_node(int32_t id) {
     case K::CheckObj: {
         const Reg s = use_g(n.a, RAX);
         const Reg d = def_g(id, RAX);
-#ifndef QUANTA_JIT_ARCH_A64
+#ifdef QUANTA_JIT_ARCH_A64
+        if (n.aux != 4) {
+            // The tag against the top 16 bits (a shifted compare), then the pointer is the low 48 (one and): the operand stays intact for the deoptimization.
+            a_.cmp_top16_imm(s, n.aux == 2 ? 0x7FF4 : n.aux == 3 ? 0x7FF9 : 0x7FF7);    // aux 2: a string, 3: a function
+            a_.jcc(CC_NE, deopt_label(n.state));
+            a_.and_low48(d, s);
+            commit_g(id, d);
+            return;
+        }
+#else
         if (n.aux != 4) {
             // Rotated, the tag is the low 16 bits (one 16-bit compare) and the pointer the high 48 (one shift): the checked value itself stays intact for the
             // deoptimization when the result goes to another register than the operand.
@@ -8854,7 +9292,7 @@ inline void Emitter::compute_fusion() {
         if (t.kind != T::Branch || t.cond < 0 || uses[t.cond] != 1) continue;
         const K ck = g_.n[t.cond].op;
 #ifdef QUANTA_JIT_ARCH_A64
-        const bool fusable = ck == K::CmpI;
+        const bool fusable = ck == K::CmpI || ck == K::LtF || ck == K::GtF || ck == K::LeF || ck == K::GeF || ck == K::EqF || ck == K::NeF;
 #else
         const bool fusable = ck == K::CmpI || ck == K::LtF || ck == K::GtF || ck == K::LeF || ck == K::GeF || ck == K::EqF || ck == K::NeF || ck == K::IsNullish;
 #endif
@@ -8877,7 +9315,26 @@ inline void Emitter::emit_term(int32_t blk, size_t layout_index) {
     case T::Branch: {
         if (fused_cmp_[blk] >= 0) {
             const Node& cn = g_.n[fused_cmp_[blk]];
-#ifndef QUANTA_JIT_ARCH_A64
+#ifdef QUANTA_JIT_ARCH_A64
+            if (cn.op != K::CmpI) {
+                // fcmp leaves "unordered" as C=1, V=1: each "yes" below is false for a NaN and its "no" true (as the setcc forms of these nodes read them).
+                const Xmm a = use_x(cn.a, XMM0);
+                const Xmm b = use_x(cn.b, XMM1);
+                Cond yes, no;
+                switch (cn.op) {
+                case K::LtF: yes = CC_S; no = CC_NS; break;      // MI / PL
+                case K::GtF: yes = CC_G; no = CC_LE; break;      // GT / LE
+                case K::LeF: yes = CC_BE; no = CC_A; break;      // LS / HI
+                case K::GeF: yes = CC_GE; no = CC_L; break;      // GE / LT
+                case K::EqF: yes = CC_E; no = CC_NE; break;
+                default: yes = CC_NE; no = CC_E; break;           // NeF: not equal, or unordered
+                }
+                a_.ucomisd(a, b);
+                if (t.t == next_blk) { a_.jcc(no, *blk_label_[t.f]); }
+                else { a_.jcc(yes, *blk_label_[t.t]); goto_blk(t.f); }
+                return;
+            }
+#else
             if (cn.op == K::EqF || cn.op == K::NeF) {
                 // Equal is ZF set and PF clear (a NaN sets both); not equal is the rest.
                 const Xmm a = use_x(cn.a, XMM0);

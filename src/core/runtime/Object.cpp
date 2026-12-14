@@ -216,6 +216,10 @@ ButterflyExtras& Object::ensure_butterfly_extras() {
     return *butterfly_extras();
 }
 
+void Object::note_became_prototype() {
+    Heap::note_impure(this);
+}
+
 RareExtras& Object::ensure_extras() {
     ButterflyExtras& e = ensure_butterfly_extras();
     if (!e.extras) {
@@ -312,8 +316,9 @@ bool Object::note_descriptor_value_cached(const std::string& key) {
     if (d->value_volatile()) return false;
     if (d->value_cached()) return true;
     if (const Value* slot = find_shape_slot(key)) d->set_value(*slot);
+    // No epoch move: nothing can hold a copy of a value before this marks it (every cache that copies one comes through here first), and a write to a marked
+    // one moves the epoch itself. Moving it here retired every guard on the page each time a builtin method was first cached.
     d->mark_value_cached();
-    bump_descriptor_epoch();
     return true;
 }
 
@@ -1457,6 +1462,8 @@ namespace {
 // watched one, so another realm's objects simply take the slow path.
 constinit thread_local bool g_array_iterator_intact = true;
 constinit thread_local bool g_has_instance_intact = true;
+// Nothing named "return" was written to a realm's return_watch objects since they were found without one.
+constinit thread_local bool g_iter_return_intact = true;
 
 // 1024 bits over the watched objects' addresses (a handful per realm), so that
 // the check every property write makes costs one load, a shift and a mask. A false
@@ -1478,6 +1485,9 @@ void note_watched_write(const Object* target, const std::string& key) {
     for (Engine* engine : Engine::all_engines()) {
         Realm* realm = engine->realm();
         if (!realm) continue;
+        if (g_iter_return_intact && key.size() == 6 && key == "return") {
+            for (Object* w : realm->return_watch) if (w == target) g_iter_return_intact = false;
+        }
         if (target == realm->watched_array_iterator_proto && key == "next") {
             g_array_iterator_intact = false;
         }
@@ -1559,6 +1569,36 @@ Object::ProtectorInitScope::~ProtectorInitScope() {
 }
 
 bool Object::array_iterator_protector_intact() { return g_array_iterator_intact; }
+
+// An array walked by index stands in for the Array Iterator that would have walked it, so closing it means looking `return`
+// up on that iterator: %ArrayIteratorPrototype%, %IteratorPrototype%, Object.prototype. Where the array itself is the
+// iterator a custom @@iterator made, it is looked up on the array: Array.prototype, Object.prototype. Neither finds one
+// while none of the four has it and the chains are the ones they were made with, and the array has none of its own; the
+// four are looked at once, then watched for a write of that name.
+bool Object::array_close_is_noop(const Object* a) {
+    if (!g_iter_return_intact || a->get_type() != ObjectType::Array) return false;
+    Realm& realm = current_realm();
+    Object* aip = realm.watched_array_iterator_proto;
+    if (!aip) return false;
+    Object** w = realm.return_watch;
+    if (!w[0]) {
+        Object* ip = aip->get_prototype();
+        Object* arp = ObjectFactory::get_array_prototype();
+        Object* op = ObjectFactory::get_object_prototype();
+        if (!ip || !arp || !op) return false;
+        for (Object* o : {aip, ip, arp, op}) {
+            if (o->get_type() == ObjectType::Proxy || o->has_own_property("return")) { g_iter_return_intact = false; return false; }
+        }
+        w[0] = aip; w[1] = ip; w[2] = arp; w[3] = op;
+        for (int i = 0; i < 4; i++) watch_filter_add(w[i]);
+    }
+    if (w[0] != aip || a->get_prototype() != w[2]) return false;
+    if (aip->get_prototype() != w[1] || w[1]->get_prototype() != w[3] || w[2]->get_prototype() != w[3] || w[3]->get_prototype() != nullptr) return false;
+    // has_own_property for an Array, without building the key each time: "return" is no index and no "length".
+    static const std::string kReturn("return");
+    if (auto* d = a->descriptors(); d && d->find(kReturn)) return false;
+    return !a->has_shape_slot(kReturn);
+}
 bool Object::regexp_proto_protector_intact() { return current_realm().regexp_proto_intact; }
 Object* Object::watched_regexp_prototype() { return current_realm().watched_regexp_proto; }
 void Object::watch_regexp_prototype(Object* proto, Object* ctor) {
@@ -1604,6 +1644,7 @@ void Object::rebuild_protector_filter() {
         Realm* realm = engine->realm();
         if (!realm) continue;
         watch_filter_add(realm->watched_array_iterator_proto);
+        for (Object* w : realm->return_watch) watch_filter_add(w);
         watch_filter_add(realm->watched_regexp_proto);
         watch_filter_add(realm->watched_promise_proto);
         watch_filter_add(realm->watched_promise_ctor);

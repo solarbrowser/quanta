@@ -41,6 +41,7 @@ void Realm::trace(Visitor& v) const {
     v.visit_object(array_buffer_proto);
     v.visit_object(finalization_registry_proto);
     v.visit_object(watched_array_iterator_proto);
+    for (Object* o : return_watch) v.visit_object(o);
     v.visit_object(watched_regexp_proto);
     v.visit_object(watched_regexp_ctor);
     for (Object* m : regexp_symbol_methods) v.visit_object(m);
