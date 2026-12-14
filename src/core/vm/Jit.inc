@@ -3155,11 +3155,25 @@ Frame* opt_materialize(Frame& root, const JitCode::OptUnit& u, const JitRt* rt, 
         Frame* cf = nullptr;
         parent->instr_pc = fr.call_pc;
         Environment* made_env = fr.env ? reinterpret_cast<Environment*>(std::bit_cast<uint64_t>(at(fr.var_base + fr.nregs + 3))) : nullptr;
-        if (!fnv.is_function() || !inline_call_enter(*parent, fnv.as_function(), nullptr, 0, at(fr.var_base + fr.nregs + 1),
+        // A frame that passes its own arguments on gets them back (put on the side stack under its registers, as inline_call_enter_copied puts an apply's).
+        Value* kept = nullptr;
+        uint32_t kept_words = 0;
+        if (fr.args_var >= 0 && fr.argc) {
+            InlineArena& arena = g_arena;
+            if (UNLIKELY(!arena.values) && !inline_arena_init()) { std::fprintf(stderr, "quanta: the optimizing tier could not rebuild an inlined frame\n"); std::abort(); }
+            kept_words = (fr.argc + 1) & ~1u;
+            if (UNLIKELY(arena.top + kept_words > arena.limit)) { std::fprintf(stderr, "quanta: the optimizing tier could not rebuild an inlined frame\n"); std::abort(); }
+            kept = arena.top;
+            for (uint32_t a = 0; a < fr.argc; a++) kept[a] = at(static_cast<uint32_t>(fr.args_var) + a);
+            if (fr.argc & 1) kept[fr.argc] = Value();
+            arena.top += kept_words;
+        }
+        if (!fnv.is_function() || !inline_call_enter(*parent, fnv.as_function(), kept, kept ? fr.argc : 0, at(fr.var_base + fr.nregs + 1),
                                                      fr.call_pc + fr.call_len, cf, made_env, true)) {
             std::fprintf(stderr, "quanta: the optimizing tier could not rebuild an inlined frame\n");
             std::abort();
         }
+        if (kept) cf->value_words += kept_words;
         if (fr.gctor) {
             // The frame of a `new` that the unit was running inline: what h_ConstructInlineGo puts on the context for a stackless construction, so the
             // frame's return picks between the value and `this`, and popping it puts the context back.
@@ -3512,6 +3526,8 @@ int opt_unit_exit(Frame& f, const BytecodeChunk& chunk, JitCode* jc, long ui, ui
             // was entered is built as code), so the unit does not leave there again.
             learned = trap ? av.warm_in.insert({sc, site_in_sc}).second : !av.no_generic.count({sc, site_in_sc}) && av.generic_in.insert({sc, site_in_sc}).second;
         } else if (inlined && int_guard) learned = av.nonarrow_in.insert({sc, site_in_sc}).second;      // (the callee is no worse to inline for it)
+        else if (inlined && (!std::strcmp(kind, "EqTag") || !std::strcmp(kind, "NeTag")) && !av.no_generic.count({sc, site_in_sc}))
+            learned = av.generic_in.insert({sc, site_in_sc}).second;      // (two strings met by `===`: that comparison takes the generic operation, the callee stays inlined)
         else if (inlined) learned = av.no_inline.insert({&chunk, site_pc}).second;
         else if (int_guard) learned = av.nonarrow.insert(gpc).second;
         else if (evar >= 0) learned = av.phis.insert({gpc, static_cast<uint32_t>(evar)}).second;

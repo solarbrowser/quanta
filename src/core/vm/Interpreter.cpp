@@ -8012,6 +8012,16 @@ QUANTA_HANDLER Value h_CallViaFunctionCallRec(HANDLER_PARAMS) {
     [[clang::musttail]] return h_gen_CallViaFunctionCall(f, pc, acc, regs, code);
 }
 
+QUANTA_HANDLER Value h_gen_CallViaFunctionApply(HANDLER_PARAMS);
+
+// `fn.apply(this, arguments)` with the frame's own arguments, as a call site the profile phase listens to: the function called is the receiver of `apply`.
+QUANTA_HANDLER Value h_CallViaFunctionApplyRec(HANDLER_PARAMS) {
+    if (UNLIKELY(f.chunk->inline_state & kInlineRecordCalls) && f.feedback_rooted && regs[code[pc + 1]].is_function() &&
+        regs[code[pc + 2] + 1].is_vm_tdz_sentinel())
+        note_call(*f.chunk, pc, regs[code[pc + 1]].as_function(), f.owner);
+    [[clang::musttail]] return h_gen_CallViaFunctionApply(f, pc, acc, regs, code);
+}
+
 QUANTA_HANDLER Value h_gen_CallViaFunctionCall(HANDLER_PARAMS) {
     const BytecodeChunk& chunk = *f.chunk;
     Context& ctx = *f.ctx;
@@ -11543,6 +11553,7 @@ constexpr std::array<Handler, 256> make_handler_table() {
     t[static_cast<uint8_t>(Op::CallViaFunctionCall)] = &h_gen_CallViaFunctionCall;
     if (g_stackless_osr_budget != INT32_MAX) t[static_cast<uint8_t>(Op::CallViaFunctionCall)] = &h_CallViaFunctionCallRec;
     t[static_cast<uint8_t>(Op::CallViaFunctionApply)] = &h_gen_CallViaFunctionApply;
+    if (g_stackless_osr_budget != INT32_MAX) t[static_cast<uint8_t>(Op::CallViaFunctionApply)] = &h_CallViaFunctionApplyRec;
     t[static_cast<uint8_t>(Op::Construct)] = &h_ConstructLean;
     if (g_stackless_osr_budget != INT32_MAX) t[static_cast<uint8_t>(Op::Construct)] = &h_ConstructLeanRec;
     t[static_cast<uint8_t>(Op::CallSpread)] = &h_gen_CallSpread;

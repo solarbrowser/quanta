@@ -220,6 +220,7 @@ struct Func {
     int32_t entry_state = -1;            // that state
     uint32_t params = 0;
     uint32_t argc = 0;                   // how many arguments the call passes (what `arguments.length` is here)
+    int32_t args_var = -1;               // a body that passes its own arguments on (`f.apply(this, arguments)`): the first of argc variables holding them
     std::vector<std::pair<uint32_t, Function*>> cand;   // call pc -> what the feedback says it calls (and the tier may inline)
     std::vector<std::pair<uint32_t, int32_t>> sites;          // call pc -> the inlined instance
     struct PolySite {                                         // a call with several callees, told apart by identity checks
@@ -424,6 +425,8 @@ struct Config {
     uint32_t inline_total = 1500;      // all the callees of one unit together
     bool inline_new = true;            // QUANTA_OPT_INLINE_NEW=0: `new F` always calls helper_new_object
     bool inline_instanceof = true;     // QUANTA_OPT_INSTANCEOF=0: `instanceof` always calls the runtime
+    bool inline_apply = true;          // QUANTA_OPT_INLINE_APPLY=0: `f.apply(this, arguments)` in an inlined callee is not inlined
+    bool strict_any = true;            // QUANTA_OPT_STRICT_ANY=0: `===` assumes numbers unless one side is undefined, null or a boolean
     bool inline_charcode = true;       // QUANTA_OPT_CHARCODE=0: s.charCodeAt(i) always calls the helper
     uint32_t tiny_insns = 16;          // QUANTA_OPT_TINY: a callee this small may still go in once the unit's budgets are spent, up to twice them (a call costs more than its body)
     uint32_t hoist_mask = 15;         // QUANTA_OPT_HOIST_MASK: which kinds are moved out of loops (1 object and array checks, 2 number checks and index conversions, 4 loads of variables, 8 arithmetic)
@@ -537,6 +540,8 @@ inline void config_init() {
         if (const char* e = std::getenv("QUANTA_OPT_TOTAL")) c.inline_total = static_cast<uint32_t>(std::atoi(e));
         if (const char* e = std::getenv("QUANTA_OPT_CHARCODE")) c.inline_charcode = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_INSTANCEOF")) c.inline_instanceof = e[0] != '0';
+        if (const char* e = std::getenv("QUANTA_OPT_INLINE_APPLY")) c.inline_apply = e[0] != '0';
+        if (const char* e = std::getenv("QUANTA_OPT_STRICT_ANY")) c.strict_any = e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_INLINE_NEW")) c.inline_new = e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_TINY")) c.tiny_insns = static_cast<uint32_t>(std::atoi(e));
         if (const char* e = std::getenv("QUANTA_OPT_VARS")) c.inline_vars = static_cast<uint32_t>(std::atoi(e));
@@ -679,6 +684,7 @@ private:
             out.push_back(static_cast<uint32_t>(fn.fn_var));
             if (fn.env_var >= 0) out.push_back(static_cast<uint32_t>(fn.env_var));
             if (fn.cur_env_var >= 0) out.push_back(static_cast<uint32_t>(fn.cur_env_var));
+            if (fn.args_var >= 0) for (uint32_t a = 0; a < fn.argc; a++) out.push_back(static_cast<uint32_t>(fn.args_var) + a);
             pc = fn.call_pc + fn.call_len;
             fi = fn.parent;
         }
@@ -716,6 +722,18 @@ private:
     int32_t site_of(int32_t fi, uint32_t pc) const {
         for (auto& [p, c] : g_.funcs[fi].sites) if (p == pc) return c;
         return -1;
+    }
+    // Whether `in` (a CallViaFunctionApply of function `fi`) is `f.apply(t, arguments)` with the frame's own arguments (the marker stored just before it), in an
+    // inlined callee whose arguments the unit holds: then it is a call of f with those arguments.
+    bool frame_apply(int32_t fi, const Insn& in) const {
+        const Func& fn = g_.funcs[fi];
+        if (fi == 0 || fn.args_var < 0 || !config().inline_apply) return false;
+        const int32_t i = fn.insn_at[in.pc];
+        if (i < 2) return false;
+        const uint8_t* code = fn.chunk->code.data();
+        const Insn& st = fn.insns[i - 1];
+        const Insn& mk = fn.insns[i - 2];
+        return static_cast<Op>(st.op) == Op::Star && static_cast<Op>(mk.op) == Op::LdaFrameArgsMarker && code[st.pc + 1] == static_cast<uint8_t>(code[in.pc + 2] + 1);
     }
     uint32_t inline_insns_ = 0, inline_vars_ = 0;
     struct IterPending { int32_t arr, idx; uint32_t pc, next_r; };
@@ -1604,12 +1622,24 @@ inline bool Builder::translate_fast(const Insn& in, bool& ended) {
             return v.is_undefined() || v.is_null();
         };
         int32_t a, b;
-        if (number_operands(l, rr, a, b)) {
-            set(acc(), emit(eq ? K::EqF : K::NeF, Rep::Bool, a, b));
-            return true;
-        }
         if (is_id_const(l) || is_id_const(rr)) {
             set(acc(), emit(eq ? K::EqTag : K::NeTag, Rep::Bool, tagged(l), tagged(rr)));
+            return true;
+        }
+        // Numbers are assumed only where one side is one already: the interpreter does not say what it compared (its quick path takes anything but two strings),
+        // and an object or `undefined` met where a number was assumed would cost the unit. Otherwise the comparison takes any two values, and leaves only for two strings.
+        auto known_num = [&](int32_t x) { const Node& nd = g_.n[resolve(x)]; return nd.rep == Rep::F64 || nd.rep == Rep::I32; };
+        if (config().strict_any && !known_num(l) && !known_num(rr)) {
+            set(acc(), guarded(eq ? K::EqTag : K::NeTag, Rep::Bool, tagged(l), tagged(rr), 1));
+            return true;
+        }
+        if (config().strict_any && (!known_num(l) || !known_num(rr))) {
+            // One side a number: the other is compared as it is (an undefined, an object or a string is simply not equal to it).
+            set(acc(), guarded(eq ? K::EqTag : K::NeTag, Rep::Bool, tagged(l), tagged(rr), 1));
+            return true;
+        }
+        if (number_operands(l, rr, a, b)) {
+            set(acc(), emit(eq ? K::EqF : K::NeF, Rep::Bool, a, b));
             return true;
         }
         return false;
@@ -2322,6 +2352,30 @@ inline bool Builder::translate_fast(const Insn& in, bool& ended) {
         }
         return true;
     }
+    case Op::LdaFrameArgsMarker: {
+        // The marker that stands for the frame's own arguments (the next CallViaFunctionApply reads them): an inlined callee whose arguments the unit holds keeps it as a
+        // value, which a deoptimization writes back as it is, to a frame rebuilt with those arguments.
+        if (cf_ == 0 || F().args_var < 0) return false;
+        set(acc(), const_of(Value::vm_tdz_sentinel()));
+        return true;
+    }
+    case Op::CallViaFunctionApply: {
+        if (cf_ == 0 || !frame_apply(cf_, in)) return false;
+        const int32_t callee = site_of(cf_, pc);
+        if (callee < 0) return false;
+        // (the arguments register still holds the marker: nothing between them wrote it)
+        const uint32_t ar = F().var_base + code[pc + 2] + 1;
+        if (ar >= F().acc_var) return false;
+        const Node& an = g_.n[resolve(value(ar))];
+        if (an.op != K::ConstTagged || an.imm != std::bit_cast<uint64_t>(Value::vm_tdz_sentinel())) return false;
+        if (!inline_enter(in, callee, ended)) {
+            if (!g_.failed_site.first) g_.failed_site = {F().chunk, pc};
+            fail("an inlined call could not be entered");
+            g_.b[cb_].term.kind = T::Bail;
+            ended = true;
+        }
+        return true;
+    }
     case Op::CallViaFunctionCall: {
         const int32_t callee = site_of(cf_, pc);
         if (callee < 0) {
@@ -2566,6 +2620,7 @@ inline std::vector<int32_t> Builder::compute_rpo() {
 // stackless (so a deoptimization can rebuild its frame) or that is a leaf (so a deoptimization can leave through the call).
 // One target is inlined behind an identity check; several are told apart by a chain of checks.
 inline bool via_call_pristine_in(const BytecodeChunk& chunk, uint32_t pc, const Value& target);
+inline bool via_apply_pristine_in(const BytecodeChunk& chunk, uint32_t pc, const Value& target);
 
 inline bool Builder::inline_targets(int32_t fi, const Insn& in, std::vector<Function*>& out) {
     auto no = [&](int why) {
@@ -2593,7 +2648,8 @@ inline bool Builder::inline_targets(int32_t fi, const Insn& in, std::vector<Func
     for (const auto& cs : fb->call_sites) {
         if (cs.pc != in.pc) continue;
         const bool construct = static_cast<Op>(in.op) == Op::Construct;
-        if (cs.mega || cs.n == 0 || cs.n > config().poly_max || (construct && cs.n != 1)) return no(4);
+        const bool apply = static_cast<Op>(in.op) == Op::CallViaFunctionApply;
+        if (cs.mega || cs.n == 0 || cs.n > config().poly_max || ((construct || apply) && cs.n != 1)) return no(4);
         uint32_t poly_total = 0;
         for (uint8_t t = 0; t < cs.n; t++) {
             Function* fn = cs.fns[t];
@@ -2646,7 +2702,9 @@ inline bool Builder::inline_targets(int32_t fi, const Insn& in, std::vector<Func
             const bool strict = (v & kInlineLeaf) ? (fn->is_strict() || exe->fast_strict) : (v & kInlineStrict) != 0;
             if (!(v & kInlineLeaf) && g_.frame->ctx->is_strict_mode() != strict && !(config().mixed_strict && mixed_strict_ok(c))) return no(9);
             // A sloppy body that reads `this` boxes a primitive receiver: only a method call can promise an object.
-            if (!strict && c.uses_this && static_cast<Op>(in.op) != Op::CallResolved && static_cast<Op>(in.op) != Op::CallViaFunctionCall) return no(10);
+            if (!strict && c.uses_this && static_cast<Op>(in.op) != Op::CallResolved && static_cast<Op>(in.op) != Op::CallViaFunctionCall && !apply) return no(10);
+            // `fn.apply(t, arguments)` likewise, while `apply` is Function.prototype.apply.
+            if (apply && !via_apply_pristine_in(*P.chunk, in.pc, Value(fn))) return no(14);
             // `fn.call(...)` is the call of fn only while `call` is still Function.prototype.call (the unit checks that again: the epochs and fn's shape).
             if (static_cast<Op>(in.op) == Op::CallViaFunctionCall && !via_call_pristine_in(*P.chunk, in.pc, Value(fn))) return no(14);
             uint32_t n = 0;
@@ -3266,12 +3324,32 @@ inline int32_t Builder::make_instance(int32_t fi, const Insn& call, Function* ta
     // A body that opens block scopes but has no call environment of its own (its bindings are all in blocks): it runs in the scope its function captured, and its blocks are made inside it.
     const bool block_callee = !g_.native_thunk && !env_callee && !is_ctor && c.env_mode && c.env && !c.env->loop_envs.empty() && config().callee_envmode;
     const uint32_t nextra = (env_callee || block_callee) ? 5 : 3;      // (registers, the accumulator, `this`, the function, and for an environment-mode callee its environment)
+    // The arguments the call passes, kept in variables of their own when the body passes them on (`f.apply(this, arguments)`): the inlined call of f takes them,
+    // and a deoptimization rebuilds the frame with them.
+    uint32_t call_argc = 0;
+    {
+        const uint8_t* pcode = g_.funcs[fi].chunk->code.data();
+        switch (static_cast<Op>(call.op)) {
+        case Op::Call: case Op::Construct: call_argc = pcode[call.pc + 3]; break;
+        case Op::CallResolved: call_argc = pcode[call.pc + 4]; break;
+        case Op::CallViaFunctionCall: call_argc = pcode[call.pc + 3] ? pcode[call.pc + 3] - 1u : 0u; break;
+        case Op::SuperCall: call_argc = pcode[call.pc + 2]; break;
+        case Op::CallViaFunctionApply: call_argc = g_.funcs[fi].argc; break;
+        default: break;
+        }
+    }
+    bool keep_args = false;
+    if (config().inline_apply && !g_.native_thunk && call_argc <= 8 && (!is_ctor || generic)) {
+        for (uint32_t at = 0; at < c.code.size(); at += 1 + static_cast<uint32_t>(op_operand_bytes(static_cast<Op>(c.code[at]))))
+            if (static_cast<Op>(c.code[at]) == Op::LdaFrameArgsMarker) { keep_args = true; break; }
+    }
+    const uint32_t nargs = keep_args ? call_argc : 0;
     {
         const uint32_t k = n <= config().tiny_insns ? 2 : 1;
-        if (inline_insns_ + n > k * config().inline_total || inline_vars_ + nregs + nextra > k * config().inline_vars) return -1;
+        if (inline_insns_ + n > k * config().inline_total || inline_vars_ + nregs + nextra + nargs > k * config().inline_vars) return -1;
     }
     inline_insns_ += n;
-    inline_vars_ += nregs + nextra;
+    inline_vars_ += nregs + nextra + nargs;
     const bool leaf = (is_ctor && !generic) || (c.inline_state & kInlineLeaf) != 0;
     const bool strict = (is_ctor && !generic) || (leaf ? (target->is_strict() || exe->fast_strict) : (c.inline_state & kInlineStrict) != 0);
 
@@ -3285,6 +3363,8 @@ inline int32_t Builder::make_instance(int32_t fi, const Insn& call, Function* ta
     f.fn_var = static_cast<int32_t>(f.acc_var + 2);
     if (env_callee) f.env_var = static_cast<int32_t>(f.acc_var + 3);
     if (env_callee || block_callee) f.cur_env_var = static_cast<int32_t>(f.acc_var + 4);
+    if (keep_args) f.args_var = static_cast<int32_t>(f.var_base + nregs + nextra);
+    f.argc = call_argc;
     f.call_pc = call.pc;
     f.call_len = call.len;
     f.cont_block = g_.funcs[fi].block_at[call.pc + call.len];
@@ -3316,7 +3396,7 @@ inline int32_t Builder::make_instance(int32_t fi, const Insn& call, Function* ta
             g_.ctors.push_back(plan);
         }
     }
-    g_.nvars += nregs + nextra;
+    g_.nvars += nregs + nextra + nargs;
     g_.funcs.push_back(std::move(f));
     const int32_t ci = static_cast<int32_t>(g_.funcs.size() - 1);
     const size_t first = g_.b.size();
@@ -3469,17 +3549,20 @@ inline bool Builder::poly_dispatch(int32_t site, int32_t t, bool& ended) {
 inline bool Builder::inline_define(const Insn& in, int32_t ci, int32_t fv_in, bool guard) {
     const uint8_t* code = F().chunk->code.data();
     const Op op = static_cast<Op>(in.op);
-    const bool via = op == Op::CallViaFunctionCall;
+    const bool apply = op == Op::CallViaFunctionApply;
+    const bool via = op == Op::CallViaFunctionCall || apply;
     const bool resolved = op == Op::CallResolved || via;
     const bool construct = op == Op::Construct;
     const bool is_super = op == Op::SuperCall;
     const uint32_t callee_r = is_super ? 0 : F().var_base + code[in.pc + 1];
     // `fn.call(thisArg, a, b)`: the receiver is the first of the registers from `start`, the arguments the ones after it.
-    if (via && code[in.pc + 3] == 0) return false;
-    const uint32_t this_r = via ? F().var_base + code[in.pc + 2] : resolved ? F().var_base + code[in.pc + 2] : 0;
-    const uint32_t start = is_super ? F().var_base + code[in.pc + 1] : via ? this_r + 1 : F().var_base + code[in.pc + (resolved ? 3 : 2)];
-    const uint32_t argc = is_super ? code[in.pc + 2] : via ? code[in.pc + 3] - 1u : code[in.pc + (resolved ? 4 : 3)];
-    if ((!is_super && callee_r >= F().acc_var) || (resolved && this_r >= F().acc_var) || start + argc > F().acc_var) return false;
+    if (op == Op::CallViaFunctionCall && code[in.pc + 3] == 0) return false;
+    // `fn.apply(thisArg, arguments)`: the receiver is the register at `start`; the arguments are the ones this function was called with (see frame_apply).
+    if (apply && (!frame_apply(cf_, in) || F().args_var < 0)) return false;
+    const uint32_t this_r = resolved ? F().var_base + code[in.pc + 2] : 0;
+    const uint32_t start = apply ? static_cast<uint32_t>(F().args_var) : is_super ? F().var_base + code[in.pc + 1] : via ? this_r + 1 : F().var_base + code[in.pc + (resolved ? 3 : 2)];
+    const uint32_t argc = apply ? F().argc : is_super ? code[in.pc + 2] : via ? code[in.pc + 3] - 1u : code[in.pc + (resolved ? 4 : 3)];
+    if ((!is_super && callee_r >= F().acc_var) || (resolved && this_r >= F().acc_var) || (!apply && start + argc > F().acc_var)) return false;
     const Func C = g_.funcs[ci];
     const int32_t fv = fv_in >= 0 ? fv_in : is_super ? const_of(Value(C.fnp)) : tagged(value(callee_r));
     int32_t entry_state;
@@ -3493,7 +3576,7 @@ inline bool Builder::inline_define(const Insn& in, int32_t ci, int32_t fv_in, bo
         entry_state = snapshot();
     }
     if (via) {
-        // `call` is still the real Function.prototype.call for this function: nothing about it changed (the epochs), and the function's own shape is the one the
+        // `call` (or `apply`) is still the real Function.prototype one for this function: nothing about it changed (the epochs), and the function's own shape is the one the
         // check was made for (an own property called `call` would be found first).
         epoch_guard(0, Object::proto_epoch());
         epoch_guard(1, Object::descriptor_epoch());
@@ -3541,6 +3624,10 @@ inline bool Builder::inline_define(const Insn& in, int32_t ci, int32_t fv_in, bo
     g_.funcs[ci].argc = argc;
     const uint32_t copy = std::min<uint32_t>(C.params, argc);
     for (uint32_t i = 0; i < C.nregs; i++) set(C.var_base + i, i < copy ? value(start + i) : undef);
+    if (C.args_var >= 0) {
+        if (C.argc != argc) return false;
+        for (uint32_t i = 0; i < argc; i++) set(static_cast<uint32_t>(C.args_var) + i, value(start + i));
+    }
     set(C.acc_var, undef);
     set(static_cast<uint32_t>(C.this_var), thisv);
     set(static_cast<uint32_t>(C.fn_var), fv);
@@ -3608,7 +3695,7 @@ inline bool Builder::setup_func(int32_t fi, size_t max_insns) {
     if (config().inl && g_.frame) {
         for (const Insn& in : F().insns) {
             const Op op = static_cast<Op>(in.op);
-            if (op != Op::Call && op != Op::CallResolved && op != Op::Construct && op != Op::CallViaFunctionCall) continue;
+            if (op != Op::Call && op != Op::CallResolved && op != Op::Construct && op != Op::CallViaFunctionCall && !(op == Op::CallViaFunctionApply && frame_apply(fi, in))) continue;
             if (F().ctor) continue;        // a constructor that is inlined stays free of calls
             std::vector<Function*> ts;
             if (inline_targets(fi, in, ts)) for (Function* t : ts) F().cand.push_back({in.pc, t});
@@ -5406,6 +5493,27 @@ inline bool via_call_pristine_in(const BytecodeChunk& chunk, uint32_t pc, const 
         if (pe.receiver_shape == rs && pe.prototype == p0 && pe.proto_epoch == pep)
             return pe.from_descriptor && pe.desc_epoch == Object::descriptor_epoch() && pe.cached_value.is_function() &&
                    pe.cached_value.as_function() == ObjectFactory::get_pristine_function_call();
+    }
+    return false;
+}
+
+// Whether `target.apply` at the CallViaFunctionApply of `pc` is still Function.prototype.apply, from what the site has cached (h_gen_CallViaFunctionApply's test).
+inline bool via_apply_pristine_in(const BytecodeChunk& chunk, uint32_t pc, const Value& target) {
+    if (!target.is_function()) return false;
+    const uint8_t* code = chunk.code.data();
+    const uint32_t fb_idx = read_u16(code, pc + 3);
+    if (fb_idx >= chunk.feedback.size()) return false;
+    const FeedbackBody& fb = chunk.feedback[fb_idx].read();
+    Object* obj = target.as_object();
+    if (fb.proto_mega || obj->has_any_descriptor_override()) return false;
+    Shape* rs = obj->get_shape();
+    Object* p0 = obj->get_prototype();
+    const uint64_t pep = Object::proto_epoch();
+    for (uint8_t k = 0; k < fb.proto_count; k++) {
+        const FeedbackSlot::ProtoEntry& pe = fb.proto_entries[k];
+        if (pe.receiver_shape == rs && pe.prototype == p0 && pe.proto_epoch == pep)
+            return pe.from_descriptor && pe.desc_epoch == Object::descriptor_epoch() && pe.cached_value.is_function() &&
+                   pe.cached_value.as_function() == ObjectFactory::get_pristine_function_apply();
     }
     return false;
 }
@@ -8001,6 +8109,53 @@ inline void Emitter::emit_node(int32_t id) {
         const Reg a = use_g(n.a, RAX);
         const Reg b = use_g(n.b, RCX);
         const Reg d = def_g(id, RDX);
+        if (n.aux & 1) {
+            // `===` of two values of any kind: the same bits are equal (but NaN), +0 and -0 are, two strings (or BigInts) with other cells leave for the interpreter
+            // (the speculation was that none come here), anything else is not.
+            const uint32_t want = n.op == K::EqTag ? 1u : 0u;
+            Label& diff = new_label();
+            Label& yes = new_label();
+            Label& no = new_label();
+            Label& done = new_label();
+            a_.cmp(a, b);
+            a_.jcc(CC_NE, diff);
+            a_.mov(R11, a);
+            a_.shr_imm(R11, 48);
+            a_.cmp32_imm(R11, kTopNaN);
+            a_.jcc(CC_E, no);
+            a_.cmp32_imm(R11, 0xFFF0);
+            a_.jcc(CC_B, yes);
+            a_.mov_imm64(R11, 0xFFF0000000000000ull);                                  // -Infinity; above it, a NaN that was not made canonical
+            a_.cmp(a, R11);
+            a_.jcc(CC_NE, no);
+            a_.jmp(yes);
+            a_.bind(diff);
+            a_.mov(R11, a);
+            a_.or_(R11, b);
+            a_.shl_imm(R11, 1);
+            a_.test(R11, R11);
+            a_.jcc(CC_E, yes);                                                          // +0 and -0
+            a_.mov(R11, a);
+            a_.xor_(R11, b);
+            a_.shr_imm(R11, 48);
+            a_.test(R11, R11);
+            a_.jcc(CC_NE, no);                                                          // of two kinds
+            a_.mov(R11, a);
+            a_.shr_imm(R11, 48);
+            a_.cmp32_imm(R11, kTopString);
+            a_.jcc(CC_E, deopt_label(n.state));
+            a_.cmp32_imm(R11, kTopBigInt);
+            a_.jcc(CC_E, deopt_label(n.state));
+            a_.bind(no);
+            a_.mov_imm32(RAX, 1u - want);
+            a_.jmp(done);
+            a_.bind(yes);
+            a_.mov_imm32(RAX, want);
+            a_.bind(done);
+            if (d != RAX) a_.mov32(d, RAX);
+            commit_g(id, d);
+            return;
+        }
         a_.cmp(a, b);
         a_.mov_imm32(RAX, 0);
         a_.setcc(n.op == K::EqTag ? CC_E : CC_NE, RAX);
@@ -10503,7 +10658,7 @@ inline bool has_calls(const BytecodeChunk& chunk) {
     for (uint32_t pc = 0; pc < chunk.code.size();) {
         if (chunk.code[pc] >= static_cast<uint8_t>(Op::kCount)) return false;
         const Op op = static_cast<Op>(chunk.code[pc]);
-        if (op == Op::Call || op == Op::CallResolved || op == Op::Construct || op == Op::CallViaFunctionCall) return true;
+        if (op == Op::Call || op == Op::CallResolved || op == Op::Construct || op == Op::CallViaFunctionCall || op == Op::CallViaFunctionApply) return true;
         pc += 1 + static_cast<uint32_t>(op_operand_bytes(op));
     }
     return false;
@@ -10701,7 +10856,7 @@ inline bool compile(const BytecodeChunk& chunk, uint32_t pc, const Frame* peek, 
             const Func& fn = g.funcs[k];
             if (fn.fnp) unit.inl_keep.push_back(fn.fnp);
             if (fn.gbody) unit.inl_keep.push_back(fn.gbody);
-            unit.inl[k] = {fn.chunk, fn.parent, fn.var_base, fn.nregs, fn.call_pc, fn.call_len, fn.gctor, fn.gbody, fn.env_var >= 0, fn.cur_env_var >= 0};
+            unit.inl[k] = {fn.chunk, fn.parent, fn.var_base, fn.nregs, fn.call_pc, fn.call_len, fn.gctor, fn.gbody, fn.env_var >= 0, fn.cur_env_var >= 0, fn.args_var, fn.argc};
         }
         unit.inl_states.resize(g.states.size());
         for (size_t k = 0; k < g.states.size(); k++) {

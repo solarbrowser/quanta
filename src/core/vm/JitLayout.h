@@ -197,6 +197,8 @@ struct JitCode {
             Function* body = nullptr; // (a forwarding constructor) the method whose body this frame runs
             bool env = false;         // an environment-mode callee: the environment it runs in was made by the unit, and sits (as the bits of its address) in the variable after the function's
             bool cur_env = false;     // it runs with block scopes the unit made: the environment open at a deoptimization is in the variable after the environment's
+            int32_t args_var = -1;    // a body that passes its arguments on (`f.apply(this, arguments)`): the first of argc variables holding the arguments it was called with
+            uint32_t argc = 0;
         };
         // What an inlined `new` allocates (helper_new_object): the object takes its final shape at once.
         struct NewDesc {
