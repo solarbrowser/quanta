@@ -129,6 +129,7 @@ enum class K : uint8_t {
     CheckIterArray,       // Ptr a: deopt unless it is a dense array that for-of walks by index (the array iteration protector is intact)
     FnEnv,                // Tagged a (a function) -> Tagged: the bits of the environment it captured; deopt when it captured none
     FrameOp,              // aux: the opcode, imm: its operand; a scope or closure instruction of the root, done on the frame itself (nothing in registers is touched)
+    CheckKey,             // Tagged a: deopt unless it is a flat string whose bytes are those of g_.keys[aux] (1 to 16 of them)
 };
 
 struct Node {
@@ -280,6 +281,8 @@ struct Graph {
     // (kind 0 a slot of a holder, 1 a value the site has cached, 2 absent: undefined).
     struct ProtoPoly { uint8_t n = 0; uint64_t word[4] = {}; uint64_t proto[4] = {}; uint8_t kind[4] = {}; uint64_t holder[4] = {}; uint32_t slot[4] = {}; uint64_t value[4] = {}; };
     std::vector<ProtoPoly> proto_polys;
+    struct KeyBytes { uint32_t len; uint64_t q1, q2; };
+    std::vector<KeyBytes> keys;          // the keys CheckKey compares with
     std::vector<State> states;
     std::vector<int32_t> entries;        // synthetic entry blocks
     std::vector<int32_t> rpo;
@@ -296,7 +299,7 @@ struct Graph {
 
 inline const char* kname(K k) {
     static const char* names[] = {
-        "ConstTagged", "ConstF64", "ConstBool", "ConstI32", "LoadReg", "LoadAcc", "Phi", "ToNum", "ToTagged", "ToBool", "CheckNum", "BoxF64", "BoxBool", "ToI32", "I32ToF64", "U32ToF64", "AddF", "SubF", "MulF", "DivF", "NegF", "AndI", "OrI", "XorI", "ShlI", "SarI", "ShrI", "NotI", "LtF", "GtF", "LeF", "GeF", "EqF", "NeF", "EqTag", "NeTag", "NotBool", "Truthy", "TruthyF", "NotTdz", "StoreReg", "StoreAcc", "Step", "StepExit", "Poll", "CheckObj", "CheckShape", "LoadSlot", "StoreSlot", "CheckDense", "ToIndex", "LoadElem", "StoreElem", "ArrayLen", "ModF", "LoadThis", "LoadEnv", "StoreEnv", "NonNegI32", "CheckFn", "CheckProto", "CheckEpoch", "LoadHolder", "LoadPoly", "CheckNotNullish", "IsFn", "Trap", "CheckBits", "MathF", "CallNative", "NewLiteral", "NewObject", "IsNullish", "LoadLookup", "LoadTyped", "StoreTyped", "Rt", "CallFn", "AddI", "SubI", "MulI", "CheckI32", "CmpI", "NewArray", "LoadProtoPoly", "CheckDenseSt", "NewArrayConst", "DefineElem", "CheckLookupRes", "StoreLookup", "CheckPlainElems", "LoadElemPlain", "StoreElemPlain", "StoreTrans", "NewEnv", "NewClosure", "NewBlockEnv", "AdvanceEnv", "EnvOuter", "IterElem", "IsIterDone", "LoadEnvName", "InitEnvName", "StoreEnvName", "IsNum", "CheckIterArray", "FnEnv", "FrameOp"};
+        "ConstTagged", "ConstF64", "ConstBool", "ConstI32", "LoadReg", "LoadAcc", "Phi", "ToNum", "ToTagged", "ToBool", "CheckNum", "BoxF64", "BoxBool", "ToI32", "I32ToF64", "U32ToF64", "AddF", "SubF", "MulF", "DivF", "NegF", "AndI", "OrI", "XorI", "ShlI", "SarI", "ShrI", "NotI", "LtF", "GtF", "LeF", "GeF", "EqF", "NeF", "EqTag", "NeTag", "NotBool", "Truthy", "TruthyF", "NotTdz", "StoreReg", "StoreAcc", "Step", "StepExit", "Poll", "CheckObj", "CheckShape", "LoadSlot", "StoreSlot", "CheckDense", "ToIndex", "LoadElem", "StoreElem", "ArrayLen", "ModF", "LoadThis", "LoadEnv", "StoreEnv", "NonNegI32", "CheckFn", "CheckProto", "CheckEpoch", "LoadHolder", "LoadPoly", "CheckNotNullish", "IsFn", "Trap", "CheckBits", "MathF", "CallNative", "NewLiteral", "NewObject", "IsNullish", "LoadLookup", "LoadTyped", "StoreTyped", "Rt", "CallFn", "AddI", "SubI", "MulI", "CheckI32", "CmpI", "NewArray", "LoadProtoPoly", "CheckDenseSt", "NewArrayConst", "DefineElem", "CheckLookupRes", "StoreLookup", "CheckPlainElems", "LoadElemPlain", "StoreElemPlain", "StoreTrans", "NewEnv", "NewClosure", "NewBlockEnv", "AdvanceEnv", "EnvOuter", "IterElem", "IsIterDone", "LoadEnvName", "InitEnvName", "StoreEnvName", "IsNum", "CheckIterArray", "FnEnv", "FrameOp", "CheckKey"};
     return names[static_cast<int>(k)];
 }
 inline const char* rname(Rep r) {
@@ -309,7 +312,7 @@ inline bool is_pure_removable(K k) {
     case K::CheckNum: case K::ToI32: case K::NotTdz:      // guards stay even when their value is unused
     case K::StoreSlot: case K::StoreElem: case K::CheckObj: case K::CheckShape: case K::CheckDense:
     case K::ToIndex: case K::LoadElem: case K::LoadThis: case K::LoadEnv: case K::StoreEnv: case K::NonNegI32: case K::CheckFn: case K::CheckProto: case K::CheckEpoch: case K::Trap: case K::CheckNotNullish:
-    case K::CallNative: case K::CheckBits: case K::CallFn: case K::Rt: case K::LoadTyped: case K::StoreTyped: case K::CheckI32: case K::DefineElem: case K::CheckDenseSt:
+    case K::CallNative: case K::CheckBits: case K::CheckKey: case K::CallFn: case K::Rt: case K::LoadTyped: case K::StoreTyped: case K::CheckI32: case K::DefineElem: case K::CheckDenseSt:
     case K::CheckLookupRes: case K::StoreLookup: case K::CheckPlainElems: case K::LoadElemPlain: case K::StoreElemPlain: case K::StoreTrans: case K::IterElem: case K::CheckIterArray: case K::LoadEnvName: case K::InitEnvName: case K::StoreEnvName: case K::FrameOp:
         return false;
     default: return true;
@@ -353,6 +356,26 @@ inline Avoid& deopt_feedback(const BytecodeChunk& chunk) {
 }
 
 // What an optimized unit's entry function returns.
+// The two words a key of 1 to 16 bytes is compared by, which between them hold every byte: 8 to 16 bytes, the first eight and the last eight; 4 to 7, the first
+// four and the last four; 1 to 3, the first byte, and the last byte with the middle one above it. The generated code computes the same from the key's cell.
+inline void keyed_key_words(const char* d, size_t n, uint64_t& q1, uint64_t& q2) noexcept {
+    if (n >= 8) { std::memcpy(&q1, d, 8); std::memcpy(&q2, d + n - 8, 8); return; }
+    if (n >= 4) { uint32_t a, b; std::memcpy(&a, d, 4); std::memcpy(&b, d + n - 4, 4); q1 = a; q2 = b; return; }
+    q1 = static_cast<uint8_t>(d[0]);
+    q2 = static_cast<uint64_t>(static_cast<uint8_t>(d[n - 1])) | static_cast<uint64_t>(static_cast<uint8_t>(d[n >> 1])) << 8;
+}
+// Where a flat string's bytes are, for the generated code (String::jit_flat_layout); off when the layout is not the one it reads.
+struct KeyIcLayout { bool on = false; uint32_t flags_offset = 0; uint8_t cons_bit = 0; };
+inline const KeyIcLayout& keyic_layout() noexcept {
+    static const KeyIcLayout l = [] {
+        KeyIcLayout r;
+        const char* env = std::getenv("QUANTA_OPT_KEYIC");
+        if (env && env[0] == '0') return r;
+        r.on = String::jit_flat_layout(r.flags_offset, r.cons_bit);
+        return r;
+    }();
+    return l;
+}
 constexpr uint32_t kRtBinary = 0, kRtTypeof = 1, kRtGetNamed = 2, kRtSetNamed = 3, kRtGetSuper = 4, kRtGetKeyed = 5, kRtRegExp = 6, kRtNewObject = 7, kRtArgLength = 8, kRtIterClose = 9, kRtSetKeyed = 10;
 constexpr uint64_t kStatusFinished = 0, kStatusRethrow = 1, kStatusResume = 2, kStatusDeopt = 3;
 constexpr uint64_t kStatusThrew = 4;      // (a native unit) it finished with an exception pending in the context
@@ -401,6 +424,7 @@ struct Config {
     bool fallback_every = false;      // QUANTA_OPT_FALLBACK=2: every inlined call is built so (a test mode)
     bool fallback = true;             // QUANTA_OPT_FALLBACK=0: an inlined call whose callee is none of those inlined leaves the unit
     bool proto_poly = true;           // QUANTA_OPT_PROTOPOLY=0: a method read of several receiver shapes goes through the runtime
+    bool unwrap_call = true;          // QUANTA_OPT_UNWRAPCALL=0: a call of Function.prototype.call known to the unit is made to call itself
     bool set_transition_rt = true;    // QUANTA_OPT_SETRT=0: a store site that adds and overwrites is compiled on its first entry
     bool leaf = true;                 // QUANTA_OPT_LEAF=0: a unit that only reads is entered like any other
     bool gctor = true;                // QUANTA_OPT_GCTOR=0: a constructor of no plan is not inlined
@@ -488,6 +512,7 @@ inline void config_init() {
         if (const char* e = std::getenv("QUANTA_OPT_HOIST_MASK")) c.hoist_mask = static_cast<uint32_t>(std::atoi(e));
         if (const char* e = std::getenv("QUANTA_OPT_FALLBACK")) { c.fallback = e[0] && e[0] != '0'; c.fallback_every = e[0] == '2'; }
         if (const char* e = std::getenv("QUANTA_OPT_PROTOPOLY")) c.proto_poly = e[0] && e[0] != '0';
+        if (const char* e = std::getenv("QUANTA_OPT_UNWRAPCALL")) c.unwrap_call = e[0] && e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_SETRT")) c.set_transition_rt = e[0] && e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_MIXSTRICT")) c.mixed_strict = e[0] && e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_LEAF")) c.leaf = e[0] && e[0] != '0';
@@ -1230,6 +1255,52 @@ inline bool Builder::runtime_op(const Insn& in) {
     const uint32_t kfi = read_u16(code, pc + 2);
     if (rcv >= F().acc_var || !F().chunk->ic_feedback || kfi >= F().chunk->ic_feedback->keyed_feedback.size()) return false;
     BytecodeChunk::IcFeedback& ic = *F().chunk->ic_feedback;
+    // `obj[key]` where the site has only ever read one key, found on the receiver's prototype chain (`F[name]` of a method, `fn[CALL]`): the key is checked by
+    // its bytes and the property read as GetNamed reads an inherited one, under the receiver's shape and prototype and the epochs.
+    if (const KeyedFeedback* kf = ic.keyed(kfi); kf && kf->count == 0 && !kf->mega && !kf->named_reads_mega && kf->named_reads.size() == 1 && keyic_layout().on &&
+        !(cf_ == 0 ? avoided(pc) : (avoid_ && avoid_->generic_in.count({F().chunk, pc}))) && [&] { const Node& nd = g_.n[resolve(value(rcv))]; if (nd.rep != Rep::Tagged) return false; if (nd.op != K::ConstTagged) return true; const Value cv = std::bit_cast<Value>(nd.imm);
+            // (a known object whose own properties have descriptors fails the shape guard every time: its read stays the runtime's)
+            return (cv.is_object() || cv.is_function()) && !cv.as_object()->has_any_descriptor_override(); }()) {
+        const auto& nr = *kf->named_reads[0];
+        const FeedbackBody* nb = nr.slot.peek();
+        const FeedbackBody::ProtoEntry* inh = nullptr;
+        if (nb && !nr.key.empty() && nr.key.size() <= 16 && nb->count == 0 && !nb->mega && !nb->proto_mega && nb->proto_count == 1) {
+            const FeedbackBody::ProtoEntry& pe = nb->proto_entries[0];
+            if (!pe.is_getter && !pe.absent && !pe.is_setter && pe.receiver_word && pe.prototype && pe.proto_epoch == Object::proto_epoch() &&
+                (pe.from_descriptor ? pe.desc_epoch == Object::descriptor_epoch() : pe.holder != nullptr))
+                inh = &pe;
+        }
+        if (inh) {
+            const Node& rn = g_.n[resolve(value(rcv))];
+            if (rn.op == K::ConstTagged && std::bit_cast<Value>(rn.imm).as_object()->raw_shape_word() != inh->receiver_word) inh = nullptr;     // (a known receiver of another shape)
+        }
+        if (inh && config().log) {
+            const Node& rn = g_.n[resolve(value(rcv))];
+            std::fprintf(stderr, "[opt] keyed inherited \"%s\" pc %u kfi %u recv word %llx const %d", nr.key.c_str(), pc, kfi, (unsigned long long)inh->receiver_word, rn.op == K::ConstTagged);
+            if (rn.op == K::ConstTagged) std::fprintf(stderr, " const word %llx", (unsigned long long)std::bit_cast<Value>(rn.imm).as_object()->raw_shape_word());
+            std::fprintf(stderr, "\n");
+        }
+        if (inh) {
+            Graph::KeyBytes kb{static_cast<uint32_t>(nr.key.size()), 0, 0};
+            keyed_key_words(nr.key.data(), nr.key.size(), kb.q1, kb.q2);
+            g_.keys.push_back(kb);
+            guarded(K::CheckKey, Rep::None, tagged(value(F().acc_var)), -1, static_cast<uint32_t>(g_.keys.size() - 1));
+            const bool fnrecv = (inh->receiver_word & FeedbackBody::Entry::kTypeBits) == static_cast<uint64_t>(Object::ObjectType::Function);
+            const int32_t obj = guarded(K::CheckObj, Rep::Ptr, tagged(value(rcv)), -1, fnrecv ? 3 : 0);
+            guarded(K::CheckShape, Rep::None, obj, -1, 0, inh->receiver_word);
+            guarded(K::CheckProto, Rep::None, obj, -1, 0, reinterpret_cast<uint64_t>(inh->prototype));
+            epoch_guard(0, inh->proto_epoch);
+            int32_t v;
+            if (inh->from_descriptor) {
+                epoch_guard(1, inh->desc_epoch);
+                v = const_of(inh->cached_value);
+            } else {
+                v = emit(K::LoadHolder, Rep::Tagged, -1, -1, inh->slot_index, reinterpret_cast<uint64_t>(inh->holder));
+            }
+            set(F().acc_var, v);
+            return true;
+        }
+    }
     auto d = std::make_unique<JitCode::OptUnit::RtDesc>();
     d->owner = F().gbody ? F().gbody : (F().fnp ? F().fnp : (g_.frame ? g_.frame->owner : nullptr));
     d->kf = ic.keyed(kfi);
@@ -2084,12 +2155,13 @@ inline bool Builder::translate_fast(const Insn& in, bool& ended) {
     }
     case Op::JumpIfNotNumber: {
         // The dispatch of a switch over numbers: leaves for the branch target unless the accumulator is a number.
-        const int32_t c = emit(K::NotBool, Rep::Bool, emit(K::IsNum, Rep::Bool, tagged(value(acc()))));
+        // (the test is "a number", its two ways the other way round: no negation for the branch to test)
+        const int32_t c = emit(K::IsNum, Rep::Bool, tagged(value(acc())));
         Block& B = g_.b[cb_];
         B.term.kind = T::Branch;
         B.term.cond = c;
-        B.term.t = B.succs[0];
-        B.term.f = B.succs[1];
+        B.term.t = B.succs[1];
+        B.term.f = B.succs[0];
         ended = true;
         return true;
     }
@@ -2101,13 +2173,14 @@ inline bool Builder::translate_fast(const Insn& in, bool& ended) {
             c = emit(K::NotBool, Rep::Bool, emit(K::EqTag, Rep::Bool, v, undef));
         } else {
             c = emit(K::IsNullish, Rep::Bool, v);
-            if (op == Op::JumpIfNotNullish) c = emit(K::NotBool, Rep::Bool, c);
         }
+        // (JumpIfNotNullish branches on "nullish" with its two ways the other way round: the branch can then be the comparison itself)
+        const bool flip = op == Op::JumpIfNotNullish;
         Block& B = g_.b[cb_];
         B.term.kind = T::Branch;
         B.term.cond = c;
-        B.term.t = B.succs[0];       // the branch target; the fall-through is succs[1]
-        B.term.f = B.succs[1];
+        B.term.t = B.succs[flip ? 1 : 0];       // the branch target; the fall-through is succs[1]
+        B.term.f = B.succs[flip ? 0 : 1];
         ended = true;
         return true;
     }
@@ -2839,7 +2912,23 @@ inline bool Builder::call_fn(const Insn& in) {
                     }
         std::fprintf(stderr, "\n");
     }
-    const int32_t id = guarded(K::CallFn, Rep::Tagged, calleev, thisv, argc | (construct ? 0x10u : 0u) | (root_pc << 8), 0, a0);
+    // A call of the realm's own Function.prototype.call known to the unit (a constant: the read of `.call` was compiled under the epochs) calls its receiver,
+    // with the first argument as the receiver and the rest as the arguments: the call is made to the receiver directly (`F.call.call(f, t, a, b)` is a call of f).
+    // A receiver that cannot be called is the helper's "not a function", and the unit leaves to the instruction, which throws as the native would.
+    int32_t calleef = calleev, thisf = thisv, a0f = a0;
+    uint32_t argcf = argc;
+    if (!construct && config().unwrap_call) {
+        const uint64_t call_bits = std::bit_cast<uint64_t>(Value(ObjectFactory::get_pristine_function_call()));
+        auto is_call = [&](int32_t x) { const Node& nd = g_.n[resolve(x)]; return nd.op == K::ConstTagged && nd.imm == call_bits; };
+        while (is_call(calleef)) {
+            calleef = thisf;
+            if (argcf == 0) { thisf = const_of(Value()); break; }
+            thisf = a0f;
+            argcf--;
+            if (argcf) { a0f = rest[0]; rest.erase(rest.begin()); } else a0f = const_of(Value());
+        }
+    }
+    const int32_t id = guarded(K::CallFn, Rep::Tagged, calleef, thisf, argcf | (construct ? 0x10u : 0u) | (root_pc << 8), 0, a0f);
     g_.n[id].ins = std::move(rest);
     set(acc(), id);
     return true;
@@ -4147,7 +4236,7 @@ inline void Builder::hoist_invariants() {
                 bool guard = false;
                 uint32_t cls = 0;
                 switch (nd.op) {
-                case K::CheckObj: case K::CheckDense: case K::CheckDenseSt: case K::CheckShape: case K::CheckProto: case K::CheckNotNullish: case K::CheckBits: case K::CheckFn:
+                case K::CheckObj: case K::CheckDense: case K::CheckDenseSt: case K::CheckShape: case K::CheckProto: case K::CheckNotNullish: case K::CheckBits: case K::CheckKey: case K::CheckFn:
                     movable = true; guard = true; cls = 1; break;
                 case K::LoadElem: {
                     // An element of an array nothing in the loop writes to: only with the array's own guards leaving the loop with it (the load reads the storage they vouch for).
@@ -4859,7 +4948,7 @@ inline void Builder::cse() {
         case K::AddF: case K::SubF: case K::MulF: case K::DivF: case K::NegF: case K::ModF:
         case K::AndI: case K::OrI: case K::XorI: case K::ShlI: case K::SarI: case K::ShrI: case K::NotI:
         case K::LtF: case K::GtF: case K::LeF: case K::GeF: case K::EqF: case K::NeF: case K::EqTag: case K::NeTag:
-        case K::NotBool: case K::TruthyF: case K::Truthy: case K::NotTdz: case K::CheckObj: case K::ToIndex: case K::NonNegI32: case K::CheckFn: case K::IsNullish: case K::CheckNotNullish: case K::CheckBits: case K::IsFn: case K::IsNum:
+        case K::NotBool: case K::TruthyF: case K::Truthy: case K::NotTdz: case K::CheckObj: case K::ToIndex: case K::NonNegI32: case K::CheckFn: case K::IsNullish: case K::CheckNotNullish: case K::CheckBits: case K::CheckKey: case K::IsFn: case K::IsNum:
             return 1;
         // A variable of an environment is changed only by a store to the environment or by something that runs script, which is what the binding epoch counts: a
         // store to an array's element or an object's slot cannot touch it.
@@ -5665,26 +5754,6 @@ inline QUANTA_JIT_ABI uint64_t helper_rt_getsuper(VM::Frame* f, uint64_t thisv, 
     });
 }
 // h_gen_GetKeyed as a function of values, in its order.
-// The two words a key of 1 to 16 bytes is compared by, which between them hold every byte: 8 to 16 bytes, the first eight and the last eight; 4 to 7, the first
-// four and the last four; 1 to 3, the first byte, and the last byte with the middle one above it. The generated code computes the same from the key's cell.
-inline void keyed_key_words(const char* d, size_t n, uint64_t& q1, uint64_t& q2) noexcept {
-    if (n >= 8) { std::memcpy(&q1, d, 8); std::memcpy(&q2, d + n - 8, 8); return; }
-    if (n >= 4) { uint32_t a, b; std::memcpy(&a, d, 4); std::memcpy(&b, d + n - 4, 4); q1 = a; q2 = b; return; }
-    q1 = static_cast<uint8_t>(d[0]);
-    q2 = static_cast<uint64_t>(static_cast<uint8_t>(d[n - 1])) | static_cast<uint64_t>(static_cast<uint8_t>(d[n >> 1])) << 8;
-}
-// Where a flat string's bytes are, for the generated code (String::jit_flat_layout); off when the layout is not the one it reads.
-struct KeyIcLayout { bool on = false; uint32_t flags_offset = 0; uint8_t cons_bit = 0; };
-inline const KeyIcLayout& keyic_layout() noexcept {
-    static const KeyIcLayout l = [] {
-        KeyIcLayout r;
-        const char* env = std::getenv("QUANTA_OPT_KEYIC");
-        if (env && env[0] == '0') return r;
-        r.on = String::jit_flat_layout(r.flags_offset, r.cons_bit);
-        return r;
-    }();
-    return l;
-}
 // Where a key's entry sits in a site's table; the generated code computes the same.
 inline uint32_t keyed_way_index(uint64_t q1, uint64_t q2, uint32_t len) noexcept {
     uint64_t h = ((q2 >> 3) ^ q1) + len;
@@ -7520,6 +7589,16 @@ inline void Emitter::emit_node(int32_t id) {
         return;
     }
     case K::I32ToF64: {
+        if (g_.n[n.a].op == K::ConstI32) {
+            // A constant's double is a constant: its bits in a register (or zero by itself), not a conversion at every pass.
+            const Xmm d = def_x(id, XMM0);
+            const double v = static_cast<double>(static_cast<int32_t>(g_.n[n.a].imm));
+            const uint64_t bits = std::bit_cast<uint64_t>(v);
+            if (bits == 0) a_.xorpd(d, d);
+            else { a_.mov_imm64(RCX, bits); a_.movq_to_xmm(d, RCX); }
+            commit_x(id, d);
+            return;
+        }
         const Reg s = use_g(n.a, RAX);
         const Xmm d = def_x(id, XMM0);
         a_.cvtsi2sd32(d, s);
@@ -7800,6 +7879,52 @@ inline void Emitter::emit_node(int32_t id) {
         const Reg d = def_g(id, RAX);
         if (d != RAX) a_.mov32(d, RAX);
         commit_g(id, d);
+        return;
+    }
+    case K::CheckKey: {
+        // A flat string of the key's length whose bytes are the key's, compared as keyed_key_words reads them (RCX, RDX, R11 are scratch).
+        const auto& kb = g_.keys[n.aux];
+        const KeyIcLayout& kl = keyic_layout();
+        Label& dl = deopt_label(n.state);
+        const Reg s = use_g(n.a, RAX);
+        a_.mov(RCX, s);
+        a_.shr_imm(RCX, 48);
+        a_.cmp32_imm(RCX, kTopString);
+        a_.jcc(CC_NE, dl);
+        a_.mov_imm64(RCX, 0x0000FFFFFFFFFFFFull);
+        a_.and_(RCX, s);
+        a_.test8_mem_imm(mem(RCX, static_cast<int32_t>(kl.flags_offset)), kl.cons_bit);
+        a_.jcc(CC_NE, dl);
+        a_.mov_load(RDX, mem(RCX, 8));
+        a_.cmp_imm(RDX, static_cast<int32_t>(kb.len));
+        a_.jcc(CC_NE, dl);
+        a_.mov_load(RCX, mem(RCX, 0));
+        const int32_t len = static_cast<int32_t>(kb.len);
+        if (len >= 8) {
+            a_.mov_load(RDX, mem(RCX, 0));
+            a_.mov_imm64(R11, kb.q1);
+            a_.cmp(RDX, R11);
+            a_.jcc(CC_NE, dl);
+            a_.mov_load(RDX, mem(RCX, len - 8));
+            a_.mov_imm64(R11, kb.q2);
+            a_.cmp(RDX, R11);
+            a_.jcc(CC_NE, dl);
+        } else if (len >= 4) {
+            a_.mov_load32(RDX, mem(RCX, 0));
+            a_.cmp32_imm(RDX, static_cast<int32_t>(static_cast<uint32_t>(kb.q1)));
+            a_.jcc(CC_NE, dl);
+            a_.mov_load32(RDX, mem(RCX, len - 4));
+            a_.cmp32_imm(RDX, static_cast<int32_t>(static_cast<uint32_t>(kb.q2)));
+            a_.jcc(CC_NE, dl);
+        } else {
+            const uint32_t bytes_at[3] = {static_cast<uint32_t>(kb.q1 & 0xFF), static_cast<uint32_t>((kb.q2 >> 8) & 0xFF), static_cast<uint32_t>(kb.q2 & 0xFF)};
+            const int32_t offs[3] = {0, len >> 1, len - 1};
+            for (int k = 0; k < 3; k++) {
+                a_.movzx8_load(RDX, mem(RCX, offs[k]));
+                a_.cmp32_imm(RDX, static_cast<int32_t>(bytes_at[k]));
+                a_.jcc(CC_NE, dl);
+            }
+        }
         return;
     }
     case K::CheckBits: {
@@ -9693,7 +9818,7 @@ inline void Emitter::compute_fusion() {
 #ifdef QUANTA_JIT_ARCH_A64
         const bool fusable = ck == K::CmpI || ck == K::LtF || ck == K::GtF || ck == K::LeF || ck == K::GeF || ck == K::EqF || ck == K::NeF;
 #else
-        const bool fusable = ck == K::CmpI || ck == K::LtF || ck == K::GtF || ck == K::LeF || ck == K::GeF || ck == K::EqF || ck == K::NeF || ck == K::IsNullish;
+        const bool fusable = ck == K::CmpI || ck == K::LtF || ck == K::GtF || ck == K::LeF || ck == K::GeF || ck == K::EqF || ck == K::NeF || ck == K::IsNullish || ck == K::IsNum || ck == K::TruthyF;
 #endif
         if (!fusable) continue;
         int32_t last = -1;
@@ -9747,6 +9872,35 @@ inline void Emitter::emit_term(int32_t blk, size_t layout_index) {
                     if (t.t == next_blk) { a_.jcc(CC_P, other); a_.jcc(CC_E, *blk_label_[t.f]); a_.bind(other); }
                     else { a_.jcc(CC_NE, *blk_label_[t.t]); a_.jcc(CC_P, *blk_label_[t.t]); goto_blk(t.f); }
                 }
+                return;
+            }
+            if (cn.op == K::TruthyF) {
+                // True unless zero or NaN: unordered (PF) is false, equal to zero (ZF) is false.
+                const Xmm a = use_x(cn.a, XMM0);
+                a_.xorpd(XMM1, XMM1);
+                a_.ucomisd(a, XMM1);
+                a_.jcc(CC_P, *blk_label_[t.f]);
+                if (t.t == next_blk) a_.jcc(CC_E, *blk_label_[t.f]);
+                else { a_.jcc(CC_NE, *blk_label_[t.t]); goto_blk(t.f); }
+                return;
+            }
+            if (cn.op == K::IsNum) {
+                // A number: not all ones in the exponent, or the boxed NaN or one of the infinities (0x7FF8, 0x7FFA, 0x7FFB in the top 16 bits), as IsNum's value.
+                const Reg a = use_g(cn.a, RAX);
+                Label& yes = t.t == next_blk ? new_label() : *blk_label_[t.t];
+                a_.mov(RCX, a);
+                a_.shr_imm(RCX, 52);
+                a_.cmp32_imm(RCX, 0x7FF);
+                a_.jcc(CC_NE, yes);
+                a_.mov(RCX, a);
+                a_.shr_imm(RCX, 48);
+                a_.cmp32_imm(RCX, 0x7FF8);
+                a_.jcc(CC_E, yes);
+                a_.sub32_imm(RCX, 0x7FFA);
+                a_.cmp32_imm(RCX, 1);
+                a_.jcc(CC_BE, yes);
+                if (t.t == next_blk) { a_.jmp(*blk_label_[t.f]); a_.bind(yes); }
+                else goto_blk(t.f);
                 return;
             }
             if (cn.op == K::IsNullish) {
@@ -10152,7 +10306,7 @@ inline bool leaf_graph(const Graph& g, uint8_t& regs) {
             case K::ShrI: case K::NotI: case K::LtF: case K::GtF: case K::LeF: case K::GeF: case K::EqF: case K::NeF: case K::EqTag: case K::NeTag: case K::NotBool:
             case K::Truthy: case K::TruthyF: case K::NotTdz: case K::StoreReg: case K::StoreAcc: case K::CheckObj: case K::CheckShape: case K::LoadSlot:
             case K::CheckDense: case K::ToIndex: case K::LoadElem: case K::ArrayLen: case K::LoadThis: case K::NonNegI32: case K::CheckFn: case K::CheckProto:
-            case K::CheckEpoch: case K::LoadHolder: case K::LoadPoly: case K::LoadProtoPoly: case K::CheckNotNullish: case K::IsFn: case K::IsNum: case K::Trap: case K::CheckBits: case K::MathF:
+            case K::CheckEpoch: case K::LoadHolder: case K::LoadPoly: case K::LoadProtoPoly: case K::CheckNotNullish: case K::IsFn: case K::IsNum: case K::Trap: case K::CheckBits: case K::CheckKey: case K::MathF:
             case K::IsNullish: case K::LoadTyped: case K::AddI: case K::SubI: case K::MulI: case K::CheckI32: case K::CmpI:
                 break;
             default:
