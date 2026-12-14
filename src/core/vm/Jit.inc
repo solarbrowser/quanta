@@ -3502,8 +3502,13 @@ int opt_unit_exit(Frame& f, const BytecodeChunk& chunk, JitCode* jc, long ui, ui
         } else if (hoisted_fail) {
             learned = av.nohoist.insert(raw_pc).second;        // a check taken out of a loop failed before the loop was entered
         } else if (evar == -4) {
-            learned = !av.no_global_split;          // a guard of a split global read failed (a global was added, or a binding came to shadow one): globals are read through their entries from now on
-            av.no_global_split = true;
+            // A guard of a split global read failed (a global was added, or a binding came to shadow one): globals are read through their entries from now on.
+            // The guard holds a shape or an epoch that has moved on and never comes back, so the unit is made again even when the chunk already knew: one built
+            // before the lesson (another loop's unit, an activation still on the stack) would otherwise fail the same guard on every entry.
+            // A global added while the program warms up moves the global object's shape once and then it stays: the first such failure gets the split read
+            // again (against the shape there is now), and only a second one gives it up for good.
+            learned = !av.no_global_split || !jc->opt_units[ui].entries.empty();
+            if (++av.global_split_fails >= opt::config().split_retries + 1) av.no_global_split = true;
         } else if (evar == -2) {
             learned = av.epoch_rebuilds++ < opt::config().max_epoch_rebuilds;      // a global epoch moved: the next build reads the new one
         } else if (!std::strcmp(kind, "CheckPlainElems")) {

@@ -349,7 +349,8 @@ struct Avoid {
     // Polymorphic loads (chunk, pc) that met a receiver shape their unit did not know: the interpreter has added it to the site's feedback, so the next build
     // speculates on the larger set. Counted, so that a site that keeps meeting new shapes is given up on (made generic) after a few.
     std::map<std::pair<const BytecodeChunk*, uint32_t>, uint8_t> poly_retry;
-    bool no_global_split = false;        // a unit's guard on the global object's shape failed: its globals are read through their cache entries again
+    bool no_global_split = false;
+    uint32_t global_split_fails = 0;     // how many times a guard of a split global read failed (see no_global_split)        // a unit's guard on the global object's shape failed: its globals are read through their cache entries again
     // A chunk that has had units die waits a little longer for each before the next is made: `wait` offers are turned away (the interpreter goes on
     // and meets more of what the next build will guess at).
     uint32_t deaths = 0, wait = 0;
@@ -400,6 +401,7 @@ struct Config {
     bool soft_env_store = true;       // QUANTA_OPT_SOFT_ENV_STORE=0: a store into the running scope that misses its slot leaves the unit instead of storing by name
     uint32_t soft_after = 2, soft_bytes = 1000;   // QUANTA_OPT_SOFT_AFTER, _BYTES: rebuilds of a chunk of this size before its units are made cautious
     uint32_t max_epoch_rebuilds = 48;  // QUANTA_OPT_EPOCH_REBUILDS: a chunk's units built again because a global epoch moved
+    uint32_t split_retries = 1;        // QUANTA_OPT_SPLIT_RETRIES: split global reads made again after their guard failed, before the chunk gives them up
     uint32_t max_deopts = 40;         // guard failures before a loop is given up on
     bool entry = true;                // QUANTA_OPT_ENTRY=0 turns the function-entry units off
     bool cold = false;                // QUANTA_OPT_COLD=1 prunes never-executed blocks (they deopt when reached: measured worse on RayTrace -18% and Splay -9%)
@@ -425,6 +427,7 @@ struct Config {
     uint32_t inline_total = 1500;      // all the callees of one unit together
     bool inline_new = true;            // QUANTA_OPT_INLINE_NEW=0: `new F` always calls helper_new_object
     bool inline_instanceof = true;     // QUANTA_OPT_INSTANCEOF=0: `instanceof` always calls the runtime
+    bool instanceof_bool = true;       // QUANTA_OPT_INSTANCEOF_BOOL=0: the result of `instanceof` is kept as a tagged value
     bool inline_apply = true;          // QUANTA_OPT_INLINE_APPLY=0: `f.apply(this, arguments)` in an inlined callee is not inlined
     bool strict_any = true;            // QUANTA_OPT_STRICT_ANY=0: `===` assumes numbers unless one side is undefined, null or a boolean
     bool inline_charcode = true;       // QUANTA_OPT_CHARCODE=0: s.charCodeAt(i) always calls the helper
@@ -507,6 +510,7 @@ inline void config_init() {
         if (const char* e = std::getenv("QUANTA_OPT_SOFT_AFTER")) c.soft_after = static_cast<uint32_t>(std::atoi(e));
         if (const char* e = std::getenv("QUANTA_OPT_SOFT_BYTES")) c.soft_bytes = static_cast<uint32_t>(std::atoi(e));
         if (const char* e = std::getenv("QUANTA_OPT_EPOCH_REBUILDS")) c.max_epoch_rebuilds = static_cast<uint32_t>(std::atoi(e));
+        if (const char* e = std::getenv("QUANTA_OPT_SPLIT_RETRIES")) c.split_retries = static_cast<uint32_t>(std::atoi(e));
         if (const char* e = std::getenv("QUANTA_OPT_TYPED")) c.typed = e[0] && e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_SMALLCALLEE")) c.small_callee = e[0] && e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_CALLENV")) c.callee_env = e[0] && e[0] != '0';
@@ -540,6 +544,7 @@ inline void config_init() {
         if (const char* e = std::getenv("QUANTA_OPT_TOTAL")) c.inline_total = static_cast<uint32_t>(std::atoi(e));
         if (const char* e = std::getenv("QUANTA_OPT_CHARCODE")) c.inline_charcode = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_INSTANCEOF")) c.inline_instanceof = e[0] != '0';
+        if (const char* e = std::getenv("QUANTA_OPT_INSTANCEOF_BOOL")) c.instanceof_bool = e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_INLINE_APPLY")) c.inline_apply = e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_STRICT_ANY")) c.strict_any = e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_INLINE_NEW")) c.inline_new = e[0] != '0';
@@ -2782,7 +2787,11 @@ inline bool Builder::generic_op(const Insn& in) {
         const uint32_t r = reg(pc + 1);
         if (!ok_reg(r)) return false;
         const int32_t l = tagged(value(r)), rr = tagged(value(acc()));
-        set(acc(), runtime(l, rr, kRtBinary, (static_cast<uint64_t>(root_pc) << 8) | static_cast<uint64_t>(bop)));
+        const int32_t v = runtime(l, rr, kRtBinary, (static_cast<uint64_t>(root_pc) << 8) | static_cast<uint64_t>(bop));
+        // `instanceof` answers a boolean whatever its operands: the unit takes it as one, so a branch on it (`if (x instanceof C)`, `!(x instanceof C)`)
+        // tests the bit instead of asking a tagged value whether it is truthy.
+        if (op == Op::TestInstanceOf && config().inline_instanceof && config().instanceof_bool) g_.n[v].rep = Rep::Bool;
+        set(acc(), v);
         return true;
     }
     switch (op) {
@@ -8568,10 +8577,10 @@ inline void Emitter::emit_node(int32_t id) {
             a_.cmp(RDX, R8);
             a_.jcc(CC_NE, loop);
             a_.bind(yes);
-            a_.mov_imm64(RAX, kTrueBits);
+            if (n.rep == Rep::Bool) a_.mov_imm32(RAX, 1); else a_.mov_imm64(RAX, kTrueBits);
             a_.jmp(*rt_done);
             a_.bind(no);
-            a_.mov_imm64(RAX, kFalseBits);
+            if (n.rep == Rep::Bool) a_.mov_imm32(RAX, 0); else a_.mov_imm64(RAX, kFalseBits);
             a_.jmp(*rt_done);
             a_.bind(generic);
         }
@@ -8707,6 +8716,22 @@ inline void Emitter::emit_node(int32_t id) {
         if (n.b >= 0) a_.mov_load(abi::A2, mem(RSP, bytes + area + 8));
         a_.mov_imm64(abi::A3, n.imm);
         call_c(kRtHelpers[n.aux]);
+        if (n.rep == Rep::Bool) {
+            // (A result the operator always gives as a boolean, wanted as one: true and false become 1 and 0; the two values that say it threw stay as they are, for the exits below.)
+            Label& not_true = new_label();
+            Label& conv_done = new_label();
+            a_.mov_imm64(R11, kTrueBits);
+            a_.cmp(RAX, R11);
+            a_.jcc(CC_NE, not_true);
+            a_.mov_imm32(RAX, 1);
+            a_.jmp(conv_done);
+            a_.bind(not_true);
+            a_.mov_imm64(R11, kFalseBits);
+            a_.cmp(RAX, R11);
+            a_.jcc(CC_NE, conv_done);
+            a_.mov_imm32(RAX, 0);
+            a_.bind(conv_done);
+        }
         if (rt_done) a_.bind(*rt_done);
         restore_live(bytes, &cur_ls_);
         emit_rt_exits(n.state);

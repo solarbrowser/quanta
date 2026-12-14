@@ -4738,6 +4738,12 @@ std::unique_ptr<Object> create_function() {
 
 std::unique_ptr<Object> create_string(const std::string& value) {
     auto str_obj = std::make_unique<Object>(Object::ObjectType::String);
+    // A wrapper still being built is reachable from no cache, and it has no
+    // prototype yet, so nothing it defines can run script: its descriptors do
+    // not move the epoch. A sloppy method called on a string boxes its `this`
+    // on every call, and each box used to invalidate every global read the
+    // optimizing tier had folded, for the life of the program.
+    Object::DescriptorEpochHold hold;
     // Indices and length are counted in UTF-16 code units, not in the bytes
     // the storage happens to use. Walking bytes gave a wrapper whose length
     // was the byte count and whose properties each held one byte of a
