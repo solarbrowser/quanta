@@ -3646,13 +3646,14 @@ inline bool env_stub_ok(const BytecodeChunk& chunk) {
         else if (!fn->fast_callable()) return false;
         // What a later call of this chunk need not ask again: a unit of a function that is not an arrow (an arrow reads the `this` it was created with), on this
         // thread, in an ordinary frame. The same for every closure of the declaration site.
-        if (d && d->owner == &g_thread_marker && !fn->is_arrow() && (!(verdict & kInlineEnv) || env_stub_ok(chunk)) && chunk.jit && chunk.jit->owner_thread == &g_thread_marker &&
+        if (d && d->owner == &g_thread_marker && (!(verdict & kInlineEnv) || (!fn->is_arrow() && env_stub_ok(chunk))) && chunk.jit && chunk.jit->owner_thread == &g_thread_marker &&
             d->ix < chunk.jit->opt_units.size() && opt::config().fast_enter) {
             auto& m = const_cast<BytecodeChunk::DirectCall&>(*d);
             const JitCode::OptUnit& u = chunk.jit->opt_units[d->ix];
             m.verdict = verdict;
             m.strict = (verdict & kInlineStrict) != 0;
-            m.sloppy_this = (verdict & (kInlineWantsThis | kInlineStrict)) == kInlineWantsThis;
+            m.arrow = fn->is_arrow();
+            m.sloppy_this = !m.arrow && (verdict & (kInlineWantsThis | kInlineStrict)) == kInlineWantsThis;
             m.no_closures = exe->fast_no_closures;
             m.uses_lookup = chunk.uses_lookup_cache;
             m.names = static_cast<uint32_t>(chunk.names.size());
@@ -3820,6 +3821,16 @@ static void compiled_env_enter(Frame* callee, Function* fn, const BytecodeChunk:
     }
 }
 
+// The `this` an arrow runs with, as inline_call_enter_p takes it: the one it was made with, else the receiver. Nothing (0) for an arrow that captured a new.target
+// or sits in a constructor still waiting for super(): those are the helper's. The value goes to *out.
+static uint64_t compiled_arrow_this(Function* fn, uint64_t this_bits, uint64_t* out) noexcept {
+    static const std::string kNt = "__arrow_new_target__";
+    if (fn->has_internal_slot(kNt)) return 0;
+    if (fn->get_closure_context() && fn->get_closure_context()->this_needs_super()) return 0;
+    *out = fn->has_arrow_this() ? std::bit_cast<uint64_t>(fn->arrow_this()) : this_bits;
+    return 1;
+}
+
 static constinit thread_local int32_t t_compiled_poll = 1;
 static void compiled_call_poll() noexcept {
     t_compiled_poll = 256;
@@ -3833,7 +3844,7 @@ static const void* build_compiled_call() {
     Assembler a;
     Label miss, inl_ok, this_ok, env_ok, static_lookup, have_lookup, filled, fill_loop, args_loop, args_done, slow, threw, done, no_poll;
     const int32_t shadow = abi::kShadow;
-    constexpr int32_t kLookup = 0, kEnv = 8, kRt = 16, kIx = 24, kResult = 32, kLocals = 40;
+    constexpr int32_t kLookup = 0, kEnv = 8, kRt = 16, kIx = 24, kResult = 32, kThis = 40, kLocals = 56;   // (kLocals keeps the stack aligned for the calls)
     auto L = [&](int32_t off) { return mem(RSP, shadow + off); };
     auto D = [](size_t off) { return mem(R15, static_cast<int32_t>(off)); };
     using DC = BytecodeChunk::DirectCall;
@@ -3915,6 +3926,22 @@ static const void* build_compiled_call() {
     a.cmp32_imm(RAX, kTopFunction);
     a.jcc(CC_NE, miss);
     a.bind(this_ok);
+    // An arrow's `this` is its own (asked of C++; the receiver register then holds it, for the helper as well if a later check declines).
+    {
+        Label not_arrow;
+        a.cmp8_mem_imm(D(offsetof(DC, arrow)), 0);
+        a.jcc(CC_E, not_arrow);
+        a.mov(abi::A0, R12);
+        a.mov(abi::A1, R13);
+        a.lea(abi::A2, L(kThis));
+        a.call_abs(reinterpret_cast<const void*>(&compiled_arrow_this));
+        a.test(RAX, RAX);
+        a.jcc(CC_E, miss);
+        a.mov_load(R13, L(kThis));
+        a.mov_load(R10, mem(RBX, static_cast<int32_t>(kOffCtx)));
+        a.mov_load(R11, mem(R10, static_cast<int32_t>(JitCallLayout::ctx_call_state())));
+        a.bind(not_arrow);
+    }
     // The outer environment is the closure's own, already marked escaped if a closure made in the callee can keep it.
     a.mov_load(RAX, mem(R12, static_cast<int32_t>(JitObjectLayout::function_closure_environment())));
     a.test(RAX, RAX);

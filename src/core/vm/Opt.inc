@@ -5236,6 +5236,11 @@ inline QUANTA_JIT_ABI uint64_t helper_call_fn(VM::Frame* f, uint64_t fn_bits, ui
                     nmade++;
                     if (!g_native_thunks.count(key)) g_native_thunks[key].reset(native_thunk_make(*f, fn, th, args, argc, is_new));
                 }
+                else if (nstate == 1 && nmade >= 3 && !is_new && nc0->direct) {
+                    // Every thunk this code will have is made: a closure without one is called the stub's way from now on, not the helper's (its thunk is
+                    // looked for here no more; one that has a thunk still gets it from the call sites that cached it).
+                    const_cast<BytecodeChunk::DirectCall*>(nc0->direct)->no_thunk = true;
+                }
             } else if (it->second && it->second->closed) {
                 // No more rebuilds: the callee is the helper's from now on, and the thunk table is not asked again.
                 { nstate = 2; const_cast<BytecodeChunk*>(nc0)->native_off |= is_new ? 2 : 1; }

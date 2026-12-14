@@ -1186,6 +1186,7 @@ struct BytecodeChunk {
         bool osr_one = false;           // a frame starts with a budget of one back edge
         bool no_thunk = false;          // no native thunk is to be had for this callee: the stub takes its calls
         bool env = false;               // the callee runs in a call environment of its own, which the stub asks C++ to make
+        bool arrow = false;             // an arrow: it runs with the `this` it was made with (compiled_arrow_this), not the receiver
     };
     static_assert(sizeof(LookupCacheEntry) == 32, "a lookup cache entry is 32 bytes (a chunk has one per name)");
     // What a call reads of a chunk, kept together so that a call touches one or two of its cache lines instead of one per field (jit_state, inline_state, register_count and

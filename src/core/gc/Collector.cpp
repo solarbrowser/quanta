@@ -1194,8 +1194,8 @@ uint32_t major_interval() { return major_interval_ref(); }
 // and the backoff below reset to the floor every time, so it never engaged.
 constexpr size_t kMajorYieldDivisor = 4;
 static const uint32_t kMajorIntervalCap = kMajorIntervalFloor * 8;
-// Below this share of what it marked (one in sixteen), a major is starved even while the live set grows.
-constexpr size_t kMajorStarvedDivisor = 16;
+// Below this share of what it marked (one in eight), a major is starved even while the live set grows.
+constexpr size_t kMajorStarvedDivisor = 8;
 
 void note_major_yield(size_t marked, size_t swept) {
     uint32_t& interval = major_interval_ref();

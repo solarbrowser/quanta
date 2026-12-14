@@ -6295,7 +6295,8 @@ std::unique_ptr<BytecodeChunk> BytecodeCompiler::compile_attempt(
             return !std::isdigit(static_cast<unsigned char>(n[0]));
         };
         for (auto it = env_resident.begin(); it != env_resident.end();) {
-            if (!own.count(*it) && *it != "arguments" && plain_identifier(*it)) {
+            // (`this` and `super` are no names of an outer scope: an arrow made here reads them from this call, which keeps them in its context.)
+            if (!own.count(*it) && *it != "arguments" && *it != "this" && *it != "super" && plain_identifier(*it)) {
                 it = env_resident.erase(it);
             } else {
                 ++it;
