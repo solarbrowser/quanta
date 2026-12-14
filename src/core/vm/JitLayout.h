@@ -206,6 +206,7 @@ struct JitCode {
             uint64_t proto_bits = 0;      // the constructor's `prototype` value the copy is valid for
             bool plain = false;           // a constructor of no plan: the object is the bare one `new` makes (copied while the constructor's slot hint is `hint`)
             uint32_t hint = 0;
+            uint32_t guess_bytes = 0;     // the template's size the unit was built expecting (from the constructor's slot hint then): what an inline `new` allocates
             uint64_t tmpl[(24 + 8 + 12 * 8) / 8] = {};
         };
         std::vector<std::unique_ptr<NewDesc>> descs;
@@ -309,7 +310,8 @@ struct JitObjectLayout {
         return f;
     }
     static size_t function_closure_environment() { return offsetof(Function, closure_environment_); }
-    static size_t function_executable() { return offsetof(Function, executable_); }   // FunctionExecutable* (the ref holds only it)
+    static size_t function_executable() { return offsetof(Function, executable_); }
+    static size_t function_prototype() { return offsetof(Function, prototype_); }       // Object*: the `prototype` object, null while it is pending or not an object   // FunctionExecutable* (the ref holds only it)
     // The instance's name caches, as compiled_call_lookup finds them: instance_data_ (a NonNativeInstanceData* for a function with bytecode, or null), then the
     // lookup_cache vector in it (begin, end, capacity).
     static size_t function_instance_data() { return offsetof(Function, instance_data_); }

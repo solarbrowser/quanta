@@ -1462,6 +1462,8 @@ namespace {
 // watched one, so another realm's objects simply take the slow path.
 constinit thread_local bool g_array_iterator_intact = true;
 constinit thread_local bool g_has_instance_intact = true;
+std::atomic<bool> g_has_instance_broken_anywhere{false};
+constinit thread_local uint32_t g_protector_init_depth = 0;   // (inside a realm's setup, which defines Function.prototype[Symbol.hasInstance] itself)
 // Nothing named "return" was written to a realm's return_watch objects since they were found without one.
 constinit thread_local bool g_iter_return_intact = true;
 
@@ -1528,6 +1530,7 @@ inline void note_protector_write(const Object* target, const std::string& key) {
     if (g_has_instance_intact && key.size() == Symbol::HAS_INSTANCE.size() &&
         key == Symbol::HAS_INSTANCE) {
         g_has_instance_intact = false;
+        if (g_protector_init_depth == 0) g_has_instance_broken_anywhere.store(true, std::memory_order_relaxed);
     }
     if (maybe_watched(target)) note_watched_write(target, key);
 }
@@ -1561,11 +1564,13 @@ bool Function::init_const_fields_fast(Object* instance) const {
 }
 
 Object::ProtectorInitScope::ProtectorInitScope()
-    : array_iterator_intact_(g_array_iterator_intact), has_instance_intact_(g_has_instance_intact) {}
+    : array_iterator_intact_(g_array_iterator_intact), has_instance_intact_(g_has_instance_intact) { g_protector_init_depth++; }
 
 Object::ProtectorInitScope::~ProtectorInitScope() {
     g_array_iterator_intact = array_iterator_intact_;
     g_has_instance_intact = has_instance_intact_;
+    g_protector_init_depth--;
+    if (!g_has_instance_intact) g_has_instance_broken_anywhere.store(true, std::memory_order_relaxed);
 }
 
 bool Object::array_iterator_protector_intact() { return g_array_iterator_intact; }
@@ -1625,6 +1630,10 @@ void Object::watch_array_iterator_prototype(Object* proto) {
 }
 
 bool Object::has_instance_protector_intact() { return g_has_instance_intact; }
+const bool* Object::has_instance_broken_anywhere_addr() {
+    static_assert(sizeof(std::atomic<bool>) == 1 && std::atomic<bool>::is_always_lock_free);
+    return reinterpret_cast<const bool*>(&g_has_instance_broken_anywhere);
+}
 
 bool Object::promise_species_protector_intact() { return current_realm().promise_species_intact; }
 Object* Object::watched_promise_prototype() { return current_realm().watched_promise_proto; }

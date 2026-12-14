@@ -524,6 +524,15 @@ void register_global_builtins(Context& ctx) {
     auto parseInt_fn = ObjectFactory::create_native_function("parseInt",
         [js_trim](Context& ctx, std::span<const Value> args, Value receiver) -> Value {
             if (args.empty()) return Value::nan();
+            // A number, with no radix or radix 10 (Box2D's parseInt(count)): what parsing its decimal string gives, without the string. An integral value below 1e21 is
+            // written as its digits, which read back as itself (-0 as "0"); one of magnitude 1 or more has its integer part before the point. The rest (an exponent
+            // form, below 1, not finite) goes the general way.
+            if (args[0].is_number() && (args.size() < 2 || args[1].is_undefined() || (args[1].is_number() && args[1].as_number() == 10.0))) {
+                const double d = args[0].as_number();
+                const double a = std::fabs(d);
+                if (a >= 1.0 && a < 1e21) return Value(std::trunc(d));
+                if (d == 0.0) return Value(0.0);
+            }
 
             std::string str = js_trim(args[0].to_property_key());
             if (ctx.has_exception()) return Value::nan();

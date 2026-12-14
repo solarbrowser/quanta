@@ -422,6 +422,8 @@ struct Config {
     uint32_t entry_min_insns = 24;    // smallest loop-free body a function-entry unit is built for
     uint32_t inline_insns = 250;      // largest callee (decoded instructions)
     uint32_t inline_total = 1500;      // all the callees of one unit together
+    bool inline_new = true;            // QUANTA_OPT_INLINE_NEW=0: `new F` always calls helper_new_object
+    bool inline_instanceof = true;     // QUANTA_OPT_INSTANCEOF=0: `instanceof` always calls the runtime
     bool inline_charcode = true;       // QUANTA_OPT_CHARCODE=0: s.charCodeAt(i) always calls the helper
     uint32_t tiny_insns = 16;          // QUANTA_OPT_TINY: a callee this small may still go in once the unit's budgets are spent, up to twice them (a call costs more than its body)
     uint32_t hoist_mask = 15;         // QUANTA_OPT_HOIST_MASK: which kinds are moved out of loops (1 object and array checks, 2 number checks and index conversions, 4 loads of variables, 8 arithmetic)
@@ -534,6 +536,8 @@ inline void config_init() {
         if (const char* e = std::getenv("QUANTA_OPT_INSNS")) c.inline_insns = static_cast<uint32_t>(std::atoi(e));
         if (const char* e = std::getenv("QUANTA_OPT_TOTAL")) c.inline_total = static_cast<uint32_t>(std::atoi(e));
         if (const char* e = std::getenv("QUANTA_OPT_CHARCODE")) c.inline_charcode = std::atoi(e) != 0;
+        if (const char* e = std::getenv("QUANTA_OPT_INSTANCEOF")) c.inline_instanceof = e[0] != '0';
+        if (const char* e = std::getenv("QUANTA_OPT_INLINE_NEW")) c.inline_new = e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_TINY")) c.tiny_insns = static_cast<uint32_t>(std::atoi(e));
         if (const char* e = std::getenv("QUANTA_OPT_VARS")) c.inline_vars = static_cast<uint32_t>(std::atoi(e));
     }
@@ -3514,6 +3518,12 @@ inline bool Builder::inline_define(const Insn& in, int32_t ci, int32_t fv_in, bo
         // The constructor's object: made with the shape the stores will give it, so they are plain slot writes.
         const Graph::CtorPlan& plan = g_.ctors[C.plan];
         epoch_guard(0, plan.proto_epoch);
+        if (plan.desc && C.fnp) {
+            // (new_construct_object makes the cell with room for the hint, rounded to even, and the template is that cell when the plan's slots fit in it)
+            const uint32_t hint = C.fnp->get_construct_slot_hint();
+            const uint32_t room = (hint + 1) & ~1u;
+            if (hint <= 12 && room >= plan.desc->nslots) plan.desc->guess_bytes = static_cast<uint32_t>(sizeof(Object) + sizeof(ButterflyCore) + room * sizeof(Value));
+        }
         thisv = guarded(K::NewObject, Rep::Tagged, fv, -1, 0, reinterpret_cast<uint64_t>(plan.desc));
         if (plan.inner) {
             // The forwarded-to method is still what the prototype holds, and `apply` is still the real one.
@@ -6773,6 +6783,48 @@ private:
         a_.or_(RAX, RCX);
         return true;
     }
+    // `new F` made in place: the copy helper_new_object makes of the object the site's first `new` finished (its header, core and slots), when the site has one, F's
+    // `prototype` is still the one it was made with and one engine runs; the function is the word on top of the stack. Every check comes before anything is written, and
+    // each one goes to `slow` (the helper). RAX holds the boxed object at the end; false when nothing was emitted.
+    bool emit_inline_new(uint64_t desc, Label& slow) {
+        using ND = JitCode::OptUnit::NewDesc;
+        static const bool off = std::getenv("QUANTA_NO_INLINE_ALLOC") != nullptr;
+        const auto* d = reinterpret_cast<const ND*>(desc);
+        if (off || !config().inline_new || !d || d->plain) return false;
+        // (the template's size, or before the first `new` made it, the one the unit expects)
+        const size_t size = d->tmpl_bytes ? d->tmpl_bytes : d->guess_bytes, words = size / 8;
+        if (size == 0 || (size & 7) || size > sizeof(d->tmpl) || size < sizeof(Object) + sizeof(ButterflyCore)) return false;
+        if (d->tmpl_bytes && (d->proto_bits >> 48) != kTopObject) return false;
+        Heap::JitAlloc ja;
+        if (!Heap::jit_pure_alloc(size, CellKind::Object, ja)) return false;
+        auto D = [](size_t v) { return static_cast<int32_t>(v); };
+        a_.mov_load(R11, mem(RSP, 0));
+        a_.mov_imm64(RCX, 0x0000FFFFFFFFFFFFull);
+        a_.and_(R11, RCX);
+        a_.mov_load(RAX, mem(R11, D(JitObjectLayout::function_prototype())));
+        a_.test(RAX, RAX);
+        a_.jcc(CC_E, slow);
+        a_.mov_imm64(RCX, static_cast<uint64_t>(kTopObject) << 48);
+        a_.or_(RAX, RCX);
+        a_.mov_imm64(RDX, desc);
+        a_.cmp_load(RAX, mem(RDX, D(offsetof(ND, proto_bits))));
+        a_.jcc(CC_NE, slow);
+        a_.cmp32_mem_imm(mem(RDX, D(offsetof(ND, tmpl_bytes))), D(size));
+        a_.jcc(CC_NE, slow);
+        a_.cmp8_mem_imm(mem(RDX, D(offsetof(ND, plain))), 0);
+        a_.jcc(CC_NE, slow);
+        a_.mov_imm64(RAX, reinterpret_cast<uint64_t>(&Engine::live_engines_));
+        a_.cmp_mem_imm(mem(RAX, 0), 1);
+        a_.jcc(CC_A, slow);
+        emit_alloc_cell(size, ja, slow);
+        a_.mov_imm64(R11, desc + offsetof(ND, tmpl));
+        emit_copy_words(words);
+        a_.lea(RCX, mem(RAX, D(sizeof(Object) + sizeof(ButterflyCore))));
+        a_.mov_store(mem(RAX, D(JitObjectLayout::butterfly())), RCX);
+        a_.mov_imm64(RCX, static_cast<uint64_t>(kTopObject) << 48);
+        a_.or_(RAX, RCX);
+        return true;
+    }
     // An object literal made in place (V8's inline allocation): the template's checks helper_new_literal makes, then a slot from the lane's active block the way
     // HeapBlock::try_allocate picks one, the bytes accounted the way allocate_in_lane does, and the template's image copied in. Every check that can fail comes before
     // anything is written, and each one goes to `slow` (the helper). RAX holds the boxed object at the end; false when nothing was emitted.
@@ -8308,6 +8360,66 @@ inline void Emitter::emit_node(int32_t id) {
                 a_.bind(generic);
             }
         }
+        if (n.aux == kRtBinary && n.a >= 0 && n.b >= 0 && config().inline_instanceof &&
+            static_cast<BinaryExpression::Operator>(n.imm & 0xFF) == BinaryExpression::Operator::INSTANCEOF) {
+            // `obj instanceof F` for an object and a function with a body, while nothing has its own Symbol.hasInstance: F's `prototype` looked for up obj's chain,
+            // here. A native F (a bound function among them), a prototype not made yet, a proxy on the chain: the generic operator.
+            Label& generic = new_label();
+            Label& loop = new_label();
+            Label& yes = new_label();
+            Label& no = new_label();
+            rt_done = &new_label();
+            Label& object = new_label();
+            a_.mov_load(abi::A0, mem(RSP, bytes + area));
+            a_.mov_load(abi::A1, mem(RSP, bytes + area + 8));
+            a_.mov(RAX, abi::A1);
+            a_.shr_imm(RAX, 48);
+            a_.cmp32_imm(RAX, kTopFunction);
+            a_.jcc(CC_NE, generic);
+            a_.mov_imm64(R11, reinterpret_cast<uint64_t>(Object::has_instance_broken_anywhere_addr()));
+            a_.cmp8_mem_imm(mem(R11), 0);
+            a_.jcc(CC_NE, generic);
+            a_.mov_imm64(R11, 0x0000FFFFFFFFFFFFull);
+            a_.mov(RCX, abi::A1);
+            a_.and_(RCX, R11);                                                        // F
+            a_.cmp_mem_imm(mem(RCX, static_cast<int32_t>(JitObjectLayout::function_executable())), 0);
+            a_.jcc(CC_E, generic);                                                    // a native (a bound function, a proxy among them)
+            a_.mov(RAX, abi::A0);
+            a_.shr_imm(RAX, 48);
+            a_.cmp32_imm(RAX, kTopObject);
+            a_.jcc(CC_E, object);
+            // Not an object (a function is one, and goes the generic way): false, before F's `prototype` is asked for.
+            a_.cmp32_imm(RAX, kTopBigInt);
+            a_.jcc(CC_BE, no);                                                        // undefined .. a BigInt, and the positive numbers below them
+            a_.cmp32_imm(RAX, kTopNaN);
+            a_.jcc(CC_E, no);
+            a_.cmp32_imm(RAX, 0x8000);
+            a_.jcc(CC_AE, no);                                                        // the negative numbers
+            a_.jmp(generic);
+            a_.bind(object);
+            a_.mov_load(R8, mem(RCX, static_cast<int32_t>(JitObjectLayout::function_prototype())));
+            a_.test(R8, R8);
+            a_.jcc(CC_E, generic);
+            a_.mov(RDX, abi::A0);
+            a_.and_(RDX, R11);                                                        // obj
+            a_.bind(loop);
+            a_.mov_load32(RAX, mem(RDX, static_cast<int32_t>(JitObjectLayout::shape())));
+            a_.and32_imm(RAX, 0x1F);
+            a_.cmp32_imm(RAX, static_cast<int32_t>(Object::ObjectType::Proxy));
+            a_.jcc(CC_E, generic);
+            a_.mov_load(RDX, mem(RDX, static_cast<int32_t>(JitObjectLayout::proto())));
+            a_.and_imm(RDX, -16);
+            a_.jcc(CC_E, no);
+            a_.cmp(RDX, R8);
+            a_.jcc(CC_NE, loop);
+            a_.bind(yes);
+            a_.mov_imm64(RAX, kTrueBits);
+            a_.jmp(*rt_done);
+            a_.bind(no);
+            a_.mov_imm64(RAX, kFalseBits);
+            a_.jmp(*rt_done);
+            a_.bind(generic);
+        }
         if (n.aux == kRtGetKeyed && n.a >= 0 && n.b >= 0 && keyic_layout().on) {
             // `obj[key]` of an ordinary object without descriptors, whose shape word and key bytes a way of the site's cache names: the slot, read here.
             using JD = JitCode::OptUnit::RtDesc;
@@ -8658,8 +8770,15 @@ inline void Emitter::emit_node(int32_t id) {
     case K::NewObject: {
         Label& dl = deopt_label(n.state);
         const Reg fr = use_g(n.a, RAX);
-        a_.mov_imm64(RCX, n.imm);
         a_.push(fr);
+        Label slow, made;
+        const bool inline_alloc = emit_inline_new(n.imm, slow);
+        if (inline_alloc) {
+            a_.pop(RCX);
+            a_.jmp(made);
+            a_.bind(slow);
+        }
+        a_.mov_imm64(RCX, n.imm);
         a_.push(RCX);
         int32_t bytes;
         save_live(bytes, &cur_ls_);
@@ -8671,6 +8790,7 @@ inline void Emitter::emit_node(int32_t id) {
         a_.pop(RCX);
         a_.test(RAX, RAX);
         a_.jcc(CC_E, dl);
+        if (inline_alloc) a_.bind(made);
         const Reg d = def_g(id, RAX);
         if (d != RAX) a_.mov(d, RAX);
         commit_g(id, d);
