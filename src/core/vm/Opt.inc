@@ -7324,7 +7324,11 @@ inline void Emitter::emit_node(int32_t id) {
         // An int32 is exactly what comes back with the same bits from an integer. A tag, an infinity and NaN are NaN patterns here and become INT_MIN, a fraction
         // or a number out of range comes back another number, and -0 comes back +0: one compare refuses them all.
         a_.movq_to_xmm(XMM1, s);
+#ifdef QUANTA_JIT_ARCH_A64
+        a_.cvt_f64_to_i32_sat(RCX, XMM1);      // (saturated or 0 for NaN: none of those survives the round trip unless it was that int32)
+#else
         a_.cvttsd2si32(RCX, XMM1);
+#endif
         a_.cvtsi2sd32(XMM0, RCX);
         a_.movq_from_xmm(RDX, XMM0);
         a_.cmp(RDX, s);

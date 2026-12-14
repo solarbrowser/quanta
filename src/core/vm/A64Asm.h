@@ -368,6 +368,8 @@ public:
     // x86's cvttsd2si answers 0x80000000 for anything outside int32; fcvtzs saturates. The
     // generated code tests for that value, so it is produced here: convert to 64 bits, and
     // if that is not the sign extension of its low half the result is out of range.
+    // fcvtzs wD, dS: A64's own conversion, saturating at INT_MIN/INT_MAX (NaN gives 0). Where only an exact round trip matters this is enough.
+    void cvt_f64_to_i32_sat(Reg d, Xmm s) { emit(0x1E780000u | (fp(s) << 5) | phys(d)); }
     void cvttsd2si32(Reg d, Xmm s) {
         emit(0x9E780000u | (fp(s) << 5) | kScratchData);                                                 // fcvtzs x17, dS
         emit(0xEB20C000u | (kScratchData << 16) | (kScratchData << 5) | kZr);                             // cmp x17, w17, sxtw
