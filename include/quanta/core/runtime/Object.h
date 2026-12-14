@@ -140,6 +140,9 @@ public:
     // through the iterator protocol (an iterator object plus a result object
     // and a next() call per element). See Object.cpp for what clears it.
     static bool array_iterator_protector_intact();
+    // Whether closing an iterator that is this array does nothing: true when it is an Array of the running realm whose
+    // `return` is nowhere to be found, neither on it nor on the chain an Array Iterator would look it up on.
+    static bool array_close_is_noop(const Object* a);
     // Registered once per realm by Iterator's setup so a later write to its
     // %ArrayIteratorPrototype%.next can be recognised as invalidating.
     static void watch_array_iterator_prototype(Object* proto);
@@ -767,11 +770,17 @@ public:
     // already in a chain: a cache keyed on a prototype POINTER would
     // otherwise never notice a fresh object taking the address a dead
     // prototype used to have, and answering for the dead one.
+    // The address question is answered at the other end now: a prototype's cell is one the sweep looks at (note_became_prototype makes it impure), and
+    // the sweep moves the epoch when one dies, before its address can be handed out again. Moving it here retired every compiled prototype-chain read on
+    // the page at each class's first `new`.
     void mark_used_as_prototype() {
         if (used_as_prototype()) return;
         proto_.set_flag(kUsedAsPrototype);
-        bump_proto_epoch();
+        note_became_prototype();
     }
+    void note_became_prototype();
+    // The sweep found a dead object that had been someone's prototype: caches keyed on its address must not answer for whatever takes that address next.
+    static void note_prototype_died() { bump_proto_epoch(); }
 
     // Sticky: set the first time any descriptors_ entry is made under an index
     // key. Without it every element read and write has to build the index's

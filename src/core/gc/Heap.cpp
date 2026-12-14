@@ -229,11 +229,30 @@ void* Heap::allocate(size_t size, CellKind kind, HeapSegment segment) {
     return allocate_in_lane(size, kind, segment, false);
 }
 
-void* Heap::allocate_pure(size_t size, CellKind kind) {
-    // Poison mode wants every freed cell recycled by nobody and filled with a pattern, which needs the cell-by-cell sweep. QUANTA_NO_PURE=1 does the same for hunting
-    // a cell that was made pure and should not have been (something it owns that nobody freed).
+namespace {
+// Poison mode wants every freed cell recycled by nobody and filled with a pattern, which needs the cell-by-cell sweep. QUANTA_NO_PURE=1 does the same for hunting
+// a cell that was made pure and should not have been (something it owns that nobody freed).
+bool pure_cells_off() {
     static const bool poison = std::getenv("QUANTA_GC_POISON") != nullptr || std::getenv("QUANTA_NO_PURE") != nullptr;
-    return allocate_in_lane(size, kind, HeapSegment::Core, !poison);
+    return poison;
+}
+}
+
+void* Heap::allocate_pure(size_t size, CellKind kind) {
+    return allocate_in_lane(size, kind, HeapSegment::Core, !pure_cells_off());
+}
+
+bool Heap::jit_pure_alloc(size_t size, CellKind kind, JitAlloc& out) {
+    if (pure_cells_off() || size == 0 || kind == CellKind::Environment) return false;
+    const size_t cls = size_class_index(size);
+    if (cls == kNumSizeClasses) return false;
+    out.active = &active_;
+    out.bytes_since_gc = &g_bytes_since_gc;
+    out.gc_budget = &g_gc_budget;
+    out.bytes_since_major = &bytes_since_major_;
+    out.active_block_offset = offsetof(Heap, active_block_) +
+        (static_cast<size_t>(kind) * kLanes + cls + kNumSizeClasses) * sizeof(HeapBlock*);
+    return true;
 }
 
 void Heap::note_impure(const void* cell) {

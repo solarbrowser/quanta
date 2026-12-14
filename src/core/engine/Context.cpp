@@ -4,6 +4,7 @@
  * file, You can obtain one at http://mozilla.org/MPL/2.0/.
  */
 
+#include "quanta/parser/NamePool.h"
 #include "quanta/core/gc/FiberRegistry.h"
 #include <span>
 #include "quanta/wasm/JSApi.h"
@@ -620,7 +621,7 @@ Value Context::intrinsic_error_constructor(const std::string& name) {
 }
 
 void Context::throw_type_error(const std::string& message) {
-    auto error = Error::create_type_error(message);
+    auto error = Error::create_type_error(message.find(kRenameMark) == std::string::npos ? message : strip_rename_marks(message));
     error->generate_stack_trace();
 
     Value type_error_ctor = intrinsic_error_constructor("TypeError");
@@ -664,7 +665,7 @@ void Context::throw_syntax_error_as(Context& realm, const std::string& message) 
 }
 
 void Context::throw_reference_error(const std::string& message) {
-    auto error = Error::create_reference_error(message);
+    auto error = Error::create_reference_error(message.find(kRenameMark) == std::string::npos ? message : strip_rename_marks(message));
     error->generate_stack_trace();
 
     Value ref_error_ctor = intrinsic_error_constructor("ReferenceError");

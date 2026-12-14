@@ -285,6 +285,10 @@ public:
 
     // O(1) when both sides are large; flattens lazily on first read
     static String* make_concat(String* a, String* b);
+    // Where generated code finds what an indexed read of a flat single-byte string needs: the byte and bit of is_cons_, the byte, bits and
+    // "single-byte" value of ascii_, and the std::string's pointer and size. False when the layout could not be told (the code then calls).
+    struct JitLayout { uint32_t cons_off, ascii_off, data_ptr_off, data_size_off; uint8_t cons_mask, ascii_mask, ascii_one; };
+    static bool jit_layout(JitLayout& out);
     // A flat cell holding the bytes of a then b, with the bytes in the cell's own allocation. A std::string that does
     // not fit its 15 bytes of local storage costs a second allocation, a second cache line to visit when the string is
     // read, marked-through or swept, and a free; this costs none of them. Null when it does not apply (too short to

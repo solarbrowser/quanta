@@ -4,6 +4,7 @@
  * file, You can obtain one at http://mozilla.org/MPL/2.0/.
  */
 
+#include <algorithm>
 #include "quanta/lexer/Lexer.h"
 #include <array>
 #include <cctype>
@@ -1856,8 +1857,41 @@ double Lexer::parse_legacy_octal_literal() {
 
 std::string Lexer::parse_string_literal(char quote) {
     std::string value;
+    const std::string& src = source();
+    const size_t limit = std::min(stop_offset_, src.size());
+    // One table load per character: the four that end a run.
+    static const auto stops = [] {
+        struct T { bool dq[256] = {}; bool sq[256] = {}; } t;
+        for (bool* tab : {t.dq, t.sq}) { tab[(unsigned char)'\\'] = tab[(unsigned char)'\n'] = tab[(unsigned char)'\r'] = true; }
+        t.dq[(unsigned char)'"'] = true;
+        t.sq[(unsigned char)'\''] = true;
+        return t;
+    }();
+    const bool* stop = quote == '"' ? stops.dq : stops.sq;
 
     while (!at_end() && current_char() != quote) {
+        // A run of characters that are neither the quote, a backslash nor a
+        // line break goes into the value as it stands, and none of them moves
+        // the line, so the run is one append and one column update instead
+        // of an append and a position update per character. A long string
+        // full of escapes (a bundled script inside a string) is mostly runs.
+        size_t end = position_;
+        if (quote != '"' && quote != '\'') {
+            while (end < limit) {
+                char c = src[end];
+                if (c == quote || c == '\\' || c == '\n' || c == '\r') break;
+                end++;
+            }
+        } else {
+            while (end < limit && !stop[static_cast<unsigned char>(src[end])]) end++;
+        }
+        if (end > position_) {
+            value.append(src, position_, end - position_);
+            current_position_.column += static_cast<uint32_t>(end - position_);
+            position_ = end;
+            current_position_.offset = static_cast<uint32_t>(end);
+            continue;
+        }
         char ch = current_char();
         if (ch == '\n' || ch == '\r') {
             add_error("SyntaxError: Unterminated string literal");

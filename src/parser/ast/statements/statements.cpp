@@ -1279,7 +1279,8 @@ bool ForOfStatement::iterator_step(Context& ctx, const Value& iterator, Value& n
 // than relying on ctx still carrying it.
 void ForOfStatement::iterator_close(Context& ctx, const Value& iterator, bool validate_result,
                                      bool is_pending, const Value& pending_exception) {
-    if (!iterator.is_object()) {
+    // (An array is what a loop or a pattern that walks one by index holds in the iterator's place.)
+    if (!iterator.is_object() || Object::array_close_is_noop(iterator.as_object())) {
         if (is_pending) ctx.throw_exception(pending_exception, true);
         return;
     }

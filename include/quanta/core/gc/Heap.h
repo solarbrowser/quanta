@@ -56,6 +56,16 @@ public:
     // any cell is created, so it is never null here.)
     static Heap& active() { return *active_; }
     static void  set_active(Heap* heap) { active_ = heap; }
+    // Where the optimizing tier's inline allocation of a pure cell of `size` bytes finds what allocate_in_lane reads (this thread's): false when that allocation
+    // does not go to a block lane at all (a large cell, or pure cells turned off).
+    struct JitAlloc {
+        Heap* const* active = nullptr;
+        size_t* bytes_since_gc = nullptr;
+        const size_t* gc_budget = nullptr;
+        size_t* bytes_since_major = nullptr;
+        size_t active_block_offset = 0;     // of the lane's active block pointer, in a Heap
+    };
+    static bool jit_pure_alloc(size_t size, CellKind kind, JitAlloc& out);
 
     void* allocate(size_t size, CellKind kind,
                    HeapSegment segment = HeapSegment::Core);

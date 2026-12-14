@@ -154,6 +154,9 @@ public:
         rex_rm(false, RAX, m); byte(0xF6); modrm_mem(RAX, m); byte(imm);
     }
     void imul32(Reg d, Reg s) { rex_rr(false, d, s); byte(0x0F); byte(0xAF); modrm_rr(d, s); }
+    void bsf(Reg d, Reg s) { rex_rr(true, d, s); byte(0x0F); byte(0xBC); modrm_rr(d, s); }      // d = index of s's lowest set bit (s nonzero)
+    void not64(Reg r) { rex(true, 0, 0, r >> 3); byte(0xF7); modrm_rr(static_cast<Reg>(2), r); }
+    void bts_store(Mem m, Reg bit) { rex_rm(true, bit, m); byte(0x0F); byte(0xAB); modrm_mem(bit, m); }   // bts qword [m], bit (bit < 64)
     void neg32(Reg r) { if (r >> 3) byte(0x41); byte(0xF7); modrm_rr(static_cast<Reg>(3), r); }
     void neg64(Reg r) { rex(true, 0, 0, r >> 3); byte(0xF7); modrm_rr(static_cast<Reg>(3), r); }
     void not32(Reg r) { if (r >> 3) byte(0x41); byte(0xF7); modrm_rr(static_cast<Reg>(2), r); }

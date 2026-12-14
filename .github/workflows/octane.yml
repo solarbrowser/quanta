@@ -1,0 +1,149 @@
+name: Octane
+
+# Builds the engine (QUANTA_OPT on, the default) on Apple Silicon macOS, Linux x86-64 and Linux AArch64, runs every Octane 2
+# benchmark in its own process with tools/bench/octane.sh, and does the same for the base branch, so a crash or a slowdown
+# shows per platform. A benchmark that crashes is run again under lldb or gdb and the backtrace is printed.
+# Scores, wall time and peak RSS go to the job summary; the outputs are kept as an artifact.
+
+on:
+  pull_request:
+    paths:
+      - 'build.sh'
+      - 'src/**'
+      - 'include/**'
+      - 'console.cpp'
+      - 'tools/bench/octane.sh'
+      - '.github/workflows/octane.yml'
+  workflow_dispatch:
+
+jobs:
+  octane:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: macOS (Apple Silicon)
+            os: macos-latest
+            arch_flags: '-mcpu=apple-m1'
+          - name: Linux (x86-64)
+            os: ubuntu-24.04
+            arch_flags: '-march=x86-64 -msse4.2 -mavx -mavx2 -mtune=haswell'
+          - name: Linux (AArch64)
+            os: ubuntu-24.04-arm
+            # (Neoverse N1, the oldest core these runners have: the counterpart of the x86 job's Haswell. -mcpu=generic is
+            # ARMv8.0, without the atomics and the rest of what every server ARM core of the last six years has.)
+            arch_flags: '-mcpu=neoverse-n1'
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          fetch-depth: 0
+
+      - name: Install toolchain (macOS)
+        if: runner.os == 'macOS'
+        # Apple's clang cannot read tools/pgo/quanta.profdata and the runner has no lld (see build-macos.yml).
+        run: |
+          brew install llvm lld coreutils
+          echo "$(brew --prefix llvm)/bin" >> "$GITHUB_PATH"
+          echo "$(brew --prefix lld)/bin" >> "$GITHUB_PATH"
+          echo "SDKROOT=$(xcrun --show-sdk-path)" >> "$GITHUB_ENV"
+
+      - name: Install toolchain (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang lld gdb time
+
+      - uses: actions/checkout@v4
+        with:
+          repository: chromium/octane
+          path: octane
+
+      - name: Build branch
+        env:
+          QUANTA_ARCH_FLAGS: ${{ matrix.arch_flags }}
+        run: |
+          chmod +x build.sh
+          ./build.sh
+          cp build/bin/quanta "$RUNNER_TEMP/quanta-branch"
+
+      - name: Build base
+        env:
+          QUANTA_ARCH_FLAGS: ${{ matrix.arch_flags }}
+        run: |
+          base=${{ github.base_ref || 'main' }}
+          git worktree add "$RUNNER_TEMP/base" "origin/$base"
+          cd "$RUNNER_TEMP/base"
+          git submodule update --init --recursive
+          chmod +x build.sh
+          ./build.sh
+          cp build/bin/quanta "$RUNNER_TEMP/quanta-base"
+
+      - name: Octane (base)
+        continue-on-error: true
+        run: bash tools/bench/octane.sh "$RUNNER_TEMP/quanta-base" octane out-base
+
+      - name: Octane (branch)
+        id: branch
+        continue-on-error: true
+        run: bash tools/bench/octane.sh "$RUNNER_TEMP/quanta-branch" octane out-branch
+
+      - name: Octane (node, reference)
+        # The same benchmarks under the runner's own node: how much of a gap between the platforms is the hardware's.
+        continue-on-error: true
+        run: |
+          command -v node >/dev/null || { echo "no node on this runner"; exit 0; }
+          node --version
+          bash tools/bench/octane.sh "$(command -v node)" octane out-node
+
+      - name: Backtraces of crashes
+        if: always()
+        run: |
+          for side in branch base; do
+            [ -f "out-$side/summary.tsv" ] || continue
+            for b in $(awk -F'\t' 'NR > 1 && $2 == "crash" {print $1}' "out-$side/summary.tsv"); do
+              echo "::group::$side $b backtrace"
+              if [ "$RUNNER_OS" = macOS ]; then
+                lldb --batch -o 'process launch' -k 'thread backtrace all' -k 'register read' -k 'disassemble --pc --count 12' -k 'quit 1' -- "$RUNNER_TEMP/quanta-$side" "out-$side/$b.js" 2>&1 | tail -n 300 | tee "out-$side/$b.bt"
+              else
+                gdb -q -batch -ex run -ex 'thread apply all bt 40' -ex 'info registers' -ex 'x/12i $pc' --args "$RUNNER_TEMP/quanta-$side" "out-$side/$b.js" 2>&1 | tail -n 300 | tee "out-$side/$b.bt"
+              fi
+              echo "::endgroup::"
+            done
+          done
+
+      - name: Summary
+        if: always()
+        run: |
+          {
+            echo "## ${{ matrix.name }}"
+            for side in base branch node; do
+              [ -f "out-$side/summary.tsv" ] || continue
+              echo "### $side"
+              echo '| benchmark | status | exit | seconds | peak RSS MB | scores |'
+              echo '|---|---|---|---|---|---|'
+              awk -F'\t' 'NR > 1 {printf "| %s | %s | %s | %s | %s | %s |\n", $1, $2, $3, $4, $5, $6}' "out-$side/summary.tsv"
+            done
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: octane-${{ matrix.os }}
+          path: |
+            out-base/*.out
+            out-base/*.bt
+            out-base/summary.tsv
+            out-branch/*.out
+            out-branch/*.bt
+            out-branch/summary.tsv
+            out-node/summary.tsv
+
+      - name: Fail on a branch benchmark that did not finish
+        if: always()
+        run: |
+          [ -f out-branch/summary.tsv ] || { echo "no summary: the branch run did not start"; exit 1; }
+          awk -F'\t' 'NR > 1 && $2 != "ok" {bad = 1; print "not ok: " $1 " (" $2 ")"} END {exit bad}' out-branch/summary.tsv
