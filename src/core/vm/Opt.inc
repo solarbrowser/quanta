@@ -4216,9 +4216,6 @@ inline void Builder::hoist_invariants() {
 // register that holds one right now; anything else (a division, a value loaded from an object or an array, a function's parameter) stays a double.
 inline void Builder::narrow_integers() {
     if (soft()) return;   // (its overflow checks are speculation too)
-#ifdef QUANTA_JIT_ARCH_A64
-    return;
-#else
     if (!config().int32) return;
     const size_t nn = g_.n.size();
     std::vector<uint8_t> isint(nn, 0), tentative(nn, 0), viaint(nn, 0);
@@ -4444,7 +4441,6 @@ inline void Builder::narrow_integers() {
             }
         }
     }
-#endif
 }
 
 // What an int32 value can be, as far as the code says: a constant, a mask, a shift, a sum of values that are themselves bounded (a loop counter that starts at
@@ -7302,9 +7298,14 @@ inline void Emitter::emit_node(int32_t id) {
         Reg d = def_g(id, RAX);
         if (d == b && d != a) d = RAX;
         if (d != a) a_.mov32(d, a);
-        a_.imul32(d, b);
         Label& dl = deopt_label(n.state);
+#ifdef QUANTA_JIT_ARCH_A64
+        a_.imul32_o(d, b);
+        if (!no_overflow(n)) a_.jcc(CC_NE, dl);
+#else
+        a_.imul32(d, b);
         if (!no_overflow(n)) a_.jcc(CC_O, dl);
+#endif
         if (!zero_ok) {
             Label& nonzero = new_label();
             a_.test32(d, d);

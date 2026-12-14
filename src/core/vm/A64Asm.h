@@ -210,6 +210,13 @@ public:
         emit(0x6A00001Fu | (kScratchAddr << 16) | (kScratchData << 5));       // tst w17, w16
     }
     void imul32(Reg d, Reg s) { emit(0x1B007C00u | (phys(s) << 16) | (phys(d) << 5) | phys(d)); }
+    // The int32 product with its overflow test: smull into the 64-bit register, compare it with its own low half sign-extended (NE when the
+    // product does not fit), then zero the top half as an x86 32-bit result leaves it (orr does not touch the flags).
+    void imul32_o(Reg d, Reg s) {
+        emit(0x9B207C00u | (phys(s) << 16) | (phys(d) << 5) | phys(d));                      // smull xD, wD, wS
+        emit(0xEB20C000u | (phys(d) << 16) | (phys(d) << 5) | kZr);                          // cmp xD, wD, sxtw
+        emit(0x2A0003E0u | (phys(d) << 16) | phys(d));                                       // mov wD, wD
+    }
     void neg32(Reg r) { emit(0x4B0003E0u | (phys(r) << 16) | phys(r)); }
     void neg64(Reg r) { emit(0xCB0003E0u | (phys(r) << 16) | phys(r)); }
     void not32(Reg r) { emit(0x2A2003E0u | (phys(r) << 16) | phys(r)); }
