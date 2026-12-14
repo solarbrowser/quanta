@@ -258,7 +258,8 @@ inline Slot g_slots[16384];
 inline uintptr_t g_lo = ~uintptr_t(0), g_hi = 0;
 inline uint32_t g_total = 0, g_total_jit = 0, g_idle = 0;
 // Where in the function: the interpreter's last recorded instruction (instr_pc, written by every handler that can throw or call) of the innermost stackless frame.
-struct PcSlot { Function* fn; uint32_t pc; uint32_t n; uint8_t op; };
+// (The name is copied when the place is first sampled: the function may be collected before the report prints.)
+struct PcSlot { Function* fn; uint32_t pc; uint32_t n; uint8_t op; char name[40]; };
 inline PcSlot g_pcs[65536];
 inline void (*g_pc_probe)(Function*) = nullptr;
 inline void pc_probe(Function* fn) {
@@ -269,7 +270,11 @@ inline void pc_probe(Function* fn) {
     uint32_t h = ((static_cast<uint32_t>(reinterpret_cast<uintptr_t>(fn) >> 4) * 2654435761u) ^ (pc * 40503u)) >> 16;
     for (uint32_t i = 0; i < 64; i++) {
         PcSlot& ps = g_pcs[(h + i) & 65535];
-        if (!ps.fn) { ps.fn = fn; ps.pc = pc; ps.n = 0; ps.op = f.code[pc]; }
+        if (!ps.fn) {
+            ps.fn = fn; ps.pc = pc; ps.n = 0; ps.op = f.code[pc];
+            const std::string& nm = fn->get_name();
+            std::memcpy(ps.name, nm.data(), std::min(nm.size(), sizeof ps.name - 1));
+        }
         if (ps.fn == fn && ps.pc == pc) { ps.n++; return; }
     }
 }
@@ -348,9 +353,8 @@ inline void print() {
         std::sort(pv.begin(), pv.end(), [](const PcSlot* x, const PcSlot* y) { return x->n > y->n; });
         for (size_t i = 0; i < pv.size() && i < 400; i++) {
             const PcSlot& ps = *pv[i];
-            const FunctionExecutable* pe = ps.fn->get_executable().get();
             const char* opn = ps.op < static_cast<int>(Op::kCount) ? op_name(static_cast<Op>(ps.op)) : "?";
-            std::fprintf(stderr, "[profpc] %5.1f%% %-10s pc=%-5u %s\n", g_total ? 100.0 * ps.n / g_total : 0.0, pe && pe->bytecode_chunk ? ps.fn->get_name().c_str() : "?", ps.pc, opn);
+            std::fprintf(stderr, "[profpc] %5.1f%% %-10s pc=%-5u %s\n", g_total ? 100.0 * ps.n / g_total : 0.0, ps.name[0] ? ps.name : "?", ps.pc, opn);
         }
     }
 }
