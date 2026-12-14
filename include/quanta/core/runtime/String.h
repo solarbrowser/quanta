@@ -169,6 +169,9 @@ public:
     explicit String(std::string&& str) noexcept;
     explicit String(std::string_view sv);
     explicit String(const char* str);
+    // For generated code that compares a key string's bytes: where the byte holding is_cons_ (set for every non-flat form) sits and which
+    // bit it is, after checking that a flat cell starts with its bytes' pointer and their count. False: the layout is not the expected one.
+    static bool jit_flat_layout(uint32_t& flags_offset, uint8_t& cons_bit) noexcept;
     // Link nodes — created only via make_concat
     String(String* left, String* right) noexcept : cons_{left, right, left->byte_size() + right->byte_size()} { is_cons_ = true; }
     // Slice node -- created only via make_slice, which guarantees a flat

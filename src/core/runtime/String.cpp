@@ -195,6 +195,34 @@ String::String(std::string_view sv) : data_(sv) {
     note_payload_bytes();
 }
 
+bool String::jit_flat_layout(uint32_t& flags_offset, uint8_t& cons_bit) noexcept {
+    String s;
+    for (const char* text : {"ab", "a key string longer than the inline buffer"}) {
+        s.data_.assign(text);
+        const auto* raw = reinterpret_cast<const unsigned char*>(&s);
+        const char* ptr; size_t len;
+        std::memcpy(&ptr, raw, sizeof ptr);
+        std::memcpy(&len, raw + 8, sizeof len);
+        if (ptr != s.data_.data() || len != s.data_.size()) return false;
+    }
+    unsigned char before[sizeof(String)], after[sizeof(String)];
+    std::memcpy(before, reinterpret_cast<const unsigned char*>(&s), sizeof(String));
+    s.is_cons_ = true;
+    std::memcpy(after, reinterpret_cast<const unsigned char*>(&s), sizeof(String));
+    s.is_cons_ = false;
+    int found = -1;
+    for (size_t i = 0; i < sizeof(String); i++) {
+        if (before[i] == after[i]) continue;
+        const unsigned diff = before[i] ^ after[i];
+        if (found >= 0 || (diff & (diff - 1)) || !(after[i] & diff)) return false;
+        found = static_cast<int>(i);
+        cons_bit = static_cast<uint8_t>(diff);
+    }
+    if (found < 16) return false;
+    flags_offset = static_cast<uint32_t>(found);
+    return true;
+}
+
 String::String(const char* str) : data_(str ? str : "") {
     canonicalize_pairs(data_);
     note_payload_bytes();

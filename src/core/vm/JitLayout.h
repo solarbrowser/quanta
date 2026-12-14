@@ -220,6 +220,18 @@ struct JitCode {
             const std::string* flags = nullptr;      // (a regular expression literal: name is its pattern)
             // The property-adding store this site did last (helper_rt_setnamed): the shape it started from and ended in, the prototype and the epoch it was valid under.
             Shape* t_from = nullptr; Shape* t_to = nullptr; Object* t_proto = nullptr; uint64_t t_epoch = 0; uint8_t t_type = 0;
+            // A keyed read's own data properties the generated code reads without a call (helper_rt_getkeyed fills it): a table of kKeyWays entries, made when
+            // the site first learns one and placed by keyed_way_index, each an ordinary object's shape word, the key's bytes (1 to 16 of them, as their count and
+            // two words that between them hold every byte: keyed_key_words) and the slot. Shape word 0: an empty entry. The bytes, not the string: a key made
+            // afresh each time (a decoded op name) is still the same key, and nothing here has to keep a string alive.
+            struct KeyWay { uint64_t shape; uint64_t q1; uint64_t q2; uint32_t len; uint32_t slot; };
+            static constexpr uint32_t kKeyWays = 16;          // and one more after them: the first pair the site learned, compared before the table
+            KeyWay* kh = nullptr;
+            uint32_t kh_fills = 0;
+            RtDesc() = default;
+            RtDesc(const RtDesc&) = delete;
+            RtDesc& operator=(const RtDesc&) = delete;
+            ~RtDesc() { delete[] kh; }
         };
         std::vector<std::unique_ptr<RtDesc>> rtdescs;
         uint64_t seen_runs = 0;                 // runs (and native runs) when the reclaim pass last looked

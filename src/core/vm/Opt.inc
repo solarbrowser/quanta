@@ -5665,6 +5665,52 @@ inline QUANTA_JIT_ABI uint64_t helper_rt_getsuper(VM::Frame* f, uint64_t thisv, 
     });
 }
 // h_gen_GetKeyed as a function of values, in its order.
+// The two words a key of 1 to 16 bytes is compared by, which between them hold every byte: 8 to 16 bytes, the first eight and the last eight; 4 to 7, the first
+// four and the last four; 1 to 3, the first byte, and the last byte with the middle one above it. The generated code computes the same from the key's cell.
+inline void keyed_key_words(const char* d, size_t n, uint64_t& q1, uint64_t& q2) noexcept {
+    if (n >= 8) { std::memcpy(&q1, d, 8); std::memcpy(&q2, d + n - 8, 8); return; }
+    if (n >= 4) { uint32_t a, b; std::memcpy(&a, d, 4); std::memcpy(&b, d + n - 4, 4); q1 = a; q2 = b; return; }
+    q1 = static_cast<uint8_t>(d[0]);
+    q2 = static_cast<uint64_t>(static_cast<uint8_t>(d[n - 1])) | static_cast<uint64_t>(static_cast<uint8_t>(d[n >> 1])) << 8;
+}
+// Where a flat string's bytes are, for the generated code (String::jit_flat_layout); off when the layout is not the one it reads.
+struct KeyIcLayout { bool on = false; uint32_t flags_offset = 0; uint8_t cons_bit = 0; };
+inline const KeyIcLayout& keyic_layout() noexcept {
+    static const KeyIcLayout l = [] {
+        KeyIcLayout r;
+        const char* env = std::getenv("QUANTA_OPT_KEYIC");
+        if (env && env[0] == '0') return r;
+        r.on = String::jit_flat_layout(r.flags_offset, r.cons_bit);
+        return r;
+    }();
+    return l;
+}
+// Where a key's entry sits in a site's table; the generated code computes the same.
+inline uint32_t keyed_way_index(uint64_t q1, uint64_t q2, uint32_t len) noexcept {
+    uint64_t h = ((q2 >> 3) ^ q1) + len;
+    h ^= h >> 32; h ^= h >> 16; h ^= h >> 8;
+    return static_cast<uint32_t>(h) & (JitCode::OptUnit::RtDesc::kKeyWays - 1);
+}
+// An entry of the site's machine-code cache for this (ordinary object's shape, key) pair. A site that keeps meeting new pairs stops learning.
+[[gnu::noinline]] inline void keyed_way_learn(const JitCode::OptUnit::RtDesc* cd, Object* obj, const std::string& key, uint32_t slot_index) noexcept {
+    auto* d = const_cast<JitCode::OptUnit::RtDesc*>(cd);
+    if (key.empty() || key.size() > 16 || !keyic_layout().on) return;
+    const uint64_t word = obj->raw_shape_word();
+    uint64_t q1, q2;
+    keyed_key_words(key.data(), key.size(), q1, q2);
+    const uint32_t len = static_cast<uint32_t>(key.size());
+    const bool first = !d->kh;
+    if (first) d->kh = new JitCode::OptUnit::RtDesc::KeyWay[d->kKeyWays + 1]();
+    auto& w = d->kh[first ? d->kKeyWays : keyed_way_index(q1, q2, len)];
+    if (w.shape == word && w.len == len && w.q1 == q1 && w.q2 == q2) return;
+    d->kh_fills++;
+    w.shape = 0;
+    w.len = len;
+    w.q1 = q1;
+    w.q2 = q2;
+    w.slot = slot_index;
+    w.shape = word;
+}
 // (Kept out of line: its runtime wrapper and string work would give the fast paths above a long prologue at every call.)
 [[gnu::noinline]] inline uint64_t helper_rt_getkeyed_slow(VM::Frame* f, uint64_t recv_bits, uint64_t key_bits, uint64_t desc) noexcept {
     const auto* d = reinterpret_cast<const JitCode::OptUnit::RtDesc*>(desc);
@@ -5707,10 +5753,17 @@ inline QUANTA_JIT_ABI uint64_t helper_rt_getkeyed(VM::Frame* f, uint64_t recv_bi
         const std::string& name = ks->str();
         if (d->kf && !d->kf->mega && shape_fast_path_ok(obj->get_type()) && !obj->has_descriptor_override(name))
             if (KeyedFeedback::Entry* e = find_keyed_entry_hashed(d->kf, obj->get_shape(), name, ks->hash()))
-                if (const Value* slot = obj->get_shape_slot_unchecked(e->slot_index)) return std::bit_cast<uint64_t>(*slot);
+                if (const Value* slot = obj->get_shape_slot_unchecked(e->slot_index)) {
+                    if (d->kh_fills < 256 && recv.is_object() && obj->get_type() == Object::ObjectType::Ordinary && !obj->has_any_descriptor_override()) keyed_way_learn(d, obj, name, e->slot_index);
+                    return std::bit_cast<uint64_t>(*slot);
+                }
         // A site that has seen more (shape, key) pairs than it keeps (a table of handlers looked up by name): an own data property is read from the
         // shape, which cannot run script either.
         if (d->kf && d->kf->mega && obj->get_type() == Object::ObjectType::Ordinary && !obj->has_any_descriptor_override()) {
+            if (d->kh_fills < 256 && recv.is_object())
+                if (const Shape* sh = obj->get_shape(); sh && !name.empty() && name.size() <= 16)
+                    if (const int32_t idx = sh->find_data_slot(name); idx >= 0 && obj->get_shape_slot_unchecked(static_cast<uint32_t>(idx)))
+                        keyed_way_learn(d, obj, name, static_cast<uint32_t>(idx));
             Value v;
             if (obj->try_read_own_data_slot(name, v)) return std::bit_cast<uint64_t>(v);
         }
@@ -7999,6 +8052,133 @@ inline void Emitter::emit_node(int32_t id) {
                 }
                 a_.bind(generic);
             }
+        }
+        if (n.aux == kRtGetKeyed && n.a >= 0 && n.b >= 0 && keyic_layout().on) {
+            // `obj[key]` of an ordinary object without descriptors, whose shape word and key bytes a way of the site's cache names: the slot, read here.
+            using JD = JitCode::OptUnit::RtDesc;
+            const KeyIcLayout& kl = keyic_layout();
+            Label& generic = new_label();
+            Label& found = new_label();
+            Label& four = new_label();
+            Label& one = new_label();
+            Label& words = new_label();
+            rt_done = &new_label();
+            a_.mov_load(abi::A0, mem(RSP, bytes + area));
+            a_.mov_load(abi::A1, mem(RSP, bytes + area + 8));
+            a_.mov(RAX, abi::A1);
+            a_.shr_imm(RAX, 48);
+            a_.cmp32_imm(RAX, kTopString);
+            a_.jcc(CC_NE, generic);
+            a_.mov(RAX, abi::A0);
+            a_.shr_imm(RAX, 48);
+            a_.cmp32_imm(RAX, kTopObject);
+            a_.jcc(CC_NE, generic);
+            a_.mov_imm64(R8, 0x0000FFFFFFFFFFFFull);
+            a_.mov(RCX, abi::A0);
+            a_.and_(RCX, R8);
+            a_.and_(R8, abi::A1);                                                     // the key's cell
+            a_.test8_mem_imm(mem(RCX, static_cast<int32_t>(JitObjectLayout::proto())), static_cast<uint8_t>(JitObjectLayout::kHasDescriptors));
+            a_.jcc(CC_NE, generic);
+            a_.test8_mem_imm(mem(R8, static_cast<int32_t>(kl.flags_offset)), kl.cons_bit);   // a rope or a slice: not its bytes
+            a_.jcc(CC_NE, generic);
+            a_.mov_load(R9, mem(R8, 8));                                              // the byte count
+            a_.test(R9, R9);
+            a_.jcc(CC_E, generic);
+            a_.cmp_imm(R9, 16);
+            a_.jcc(CC_A, generic);
+            a_.mov_load(R10, mem(R8, 0));                                             // the bytes
+            // The key's two words, as keyed_key_words makes them: RAX and R10.
+            a_.cmp_imm(R9, 8);
+            a_.jcc(CC_B, four);
+            a_.mov_load(RAX, mem(R10, 0));
+            a_.add(R10, R9);
+            a_.mov_load(R10, mem(R10, -8));
+            a_.jmp(words);
+            a_.bind(four);
+            a_.cmp_imm(R9, 4);
+            a_.jcc(CC_B, one);
+            a_.mov_load32(RAX, mem(R10, 0));
+            a_.add(R10, R9);
+            a_.mov_load32(R10, mem(R10, -4));
+            a_.jmp(words);
+            a_.bind(one);
+            a_.movzx8_load(RAX, mem(R10, 0));
+            a_.mov(abi::A0, R9);
+            a_.shr_imm(abi::A0, 1);
+            a_.add(abi::A0, R10);
+            a_.movzx8_load(abi::A0, mem(abi::A0, 0));
+            a_.shl_imm(abi::A0, 8);
+            a_.add(R10, R9);
+            a_.movzx8_load(R10, mem(R10, -1));
+            a_.or_(R10, abi::A0);
+            a_.bind(words);
+            // The entry keyed_way_index names: R11.
+            a_.mov_imm64(R11, n.imm);
+            a_.mov_load(R11, mem(R11, static_cast<int32_t>(offsetof(JD, kh))));
+            a_.test(R11, R11);
+            a_.jcc(CC_E, generic);
+            a_.mov_load(RDX, mem(RCX, static_cast<int32_t>(JitObjectLayout::shape())));
+            {
+                // The site's first pair, before the table (a site that reads one key of one shape is most of them).
+                Label& miss = new_label();
+                const int32_t m = static_cast<int32_t>(JD::kKeyWays * sizeof(JD::KeyWay));
+                a_.mov_load(abi::A0, mem(R11, m + static_cast<int32_t>(offsetof(JD::KeyWay, shape))));
+                a_.cmp(abi::A0, RDX);
+                a_.jcc(CC_NE, miss);
+                a_.mov_load32(abi::A0, mem(R11, m + static_cast<int32_t>(offsetof(JD::KeyWay, len))));
+                a_.cmp(abi::A0, R9);
+                a_.jcc(CC_NE, miss);
+                a_.mov_load(abi::A0, mem(R11, m + static_cast<int32_t>(offsetof(JD::KeyWay, q1))));
+                a_.cmp(abi::A0, RAX);
+                a_.jcc(CC_NE, miss);
+                a_.mov_load(abi::A0, mem(R11, m + static_cast<int32_t>(offsetof(JD::KeyWay, q2))));
+                a_.cmp(abi::A0, R10);
+                a_.jcc(CC_NE, miss);
+                a_.mov_load32(RAX, mem(R11, m + static_cast<int32_t>(offsetof(JD::KeyWay, slot))));
+                a_.jmp(found);
+                a_.bind(miss);
+            }
+            a_.mov(RDX, R10);
+            a_.shr_imm(RDX, 3);
+            a_.xor_(RDX, RAX);
+            a_.add(RDX, R9);
+            for (uint8_t sh : {32, 16, 8}) {
+                a_.mov(abi::A0, RDX);
+                a_.shr_imm(abi::A0, sh);
+                a_.xor_(RDX, abi::A0);
+            }
+            a_.and32_imm(RDX, static_cast<int32_t>(JD::kKeyWays - 1));
+            static_assert(sizeof(JD::KeyWay) == 32);
+            a_.shl_imm(RDX, 5);
+            a_.add(R11, RDX);
+            a_.mov_load(RDX, mem(RCX, static_cast<int32_t>(JitObjectLayout::shape())));
+            a_.mov_load(abi::A0, mem(R11, static_cast<int32_t>(offsetof(JD::KeyWay, shape))));
+            a_.cmp(abi::A0, RDX);
+            a_.jcc(CC_NE, generic);
+            a_.mov_load32(abi::A0, mem(R11, static_cast<int32_t>(offsetof(JD::KeyWay, len))));
+            a_.cmp(abi::A0, R9);
+            a_.jcc(CC_NE, generic);
+            a_.mov_load(abi::A0, mem(R11, static_cast<int32_t>(offsetof(JD::KeyWay, q1))));
+            a_.cmp(abi::A0, RAX);
+            a_.jcc(CC_NE, generic);
+            a_.mov_load(abi::A0, mem(R11, static_cast<int32_t>(offsetof(JD::KeyWay, q2))));
+            a_.cmp(abi::A0, R10);
+            a_.jcc(CC_NE, generic);
+            a_.mov_load32(RAX, mem(R11, static_cast<int32_t>(offsetof(JD::KeyWay, slot))));
+            a_.jmp(found);
+            a_.bind(found);
+            a_.mov_load(RCX, mem(RCX, static_cast<int32_t>(JitObjectLayout::butterfly())));
+            a_.test(RCX, RCX);
+            a_.jcc(CC_E, generic);
+            a_.mov_load32(RDX, mem(RCX, -static_cast<int32_t>(sizeof(Value))));      // the core's capacity word
+            a_.and32_imm(RDX, 0x1FFFFFFF);
+            a_.cmp(RDX, RAX);
+            a_.jcc(CC_BE, generic);
+            a_.shl_imm(RAX, 3);
+            a_.add(RCX, RAX);
+            a_.mov_load(RAX, mem(RCX, 0));
+            a_.jmp(*rt_done);
+            a_.bind(generic);
         }
         a_.mov(abi::A0, RBX);
         if (n.a >= 0) a_.mov_load(abi::A1, mem(RSP, bytes + area));
