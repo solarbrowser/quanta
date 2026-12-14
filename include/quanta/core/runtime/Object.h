@@ -432,6 +432,10 @@ public:
     void adopt_copied_inline_butterfly(size_t object_bytes) {
         butterfly_ = reinterpret_cast<Value*>(reinterpret_cast<char*>(this) + object_bytes + sizeof(ButterflyCore));
     }
+    // The same for a byte copy of an array whose first butterfly was the cell's own (adopt_inline_array_butterfly with `capacity`).
+    void adopt_copied_inline_array_butterfly(size_t object_bytes, uint32_t capacity) {
+        butterfly_ = reinterpret_cast<Value*>(reinterpret_cast<char*>(this) + object_bytes) + capacity + kFullHeaderWidths;
+    }
     // The bytes a copy of this object needs to be made from (the object, the core, the slots): 0 when its butterfly is not the cell's own, or is too big for `room` bytes.
     size_t inline_cell_bytes(size_t room) const {
         if (!butterfly_is_inline()) return 0;
@@ -2483,6 +2487,17 @@ namespace ObjectFactory {
     // create_array(0) and the elements get a block of their own.
     constexpr uint32_t kInlineArrayMax = 16;
     std::unique_ptr<Object> create_array_with_room(uint32_t capacity);
+    // An array literal's array of `n` elements (holes until stored), as the interpreter's CreateArray makes it before the realm fixup: for n up to
+    // kInlineArrayMax a byte copy of the first one made, which the optimizing tier copies in place as well (Opt.inc, emit_inline_array). An image is taken
+    // only while one engine runs, and used only while its prototype is still the array prototype; `words` is 0 until it is taken.
+    constexpr size_t kArrayLiteralImageWords = (sizeof(Object) + Object::inline_array_bytes(kInlineArrayMax) + 7) / 8;
+    struct ArrayLiteralImage {
+        uint64_t words = 0;
+        Object* proto = nullptr;
+        alignas(16) uint64_t image[kArrayLiteralImageWords] = {};
+    };
+    extern ArrayLiteralImage g_array_literal_images[kInlineArrayMax + 1];
+    Object* new_array_literal(uint32_t n);
     std::unique_ptr<Object> create_function();
     
     void set_object_prototype(Object* prototype);

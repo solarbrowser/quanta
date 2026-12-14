@@ -11232,9 +11232,14 @@ QUANTA_HANDLER Value h_CreateObjectT(HANDLER_PARAMS) {
 QUANTA_HANDLER Value h_CreateArrayConst(HANDLER_PARAMS) {
     const uint32_t start = read_u16(code, pc + 1);
     const uint32_t count = read_u16(code, pc + 3);
-    Object* arr = ObjectFactory::create_array_with_room(count).release();
-    arr->set_length(count);
-    arr->reserve_elements(count);
+    Object* arr;
+    if (count) {
+        arr = ObjectFactory::new_array_literal(count);
+    } else {
+        arr = ObjectFactory::create_array_with_room(0).release();
+        arr->set_length(0);
+        arr->reserve_elements(0);
+    }
     arr->fill_new_array(f.chunk->constants.data() + start, count);
     Engine::fixup_new_array_realm(arr, f.ctx);
     acc = Value(arr);
@@ -11252,13 +11257,9 @@ QUANTA_HANDLER Value h_gen_CreateArray(HANDLER_PARAMS) {
                 {
                 uint16_t n = read_u16(code, pc);
                 pc += 2;
-                auto arr = ObjectFactory::create_array_with_room(n);
-                if (n) {
-                    arr->set_length(n);  // trailing holes count toward length
-                    arr->reserve_elements(n);
-                }
-                Engine::fixup_new_array_realm(arr.get(), &ctx);
-                acc = Value(arr.release());
+                Object* arr = ObjectFactory::new_array_literal(n);  // trailing holes count toward length
+                Engine::fixup_new_array_realm(arr, &ctx);
+                acc = Value(arr);
                 break;
             }
     } while (0);

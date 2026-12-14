@@ -4561,6 +4561,39 @@ std::unique_ptr<Object> create_array_with_room(uint32_t capacity) {
     return std::unique_ptr<Object>(array);
 }
 
+ArrayLiteralImage g_array_literal_images[kInlineArrayMax + 1];
+
+Object* new_array_literal(uint32_t n) {
+    if (n <= kInlineArrayMax) {
+        ArrayLiteralImage& im = g_array_literal_images[n];
+        const uint32_t cap = n ? n : 4;
+        const size_t bytes = sizeof(Object) + Object::inline_array_bytes(cap);
+        if (im.words * 8 == bytes && !Engine::multi_engine() && im.proto == get_array_prototype()) {
+            void* cell = Object::operator new(sizeof(Object), bytes - sizeof(Object), Object::PureTag{});
+            std::memcpy(cell, im.image, bytes);
+            Object* copy = static_cast<Object*>(cell);
+            copy->adopt_copied_inline_array_butterfly(sizeof(Object), cap);
+            return copy;
+        }
+        Object* arr = create_array_with_room(n).release();
+        if (n) {
+            arr->set_length(n);
+            arr->reserve_elements(n);
+        }
+        if (bytes % 8 == 0 && bytes / 8 <= kArrayLiteralImageWords && !Engine::multi_engine() && arr->butterfly_is_inline() &&
+            arr->get_prototype() == get_array_prototype() && arr->get_prototype()) {
+            std::memcpy(im.image, arr, bytes);
+            im.proto = arr->get_prototype();
+            im.words = bytes / 8;
+        }
+        return arr;
+    }
+    Object* arr = create_array_with_room(n).release();
+    arr->set_length(n);
+    arr->reserve_elements(n);
+    return arr;
+}
+
 // An object or an array made bare is given no room in its cell: a program can make millions that stay empty or hold one thing (measured on a 3 MB script, room for four
 // properties or four elements was 35 and 48 MB of resident memory), and the places that are known to fill what they make ask for the room themselves (an iterator result).
 

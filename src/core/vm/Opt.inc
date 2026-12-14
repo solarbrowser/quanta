@@ -5937,13 +5937,9 @@ inline QUANTA_JIT_ABI uint64_t helper_store_elem(uint64_t obj_ptr, uint64_t inde
 }
 // An array literal's array, as Op::CreateArray makes it.
 inline QUANTA_JIT_ABI uint64_t helper_new_array(uint64_t n, Context* ctx) noexcept {
-    auto arr = ObjectFactory::create_array_with_room(static_cast<uint32_t>(n));
-    if (n) {
-        arr->set_length(static_cast<uint32_t>(n));
-        arr->reserve_elements(static_cast<uint32_t>(n));
-    }
-    Engine::fixup_new_array_realm(arr.get(), ctx);
-    const Value r(arr.release());
+    Object* arr = ObjectFactory::new_array_literal(static_cast<uint32_t>(n));
+    Engine::fixup_new_array_realm(arr, ctx);
+    const Value r(arr);
     uint64_t bits;
     std::memcpy(&bits, &r, 8);
     return bits;
@@ -5997,9 +5993,14 @@ inline QUANTA_JIT_ABI uint64_t helper_lookup_revalidate_entry(uint64_t entry, ui
 }
 // An array literal of constants, as Op::CreateArrayConst makes it.
 inline QUANTA_JIT_ABI uint64_t helper_new_array_const(const Value* values, uint64_t count, Context* ctx) noexcept {
-    Object* arr = ObjectFactory::create_array_with_room(static_cast<uint32_t>(count)).release();
-    arr->set_length(static_cast<uint32_t>(count));
-    arr->reserve_elements(static_cast<uint32_t>(count));
+    Object* arr;
+    if (count) {
+        arr = ObjectFactory::new_array_literal(static_cast<uint32_t>(count));
+    } else {
+        arr = ObjectFactory::create_array_with_room(0).release();
+        arr->set_length(0);
+        arr->reserve_elements(0);
+    }
     arr->fill_new_array(values, static_cast<uint32_t>(count));
     Engine::fixup_new_array_realm(arr, ctx);
     const Value r(arr);
@@ -6246,48 +6247,10 @@ private:
     // ---- emission ----
     Label& deopt_label(int32_t state);
     void stress_guard(int32_t state);
-    // An object literal made in place (V8's inline allocation): the template's checks helper_new_literal makes, then a slot from the lane's active block the way
-    // HeapBlock::try_allocate picks one, the bytes accounted the way allocate_in_lane does, and the template's image copied in. Every check that can fail comes before
-    // anything is written, and each one goes to `slow` (the helper). RAX holds the boxed object at the end; false when nothing was emitted.
-    bool emit_inline_literal(uint64_t tmpl, Label& slow) {
-        using LT = BytecodeChunk::IcFeedback::LiteralTemplate;
-        static const bool off = std::getenv("QUANTA_NO_INLINE_ALLOC") != nullptr;
-        const auto* t = reinterpret_cast<const LT*>(tmpl);
-        if (off || !t || !t->shape || t->image_shape != t->shape || t->image_count != t->count) return false;
-        const size_t words = t->image.size();
-        if (words * 8 < sizeof(Object) + sizeof(ButterflyCore) || words > 64) return false;
-        const size_t size = words * 8;
-        Heap::JitAlloc ja;
-        if (!Heap::jit_pure_alloc(size, CellKind::Object, ja)) return false;
-        static_assert(sizeof(std::vector<uint64_t>) == 3 * sizeof(void*), "the image vector is begin, end, capacity");
-        const int32_t img = static_cast<int32_t>(offsetof(LT, image));
+    // A cell of `size` bytes from the lane's active block, the way HeapBlock::try_allocate picks one, and the bytes accounted the way allocate_in_lane does: RAX holds it.
+    // Anything that says no (a collection is due, no active block, the block is full) goes to `slow` before anything is written. Uses RCX, RDX and R11.
+    void emit_alloc_cell(size_t size, const Heap::JitAlloc& ja, Label& slow) {
         auto D = [](size_t v) { return static_cast<int32_t>(v); };
-        // The template still describes this object (helper_new_literal's test), in this realm, with one engine.
-        a_.mov_imm64(R11, tmpl);
-        a_.mov_load(RAX, mem(R11, D(offsetof(LT, shape))));
-        a_.test(RAX, RAX);
-        a_.jcc(CC_E, slow);
-        a_.cmp_load(RAX, mem(R11, D(offsetof(LT, image_shape))));
-        a_.jcc(CC_NE, slow);
-        a_.movzx16_load(RAX, mem(R11, D(offsetof(LT, count))));
-        a_.movzx16_load(RCX, mem(R11, D(offsetof(LT, image_count))));
-        a_.cmp32(RAX, RCX);
-        a_.jcc(CC_NE, slow);
-        a_.mov_load(RAX, mem(R11, img + 8));
-        a_.mov_load(RCX, mem(R11, img));
-        a_.sub(RAX, RCX);
-        a_.cmp_imm(RAX, D(size));
-        a_.jcc(CC_NE, slow);
-        a_.mov_imm64(RAX, reinterpret_cast<uint64_t>(&g_current_realm));
-        a_.mov_load(RAX, mem(RAX, 0));
-        a_.test(RAX, RAX);
-        a_.jcc(CC_E, slow);
-        a_.mov_load(RAX, mem(RAX, D(offsetof(Realm, object_proto))));
-        a_.cmp_load(RAX, mem(R11, D(offsetof(LT, image_proto))));
-        a_.jcc(CC_NE, slow);
-        a_.mov_imm64(RAX, reinterpret_cast<uint64_t>(&Engine::live_engines_));
-        a_.cmp_mem_imm(mem(RAX, 0), 1);
-        a_.jcc(CC_A, slow);
         // A collection is due: the helper asks for it.
         a_.mov_imm64(RAX, reinterpret_cast<uint64_t>(ja.bytes_since_gc));
         a_.mov_load(RAX, mem(RAX, 0));
@@ -6355,9 +6318,10 @@ private:
         a_.mov_load(R11, mem(RCX, 0));
         a_.add_imm(R11, D(size));
         a_.mov_store(mem(RCX, 0), R11);
-        // The image, and the butterfly pointer the cell's own (adopt_copied_inline_butterfly).
-        a_.mov_imm64(R11, tmpl);
-        a_.mov_load(R11, mem(R11, img));
+    }
+    // `words` words from the address in R11 to the cell in RAX. Uses RCX and RDX (XMM15 on x86-64).
+    void emit_copy_words(size_t words) {
+        auto D = [](size_t v) { return static_cast<int32_t>(v); };
         size_t i = 0;
         for (; i + 2 <= words; i += 2) {
 #ifdef QUANTA_JIT_ARCH_A64
@@ -6372,6 +6336,91 @@ private:
             a_.mov_load(RCX, mem(R11, D(i * 8)));
             a_.mov_store(mem(RAX, D(i * 8)), RCX);
         }
+    }
+    // An array literal's array made in place: the image ObjectFactory::new_array_literal took of the first one with `n` elements, copied into a cell from the
+    // lane's active block (emit_alloc_cell), when that image is there, its prototype is the running realm's array prototype and one engine runs. Anything else
+    // goes to `slow` (the helper) before anything is written. RAX holds the boxed array at the end; false when nothing was emitted.
+    bool emit_inline_array(uint32_t n, Label& slow) {
+        using AI = ObjectFactory::ArrayLiteralImage;
+        static const bool off = std::getenv("QUANTA_NO_INLINE_ALLOC") != nullptr;
+        if (off || n > ObjectFactory::kInlineArrayMax) return false;
+        const uint32_t cap = n ? n : 4;
+        const size_t size = sizeof(Object) + Object::inline_array_bytes(cap);
+        if (size % 8 != 0) return false;
+        const size_t words = size / 8;
+        Heap::JitAlloc ja;
+        if (!Heap::jit_pure_alloc(size, CellKind::Object, ja)) return false;
+        auto D = [](size_t v) { return static_cast<int32_t>(v); };
+        const AI* im = &ObjectFactory::g_array_literal_images[n];
+        a_.mov_imm64(R11, reinterpret_cast<uint64_t>(im));
+        a_.cmp_mem_imm(mem(R11, D(offsetof(AI, words))), D(words));
+        a_.jcc(CC_NE, slow);
+        a_.mov_imm64(RAX, reinterpret_cast<uint64_t>(&g_current_realm));
+        a_.mov_load(RAX, mem(RAX, 0));
+        a_.test(RAX, RAX);
+        a_.jcc(CC_E, slow);
+        a_.mov_load(RAX, mem(RAX, D(offsetof(Realm, array_proto))));
+        a_.cmp_load(RAX, mem(R11, D(offsetof(AI, proto))));
+        a_.jcc(CC_NE, slow);
+        a_.mov_imm64(RAX, reinterpret_cast<uint64_t>(&Engine::live_engines_));
+        a_.cmp_mem_imm(mem(RAX, 0), 1);
+        a_.jcc(CC_A, slow);
+        emit_alloc_cell(size, ja, slow);
+        a_.mov_imm64(R11, reinterpret_cast<uint64_t>(&im->image[0]));
+        emit_copy_words(words);
+        a_.lea(RCX, mem(RAX, D(sizeof(Object) + (cap + (sizeof(ButterflyCore) + sizeof(ButterflyExtras)) / sizeof(Value)) * sizeof(Value))));
+        a_.mov_store(mem(RAX, D(JitObjectLayout::butterfly())), RCX);
+        a_.mov_imm64(RCX, static_cast<uint64_t>(kTopObject) << 48);
+        a_.or_(RAX, RCX);
+        return true;
+    }
+    // An object literal made in place (V8's inline allocation): the template's checks helper_new_literal makes, then a slot from the lane's active block the way
+    // HeapBlock::try_allocate picks one, the bytes accounted the way allocate_in_lane does, and the template's image copied in. Every check that can fail comes before
+    // anything is written, and each one goes to `slow` (the helper). RAX holds the boxed object at the end; false when nothing was emitted.
+    bool emit_inline_literal(uint64_t tmpl, Label& slow) {
+        using LT = BytecodeChunk::IcFeedback::LiteralTemplate;
+        static const bool off = std::getenv("QUANTA_NO_INLINE_ALLOC") != nullptr;
+        const auto* t = reinterpret_cast<const LT*>(tmpl);
+        if (off || !t || !t->shape || t->image_shape != t->shape || t->image_count != t->count) return false;
+        const size_t words = t->image.size();
+        if (words * 8 < sizeof(Object) + sizeof(ButterflyCore) || words > 64) return false;
+        const size_t size = words * 8;
+        Heap::JitAlloc ja;
+        if (!Heap::jit_pure_alloc(size, CellKind::Object, ja)) return false;
+        static_assert(sizeof(std::vector<uint64_t>) == 3 * sizeof(void*), "the image vector is begin, end, capacity");
+        const int32_t img = static_cast<int32_t>(offsetof(LT, image));
+        auto D = [](size_t v) { return static_cast<int32_t>(v); };
+        // The template still describes this object (helper_new_literal's test), in this realm, with one engine.
+        a_.mov_imm64(R11, tmpl);
+        a_.mov_load(RAX, mem(R11, D(offsetof(LT, shape))));
+        a_.test(RAX, RAX);
+        a_.jcc(CC_E, slow);
+        a_.cmp_load(RAX, mem(R11, D(offsetof(LT, image_shape))));
+        a_.jcc(CC_NE, slow);
+        a_.movzx16_load(RAX, mem(R11, D(offsetof(LT, count))));
+        a_.movzx16_load(RCX, mem(R11, D(offsetof(LT, image_count))));
+        a_.cmp32(RAX, RCX);
+        a_.jcc(CC_NE, slow);
+        a_.mov_load(RAX, mem(R11, img + 8));
+        a_.mov_load(RCX, mem(R11, img));
+        a_.sub(RAX, RCX);
+        a_.cmp_imm(RAX, D(size));
+        a_.jcc(CC_NE, slow);
+        a_.mov_imm64(RAX, reinterpret_cast<uint64_t>(&g_current_realm));
+        a_.mov_load(RAX, mem(RAX, 0));
+        a_.test(RAX, RAX);
+        a_.jcc(CC_E, slow);
+        a_.mov_load(RAX, mem(RAX, D(offsetof(Realm, object_proto))));
+        a_.cmp_load(RAX, mem(R11, D(offsetof(LT, image_proto))));
+        a_.jcc(CC_NE, slow);
+        a_.mov_imm64(RAX, reinterpret_cast<uint64_t>(&Engine::live_engines_));
+        a_.cmp_mem_imm(mem(RAX, 0), 1);
+        a_.jcc(CC_A, slow);
+        emit_alloc_cell(size, ja, slow);
+        // The image, and the butterfly pointer the cell's own (adopt_copied_inline_butterfly).
+        a_.mov_imm64(R11, tmpl);
+        a_.mov_load(R11, mem(R11, img));
+        emit_copy_words(words);
         a_.lea(RCX, mem(RAX, D(sizeof(Object) + sizeof(ButterflyCore))));
         a_.mov_store(mem(RAX, D(JitObjectLayout::butterfly())), RCX);
         a_.mov_imm64(RCX, static_cast<uint64_t>(kTopObject) << 48);
@@ -7928,6 +7977,12 @@ inline void Emitter::emit_node(int32_t id) {
     }
     case K::NewArray: {
         Label& dl = deopt_label(n.state);
+        Label slow, made;
+        const bool inline_alloc = emit_inline_array(static_cast<uint32_t>(n.aux), slow);
+        if (inline_alloc) {
+            a_.jmp(made);
+            a_.bind(slow);
+        }
         int32_t bytes;
         save_live(bytes, &cur_ls_);
         a_.mov_imm64(abi::A0, n.aux);
@@ -7936,6 +7991,7 @@ inline void Emitter::emit_node(int32_t id) {
         restore_live(bytes, &cur_ls_);
         a_.test(RAX, RAX);
         a_.jcc(CC_E, dl);
+        if (inline_alloc) a_.bind(made);
         const Reg d = def_g(id, RAX);
         if (d != RAX) a_.mov(d, RAX);
         commit_g(id, d);
