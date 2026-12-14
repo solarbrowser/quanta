@@ -138,7 +138,7 @@ public:
     // Only for a global, non-sticky pattern; the caller decides whether the
     // replacement can be taken literally.
     bool replace_all_literal(const std::string& str, const std::string& replacement,
-                             std::string& out);
+                             std::string& out, const String* cell = nullptr);
     // What String.prototype.split(regexp) produces, with the pattern searched for rather than tried at every index
     // (the same pieces: the spec's sticky attempts at q = p, p+1, ... find the leftmost match from p, which is what a
     // search from p returns). `lim` caps the number of elements. False, with nothing to use, when the pattern is not
