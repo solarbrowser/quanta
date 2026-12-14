@@ -702,7 +702,8 @@ public:
         // inline entries address it directly, which is what lets a binding
         // that would otherwise only ever be reachable by name be reached by
         // index instead.
-        static constexpr size_t kMaxReservedSlots = 32;
+        // (A function with more names than registers keeps hundreds of them here -- asm.js code does -- so the bound is what a one-byte slot operand can name.)
+        static constexpr size_t kMaxReservedSlots = 256;
         // Owned (delete[]d) when it came from reserve(); borrowed when the environment is a heap cell that carries its extra entries after itself (adopt_trailing).
         InlineEntry* ext = nullptr;
         uint16_t ext_capacity = 0;
@@ -724,7 +725,8 @@ public:
         // outlives every cached pointer into it, so the inline entries stay
         // where they are and this only ever appends storage after them.
         void reserve(size_t total) {
-            if (ext || total <= kInlineCapacity || total > kMaxReservedSlots) return;
+            if (ext || total <= kInlineCapacity) return;
+            if (total > kMaxReservedSlots) total = kMaxReservedSlots;     // the first ones by index, the rest by name
             ext_capacity = static_cast<uint16_t>(total - kInlineCapacity);
             ext = new InlineEntry[ext_capacity];
             ext_owned = true;

@@ -6409,7 +6409,7 @@ std::unique_ptr<BytecodeChunk> BytecodeCompiler::compile_attempt(
     // the split for the same reason.
     if (arguments_is_lexical && param_expressions) split_param_scope = true;
 
-    constexpr size_t kEnvSlotPredictMax = 32;
+    constexpr size_t kEnvSlotPredictMax = 256;      // (a slot operand is one byte)
     size_t flat_slot_counter = 0;
     std::vector<std::string> late_bound_params;
     if (env_mode) {

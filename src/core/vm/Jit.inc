@@ -1510,7 +1510,7 @@ bool build_stubs() {
         a.mov_load(RSI, mem(RSI));
         a.cmp_load(RSI, mem(RAX, offsetof(LCE, descriptor_epoch)));
         a.jcc(CC_NE, miss);
-        a.cmp32_mem_imm(mem(RDX, static_cast<int32_t>(JitObjectLayout::descriptor_type())), 0);
+        a.cmp8_mem_imm(mem(RDX, static_cast<int32_t>(JitObjectLayout::descriptor_type())), 0);       // (type_ is one byte: the attribute bits beside it are not zero)
         a.jcc(CC_NE, miss);
         a.mov_load(R13, mem(RDX, static_cast<int32_t>(JitObjectLayout::descriptor_value())));
         a.clc(); a.ret();

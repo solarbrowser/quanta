@@ -389,6 +389,7 @@ struct Config {
     uint32_t max_insns = 65536;
     uint32_t stress = 0;              // QUANTA_OPT_DEOPT_STRESS=N: every Nth guard evaluation deoptimizes (testing)
     uint32_t skip = 0, limit = 0xFFFFFFFFu, seen = 0;   // QUANTA_OPT_SKIP / QUANTA_OPT_LIMIT: bisect which compiles are allowed
+    bool soft_env_store = true;       // QUANTA_OPT_SOFT_ENV_STORE=0: a store into the running scope that misses its slot leaves the unit instead of storing by name
     uint32_t soft_after = 2, soft_bytes = 1000;   // QUANTA_OPT_SOFT_AFTER, _BYTES: rebuilds of a chunk of this size before its units are made cautious
     uint32_t max_epoch_rebuilds = 48;  // QUANTA_OPT_EPOCH_REBUILDS: a chunk's units built again because a global epoch moved
     uint32_t max_deopts = 40;         // guard failures before a loop is given up on
@@ -487,6 +488,7 @@ inline void config_init() {
         if (const char* e = std::getenv("QUANTA_OPT_BUDGET_MB")) c.code_budget = static_cast<size_t>(std::atoi(e)) << 20;
         if (const char* e = std::getenv("QUANTA_OPT_MAXHELPERCALLS")) c.max_helper_calls = static_cast<uint32_t>(std::atoi(e));
         if (const char* e = std::getenv("QUANTA_OPT_MAXSTEPS")) c.max_step_percent = static_cast<uint32_t>(std::atoi(e));
+        if (const char* e = std::getenv("QUANTA_OPT_SOFT_ENV_STORE")) c.soft_env_store = e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_SOFT_AFTER")) c.soft_after = static_cast<uint32_t>(std::atoi(e));
         if (const char* e = std::getenv("QUANTA_OPT_SOFT_BYTES")) c.soft_bytes = static_cast<uint32_t>(std::atoi(e));
         if (const char* e = std::getenv("QUANTA_OPT_EPOCH_REBUILDS")) c.max_epoch_rebuilds = static_cast<uint32_t>(std::atoi(e));
@@ -4363,6 +4365,9 @@ inline void Builder::narrow_integers() {
             for (int32_t o : {nd.a, nd.b, nd.c}) if (o >= 0) users[resolve(o)].push_back(id);
             if (nd.op == K::Phi) for (int32_t o : nd.ins) if (o >= 0) users[resolve(o)].push_back(id);
         }
+    std::vector<uint32_t> intish_seen(nn, 0u);
+    uint32_t intish_mark = 0;
+    std::vector<int32_t> intish_stack;
     auto intish = [&](int32_t id) {
         const Node& nd = g_.n[id];
         if (nd.op != K::CheckNum || nd.state < 0) return false;
@@ -4370,19 +4375,21 @@ inline void Builder::narrow_integers() {
         if (st.func == 0 && avoid_ && avoid_->nonarrow.count(st.pc)) return false;
         if (st.func != 0 && avoid_ && avoid_->nonarrow_in.count({g_.funcs[st.func].chunk, st.pc})) return false;
         // (Only where an arithmetic operation sits between the number and the bit operation: a number that is only ever masked or shifted is converted as it is.)
-        std::vector<int32_t> stack;
-        std::vector<uint8_t> seen(nn, 0);
-        seen[id] = 1;
+        // (One stamp array for every question, not a cleared array each: a unit with tens of thousands of nodes asks it for every number check.)
+        std::vector<int32_t>& stack = intish_stack;
+        stack.clear();
+        if (++intish_mark == 0) { std::fill(intish_seen.begin(), intish_seen.end(), 0u); intish_mark = 1; }
+        auto seen_set = [&](int32_t x) { if (intish_seen[x] == intish_mark) return false; intish_seen[x] = intish_mark; return true; };
+        seen_set(id);
         for (int32_t u : users[id]) {
             const K k = g_.n[u].op;
-            if (!seen[u] && (k == K::AddF || k == K::SubF || k == K::MulF || k == K::Phi)) { seen[u] = 1; stack.push_back(u); }
+            if ((k == K::AddF || k == K::SubF || k == K::MulF || k == K::Phi) && seen_set(u)) stack.push_back(u);
         }
         while (!stack.empty()) {
             const int32_t x = stack.back();
             stack.pop_back();
             for (int32_t u : users[x]) {
-                if (seen[u]) continue;
-                seen[u] = 1;
+                if (!seen_set(u)) continue;
                 const K k = g_.n[u].op;
                 if (k == K::ToI32 || k == K::ToIndex) return true;      // (an array index is wanted as an int32 too)
                 if (k == K::AddF || k == K::SubF || k == K::MulF || k == K::Phi) stack.push_back(u);      // (a loop variable steps through sums too)
@@ -8990,7 +8997,10 @@ inline void Emitter::emit_node(int32_t id) {
         const bool init_store = store && (n.aux & 0x20000) != 0;
         // A load that misses its slot asks the runtime to find the binding, and so does the first store into the running scope, whose slot is only laid out.
         const bool soft_init = init_store && !from_fn;
-        Label& slow = ((store && !soft_init) || from_fn) ? dl : new_label();
+        // ... and so does a store into the running scope whose slot is not where the unit was built to find it (the scope laid out another way at run time): the
+        // store by name, where leaving would cost a rebuild of the whole unit for every such site.
+        const bool soft_store = store && !init_store && !from_fn && config().soft_env_store;
+        Label& slow = ((store && !soft_init && !soft_store) || from_fn) ? dl : new_label();
         Label& done = new_label();
         const Reg v = store ? use_g(n.a, RDX) : RDX;
         if (from_fn) {
@@ -9049,10 +9059,10 @@ inline void Emitter::emit_node(int32_t id) {
             a_.mov_store(mem(base, disp + static_cast<int32_t>(JitEnvLayout::value())), v);
             if (init_store) a_.mov_store8_imm(mem(base, disp + static_cast<int32_t>(JitEnvLayout::initialized())), 1);
             emit_env_barrier_check(n.a, v);
-            if (soft_init) {
+            if (soft_init || soft_store) {
                 a_.bind(done);
                 const uint64_t key = n.imm;
-                cold_.push_back([this, &slow, &done, key, v]() {
+                cold_.push_back([this, &slow, &done, dl_ = &dl, key, v, soft_store]() {
                     a_.bind(slow);
                     int32_t bytes;
                     save_live(bytes);
@@ -9060,8 +9070,12 @@ inline void Emitter::emit_node(int32_t id) {
                     a_.mov_imm64(abi::A2, key);
                     a_.mov_imm64(abi::A1, 0);
                     a_.mov(abi::A0, RBX);
-                    call_c(reinterpret_cast<const void*>(&helper_env_init_by));
+                    call_c(reinterpret_cast<const void*>(soft_store ? reinterpret_cast<const void*>(&helper_env_store_by) : reinterpret_cast<const void*>(&helper_env_init_by)));
                     restore_live(bytes);
+                    if (soft_store) {
+                        a_.test(RAX, RAX);
+                        a_.jcc(CC_E, *dl_);       // (a binding that is not a plain mutable one: the interpreter's store says what happens)
+                    }
                     a_.jmp(done);
                 });
             }
@@ -9221,7 +9235,7 @@ inline void Emitter::emit_node(int32_t id) {
             a_.mov_load(RAX, mem(RAX));
             a_.cmp_load(RAX, mem(RCX, static_cast<int32_t>(JitLookupLayout::descriptor_epoch())));
             a_.jcc(CC_NE, reval_ok ? reval : dl);
-            a_.cmp32_mem_imm(mem(RDX, static_cast<int32_t>(JitObjectLayout::descriptor_type())), 0);
+            a_.cmp8_mem_imm(mem(RDX, static_cast<int32_t>(JitObjectLayout::descriptor_type())), 0);      // (type_ is one byte)
             a_.jcc(CC_NE, dl);
             a_.mov_load(d, mem(RDX, static_cast<int32_t>(JitObjectLayout::descriptor_value())));
             if (form == 3) a_.jmp(done);

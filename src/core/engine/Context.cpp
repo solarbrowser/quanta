@@ -174,7 +174,8 @@ void Environment::SlotMap::ensure_overflow() {
 }
 
 Environment* Environment::create(Type type, Environment* outer, size_t total_slots, int site) {
-    const size_t extra = (total_slots > SlotMap::kInlineCapacity && total_slots <= SlotMap::kMaxReservedSlots) ? total_slots - SlotMap::kInlineCapacity : 0;
+    // (Past the bound the first ones are still reserved, which the compiler numbered first; the rest are found by name.)
+    const size_t extra = total_slots > SlotMap::kInlineCapacity ? std::min(total_slots, SlotMap::kMaxReservedSlots) - SlotMap::kInlineCapacity : 0;
     void* mem = Heap::active().allocate_pure(sizeof(Environment) + extra * sizeof(SlotMap::InlineEntry), CellKind::Environment);
     Environment* e = new (mem) Environment(type, outer);
     if (extra) e->slots_.adopt_trailing(reinterpret_cast<SlotMap::InlineEntry*>(e + 1), extra);
