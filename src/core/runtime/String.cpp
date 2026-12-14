@@ -147,7 +147,9 @@ void* String::operator new(size_t size) {
 }
 
 void* String::operator new(size_t size, LinkAlloc) {
-    return Heap::active().allocate(size, CellKind::String);
+    // A link owns nothing to destroy (its union holds pointers and a few bytes): it goes in a block the sweep frees by bitmap. Flattening one in place, or a side cache
+    // naming it, gives it something to destroy, and those say so (note_impure).
+    return Heap::active().allocate_pure(size, CellKind::String);
 }
 
 void* String::operator new(size_t size, PureTag) {
@@ -262,6 +264,7 @@ void String::ensure_flat() const {
     is_cons_ = false;
     is_tail_ = false;
     new (&data_) std::string(std::move(result));
+    Heap::note_impure(this);     // (a link was made in a block freed by bitmap: these bytes need the destructor)
     // The node holds its own bytes now, so it is an ordinary flat string and
     // its children are nobody's business. Keeping is_cons_ set left gc_trace
     // visiting them, which pinned the whole tree behind a rope that had

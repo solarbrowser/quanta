@@ -5436,6 +5436,20 @@ inline QUANTA_JIT_ABI uint64_t helper_rt_binary(VM::Frame* f, uint64_t l, uint64
         return VM::binary_slow(ctx, bop, std::bit_cast<Value>(l), std::bit_cast<Value>(r));
     });
 }
+// Two strings compared for (strict) equality, asked straight from the unit once it has seen both tags: no conversion can run script or throw.
+inline QUANTA_JIT_ABI uint64_t helper_str_equal(uint64_t l, uint64_t r, uint64_t want) noexcept {
+    const String* a = std::bit_cast<Value>(l).as_string();
+    const String* b = std::bit_cast<Value>(r).as_string();
+    const bool eq = a == b || a->str() == b->str();
+    return std::bit_cast<uint64_t>(Value(eq == (want != 0)));
+}
+// Two strings joined, asked straight from the unit: 0 when the result would be too long (the generic path throws the RangeError).
+inline QUANTA_JIT_ABI uint64_t helper_str_concat(uint64_t l, uint64_t r) noexcept {
+    String* a = std::bit_cast<Value>(l).as_string();
+    String* b = std::bit_cast<Value>(r).as_string();
+    if (a->byte_size() + b->byte_size() > String::kMaxBytes) return 0;
+    return std::bit_cast<uint64_t>(Value(String::make_concat(a, b)));
+}
 inline QUANTA_JIT_ABI uint64_t helper_rt_typeof(VM::Frame* f, uint64_t v, uint64_t, uint64_t) noexcept {
     (void)f;   // typeof cannot throw or run script
     return std::bit_cast<uint64_t>(std::bit_cast<Value>(v).typeof_op());
@@ -6772,9 +6786,15 @@ inline void Emitter::emit_barrier_filter(Reg o, Reg v, Label& back) {
     a_.add(RCX, R11);
     a_.mov_load(RCX, mem(RCX, static_cast<int32_t>(HeapBlock::jit_mark_word_offset())));
     a_.bt(RCX, t);                                            // bt masks the index to the word's 64 bits
+    a_.jcc(CC_AE, skip);                                      // not marked: nothing to record
+    // Marked, but already remembered (the next minor traces it whole, whatever it holds by then): nothing more either.
+    a_.mov(RCX, t);
+    a_.shr_imm(RCX, 6);
+    a_.mov_load(RCX, mem_idx(R11, RCX, 8, static_cast<int32_t>(HeapBlock::jit_remembered_offset())));
+    a_.bt(RCX, t);
     a_.pop(t);
-    a_.jcc(CC_B, call);                                       // marked: the full barrier
-    a_.jmp(back);
+    a_.jcc(CC_B, back);
+    a_.jmp(call);                                             // marked and not remembered: the full barrier
     a_.bind(skip);
     a_.pop(t);
     a_.jmp(back);
@@ -7677,11 +7697,52 @@ inline void Emitter::emit_node(int32_t id) {
         if (n.b >= 0) { const Reg r = use_g(n.b, RAX); a_.mov_store(mem(RSP, area + 8), r); }
         int32_t bytes;
         save_live(bytes, &cur_ls_);
+        Label* rt_done = nullptr;
+#ifndef QUANTA_JIT_ARCH_A64
+        {
+            // Two strings: equality and `+` asked of small helpers directly (pointer-equal strings answered here), not through the generic operator.
+            using BO = BinaryExpression::Operator;
+            const auto bop = static_cast<BO>(n.imm & 0xFF);
+            const bool eq_op = bop == BO::STRICT_EQUAL || bop == BO::EQUAL || bop == BO::STRICT_NOT_EQUAL || bop == BO::NOT_EQUAL;
+            if (n.aux == 0 && n.a >= 0 && n.b >= 0 && config().inline_charcode && (eq_op || bop == BO::ADD)) {
+                const bool want = bop == BO::STRICT_EQUAL || bop == BO::EQUAL;
+                Label& generic = new_label();
+                rt_done = &new_label();
+                a_.mov_load(abi::A0, mem(RSP, bytes + area));
+                a_.mov_load(abi::A1, mem(RSP, bytes + area + 8));
+                a_.mov(RAX, abi::A0);
+                a_.shr_imm(RAX, 48);
+                a_.cmp32_imm(RAX, kTopString);
+                a_.jcc(CC_NE, generic);
+                a_.mov(RAX, abi::A1);
+                a_.shr_imm(RAX, 48);
+                a_.cmp32_imm(RAX, kTopString);
+                a_.jcc(CC_NE, generic);
+                if (eq_op) {
+                    Label& diff = new_label();
+                    a_.cmp(abi::A0, abi::A1);
+                    a_.jcc(CC_NE, diff);
+                    a_.mov_imm64(RAX, want ? kTrueBits : kFalseBits);
+                    a_.jmp(*rt_done);
+                    a_.bind(diff);
+                    a_.mov_imm32(abi::A2, want ? 1u : 0u);
+                    call_c(reinterpret_cast<const void*>(&helper_str_equal));
+                    a_.jmp(*rt_done);
+                } else {
+                    call_c(reinterpret_cast<const void*>(&helper_str_concat));
+                    a_.test(RAX, RAX);
+                    a_.jcc(CC_NE, *rt_done);
+                }
+                a_.bind(generic);
+            }
+        }
+#endif
         a_.mov(abi::A0, RBX);
         if (n.a >= 0) a_.mov_load(abi::A1, mem(RSP, bytes + area));
         if (n.b >= 0) a_.mov_load(abi::A2, mem(RSP, bytes + area + 8));
         a_.mov_imm64(abi::A3, n.imm);
         call_c(kRtHelpers[n.aux]);
+        if (rt_done) a_.bind(*rt_done);
         restore_live(bytes, &cur_ls_);
         emit_rt_exits(n.state);
         const Reg d = def_g(id, RAX);

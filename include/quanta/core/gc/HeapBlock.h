@@ -245,6 +245,7 @@ public:
     static constexpr size_t jit_magic_offset() { return offsetof(Header, cell_size_magic); }
     static constexpr size_t jit_capacity_offset() { return offsetof(Header, capacity); }
     static constexpr size_t jit_mark_word_offset() { return offsetof(Header, bm) + offsetof(Header::Bits, mark); }
+    static constexpr size_t jit_remembered_offset() { return offsetof(Header, remembered_bitmap); }
     static constexpr size_t jit_bits_stride() { return sizeof(Header::Bits); }
     // And what its inline allocation (an object literal copied from its template) reads and writes: the same steps as try_allocate.
     static constexpr size_t jit_alloc_word_offset() { return offsetof(Header, bm) + offsetof(Header::Bits, alloc); }
