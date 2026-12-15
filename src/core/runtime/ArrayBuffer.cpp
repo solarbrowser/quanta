@@ -10,6 +10,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstddef>
+#include <cstdint>
 #include <cstring>
 #include "quanta/core/engine/Context.h"
 #include <algorithm>
@@ -98,10 +99,22 @@ std::shared_ptr<ArrayBuffer::BackingStore> ArrayBuffer::make_store(size_t byte_l
         // calloc, not an allocation and a memset: a large one comes straight from fresh pages the kernel has already
         // zeroed, and those take no memory until written. Emscripten programs reserve their whole heap up front
         // (Octane's zlib asks for 128 MB and uses a fraction of it); written through, it all became resident.
-        // malloc's own alignment covers DEFAULT_ALIGNMENT, and the store is released with free() either way.
-        static_assert(alignof(std::max_align_t) >= DEFAULT_ALIGNMENT);
+        // The store is released with free() either way. Where malloc's guaranteed alignment is below DEFAULT_ALIGNMENT (arm64 macOS reports 8), a block
+        // that does not meet it is given back for an aligned one, zeroed by hand.
         store->data = static_cast<uint8_t*>(std::calloc(max_byte_length, 1));
         if (!store->data) throw std::runtime_error("ArrayBuffer allocation failed: out of memory");
+        if constexpr (alignof(std::max_align_t) < DEFAULT_ALIGNMENT) {
+            if (reinterpret_cast<uintptr_t>(store->data) % DEFAULT_ALIGNMENT != 0) {
+                std::free(store->data);
+                store->data = nullptr;
+                try {
+                    store->data = allocate_aligned(max_byte_length);
+                } catch (const std::bad_alloc&) {
+                    throw std::runtime_error("ArrayBuffer allocation failed: out of memory");
+                }
+                std::memset(store->data, 0, max_byte_length);
+            }
+        }
 #endif
         // The collector paces itself by what it is told of: uncounted, buffers that outlived one collection piled up without bound.
         Heap::note_offheap_bytes(max_byte_length);
