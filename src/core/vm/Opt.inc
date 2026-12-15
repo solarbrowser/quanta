@@ -130,6 +130,8 @@ enum class K : uint8_t {
     FnEnv,                // Tagged a (a function) -> Tagged: the bits of the environment it captured; deopt when it captured none
     FrameOp,              // aux: the opcode, imm: its operand; a scope or closure instruction of the root, done on the frame itself (nothing in registers is touched)
     CheckKey,             // Tagged a: deopt unless it is a flat string whose bytes are those of g_.keys[aux] (1 to 16 of them)
+    CheckTyped,           // Ptr a: deopt unless it is a plain typed array view of element type aux (TypedArrayBase::ArrayType) on a buffer that is neither resizable nor detached
+    TypedData,            // Ptr a (a view CheckTyped vouched for) -> Ptr: where its elements start; the same for as long as nothing runs script
 };
 
 struct Node {
@@ -300,7 +302,7 @@ struct Graph {
 
 inline const char* kname(K k) {
     static const char* names[] = {
-        "ConstTagged", "ConstF64", "ConstBool", "ConstI32", "LoadReg", "LoadAcc", "Phi", "ToNum", "ToTagged", "ToBool", "CheckNum", "BoxF64", "BoxBool", "ToI32", "I32ToF64", "U32ToF64", "AddF", "SubF", "MulF", "DivF", "NegF", "AndI", "OrI", "XorI", "ShlI", "SarI", "ShrI", "NotI", "LtF", "GtF", "LeF", "GeF", "EqF", "NeF", "EqTag", "NeTag", "NotBool", "Truthy", "TruthyF", "NotTdz", "StoreReg", "StoreAcc", "Step", "StepExit", "Poll", "CheckObj", "CheckShape", "LoadSlot", "StoreSlot", "CheckDense", "ToIndex", "LoadElem", "StoreElem", "ArrayLen", "ModF", "LoadThis", "LoadEnv", "StoreEnv", "NonNegI32", "CheckFn", "CheckProto", "CheckEpoch", "LoadHolder", "LoadPoly", "CheckNotNullish", "IsFn", "Trap", "CheckBits", "MathF", "CallNative", "NewLiteral", "NewObject", "IsNullish", "LoadLookup", "LoadTyped", "StoreTyped", "Rt", "CallFn", "AddI", "SubI", "MulI", "CheckI32", "CmpI", "NewArray", "LoadProtoPoly", "CheckDenseSt", "NewArrayConst", "DefineElem", "CheckLookupRes", "StoreLookup", "CheckPlainElems", "LoadElemPlain", "StoreElemPlain", "StoreTrans", "NewEnv", "NewClosure", "NewBlockEnv", "AdvanceEnv", "EnvOuter", "IterElem", "IsIterDone", "LoadEnvName", "InitEnvName", "StoreEnvName", "IsNum", "CheckIterArray", "FnEnv", "FrameOp", "CheckKey"};
+        "ConstTagged", "ConstF64", "ConstBool", "ConstI32", "LoadReg", "LoadAcc", "Phi", "ToNum", "ToTagged", "ToBool", "CheckNum", "BoxF64", "BoxBool", "ToI32", "I32ToF64", "U32ToF64", "AddF", "SubF", "MulF", "DivF", "NegF", "AndI", "OrI", "XorI", "ShlI", "SarI", "ShrI", "NotI", "LtF", "GtF", "LeF", "GeF", "EqF", "NeF", "EqTag", "NeTag", "NotBool", "Truthy", "TruthyF", "NotTdz", "StoreReg", "StoreAcc", "Step", "StepExit", "Poll", "CheckObj", "CheckShape", "LoadSlot", "StoreSlot", "CheckDense", "ToIndex", "LoadElem", "StoreElem", "ArrayLen", "ModF", "LoadThis", "LoadEnv", "StoreEnv", "NonNegI32", "CheckFn", "CheckProto", "CheckEpoch", "LoadHolder", "LoadPoly", "CheckNotNullish", "IsFn", "Trap", "CheckBits", "MathF", "CallNative", "NewLiteral", "NewObject", "IsNullish", "LoadLookup", "LoadTyped", "StoreTyped", "Rt", "CallFn", "AddI", "SubI", "MulI", "CheckI32", "CmpI", "NewArray", "LoadProtoPoly", "CheckDenseSt", "NewArrayConst", "DefineElem", "CheckLookupRes", "StoreLookup", "CheckPlainElems", "LoadElemPlain", "StoreElemPlain", "StoreTrans", "NewEnv", "NewClosure", "NewBlockEnv", "AdvanceEnv", "EnvOuter", "IterElem", "IsIterDone", "LoadEnvName", "InitEnvName", "StoreEnvName", "IsNum", "CheckIterArray", "FnEnv", "FrameOp", "CheckKey", "CheckTyped", "TypedData"};
     return names[static_cast<int>(k)];
 }
 inline const char* rname(Rep r) {
@@ -313,7 +315,7 @@ inline bool is_pure_removable(K k) {
     case K::CheckNum: case K::ToI32: case K::NotTdz:      // guards stay even when their value is unused
     case K::StoreSlot: case K::StoreElem: case K::CheckObj: case K::CheckShape: case K::CheckDense:
     case K::ToIndex: case K::LoadElem: case K::LoadThis: case K::LoadEnv: case K::StoreEnv: case K::NonNegI32: case K::CheckFn: case K::CheckProto: case K::CheckEpoch: case K::Trap: case K::CheckNotNullish:
-    case K::CallNative: case K::CheckBits: case K::CheckKey: case K::CallFn: case K::Rt: case K::LoadTyped: case K::StoreTyped: case K::CheckI32: case K::DefineElem: case K::CheckDenseSt:
+    case K::CallNative: case K::CheckBits: case K::CheckKey: case K::CallFn: case K::Rt: case K::LoadTyped: case K::StoreTyped: case K::CheckI32: case K::DefineElem: case K::CheckDenseSt: case K::CheckTyped:
     case K::CheckLookupRes: case K::StoreLookup: case K::CheckPlainElems: case K::LoadElemPlain: case K::StoreElemPlain: case K::StoreTrans: case K::IterElem: case K::CheckIterArray: case K::LoadEnvName: case K::InitEnvName: case K::StoreEnvName: case K::FrameOp:
         return false;
     default: return true;
@@ -434,6 +436,7 @@ struct Config {
     uint32_t tiny_insns = 16;          // QUANTA_OPT_TINY: a callee this small may still go in once the unit's budgets are spent, up to twice them (a call costs more than its body)
     uint32_t hoist_mask = 15;         // QUANTA_OPT_HOIST_MASK: which kinds are moved out of loops (1 object and array checks, 2 number checks and index conversions, 4 loads of variables, 8 arithmetic)
     bool hoist_every = false;         // QUANTA_OPT_HOIST=2: from every loop, not only a hot one or one inside another (a test mode)
+    bool entry_only = true;           // QUANTA_OPT_ENTRY_ONLY=0: a function's entry unit also has a way into each of its loops (as before)
     bool native_calls = true;         // QUANTA_OPT_NATIVECALLS=0: a call that a native entry could take is made through the helper
     bool loop_phis = true;            // QUANTA_OPT_LOOPPHIS=0: a loop variable that is a number on every turn is a double from its entry, whatever the entry holds (checked on its edge)
     bool hoist = true;                // QUANTA_OPT_HOIST=0: what a loop checks and loads again and again that cannot change in it is not moved before it
@@ -528,6 +531,7 @@ inline void config_init() {
         if (const char* e = std::getenv("QUANTA_OPT_DEPTH")) c.inline_depth = static_cast<uint32_t>(std::atoi(e));
         if (const char* e = std::getenv("QUANTA_OPT_RECUR")) c.inline_recursion = static_cast<uint32_t>(std::atoi(e));
         if (const char* e = std::getenv("QUANTA_OPT_HOIST")) { c.hoist = e[0] && e[0] != '0'; c.hoist_every = e[0] == '2'; }
+        if (const char* e = std::getenv("QUANTA_OPT_ENTRY_ONLY")) c.entry_only = e[0] && e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_NATIVECALLS")) c.native_calls = e[0] && e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_LOOPPHIS")) c.loop_phis = e[0] && e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_HOIST_MASK")) c.hoist_mask = static_cast<uint32_t>(std::atoi(e));
@@ -706,6 +710,11 @@ private:
     void map_scopes(Func& fx);
     int scope_slot(Func& fx, uint32_t pc, const std::string* key);
     int typed_kind(uint32_t fb_pc) const;
+    static bool typed_int32_kind(int kind) {
+        using AT = TypedArrayBase::ArrayType;
+        const auto t = static_cast<AT>(kind);
+        return t == AT::INT8 || t == AT::UINT8 || t == AT::INT16 || t == AT::UINT16 || t == AT::INT32;
+    }
     bool plain_keyed(uint32_t fb_pc) const;
     bool call_fn(const Insn& in);
     bool call_via(const Insn& in);
@@ -780,6 +789,7 @@ private:
     // The value as an F64, or -1 when it can never be one (a boolean, a non-number constant).
     int32_t num(int32_t x);
     int32_t tagged(int32_t x);
+    int32_t to_i32(int32_t x);
     int32_t boolean(int32_t x);
     int32_t const_of(const Value& v);
     int32_t guarded(K op, Rep rep, int32_t a, int32_t b = -1, uint32_t aux = 0, uint64_t imm = 0, int32_t c = -1) {
@@ -1143,6 +1153,13 @@ inline int32_t Builder::num(int32_t x) {
     if (nd.rep == Rep::Bool || nd.rep == Rep::I32) return -1;
     if (nd.op == K::ConstTagged) return -1;   // undefined, null, a string...: not a number
     return guarded(K::ToNum, Rep::F64, x);
+}
+
+// ToInt32 of a double that was made from an int32 (or a uint32: the same 32 bits) is that integer: no conversion back and no check.
+inline int32_t Builder::to_i32(int32_t x) {
+    const int32_t r = resolve(x);
+    if (r >= 0 && (g_.n[r].op == K::I32ToF64 || g_.n[r].op == K::U32ToF64) && g_.n[resolve(g_.n[r].a)].rep == Rep::I32) return resolve(g_.n[r].a);
+    return guarded(K::ToI32, Rep::I32, x);
 }
 
 inline int32_t Builder::tagged(int32_t x) {
@@ -1565,8 +1582,8 @@ inline bool Builder::translate_fast(const Insn& in, bool& ended) {
         if (!ok_reg(r)) return false;
         int32_t a, b;
         if (!number_operands(value(r), value(acc()), a, b)) return false;
-        const int32_t ia = guarded(K::ToI32, Rep::I32, a);
-        const int32_t ib = guarded(K::ToI32, Rep::I32, b);
+        const int32_t ia = to_i32(a);
+        const int32_t ib = to_i32(b);
         K k = K::AndI;
         switch (op) {
         case Op::BitOr: k = K::OrI; break;
@@ -1667,7 +1684,7 @@ inline bool Builder::translate_fast(const Insn& in, bool& ended) {
     }
     case Op::BitNot: {
         if (!numeric_value(value(acc()))) return false;
-        const int32_t ia = guarded(K::ToI32, Rep::I32, num(value(acc())));
+        const int32_t ia = to_i32(num(value(acc())));
         set(acc(), emit(K::I32ToF64, Rep::F64, emit(K::NotI, Rep::I32, ia)));
         return true;
     }
@@ -2117,7 +2134,12 @@ inline bool Builder::translate_fast(const Insn& in, bool& ended) {
             if (!object_value(value(rcv)) || !numeric_value(value(acc()))) return false;
             const int32_t idx = guarded(K::ToIndex, Rep::I32, num(value(acc())));
             const int32_t obj = guarded(K::CheckObj, Rep::Ptr, tagged(value(rcv)));
-            set(acc(), guarded(K::LoadTyped, Rep::F64, obj, idx, static_cast<uint32_t>(kind)));
+            // The view's checks and where its elements start are values of their own: the same view read twice checks once, and a loop over a view
+            // that does not change checks it before the loop. An element that is an int32 whatever it holds comes out as one.
+            guarded(K::CheckTyped, Rep::None, obj, -1, static_cast<uint32_t>(kind));
+            const int32_t data = emit(K::TypedData, Rep::Ptr, obj);
+            if (typed_int32_kind(kind)) set(acc(), emit(K::I32ToF64, Rep::F64, guarded(K::LoadTyped, Rep::I32, obj, idx, static_cast<uint32_t>(kind), 0, data)));
+            else set(acc(), guarded(K::LoadTyped, Rep::F64, obj, idx, static_cast<uint32_t>(kind), 0, data));
             return true;
         }
         if (!dense_array_receiver(pc + 2) || (plain_site && (cf_ == 0 ? avoided(pc) : generic_here))) {
@@ -2175,7 +2197,13 @@ inline bool Builder::translate_fast(const Insn& in, bool& ended) {
             const int32_t idx = guarded(K::ToIndex, Rep::I32, num(value(kreg)));
             const int32_t obj = guarded(K::CheckObj, Rep::Ptr, tagged(value(rcv)));
             const int32_t val = num(value(acc()));
-            guarded(K::StoreTyped, Rep::None, obj, idx, static_cast<uint32_t>(kind), 0, val);
+            guarded(K::CheckTyped, Rep::None, obj, -1, static_cast<uint32_t>(kind));
+            // An int32 stored to an integer element is its low bits, which is what the double's truncation would give: no conversion back (imm 1).
+            const int32_t vi = resolve(val);
+            const bool from_int = kind != static_cast<int>(TypedArrayBase::ArrayType::FLOAT32) && kind != static_cast<int>(TypedArrayBase::ArrayType::FLOAT64) &&
+                                  g_.n[vi].op == K::I32ToF64;
+            if (from_int) guarded(K::StoreTyped, Rep::None, obj, idx, static_cast<uint32_t>(kind), 1, resolve(g_.n[vi].a));
+            else guarded(K::StoreTyped, Rep::None, obj, idx, static_cast<uint32_t>(kind), 0, val);
             return true;
         }
         if (!dense_array_receiver(pc + 3) || (plain_site && (cf_ == 0 ? avoided(pc) : generic_here))) {
@@ -3851,7 +3879,9 @@ inline bool Builder::build(const std::vector<uint32_t>& entry_pcs, size_t max_in
             for (size_t i = 0; i < nb0; i++) if (in[i]) reach[i] = 1;
         }
     }
-    for (int32_t i = 0; i < static_cast<int32_t>(nb0); i++) {
+    // (A function's entry unit has that one entry: a way into a loop from the side would keep everything the loop does not change in it. A frame the
+    // interpreter has in a loop goes in through a unit compiled for that loop.)
+    for (int32_t i = 0; i < static_cast<int32_t>(nb0) && !(g_.fn_entry && config().entry_only); i++) {
         if (reach[i] && g_.b[i].loop_header && std::find(pcs.begin(), pcs.end(), g_.b[i].start_pc) == pcs.end())
             pcs.push_back(g_.b[i].start_pc);
     }
@@ -4271,6 +4301,10 @@ inline void Builder::hoist_invariants() {
     for (size_t li = 0; li < loops.size(); li++)
         for (int32_t p : g_.b[loops[li].header].preds)
             if (g_.b[p].synthetic && g_.b[p].osr_pc == static_cast<int32_t>(g_.b[loops[li].header].start_pc)) hot[li] = 1;
+    // (A function's entry unit has no way into its loops but the top: a loop in it has run, the function having been called until it was hot. A guard that fails
+    // where the loop would not have turned is learned from, and the next unit keeps that loop's.)
+    if (g_.fn_entry && config().entry_only)
+        for (size_t li = 0; li < loops.size(); li++) if (!hot[li]) hot[li] = 1;
     for (size_t li = 0; li < loops.size(); li++)
         for (size_t lj = 0; lj < loops.size(); lj++)
             if (lj != li && loops[lj].body.count(loops[li].header)) { hot[li] = hot[li] ? hot[li] : 2; break; }      // (a loop inside another repeats what it holds)
@@ -4386,7 +4420,17 @@ inline void Builder::hoist_invariants() {
                 uint32_t cls = 0;
                 switch (nd.op) {
                 case K::CheckObj: case K::CheckDense: case K::CheckDenseSt: case K::CheckShape: case K::CheckProto: case K::CheckNotNullish: case K::CheckBits: case K::CheckKey: case K::CheckFn:
+                case K::CheckTyped:
                     movable = true; guard = true; cls = 1; break;
+                case K::TypedData:
+                    // Only with the check that vouches for the view leaving the loop with it (it comes first, in the same block, and its operand is the same).
+                    movable = true;
+                    for (int32_t b2 : L.body)
+                        for (int32_t id2 : g_.b[b2].nodes) {
+                            const Node& g2 = g_.n[id2];
+                            if (!g2.dead && g2.op == K::CheckTyped && resolve(g2.a) == resolve(nd.a)) movable = false;
+                        }
+                    cls = 1; break;
                 case K::LoadElem: {
                     // An element of an array nothing in the loop writes to: only with the array's own guards leaving the loop with it (the load reads the storage they vouch for).
                     movable = !slot_store && !elem_store && (config().hoist_mask & 1);
@@ -4685,6 +4729,7 @@ inline void Builder::narrow_integers() {
             if (g_.n[id].op == K::Step && !g_.n[id].light) conv.clear();     // nothing may be live across a step
             if (!takes_i32(g_.n[id].op)) {
                 for (int slot = 0; slot < 3; slot++) {
+                    if (slot == 2 && g_.n[id].op == K::StoreTyped && g_.n[id].imm == 1) continue;     // (an integer store takes its integer)
                     const int32_t x = slot == 0 ? g_.n[id].a : slot == 1 ? g_.n[id].b : g_.n[id].c;
                     if (x < 0 || !is_int_node(x)) continue;
                     auto it = conv.find(x);
@@ -4774,6 +4819,17 @@ inline void Builder::compute_ranges() {
                     break;
                 }
                 case K::NonNegI32: { const R a = get(nd.a); nr = R{std::max<int64_t>(a.lo, 0), std::max<int64_t>(a.hi, 0), true}; break; }
+                case K::LoadTyped: {
+                    using AT = TypedArrayBase::ArrayType;
+                    switch (static_cast<AT>(nd.aux)) {
+                    case AT::INT8: nr = R{-128, 127, true}; break;
+                    case AT::UINT8: nr = R{0, 255, true}; break;
+                    case AT::INT16: nr = R{-32768, 32767, true}; break;
+                    case AT::UINT16: nr = R{0, 65535, true}; break;
+                    default: full(nr); break;
+                    }
+                    break;
+                }
                 case K::NotI: { const R a = get(nd.a); nr = R{~a.hi, ~a.lo, true}; break; }
                 case K::Phi: {
                     R u{0, 0, false};
@@ -4837,6 +4893,13 @@ inline void Builder::lower() {
             case K::ToBool: {
                 const Node& x = g_.n[nd.a];
                 if (x.rep == Rep::Bool) { g_.repl[id] = nd.a; nd.dead = true; continue; }
+                if (x.op == K::ConstF64 || x.op == K::ConstI32) {     // (`while (1)`: a branch that goes one way)
+                    bool truthy;
+                    if (x.op == K::ConstI32) truthy = static_cast<int32_t>(x.imm) != 0;
+                    else { const double d = std::bit_cast<double>(x.imm); truthy = d == d && d != 0; }
+                    nd.op = K::ConstBool; nd.rep = Rep::Bool; nd.imm = truthy ? 1 : 0; nd.a = -1; nd.state = -1;
+                    break;
+                }
                 nd.op = x.rep == Rep::F64 ? K::TruthyF : K::Truthy;
                 break;
             }
@@ -5114,6 +5177,8 @@ inline void Builder::cse() {
         // What a guard says about an object -- its shape, that it is a dense array, its prototype -- stays true across the stores of this tier (an element or a slot
         // that exists is written, an append keeps the array dense) and goes only with what runs script or builds an object another way.
         case K::CheckShape: case K::CheckDense: case K::CheckDenseSt: case K::CheckProto:
+        // (A view's type, its buffer and that buffer's storage change only by what detaches or resizes a buffer, and that runs script.)
+        case K::CheckTyped: case K::TypedData:
             return 4;
         case K::LoadReg: case K::LoadAcc: case K::LoadSlot: case K::LoadElem: case K::ArrayLen:
         case K::LoadThis: case K::CheckEpoch: case K::LoadHolder: case K::LoadPoly: case K::LoadTyped: case K::LoadProtoPoly:
@@ -8400,15 +8465,10 @@ inline void Emitter::emit_node(int32_t id) {
         commit_g(id, d);
         return;
     }
-    case K::LoadTyped: case K::StoreTyped: {
-        const bool store = n.op == K::StoreTyped;
+    case K::CheckTyped: {
         const Reg o = use_g(n.a, RAX);
-        const Reg i = use_g(n.b, RCX);
-        Xmm x = XMM0;
-        if (store) x = use_x(n.c, XMM0);
         Label& dl = deopt_label(n.state);
-        const auto type = static_cast<TypedArrayBase::ArrayType>(n.aux);
-        // A plain view of the type this site was built for, inside its buffer, which is neither resizable nor detached.
+        // A plain view of the type this site was built for, inside its buffer, which is neither resizable nor detached and has its storage.
         a_.mov_load(RDX, mem(o, static_cast<int32_t>(JitObjectLayout::shape())));
         a_.and32_imm(RDX, static_cast<int32_t>(JitObjectLayout::kShapeTypeMask));
         a_.cmp32_imm(RDX, static_cast<int32_t>(JitTypedLayout::kTypedArrayType));
@@ -8430,11 +8490,45 @@ inline void Emitter::emit_node(int32_t id) {
         a_.mov_load(RDX, mem(RDX, static_cast<int32_t>(JitTypedLayout::store_data())));
         a_.test(RDX, RDX);
         a_.jcc(CC_E, dl);
+        return;
+    }
+    case K::TypedData: {
+        const Reg o = use_g(n.a, RAX);
+        const Reg d = def_g(id, RDX);
+        // (CheckTyped vouched for every pointer on the way.)
+        a_.mov_load(RDX, mem(o, static_cast<int32_t>(JitTypedLayout::buffer())));
+        a_.mov_load(RDX, mem(RDX, static_cast<int32_t>(JitTypedLayout::buf_store())));
+        a_.mov_load(RDX, mem(RDX, static_cast<int32_t>(JitTypedLayout::store_data())));
         a_.mov_load(R11, mem(o, static_cast<int32_t>(JitTypedLayout::byte_offset())));
         a_.add(RDX, R11);
+        if (d != RDX) a_.mov(d, RDX);
+        commit_g(id, d);
+        return;
+    }
+    case K::LoadTyped: case K::StoreTyped: {
+        const bool store = n.op == K::StoreTyped;
+        const bool int_val = store && n.imm == 1;           // the value is an int32 (in a general register), not a double
+        const Reg o = use_g(n.a, RAX);
+        const Reg i = use_g(n.b, RCX);
+        Xmm x = XMM0;
+        Reg xi = RAX;
+        Label& dl = deopt_label(n.state);
+        const auto type = static_cast<TypedArrayBase::ArrayType>(n.aux);
         a_.mov32(RCX, i);                                   // the index, zero-extended
         a_.cmp_load(RCX, mem(o, static_cast<int32_t>(JitTypedLayout::length())));
         a_.jcc(CC_AE, dl);
+        // Where the elements start: the load's own operand, or (a store) read here, CheckTyped having vouched for the view.
+        Reg base = RDX;
+        if (!store) base = use_g(n.c, RDX);
+        else {
+            if (!int_val) x = use_x(n.c, XMM0);             // (first: a constant goes through RDX)
+            a_.mov_load(RDX, mem(o, static_cast<int32_t>(JitTypedLayout::buffer())));
+            a_.mov_load(RDX, mem(RDX, static_cast<int32_t>(JitTypedLayout::buf_store())));
+            a_.mov_load(RDX, mem(RDX, static_cast<int32_t>(JitTypedLayout::store_data())));
+            a_.mov_load(R11, mem(o, static_cast<int32_t>(JitTypedLayout::byte_offset())));
+            a_.add(RDX, R11);
+            if (int_val) xi = use_g(n.c, RAX);              // (after: o may be in RAX)
+        }
         uint8_t scale = 1;
         switch (type) {
         case TypedArrayBase::ArrayType::INT16: case TypedArrayBase::ArrayType::UINT16: scale = 2; break;
@@ -8442,8 +8536,20 @@ inline void Emitter::emit_node(int32_t id) {
         case TypedArrayBase::ArrayType::FLOAT64: scale = 8; break;
         default: break;
         }
-        const Mem at = mem_idx(RDX, RCX, scale, 0);
+        const Mem at = mem_idx(base, RCX, scale, 0);
         if (!store) {
+            if (n.rep == Rep::I32) {
+                const Reg d = def_g(id, RAX);
+                switch (type) {
+                case TypedArrayBase::ArrayType::INT8: a_.movsx8_load(d, at); break;
+                case TypedArrayBase::ArrayType::UINT8: a_.movzx8_load(d, at); break;
+                case TypedArrayBase::ArrayType::INT16: a_.movsx16_load(d, at); break;
+                case TypedArrayBase::ArrayType::UINT16: a_.movzx16_load(d, at); break;
+                default: a_.mov_load32(d, at); break;
+                }
+                commit_g(id, d);
+                return;
+            }
             const Xmm d = def_x(id, XMM0);
             switch (type) {
             case TypedArrayBase::ArrayType::FLOAT64: a_.movsd_load(d, at); break;
@@ -8468,20 +8574,23 @@ inline void Emitter::emit_node(int32_t id) {
         case TypedArrayBase::ArrayType::FLOAT64: a_.movsd_store(at, x); break;
         case TypedArrayBase::ArrayType::FLOAT32: a_.cvtsd2ss(XMM15, x); a_.movss_store(at, XMM15); break;
         default:
-            // The integer the interpreter's own store takes: a truncation that fits 64 bits, else its general path.
-            a_.cvttsd2si64(RAX, x);
-            a_.mov_imm64(R11, 0x8000000000000000ull);
-            a_.cmp(RAX, R11);
-            a_.jcc(CC_E, dl);
+            if (!int_val) {
+                // The integer the interpreter's own store takes: a truncation that fits 64 bits, else its general path.
+                a_.cvttsd2si64(RAX, x);
+                a_.mov_imm64(R11, 0x8000000000000000ull);
+                a_.cmp(RAX, R11);
+                a_.jcc(CC_E, dl);
 #ifdef QUANTA_JIT_ARCH_A64
-            // fcvtzs saturates where x86 answers the one indefinite value: the top end (2^63 and up, +Infinity) goes the general way too.
-            a_.mov_imm64(R11, 0x7FFFFFFFFFFFFFFFull);
-            a_.cmp(RAX, R11);
-            a_.jcc(CC_E, dl);
+                // fcvtzs saturates where x86 answers the one indefinite value: the top end (2^63 and up, +Infinity) goes the general way too.
+                a_.mov_imm64(R11, 0x7FFFFFFFFFFFFFFFull);
+                a_.cmp(RAX, R11);
+                a_.jcc(CC_E, dl);
 #endif
-            if (scale == 1) a_.mov_store8(at, RAX);
-            else if (scale == 2) a_.mov_store16(at, RAX);
-            else a_.mov_store32(at, RAX);
+                xi = RAX;
+            }
+            if (scale == 1) a_.mov_store8(at, xi);
+            else if (scale == 2) a_.mov_store16(at, xi);
+            else a_.mov_store32(at, xi);
             break;
         }
         return;
@@ -10433,6 +10542,10 @@ inline void Emitter::emit_term(int32_t blk, size_t layout_index) {
             else { a_.jcc(cc[cn.aux], *blk_label_[t.t]); goto_blk(t.f); }
             return;
         }
+        if (g_.n[t.cond].op == K::ConstBool) {               // (the other way is never taken)
+            goto_blk(g_.n[t.cond].imm ? t.t : t.f);
+            return;
+        }
         const Reg c = use_g(t.cond, RAX);
         a_.test32(c, c);
         if (t.t == next_blk) { a_.jcc(CC_E, *blk_label_[t.f]); }
@@ -10804,7 +10917,7 @@ inline bool leaf_graph(const Graph& g, uint8_t& regs) {
             case K::Truthy: case K::TruthyF: case K::NotTdz: case K::StoreReg: case K::StoreAcc: case K::CheckObj: case K::CheckShape: case K::LoadSlot:
             case K::CheckDense: case K::ToIndex: case K::LoadElem: case K::ArrayLen: case K::LoadThis: case K::NonNegI32: case K::CheckFn: case K::CheckProto:
             case K::CheckEpoch: case K::LoadHolder: case K::LoadPoly: case K::LoadProtoPoly: case K::CheckNotNullish: case K::IsFn: case K::IsNum: case K::Trap: case K::CheckBits: case K::CheckKey: case K::MathF:
-            case K::IsNullish: case K::LoadTyped: case K::AddI: case K::SubI: case K::MulI: case K::CheckI32: case K::CmpI:
+            case K::IsNullish: case K::LoadTyped: case K::AddI: case K::SubI: case K::MulI: case K::CheckI32: case K::CmpI: case K::CheckTyped: case K::TypedData:
                 break;
             default:
                 return false;
