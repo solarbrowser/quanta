@@ -12386,6 +12386,18 @@ Value run(const BytecodeChunk& chunk, Context& ctx, std::span<const Value> args,
 }
 
 
+// The stack is scanned conservatively (Collector.cpp, GcEntry), so a slot of a frame that its function never writes
+// keeps whatever word was there before -- and the frame of a script's run lives as long as the script. Before it,
+// compiling the script and freeing its tree ran deep on this same stretch of stack and left the addresses of the
+// cells they used. Once such a cell is dead and its memory serves a new object, the stale word keeps that object and
+// all it reaches: in Octane's Splay, a chain of unlinked tree nodes that grew from one collection to the next, and a
+// peak of 380-530 MB in place of 252 in some runs. Zeroing the stretch the run is about to take leaves it nothing.
+[[gnu::noinline]] static void scrub_stack_below(size_t bytes) {
+    char* p = static_cast<char*>(__builtin_alloca(bytes));
+    std::memset(p, 0, bytes);
+    __asm__ volatile("" : : "r"(p) : "memory");
+}
+
 Value run_script(std::vector<std::unique_ptr<ASTNode>>& statements,
                  Context& ctx, bool& used_vm, bool track_completion, bool keep_ast) {
     used_vm = false;
@@ -12428,6 +12440,8 @@ Value run_script(std::vector<std::unique_ptr<ASTNode>>& statements,
         ? ctx.get_this_value()
         : (ctx.get_global_this() ? Value(ctx.get_global_this()) : Value());
     HostHooks::ScriptEntry script_entry;
+    // Only a script's or a module's run: an eval's is as short as its caller's own expression.
+    if (!track_completion) scrub_stack_below(16 * 1024);
     return run(*chunk, ctx, {}, &script_this);
 }
 
