@@ -9,6 +9,8 @@
 #include <span>
 #include <cstdio>
 #include <cstdlib>
+#include <cstddef>
+#include <cstring>
 #include "quanta/core/engine/Context.h"
 #include <algorithm>
 #include <new>
@@ -85,12 +87,22 @@ std::shared_ptr<ArrayBuffer::BackingStore> ArrayBuffer::make_store(size_t byte_l
     store->growable = growable;
     store->byte_length.store(byte_length, std::memory_order_relaxed);
     if (max_byte_length > 0) {
+#ifdef _WIN32
         try {
             store->data = allocate_aligned(max_byte_length);
         } catch (const std::bad_alloc&) {
             throw std::runtime_error("ArrayBuffer allocation failed: out of memory");
         }
-        quanta_memset(store->data, 0, max_byte_length);
+        std::memset(store->data, 0, max_byte_length);
+#else
+        // calloc, not an allocation and a memset: a large one comes straight from fresh pages the kernel has already
+        // zeroed, and those take no memory until written. Emscripten programs reserve their whole heap up front
+        // (Octane's zlib asks for 128 MB and uses a fraction of it); written through, it all became resident.
+        // malloc's own alignment covers DEFAULT_ALIGNMENT, and the store is released with free() either way.
+        static_assert(alignof(std::max_align_t) >= DEFAULT_ALIGNMENT);
+        store->data = static_cast<uint8_t*>(std::calloc(max_byte_length, 1));
+        if (!store->data) throw std::runtime_error("ArrayBuffer allocation failed: out of memory");
+#endif
         // The collector paces itself by what it is told of: uncounted, buffers that outlived one collection piled up without bound.
         Heap::note_offheap_bytes(max_byte_length);
     }
