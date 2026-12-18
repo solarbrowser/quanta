@@ -11881,14 +11881,8 @@ inline void compile_wait_all_at_exit() {
 inline bool compile_thread_start() {
     CompileQueue& Q = compile_queue();
     if (Q.started) return true;
-    pthread_attr_t attr;
-    pthread_attr_init(&attr);
-    pthread_attr_setstacksize(&attr, 64u << 20);       // (the passes recurse no deeper than the JS thread's build did, but that one has a large stack)
-    pthread_t t;
-    const int rc = pthread_create(&t, &attr, &compile_thread_main, nullptr);
-    pthread_attr_destroy(&attr);
-    if (rc != 0) return false;
-    pthread_detach(t);
+    // (The passes recurse no deeper than the JS thread's build did, but that one has a large stack.)
+    if (!platform::start_detached_thread(&compile_thread_main, size_t(64) << 20)) return false;
     Q.started = true;
     Collector::quiesce_hook_ = &compile_quiesce;
     std::atexit(&compile_wait_all_at_exit);

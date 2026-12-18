@@ -5,8 +5,8 @@
  */
 
 #define PCRE2_CODE_UNIT_WIDTH 16
-#if defined(__SSE2__)
 #include "quanta/core/vm/ProfPhase.h"
+#if defined(__SSE2__)
 #include <emmintrin.h>
 #endif
 #include "quanta/core/runtime/ShapeCaches.h"

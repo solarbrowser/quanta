@@ -15,7 +15,9 @@
 #include <unordered_map>
 #if defined(__unix__) || defined(__APPLE__)
 #include <sys/stat.h>
+#if defined(__unix__) || defined(__APPLE__)
 #include <unistd.h>
+#endif
 #endif
 
 namespace Quanta {
