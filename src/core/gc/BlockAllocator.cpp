@@ -127,20 +127,28 @@ void BlockAllocator::grow() {
 #ifdef _WIN32
     void* chunk = VirtualAlloc(nullptr, kChunkSize, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
 #else
-    // mmap gives no alignment guarantee beyond a page, so reserve one extra
-    // block's worth and give back whatever falls outside the aligned chunk.
-    size_t span = kChunkSize + HeapBlock::kBlockSize;
+    // mmap gives no alignment guarantee beyond a page, so reserve 2 MiB extra
+    // and give back whatever falls outside the chunk aligned to 2 MiB (block
+    // alignment, and where a huge page can start).
+    constexpr size_t kAlign = 2u << 20;
+    size_t span = kChunkSize + kAlign;
     void* raw = mmap(nullptr, span, PROT_READ | PROT_WRITE,
                      MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     void* chunk = nullptr;
     if (raw != MAP_FAILED) {
         uintptr_t base = reinterpret_cast<uintptr_t>(raw);
-        uintptr_t aligned = (base + HeapBlock::kBlockSize - 1) & ~(HeapBlock::kBlockSize - 1);
+        uintptr_t aligned = (base + kAlign - 1) & ~(kAlign - 1);
         if (aligned > base) munmap(raw, aligned - base);
         uintptr_t tail = aligned + kChunkSize;
         uintptr_t span_end = base + span;
         if (span_end > tail) munmap(reinterpret_cast<void*>(tail), span_end - tail);
         chunk = reinterpret_cast<void*>(aligned);
+        // Huge pages for the first chunks: a program's working set walks the heap's pointers, and a 2 MiB page covers 128 blocks with one TLB entry. Past
+        // kHugeHeapBytes a heap is large enough that a huge page held for a few live blocks costs more memory than it saves time.
+#ifdef MADV_HUGEPAGE
+        constexpr size_t kHugeHeapBytes = size_t(128) << 20;
+        madvise(chunk, kChunkSize, chunks_.size() * kChunkSize < kHugeHeapBytes ? MADV_HUGEPAGE : MADV_NOHUGEPAGE);
+#endif
     }
 #endif
     if (!chunk) std::abort();  // OOM on chunk map: no sane recovery path
