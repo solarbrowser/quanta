@@ -231,6 +231,7 @@ struct JitCode {
             static constexpr uint32_t kKeyWays = 16;          // and one more after them: the first pair the site learned, compared before the table
             KeyWay* kh = nullptr;
             uint32_t kh_fills = 0;
+            uint32_t misses = 0;                       // (a polymorphic read's miss path, helper_poly_miss) the receivers of other shapes it has served
             RtDesc() = default;
             RtDesc(const RtDesc&) = delete;
             RtDesc& operator=(const RtDesc&) = delete;

@@ -286,7 +286,7 @@ struct Graph {
     std::vector<std::unique_ptr<JitCode::OptUnit::NativeDesc>> natives;
     std::vector<std::unique_ptr<JitCode::OptUnit::RtDesc>> rtdescs;
     std::vector<std::unique_ptr<JitCallIC>> call_ics;
-    struct Poly { uint8_t n = 0; uint64_t word[4] = {}; uint32_t slot[4] = {}; };
+    struct Poly { uint8_t n = 0; uint64_t word[4] = {}; uint32_t slot[4] = {}; JitCode::OptUnit::RtDesc* miss = nullptr; };   // miss: the name, for a receiver of none of the shapes (helper_poly_miss)
     std::vector<Poly> polys;             // the shapes a polymorphic property read serves
     // A property read of several receiver shapes that find it on the prototype chain: for each, the receiver's shape word, the prototype it has, and where the value is
     // (kind 0 a slot of a holder, 1 a value the site has cached, 2 absent: undefined).
@@ -445,6 +445,8 @@ struct Config {
     uint32_t hoist_mask = 15;         // QUANTA_OPT_HOIST_MASK: which kinds are moved out of loops (1 object and array checks, 2 number checks and index conversions, 4 loads of variables, 8 arithmetic)
     bool hoist_every = false;         // QUANTA_OPT_HOIST=2: from every loop, not only a hot one or one inside another (a test mode)
     bool hoist_pure = true;           // QUANTA_OPT_HOIST_PURE=0: a loop that can run script keeps everything (as before)
+    bool poly_miss = true;            // QUANTA_OPT_POLY_MISS=0: a polymorphic read that meets a receiver of none of its shapes leaves the unit at once (as before)
+    uint32_t poly_miss_max = 1024;    // QUANTA_OPT_POLY_MISS_MAX: how many such receivers one read serves through helper_poly_miss before the unit is left and built again
     bool const_method = true;         // QUANTA_OPT_CONST_METHOD=0: a method found on a prototype is loaded and checked each time instead of being the function the prototype holds now (Object::note_slot_store keeps that honest)
     bool epoch_gvn = true;            // QUANTA_OPT_EPOCH_GVN=0: an epoch check is repeated after every store (as before)
     bool entry_only = true;           // QUANTA_OPT_ENTRY_ONLY=0: a function's entry unit also has a way into each of its loops (as before)
@@ -545,6 +547,8 @@ inline void config_init() {
         if (const char* e = std::getenv("QUANTA_OPT_ENTRY_ONLY")) c.entry_only = e[0] && e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_HOIST_PURE")) c.hoist_pure = e[0] && e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_EPOCH_GVN")) c.epoch_gvn = e[0] && e[0] != '0';
+        if (const char* e = std::getenv("QUANTA_OPT_POLY_MISS")) c.poly_miss = e[0] && e[0] != '0';
+        if (const char* e = std::getenv("QUANTA_OPT_POLY_MISS_MAX")) c.poly_miss_max = static_cast<uint32_t>(std::atoi(e));
         if (const char* e = std::getenv("QUANTA_OPT_CONST_METHOD")) c.const_method = e[0] && e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_NATIVECALLS")) c.native_calls = e[0] && e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_LOOPPHIS")) c.loop_phis = e[0] && e[0] != '0';
@@ -2066,6 +2070,12 @@ inline bool Builder::translate_fast(const Insn& in, bool& ended) {
             }
             p.n = fb.count;
             if (plain) {
+                if (config().poly_miss) {
+                    auto d = std::make_unique<JitCode::OptUnit::RtDesc>();
+                    d->name = F().chunk->names[u16(pc + 2)];
+                    p.miss = d.get();
+                    g_.rtdescs.push_back(std::move(d));
+                }
                 g_.polys.push_back(p);
                 v = guarded(K::LoadPoly, Rep::Tagged, obj, -1, static_cast<uint32_t>(g_.polys.size() - 1));
                 set(acc(), v);
@@ -6702,6 +6712,23 @@ inline QUANTA_JIT_ABI uint64_t helper_dense_check(Object* obj, uint64_t for_stor
     return (word & want) == want;
 }
 
+// A polymorphic read (K::LoadPoly) whose receiver has none of the shapes the unit was built for: the receiver's own data property of that name, read as the
+// interpreter's cache would read it (an ordinary object with no descriptor map, a slot its shape has for the name), so nothing runs and nothing changes. A new shape
+// on a site used to leave the unit and build it again, one shape at a time; a walker of trees with many kinds of node built the same function a dozen times.
+// kPolyMissNone when it is not that (an accessor, an inherited property, an exotic object), or when the site has served enough of them that the unit is better built
+// again with them: the unit leaves, and learns, as before.
+constexpr uint64_t kPolyMissNone = ~0ull;      // (not a value: a NaN is kept in its one canonical form)
+inline QUANTA_JIT_ABI uint64_t helper_poly_miss(Object* obj, JitCode::OptUnit::RtDesc* d) noexcept {
+    if (++d->misses > config().poly_miss_max) return kPolyMissNone;
+    if (!VM::shape_fast_path_ok(obj->get_type()) || obj->has_any_descriptor_override()) return kPolyMissNone;
+    Shape* shape = obj->get_shape();
+    if (!shape || shape->is_accessor_slot(*d->name)) return kPolyMissNone;
+    const int32_t idx = shape->find_data_slot(*d->name);
+    if (idx < 0) return kPolyMissNone;
+    const Value* slot = obj->get_shape_slot_unchecked(static_cast<uint32_t>(idx));
+    return slot ? std::bit_cast<uint64_t>(*slot) : kPolyMissNone;
+}
+
 // A store into a slot of an object somebody inherits from: a function replaced there moves the epoch the units that took it as a constant check
 // (Object::note_slot_store), and the store and its barrier are done here.
 inline QUANTA_JIT_ABI void helper_proto_slot_store(Object* obj, uint64_t bits, uint64_t index) noexcept {
@@ -9425,7 +9452,28 @@ inline void Emitter::emit_node(int32_t id) {
             a_.jmp(done);
             a_.bind(miss);
         }
-        a_.jmp(dl);
+        if (p.miss) {
+            // None of the shapes: the receiver's own slot through helper_poly_miss, which says when it cannot (kPolyMissNone) and the unit leaves after all.
+            Label& slow = new_label();
+            a_.jmp(slow);
+            JitCode::OptUnit::RtDesc* md = p.miss;
+            cold_.push_back([this, o, d, md, &slow, &done, &dl]() {
+                a_.bind(slow);
+                int32_t bytes;
+                save_live(bytes);
+                if (o != abi::A0) a_.mov(abi::A0, o);
+                a_.mov_imm64(abi::A1, reinterpret_cast<uint64_t>(md));
+                call_c(reinterpret_cast<const void*>(&helper_poly_miss));
+                restore_live(bytes);
+                a_.mov_imm64(RCX, kPolyMissNone);
+                a_.cmp(RAX, RCX);
+                a_.jcc(CC_E, dl);
+                if (d != RAX) a_.mov(d, RAX);
+                a_.jmp(done);
+            });
+        } else {
+            a_.jmp(dl);
+        }
         a_.bind(done);
         commit_g(id, d);
         return;
