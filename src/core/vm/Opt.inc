@@ -445,7 +445,8 @@ struct Config {
     uint32_t hoist_mask = 15;         // QUANTA_OPT_HOIST_MASK: which kinds are moved out of loops (1 object and array checks, 2 number checks and index conversions, 4 loads of variables, 8 arithmetic)
     bool hoist_every = false;         // QUANTA_OPT_HOIST=2: from every loop, not only a hot one or one inside another (a test mode)
     bool hoist_pure = true;           // QUANTA_OPT_HOIST_PURE=0: a loop that can run script keeps everything (as before)
-    bool poly_miss = true;            // QUANTA_OPT_POLY_MISS=0: a polymorphic read that meets a receiver of none of its shapes leaves the unit at once (as before)
+    bool poly_miss = true;
+    bool fresh_barrier = true;         // QUANTA_OPT_FRESH_BARRIER=0: a store into an object the unit just made takes the whole barrier            // QUANTA_OPT_POLY_MISS=0: a polymorphic read that meets a receiver of none of its shapes leaves the unit at once (as before)
     uint32_t poly_miss_max = 1024;    // QUANTA_OPT_POLY_MISS_MAX: how many such receivers one read serves through helper_poly_miss before the unit is left and built again
     bool const_method = true;         // QUANTA_OPT_CONST_METHOD=0: a method found on a prototype is loaded and checked each time instead of being the function the prototype holds now (Object::note_slot_store keeps that honest)
     bool epoch_gvn = true;            // QUANTA_OPT_EPOCH_GVN=0: an epoch check is repeated after every store (as before)
@@ -566,6 +567,7 @@ inline void config_init() {
         if (const char* e = std::getenv("QUANTA_OPT_TOTAL")) c.inline_total = static_cast<uint32_t>(std::atoi(e));
         if (const char* e = std::getenv("QUANTA_OPT_CHARCODE")) c.inline_charcode = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_INSTANCEOF")) c.inline_instanceof = e[0] != '0';
+        if (const char* e = std::getenv("QUANTA_OPT_FRESH_BARRIER")) c.fresh_barrier = e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_INSTANCEOF_BOOL")) c.instanceof_bool = e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_INLINE_APPLY")) c.inline_apply = e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_STRICT_ANY")) c.strict_any = e[0] != '0';
@@ -6912,6 +6914,10 @@ private:
     std::vector<Loc> loc_;
     std::vector<int32_t> pos_, bstart_, bend_;
     std::vector<int32_t> order_;
+    // Stores into an object this unit made a moment ago, with nothing between that can collect (no call, no allocation, no safepoint): see compute_fresh_stores.
+    std::vector<uint8_t> fresh_store_;
+    void compute_fresh_stores();
+    bool fresh_store(int32_t id) const { return id >= 0 && static_cast<size_t>(id) < fresh_store_.size() && fresh_store_[id]; }
     int32_t nslots_ = 0;
     int32_t native_args_ = -1;     // first of the four frame slots a native call's receiver and arguments are laid out in
     uint32_t used_gpr_ = 0, used_xmm_ = 0;     // masks of registers the allocator handed out
@@ -7211,7 +7217,7 @@ private:
     // After a store of `val` into the object `o`: tells the collector unless the value cannot hold a cell.
     // `container`: the collector is told of the container itself (remembered, and traced whole at the next minor), as Collector::write_barrier tells it, and not of
     // the value: for a big object a slot of which is written over and over (a global the program keeps assigning), where recording each value would root them all.
-    void emit_barrier_check(int32_t val_node, Reg o, Reg v, bool container = false);
+    void emit_barrier_check(int32_t val_node, Reg o, Reg v, bool container = false, bool fresh = false);
     // Whether `obj` is the array a K::NewArray of this unit made with room for an element at `index`.
     bool fresh_literal(int32_t obj, uint32_t index) const {
         for (int32_t x = obj; x >= 0;) {
@@ -7591,7 +7597,58 @@ inline void Emitter::emit_box_inline(Reg d, Xmm s) {
     a_.bind(ok);
 }
 
-inline void Emitter::emit_barrier_check(int32_t val_node, Reg o, Reg v, bool container) {
+// A cell the collector has never marked records nothing when a value is stored into it while no major cycle is open (helper_barrier_value's filter: marks are
+// sticky, and only a cycle sets one). An object a K::NewObject or K::NewLiteral of this unit has just made is such a cell until something can collect: a call, an
+// allocation, a safepoint, anything that runs script. Walking each block in order (and into a block whose one predecessor jumps or branches to it), the stores into
+// such an object before any of that are marked here; their barrier only asks whether a major is open.
+inline void Emitter::compute_fresh_stores() {
+    fresh_store_.assign(g_.n.size(), 0);
+    if (!config().fresh_barrier) return;
+    std::vector<std::vector<int32_t>> out(g_.b.size());
+    std::vector<uint8_t> done(g_.b.size(), 0);
+    auto root = [&](int32_t x) {
+        while (x >= 0 && (g_.n[x].op == K::CheckObj || g_.n[x].op == K::ToTagged)) x = g_.n[x].a;
+        return x;
+    };
+    for (int32_t blk : order_) {
+        std::vector<int32_t> fresh;
+        const Block& B = g_.b[blk];
+        if (B.preds.size() == 1 && done[B.preds[0]]) {
+            const T k = g_.b[B.preds[0]].term.kind;
+            if (k == T::Jump || k == T::Branch) fresh = out[B.preds[0]];
+        }
+        for (int32_t id : B.nodes) {
+            const Node& nd = g_.n[id];
+            if (nd.dead) continue;
+            switch (nd.op) {
+            case K::NewObject: case K::NewLiteral:
+                fresh.clear();                                  // (its allocation may have collected: what was fresh before it is not any more)
+                fresh.push_back(id);
+                break;
+            case K::StoreSlot: case K::StoreTrans: {
+                const int32_t r = root(nd.a);
+                if (r >= 0 && std::find(fresh.begin(), fresh.end(), r) != fresh.end()) fresh_store_[id] = 1;
+                break;
+            }
+            case K::ConstTagged: case K::ConstF64: case K::ConstBool: case K::ConstI32: case K::LoadReg: case K::LoadAcc: case K::Phi:
+            case K::CheckNum: case K::BoxF64: case K::BoxBool: case K::ToI32: case K::I32ToF64: case K::U32ToF64:
+            case K::AddF: case K::SubF: case K::MulF: case K::DivF: case K::NegF: case K::AndI: case K::OrI: case K::XorI: case K::ShlI: case K::SarI: case K::ShrI: case K::NotI:
+            case K::LtF: case K::GtF: case K::LeF: case K::GeF: case K::EqF: case K::NeF: case K::EqTag: case K::NeTag: case K::NotBool: case K::Truthy: case K::TruthyF:
+            case K::NotTdz: case K::StoreReg: case K::StoreAcc: case K::CheckObj: case K::CheckShape: case K::LoadSlot: case K::ToIndex: case K::ArrayLen:
+            case K::LoadThis: case K::NonNegI32: case K::CheckFn: case K::CheckProto: case K::CheckEpoch: case K::LoadHolder: case K::LoadPoly: case K::CheckNotNullish:
+            case K::IsFn: case K::CheckBits: case K::IsNullish: case K::AddI: case K::SubI: case K::MulI: case K::CheckI32: case K::CmpI: case K::IsNum:
+                break;                                          // nothing that can collect
+            default:
+                fresh.clear();
+                break;
+            }
+        }
+        out[blk] = std::move(fresh);
+        done[blk] = 1;
+    }
+}
+
+inline void Emitter::emit_barrier_check(int32_t val_node, Reg o, Reg v, bool container, bool fresh) {
     const Node& vn = g_.n[val_node];
     if (vn.op == K::BoxF64 || vn.op == K::BoxBool) return;      // a number or a boolean holds no cell
     if (vn.op == K::ConstTagged) {
@@ -7601,6 +7658,26 @@ inline void Emitter::emit_barrier_check(int32_t val_node, Reg o, Reg v, bool con
     }
     Label& cold = new_label();
     Label& back = new_label();
+    if (fresh) {
+        // An object this unit has just made (compute_fresh_stores): unmarked, so nothing to record unless a major cycle is open.
+        a_.mov_imm64(R11, reinterpret_cast<uint64_t>(Collector::majors_open_addr()));
+        a_.cmp32_mem_imm(mem(R11), 0);
+        a_.jcc(CC_NE, cold);
+        a_.bind(back);
+        cold_.push_back([this, o, v, &cold, &back]() {
+            a_.bind(cold);
+            int32_t bytes;
+            save_live(bytes);
+            a_.push(o);
+            a_.push(v);
+            a_.pop(abi::A1);
+            a_.pop(abi::A0);
+            call_c(reinterpret_cast<const void*>(&helper_barrier_value));
+            restore_live(bytes);
+            a_.jmp(back);
+        });
+        return;
+    }
     // Only a value that can hold a cell (string, symbol, bigint, object, function -- tags 4 to 9 under the quiet NaN) asks the collector: a double, undefined,
     // null, a boolean or an infinity holds nothing to record, and a store of one is most of what a constructor or a list update does.
     a_.mov(RCX, v);
@@ -10366,6 +10443,13 @@ inline void Emitter::emit_node(int32_t id) {
     case K::StoreSlot: {
         const Reg o = use_g(n.a, RAX);
         const Reg v = use_g(n.b, RDX);
+        if (fresh_store(id)) {
+            // An object this unit has just made: nobody inherits from it yet, and the collector has not marked it.
+            a_.mov_load(RCX, mem(o, static_cast<int32_t>(JitObjectLayout::butterfly())));
+            a_.mov_store(mem(RCX, static_cast<int32_t>(n.aux * sizeof(Value))), v);
+            emit_barrier_check(n.b, o, v, false, true);
+            return;
+        }
         // An object somebody inherits from takes the store out of line (helper_proto_slot_store): its methods are constants elsewhere.
         Label& proto_store = new_label();
         Label& stored = new_label();
@@ -10406,7 +10490,7 @@ inline void Emitter::emit_node(int32_t id) {
         a_.mov_imm64(R11, n.imm);
         a_.or_(RCX, R11);
         a_.mov_store(mem(o, static_cast<int32_t>(JitObjectLayout::shape())), RCX);
-        emit_barrier_check(n.b, o, v);
+        emit_barrier_check(n.b, o, v, false, fresh_store(id));
         return;
     }
     case K::CheckDense: case K::CheckDenseSt: {
@@ -10909,6 +10993,7 @@ inline bool Emitter::emit(std::vector<uint8_t>& out, std::vector<std::pair<uint3
     if (native_) a_.mov_load(R12, mem(RBX, static_cast<int32_t>(kOffRegs)));
     a_.jmp_reg(abi::A2);
 
+    compute_fresh_stores();
     for (size_t i = 0; i < order_.size() && !why_; i++) {
         const int32_t blk = order_[i];
         a_.bind(*blk_label_[blk]);
