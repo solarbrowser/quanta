@@ -128,6 +128,7 @@ struct JitRt {
     uint64_t* inl_scratch = nullptr;
     double one = 1.0;                  // Inc/Dec add +-one from memory instead of building it in a register
     double minus_one = -1.0;
+    uint32_t last_origin = 0;          // 1 + the index in the unit's guard_origins of the instruction the failed guard checks for (0: not known)
 };
 static_assert(sizeof(JitIC) == 64, "generated code scales an IC index by 64");
 
@@ -250,6 +251,7 @@ struct JitCode {
         bool inl_strict = false;                // the strictness the inlined callees were checked against
         uint64_t runs = 0, exits = 0;
         uint32_t first_pc = 0;
+        std::vector<std::pair<int32_t, uint32_t>> guard_origins;   // (function, pc) of the instruction a guard checks for: a state is shared by every guard emitted until the next side effect, so its pc can be an earlier instruction's
         std::vector<std::tuple<uint32_t, const char*, int32_t>> guards;   // deopt state id -> (pc, kind of the guard, phi variable or -1)
     };
     std::vector<OptUnit> opt_units;

@@ -1297,6 +1297,13 @@ inline void note(const void* start, size_t size, const char* kind, const char* n
     std::fprintf(file, "%lx %zx %s %s %u:%u [%p@%u]\n", static_cast<unsigned long>(reinterpret_cast<uintptr_t>(start)), size, kind,
                  name && name[0] ? name : "(anonymous)", line, column, static_cast<const void*>(chunk), pc);
     std::fflush(file);
+    // QUANTA_PERF_DUMP=dir: the code's bytes too, one file per unit named by its address (for a disassembler).
+    static const char* dump_dir = std::getenv("QUANTA_PERF_DUMP");
+    if (dump_dir && dump_dir[0]) {
+        char path[512];
+        std::snprintf(path, sizeof path, "%s/%lx.bin", dump_dir, static_cast<unsigned long>(reinterpret_cast<uintptr_t>(start)));
+        if (FILE* out = std::fopen(path, "wb")) { std::fwrite(start, 1, size, out); std::fclose(out); }
+    }
 #else
     (void)start; (void)size; (void)kind; (void)name; (void)chunk; (void)pc;
 #endif
@@ -2965,6 +2972,8 @@ bool chunk_has_loop(const BytecodeChunk& chunk) noexcept {
 // ran out were going through the generic call path, over 400k calls.
 inline const uint32_t g_thunk_rebuild_total = [] { const char* e = std::getenv("QUANTA_THUNK_REBUILD_TOTAL"); return static_cast<uint32_t>(e ? std::atoi(e) : 40); }();
 inline uint32_t g_thunk_rebuilt_total = 0;
+inline const uint32_t g_thunk_big_min_runs = [] { const char* e = std::getenv("QUANTA_THUNK_BIG_MIN_RUNS"); return static_cast<uint32_t>(e ? std::atoi(e) : 256); }();
+inline const uint32_t g_thunk_big_first_runs = [] { const char* e = std::getenv("QUANTA_THUNK_BIG_FIRST_RUNS"); return static_cast<uint32_t>(e ? std::atoi(e) : 4); }();
 inline const uint8_t g_thunk_rebuild_limit = [] { const char* e = std::getenv("QUANTA_THUNK_REBUILDS"); return static_cast<uint8_t>(e ? std::atoi(e) : 4); }();
 struct NativeThunk {
     // The functions the unit stands on (the callee, and the ones its runtime accesses learn into) stay alive as long as the thunk does: nothing else traces it.
@@ -2984,6 +2993,7 @@ struct NativeThunk {
     bool stale = false;        // its unit was found wrong (guards failing, learned from): its caches are cleared and the next call through the helper builds it again
     uint32_t ui = 0;           // the unit that is current, in its chunk's JitCode
     uint8_t rebuilds = 0;
+    bool big = false;          // its unit inlines a callee larger than an inline (opt::g_last_thunk_big): a rebuild costs as much as a function's compile
     std::vector<std::pair<JitCallIC*, int>> ics;     // the cache ways that point at this entry
 };
 inline thread_local std::unordered_map<const BytecodeChunk*, NativeThunk*> g_native_by_chunk;
@@ -3460,11 +3470,14 @@ int opt_unit_exit(Frame& f, const BytecodeChunk& chunk, JitCode* jc, long ui, ui
         const bool known = st < gs.size() && std::get<1>(gs[st]);
         const uint32_t lg = rt->last_guard;
         rt->last_guard = ~0u;
+        const uint32_t lo = rt->last_origin;
+        rt->last_origin = 0;
         // The guard that failed (the state's recorded kind is the first of those that share it).
         const char* gkind = known ? (lg != ~0u ? opt::kname(static_cast<opt::K>(lg)) : std::get<1>(gs[st])) : nullptr;
         uint32_t gpc = known ? std::get<0>(gs[st]) : f.pc;
         const uint32_t raw_pc = gpc;     // (the state's own pc: for an inlined callee's state, a pc of the callee)
         int32_t evar = known ? std::get<2>(gs[st]) : -1;
+        const int32_t evar0 = evar;
         uint32_t site_pc = 0;
         const bool hoisted_fail = evar == -3;
         if (inlined && !hoisted_fail) {
@@ -3497,7 +3510,17 @@ int opt_unit_exit(Frame& f, const BytecodeChunk& chunk, JitCode* jc, long ui, ui
         const bool call_guard = !std::strcmp(kind, "CheckFn") || !std::strcmp(kind, "CallNative");
         const bool trap = !std::strcmp(kind, "Trap");
         const BytecodeChunk* sc = inlined ? cu.inl[cu.inl_states[st].func].chunk : &chunk;
-        const uint32_t site_in_sc = inlined ? cu.inl_states[st].pc : (known ? std::get<0>(gs[st]) : f.pc);
+        uint32_t site_in_sc = inlined ? cu.inl_states[st].pc : (known ? std::get<0>(gs[st]) : f.pc);
+        // In a callee, what is learned is about the instruction the failed guard was emitted for: the state it shares can be an earlier instruction's (one that
+        // cannot be made generic, so the next build would fail the same guard again). A cold block's Trap is about the block, which its state names.
+        if (inlined && lo && lo <= cu.guard_origins.size() && std::strcmp(gkind ? gkind : "", "Trap") != 0) {
+            const auto [ofn, opc] = cu.guard_origins[lo - 1];
+            if (ofn > 0 && static_cast<size_t>(ofn) < cu.inl.size()) { sc = cu.inl[ofn].chunk; site_in_sc = opc; }
+        }
+        if (opt::config().log && inlined && site_in_sc < sc->code.size())
+            std::fprintf(stderr, "[opt]   in the callee: pc %u [%s] (state pc %u, origin %u of %zu)\n", site_in_sc, op_name(static_cast<Op>(sc->code[site_in_sc])), raw_pc, lo, cu.guard_origins.size());
+        static const bool dis_callee = std::getenv("QUANTA_OPT_LOG_DISASM") != nullptr;
+        if (opt::config().log && inlined && dis_callee) { static std::set<const BytecodeChunk*> shown; if (shown.insert(sc).second) std::fprintf(stderr, "%s", disassemble_chunk(*sc, "callee").c_str()); }
         bool learned = false;
         if (opt::config().stress) {
             // (Forced failures say nothing.)
@@ -3528,6 +3551,9 @@ int opt_unit_exit(Frame& f, const BytecodeChunk& chunk, JitCode* jc, long ui, ui
         } else if (call_guard && opt::config().fallback) {
             learned = av.fallback.insert({sc, site_in_sc}).second || !av.fallback_all;
             av.fallback_all = true;
+        } else if (inlined && evar0 >= 0 && !std::strcmp(kind, "CheckNum")) {
+            // A loop of the callee took a number phi in on an edge that was not one: its phis stay tagged (the state is the loop header's).
+            learned = av.phis_in.insert({cu.inl[cu.inl_states[st].func].chunk, raw_pc}).second;
         } else if (inlined && g_native_by_chunk.count(&chunk) && gkind && !call_guard) {
             // A thunk: its callee is the point of it. The instruction that failed is made through the interpreter's generic operation the next time (a cold block that
             // was entered is built as code), so the unit does not leave there again.
@@ -4413,6 +4439,7 @@ inline NativeThunk* native_thunk_make(Frame& caller, Function* fn, const Value& 
         jc->opt_units.push_back(std::move(made));
         g_opt_codes[jc] = ch.get();
         t->ok = true;
+        t->big = opt::g_last_thunk_big;
     }
     const BytecodeChunk* chp = ch.get();
     t->chunk = std::move(ch);
@@ -4481,6 +4508,7 @@ inline bool native_thunk_rebuild(Frame& caller, NativeThunk& t, Function* fn, co
     t.deopts = 0;
     t.stale = false;
     t.ok = true;
+    t.big = opt::g_last_thunk_big;
     t.rebuilds++;
     g_thunk_rebuilt_total++;
     if (t.cold) { t.cold = false; t.rebuilds--; g_thunk_rebuilt_total--; }
@@ -4556,6 +4584,9 @@ inline QUANTA_JIT_ABI uint64_t native_exit(Frame* f, uint64_t status, JitRt* exi
             for (auto& [ic, w] : nt->ics) { ic->fn_bits[w] = 0; ic->entry[w] = nullptr; }
             nt->ics.clear();
             if (nt->rebuilds >= g_thunk_rebuild_limit) nt->closed = true;
+            // (A big unit that went wrong again, rebuilt, before it had run much is not built a third time: its calls cost little beside its body, and its compile costs as
+            // much as the function's own. The first build's failures are mostly the warm-up's: only one that failed at once is given up on.)
+            if (nt->big && rt->native_runs < (nt->rebuilds >= 1 ? g_thunk_big_min_runs : g_thunk_big_first_runs)) nt->closed = true;
             if (opt::config().log) std::fprintf(stderr, "[native] thunk stale \"%s\" (rebuilds so far %u, runs %u)\n", nt->chunk->ic_feedback->call_sites[0].fns[0]->get_name().c_str(), static_cast<unsigned>(nt->rebuilds), static_cast<unsigned>(rt->native_runs));
         }
         if (r == 1) {

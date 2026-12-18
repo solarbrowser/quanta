@@ -34,6 +34,8 @@ constexpr uint32_t kBoundCallMax = 32;
 bool compiled_construct(VM::Frame& caller, Function* fn, const Value* argv, uint32_t argc, Value& out);
 
 namespace opt {
+// Whether the last unit built was a native thunk of a callee larger than an inline (Graph::thunk_big): such a thunk costs a lot to build, and is rebuilt only while it pays.
+inline thread_local bool g_last_thunk_big = false;
 
 constexpr int32_t kMem = -1;      // a variable whose value is the register bank's content
 constexpr int32_t kUnset = -2;    // builder-internal: not looked up yet in this block
@@ -150,6 +152,8 @@ struct Node {
     uint64_t imm = 0;
     uint64_t imm2 = 0;       // CheckFn by executable: the function the site was built with (tested first, as a whole word)
     int32_t state = -1;      // deopt snapshot, for nodes that can deoptimize
+    int32_t ofn = -1;        // a guard: the function and pc of the instruction it was emitted for (its state can be an earlier one's)
+    uint32_t opc = 0;
     int32_t blk = -1;
     std::vector<int32_t> ins; // Phi operands (one per predecessor of the block, in order)
     int32_t rlo = INT32_MIN, rhi = INT32_MAX;     // an I32 node's value lies in [rlo, rhi] (compute_ranges); what a check of it need not ask
@@ -302,6 +306,7 @@ struct Graph {
     // Inlining: the arena words and frames the deepest chain of inlined callees needs once a deoptimization
     // rebuilds them, the strictness they were checked against, and the call site whose callee needed a step.
     bool fn_entry = false;                // the unit is for the whole function, entered at its first instruction
+    bool thunk_big = false;               // the thunk's callee is larger than a callee is inlined at (thunk_insns): its body's calls are sized as its own unit's
     bool native_thunk = false;            // the unit is a native thunk: its one call is of the callee the entry was found for (the call site's cache and the helper's lookup say so)
     uint32_t inl_words = 0, inl_depth = 0, inl_count = 0;
     bool inl_strict = false;
@@ -347,6 +352,7 @@ struct Avoid {
     uint32_t soft_fails = 0;
     std::set<uint32_t> nonarrow;                      // pcs of arithmetic (and loop headers) whose int32 speculation failed: kept as doubles
     std::set<std::pair<uint32_t, uint32_t>> phis;     // (loop header pc, variable)
+    std::set<std::pair<const BytecodeChunk*, uint32_t>> phis_in;     // (inlined callee, loop header pc): a loop of a callee whose number phi failed its edge check keeps its phis tagged
     std::set<std::pair<const BytecodeChunk*, uint32_t>> no_inline;   // call sites (chunk, pc) that are not worth inlining
     std::set<std::pair<const BytecodeChunk*, uint32_t>> fallback;    // inlined call sites whose callee check failed: what matches none of the callees is called through the runtime
     std::set<std::pair<const BytecodeChunk*, uint32_t>> warm_in;      // blocks of inlined callees (chunk, first pc) that a unit left through its cold-block trap (in a native thunk): built as code the next time
@@ -392,7 +398,7 @@ inline const KeyIcLayout& keyic_layout() noexcept {
     }();
     return l;
 }
-constexpr uint32_t kRtBinary = 0, kRtTypeof = 1, kRtGetNamed = 2, kRtSetNamed = 3, kRtGetSuper = 4, kRtGetKeyed = 5, kRtRegExp = 6, kRtNewObject = 7, kRtArgLength = 8, kRtIterClose = 9, kRtSetKeyed = 10;
+constexpr uint32_t kRtBinary = 0, kRtTypeof = 1, kRtGetNamed = 2, kRtSetNamed = 3, kRtGetSuper = 4, kRtGetKeyed = 5, kRtRegExp = 6, kRtNewObject = 7, kRtArgLength = 8, kRtIterClose = 9, kRtSetKeyed = 10, kRtUnary = 11, kRtDefineOwn = 12;
 constexpr uint64_t kStatusFinished = 0, kStatusRethrow = 1, kStatusResume = 2, kStatusDeopt = 3;
 constexpr uint64_t kStatusThrew = 4;      // (a native unit) it finished with an exception pending in the context
 
@@ -435,6 +441,9 @@ struct Config {
     uint32_t entry_min_insns = 24;    // smallest loop-free body a function-entry unit is built for
     uint32_t inline_insns = 250;      // largest callee (decoded instructions)
     uint32_t inline_total = 1500;      // all the callees of one unit together
+    bool thunk_env = true;              // a native thunk inlines environment-mode callees too (QUANTA_OPT_THUNK_ENV)
+    bool thunk_warm = true;             // a native thunk compiles its callee's cold blocks too (QUANTA_OPT_THUNK_WARM)
+    uint32_t thunk_insns = 3000;       // a native thunk's own callee (the whole of the unit: no larger than the callee's own unit would be)
     bool inline_new = true;            // QUANTA_OPT_INLINE_NEW=0: `new F` always calls helper_new_object
     bool inline_instanceof = true;     // QUANTA_OPT_INSTANCEOF=0: `instanceof` always calls the runtime
     bool instanceof_bool = true;       // QUANTA_OPT_INSTANCEOF_BOOL=0: the result of `instanceof` is kept as a tagged value
@@ -565,6 +574,9 @@ inline void config_init() {
         if (const char* e = std::getenv("QUANTA_OPT_POLYINSNS")) c.poly_insns = static_cast<uint32_t>(std::atoi(e));
         if (const char* e = std::getenv("QUANTA_OPT_INSNS")) c.inline_insns = static_cast<uint32_t>(std::atoi(e));
         if (const char* e = std::getenv("QUANTA_OPT_TOTAL")) c.inline_total = static_cast<uint32_t>(std::atoi(e));
+        if (const char* e = std::getenv("QUANTA_OPT_THUNK_WARM")) c.thunk_warm = e[0] != '0';
+        if (const char* e = std::getenv("QUANTA_OPT_THUNK_ENV")) c.thunk_env = e[0] != '0';
+        if (const char* e = std::getenv("QUANTA_OPT_THUNK_INSNS")) c.thunk_insns = static_cast<uint32_t>(std::atoi(e));
         if (const char* e = std::getenv("QUANTA_OPT_CHARCODE")) c.inline_charcode = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_INSTANCEOF")) c.inline_instanceof = e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_FRESH_BARRIER")) c.fresh_barrier = e[0] != '0';
@@ -815,6 +827,8 @@ private:
     int32_t guarded(K op, Rep rep, int32_t a, int32_t b = -1, uint32_t aux = 0, uint64_t imm = 0, int32_t c = -1) {
         const int32_t id = emit(op, rep, a, b, aux, imm, c);
         g_.n[id].state = snapshot();
+        g_.n[id].ofn = cf_;
+        g_.n[id].opc = cur_pc_;
         return id;
     }
 
@@ -936,7 +950,7 @@ inline Effects op_effects(Op op, const uint8_t* code, uint32_t pc, uint32_t acc,
         e.wr(acc); break;
     case Op::LdaEnvStar: e.wr(acc); W(pc + 3); break;
     case Op::LdaTdzStar: e.wr(acc); W(pc + 1); break;
-    case Op::TypeOf: case Op::ToPropertyKey: e.rd(acc); e.wr(acc); break;
+    case Op::TypeOf: case Op::ToPropertyKey: case Op::ToTemplateString: e.rd(acc); e.wr(acc); break;
     case Op::EnterLoopEnv: case Op::AdvanceLoopEnv: case Op::ExitLoopEnv: break;
     case Op::GetIterator: W(pc + 1); e.rd(acc); break;
     case Op::IteratorNextOrJump: R(pc + 1); R(pc + 2); W(pc + 2); e.wr(acc); break;      // (the accumulator is set only when the loop goes on; the translation refuses a loop whose exit reads it)
@@ -2530,8 +2544,13 @@ inline bool Builder::translate_fast(const Insn& in, bool& ended) {
             set(acc(), guarded(K::FrameOp, Rep::Tagged, -1, -1, static_cast<uint32_t>(op), idx));
             return true;
         }
-        if (F().cur_env_var < 0 || F().ctor || F().gctor) return false;   // (an arrow made in a construction captures its new.target)
-        const int32_t id = guarded(K::NewClosure, Rep::Tagged, tagged(value(static_cast<uint32_t>(F().cur_env_var))), tagged(value(static_cast<uint32_t>(F().this_var))), 0,
+        if (F().ctor || F().gctor || F().this_var < 0) return false;   // (an arrow made in a construction captures its new.target)
+        // A callee with no environment of its own runs in the one its function closed over, which is what its closures capture.
+        int32_t scope;
+        if (F().cur_env_var >= 0) scope = tagged(value(static_cast<uint32_t>(F().cur_env_var)));
+        else if (!F().chunk->env_mode && F().fn_var >= 0) scope = guarded(K::FnEnv, Rep::Tagged, tagged(value(static_cast<uint32_t>(F().fn_var))), -1, 0, 0);
+        else return false;
+        const int32_t id = guarded(K::NewClosure, Rep::Tagged, scope, tagged(value(static_cast<uint32_t>(F().this_var))), 0,
                                    reinterpret_cast<uint64_t>(&(*F().chunk->closures)[idx]));
         set(acc(), id);
         return true;
@@ -2607,7 +2626,10 @@ inline bool Builder::translate_block(int32_t blk) {
         B0.term.t = B0.succs[0];
         return true;
     }
-    if (B0.cold && !(cf_ != 0 && avoid_ && !avoid_->warm_in.empty() && avoid_->warm_in.count({F().chunk, F().insns[B0.first_insn].pc}))) {
+    // (A native thunk's own callee is the unit's whole body: its cold blocks are compiled as well, generically where there is nothing to go by. Left as traps, each one
+    // the body met would throw the thunk away and build it again.)
+    const bool thunk_body = g_.native_thunk && g_.thunk_big && cf_ != 0 && F().parent == 0 && config().thunk_warm;
+    if (B0.cold && !thunk_body && !(cf_ != 0 && avoid_ && !avoid_->warm_in.empty() && avoid_->warm_in.count({F().chunk, F().insns[B0.first_insn].pc}))) {
         // Never executed: reaching it means the speculation was wrong; leave through the deopt path (which, in a callee,
         // rebuilds the interpreter frames).
         begin_op(F().insns[B0.first_insn].pc);
@@ -2702,6 +2724,10 @@ inline bool Builder::inline_targets(int32_t fi, const Insn& in, std::vector<Func
     const Func& P = g_.funcs[fi];
     uint32_t depth = 0;
     for (int32_t k = fi; g_.funcs[k].parent >= 0; k = g_.funcs[k].parent) depth++;
+    // A native thunk's one call is its callee's body standing as the unit: that call is sized as a unit (thunk_insns), and the calls in the body are at the
+    // depths they have in the callee's own unit.
+    const bool thunk_root = g_.native_thunk && fi == 0;
+    if (g_.native_thunk && g_.thunk_big && depth) depth--;
     if (depth >= config().inline_depth || in.pc + in.len >= P.chunk->code.size()) return no(1);
     const Site key{P.chunk, in.pc};
     // A call whose guards kept failing (the Avoid table holds its pc) is left as it is: a step.
@@ -2760,7 +2786,7 @@ inline bool Builder::inline_targets(int32_t fi, const Insn& in, std::vector<Func
             if (c.uses_super && (c.super_via_ctx || !fn->class_slots().home_object || fn->is_arrow() || fn->is_class_constructor())) return no(8);
             if (v & kInlineEnv) {
                 // An environment-mode callee the unit can make the environment of itself: seedable by index, a few bindings.
-                if (!config().callee_envmode || g_.native_thunk || !fn->fast_env_callable() || !c.env || !c.env->env_seed_ok || !c.env->env_keys_ready || c.env->env_seed_plan.size() > 24 || c.env_params_tdz || c.needs_arguments) return no(8);
+                if (!config().callee_envmode || (g_.native_thunk && !config().thunk_env) || !fn->fast_env_callable() || !c.env || !c.env->env_seed_ok || !c.env->env_keys_ready || c.env->env_seed_plan.size() > 24 || c.env_params_tdz || c.needs_arguments) return no(8);
             }
             const bool strict = (v & kInlineLeaf) ? (fn->is_strict() || exe->fast_strict) : (v & kInlineStrict) != 0;
             if (!(v & kInlineLeaf) && g_.frame->ctx->is_strict_mode() != strict && !(config().mixed_strict && mixed_strict_ok(c))) return no(9);
@@ -2772,7 +2798,8 @@ inline bool Builder::inline_targets(int32_t fi, const Insn& in, std::vector<Func
             if (static_cast<Op>(in.op) == Op::CallViaFunctionCall && !via_call_pristine_in(*P.chunk, in.pc, Value(fn))) return no(14);
             uint32_t n = 0;
             if (!inline_scan(fn, c, n)) return no(11);
-            if (n > config().inline_insns || (depth >= config().deep_from && n > config().deep_insns)) { if (config().log) std::fprintf(stderr, "[scan] too-big %u\n", n); return no(11); }
+            if (thunk_root ? n > config().thunk_insns : (n > config().inline_insns || (depth >= config().deep_from && n > config().deep_insns))) { if (config().log) std::fprintf(stderr, "[scan] too-big %u\n", n); return no(11); }
+            if (thunk_root && n > config().inline_insns) g_.thunk_big = true;
             poly_total += n;
             out.push_back(fn);
         }
@@ -2857,6 +2884,42 @@ inline bool Builder::generic_op(const Insn& in) {
         if (!(config().rt_mask & 2)) return false;
         set(acc(), runtime(tagged(value(acc())), -1, kRtTypeof, 0));
         return true;
+    case Op::CreateObjectT: {
+        // A literal whose template has no shape (yet, or for good): an ordinary object of the template's size, its properties added one by one.
+        const uint32_t ti = read_u16(code, pc + 1);
+        const auto* ic = F().chunk->ic_feedback.get();
+        if (!(config().rt_mask & 2) || !ic || ti >= ic->literal_templates.size()) return false;
+        set(acc(), runtime(-1, -1, kRtNewObject, ic->literal_templates[ti].count));
+        return true;
+    }
+    case Op::DefineOwn: {
+        const uint32_t rcv = reg(pc + 1), nidx = read_u16(code, pc + 2), fbi = read_u16(code, pc + 4);
+        if (!(config().rt_mask & 2) || !ok_reg(rcv) || nidx >= F().chunk->names.size() || fbi >= F().chunk->feedback.size()) return false;
+        auto d = std::make_unique<JitCode::OptUnit::RtDesc>();
+        d->name = F().chunk->names[nidx];
+        d->slot = const_cast<FeedbackSlot*>(&F().chunk->feedback[fbi]);
+        d->pc = root_pc;
+        JitCode::OptUnit::RtDesc* dp = d.get();
+        g_.rtdescs.push_back(std::move(d));
+        runtime(tagged(value(rcv)), tagged(value(acc())), kRtDefineOwn, reinterpret_cast<uint64_t>(dp));
+        return true;
+    }
+    case Op::BuildTemplateString: {
+        // The pieces (strings all: Op::ToTemplateString made them so) joined left to right, as `+` joins two strings.
+        const uint32_t start = reg(pc + 1), count = code[pc + 2];
+        if (!(config().rt_mask & 2) || count == 0 || !ok_reg(start + count - 1)) return false;
+        int32_t v = tagged(value(start));
+        for (uint32_t i = 1; i < count; i++)
+            v = runtime(v, tagged(value(start + i)), kRtBinary, (static_cast<uint64_t>(root_pc) << 8) | static_cast<uint64_t>(BinaryExpression::Operator::ADD));
+        set(acc(), v);
+        return true;
+    }
+    case Op::Neg: case Op::ToNumber: case Op::ToNumeric: case Op::ToTemplateString: {
+        if (!(config().rt_mask & 2)) return false;
+        const uint64_t kind = op == Op::Neg ? 0 : op == Op::ToNumber ? 1 : op == Op::ToNumeric ? 2 : 3;
+        set(acc(), runtime(tagged(value(acc())), -1, kRtUnary, (static_cast<uint64_t>(root_pc) << 8) | kind));
+        return true;
+    }
     case Op::GetNamed: case Op::GetNamedStar: {
         if (!(config().rt_mask & 4)) return false;
         const bool fused = op == Op::GetNamedStar;
@@ -3411,11 +3474,13 @@ inline int32_t Builder::make_instance(int32_t fi, const Insn& call, Function* ta
             if (static_cast<Op>(c.code[at]) == Op::LdaFrameArgsMarker) { keep_args = true; break; }
     }
     const uint32_t nargs = keep_args ? call_argc : 0;
-    {
+    if (g_.native_thunk && fi == 0 && g_.thunk_big) {
+        // (A large thunk's callee is the unit's body: its own unit would not count it against what it inlines.)
+    } else {
         const uint32_t k = n <= config().tiny_insns ? 2 : 1;
         if (inline_insns_ + n > k * config().inline_total || inline_vars_ + nregs + nextra + nargs > k * config().inline_vars) return -1;
+        inline_insns_ += n;
     }
-    inline_insns_ += n;
     inline_vars_ += nregs + nextra + nargs;
     const bool leaf = (is_ctor && !generic) || (c.inline_state & kInlineLeaf) != 0;
     const bool strict = (is_ctor && !generic) || (leaf ? (target->is_strict() || exe->fast_strict) : (c.inline_state & kInlineStrict) != 0);
@@ -3531,7 +3596,7 @@ inline bool Builder::expand_inline(int32_t blk, std::vector<int32_t>& added) {
             vars += std::max<uint32_t>(c.register_count, c.parameter_count) + 3;
         }
         const uint32_t k = insns <= config().tiny_insns ? 2 : 1;
-        if (inline_insns_ + insns > k * config().inline_total || inline_vars_ + vars > k * config().inline_vars) return false;
+        if (!(g_.native_thunk && fi == 0 && g_.thunk_big) && (inline_insns_ + insns > k * config().inline_total || inline_vars_ + vars > k * config().inline_vars)) return false;
     }
     // A call that can also be made through the runtime is inlined behind its identity checks and calls what none of them matched, where a call the profile
     // knew too few callees of would leave the unit (and be built again, again and again as more turned up).
@@ -4204,6 +4269,13 @@ inline void Builder::materialize_mem_operands() {
     }
 }
 
+// The bits of a Value that CheckNum lets through: a double, or one of the tags NaN and the infinities are kept under.
+inline bool const_is_number(uint64_t bits) {
+    if ((bits >> 52) != 0x7FF) return true;
+    const uint64_t hi = bits >> 48;
+    return hi == 0x7FF8 || hi == 0x7FFA || hi == 0x7FFB;
+}
+
 inline void Builder::select_representations() {
     std::vector<int32_t> phis;
     for (int32_t blk : g_.rpo)
@@ -4221,12 +4293,14 @@ inline void Builder::select_representations() {
         return g_.fn_entry && on.op == K::LoadReg && g_.b[on.blk].synthetic;
     };
     for (int32_t p : phis) {
-        if (avoid_ && avoid_->phis.count({g_.b[g_.n[p].blk].start_pc, g_.n[p].aux})) { disq[p] = 1; continue; }
         const Block& PB = g_.b[g_.n[p].blk];
+        if (PB.func == 0 ? (avoid_ && avoid_->phis.count({PB.start_pc, g_.n[p].aux})) : (avoid_ && avoid_->phis_in.count({g_.funcs[PB.func].chunk, PB.start_pc}))) { disq[p] = 1; continue; }
         for (size_t ii = 0; ii < g_.n[p].ins.size(); ii++) {
             const int32_t o = resolve(g_.n[p].ins[ii]);
             const Node& on = g_.n[o];
             if (on.op == K::Phi) continue;
+            // A constant that is not a number (undefined, null, a string) fails the check on its edge every time it comes in.
+            if (on.op == K::ConstTagged && !const_is_number(on.imm)) { disq[p] = 1; continue; }
             // (A value that was a number as it was made, and boxed for the variable, is one.)
             if (on.rep == Rep::F64 || (on.op == K::ToTagged && g_.n[resolve(on.a)].rep == Rep::F64)) cand[p] = 1;
             else if (entry_is_number(on)) { /* neutral: a number at the entry */ }
@@ -6016,6 +6090,42 @@ inline QUANTA_JIT_ABI uint64_t helper_str_concat(uint64_t l, uint64_t r) noexcep
     if (a->byte_size() + b->byte_size() > String::kMaxBytes) return 0;
     return std::bit_cast<uint64_t>(Value(String::make_concat(a, b)));
 }
+// The unary operators the unit has no numbers for (kRtUnary; imm is the root pc above the kind): -x, +x, the numeric conversion, a template literal's piece.
+// As the interpreter's handlers do them.
+inline QUANTA_JIT_ABI uint64_t helper_rt_unary(VM::Frame* f, uint64_t v, uint64_t, uint64_t meta) noexcept {
+    const Value x = std::bit_cast<Value>(v);
+    const uint32_t kind = static_cast<uint32_t>(meta & 0xFF);
+    if (kind == 0 && x.is_number()) return std::bit_cast<uint64_t>(x.unary_minus());
+    if (kind == 3 && x.is_string()) return v;
+    return rt_run(f, static_cast<uint32_t>(meta >> 8), [&](Context& ctx) -> Value {
+        switch (kind) {
+        case 0: {
+            Value a = x;
+            if (a.is_object() || a.is_function()) { a = UnaryExpression::to_numeric(ctx, a); if (ctx.has_exception()) return Value(); }
+            return a.unary_minus();
+        }
+        case 1: {
+            if (x.is_object() || x.is_function()) {
+                Value a = UnaryExpression::to_numeric(ctx, x);
+                if (ctx.has_exception()) return Value();
+                if (a.is_bigint()) { ctx.throw_type_error("Cannot convert a BigInt value to a number"); return Value(); }
+                return a;
+            }
+            return x.unary_plus();
+        }
+        case 2: return UnaryExpression::to_numeric(ctx, x);
+        default: return Value(TemplateLiteral::stringify_element(ctx, x));
+        }
+    });
+}
+// Op::DefineOwn of a literal the unit has no final shape for, as h_gen_DefineOwn does it.
+inline QUANTA_JIT_ABI uint64_t helper_rt_defineown(VM::Frame* f, uint64_t obj_bits, uint64_t v, uint64_t desc) noexcept {
+    const auto* d = reinterpret_cast<const JitCode::OptUnit::RtDesc*>(desc);
+    return rt_run(f, d->pc, [&](Context&) -> Value {
+        VM::define_own_cached(VM::as_object_like(std::bit_cast<Value>(obj_bits)), *d->name, std::bit_cast<Value>(v), d->slot);
+        return Value();
+    });
+}
 inline QUANTA_JIT_ABI uint64_t helper_rt_typeof(VM::Frame* f, uint64_t v, uint64_t, uint64_t) noexcept {
     (void)f;   // typeof cannot throw or run script
     return std::bit_cast<uint64_t>(std::bit_cast<Value>(v).typeof_op());
@@ -6382,7 +6492,8 @@ inline const void* const kRtHelpers[] = {reinterpret_cast<const void*>(&helper_r
                                          reinterpret_cast<const void*>(&helper_rt_getnamed), reinterpret_cast<const void*>(&helper_rt_setnamed),
                                          reinterpret_cast<const void*>(&helper_rt_getsuper), reinterpret_cast<const void*>(&helper_rt_getkeyed),
                                          reinterpret_cast<const void*>(&helper_rt_regexp), reinterpret_cast<const void*>(&helper_rt_newobject), reinterpret_cast<const void*>(&helper_rt_arglength),
-                                         reinterpret_cast<const void*>(&helper_rt_iterclose), reinterpret_cast<const void*>(&helper_rt_setkeyed)};
+                                         reinterpret_cast<const void*>(&helper_rt_iterclose), reinterpret_cast<const void*>(&helper_rt_setkeyed),
+                                         reinterpret_cast<const void*>(&helper_rt_unary), reinterpret_cast<const void*>(&helper_rt_defineown)};
 
 // An inlined `new`: the constructor's object, already of the shape its stores would give it. 0 when the constructor's
 // prototype or the fresh object's shape is not what the unit was built for (the caller deoptimizes to run the `new`).
@@ -6929,7 +7040,12 @@ private:
     int32_t frame_bytes_ = 0;
     const char* cur_kind_ = "?";
     K cur_op_ = K::Trap;
-    std::map<std::pair<int32_t, int>, Label*> guard_labels_;
+    std::map<std::tuple<int32_t, int, uint32_t>, Label*> guard_labels_;
+    uint32_t cur_origin_ = 0;          // 1 + the index in guard_origins of the node being emitted's instruction (0: none)
+    std::map<std::pair<int32_t, uint32_t>, uint32_t> origin_index_;
+public:
+    std::vector<std::pair<int32_t, uint32_t>> guard_origins;
+private:
     // Where in the code each node's instructions are (offset, the node's kind): for the census of where the instructions of a unit go (QUANTA_OPT_BIN writes it, tools/jit/hotunit.py reads it).
     std::vector<std::pair<uint32_t, const char*>> code_map_;
     void mark(const char* kind) { code_map_.push_back({static_cast<uint32_t>(a_.size()), kind}); }
@@ -7557,16 +7673,18 @@ inline Label& Emitter::deopt_label(int32_t state) {
     if (!std::get<1>(guard_kinds[state])) guard_kinds[state] = {g_.states[state].pc, cur_kind_, g_.states[state].edge_var};
     // Each kind of guard gets a stub of its own that says which one it is, then joins the state's: what the runtime learns from a deoptimization is
     // about the guard that failed, not about whichever of the guards sharing the state was emitted first.
-    const auto key = std::make_pair(state, static_cast<int>(cur_op_));
+    const auto key = std::make_tuple(state, static_cast<int>(cur_op_), cur_origin_);
     auto it = guard_labels_.find(key);
     if (it != guard_labels_.end()) return *it->second;
     Label* g = &new_label();
     guard_labels_[key] = g;
     Label* shared = state_label_[state];
     const uint32_t op = static_cast<uint32_t>(cur_op_);
-    cold_.push_back([this, g, shared, op]() {
+    const uint32_t origin = cur_origin_;
+    cold_.push_back([this, g, shared, op, origin]() {
         a_.bind(*g);
         a_.mov_store32_imm(mem(R14, static_cast<int32_t>(offsetof(JitRt, last_guard))), op);
+        a_.mov_store32_imm(mem(R14, static_cast<int32_t>(offsetof(JitRt, last_origin))), origin);
         a_.jmp(*shared);
     });
     return *g;
@@ -8045,6 +8163,12 @@ inline void Emitter::emit_node(int32_t id) {
     const Node& n = g_.n[id];
     cur_kind_ = kname(n.op);
     cur_op_ = n.op;
+    cur_origin_ = 0;
+    if (n.state >= 0 && n.ofn >= 0) {
+        auto [it, fresh] = origin_index_.try_emplace({n.ofn, n.opc}, static_cast<uint32_t>(guard_origins.size()) + 1);
+        if (fresh) guard_origins.push_back({n.ofn, n.opc});
+        cur_origin_ = it->second;
+    }
     if (n.state >= 0 && config().stress && n.op != K::StepExit) stress_guard(n.state);   // (a StepExit's state is for after its step: nothing to do over)
     switch (n.op) {
     case K::ConstTagged: case K::ConstF64: case K::ConstBool: case K::ConstI32: case K::Phi:
@@ -11277,7 +11401,10 @@ inline bool compile(const BytecodeChunk& chunk, uint32_t pc, const Frame* peek, 
     if (!alloc_exec(bytes, mem, size, start)) return false;
     if (perfmap::enabled()) {
         const Function* owner = peek ? peek->owner : nullptr;
-        perfmap::note(start, bytes.size(), native ? "opt-native" : "opt", owner ? owner->get_name().c_str() : (peek ? "(top level)" : nullptr), &chunk, pc);
+        // (A native thunk is named for the callee it stands for.)
+        const BytecodeChunk* named = &chunk;
+        if (native && g.funcs.size() > 1 && g.funcs[1].fnp) { owner = g.funcs[1].fnp; if (g.funcs[1].chunk) named = g.funcs[1].chunk; }
+        perfmap::note(start, bytes.size(), native ? "opt-native" : "opt", owner ? owner->get_name().c_str() : (peek ? "(top level)" : nullptr), named, pc);
     }
     g_cfg.opt_live_bytes += size;
     g_cfg.opt_made_bytes += size;
@@ -11296,8 +11423,10 @@ inline bool compile(const BytecodeChunk& chunk, uint32_t pc, const Frame* peek, 
     unit.entries = std::move(entries);
     unit.leaf = config().leaf && leaf_graph(g, unit.leaf_regs);
     unit.guards = em.guard_kinds;
+    unit.guard_origins = std::move(em.guard_origins);
     unit.descs = std::move(g.descs);
     unit.natives = std::move(g.natives);
+    g_last_thunk_big = g.thunk_big;
     unit.rtdescs = std::move(g.rtdescs);
     unit.call_ics = std::move(g.call_ics);
     if (g.funcs.size() > 1) {
