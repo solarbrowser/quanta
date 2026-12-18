@@ -6134,6 +6134,30 @@ inline QUANTA_JIT_ABI uint64_t helper_rt_setnamed(VM::Frame* f, uint64_t recv, u
                 }
             }
         }
+        // A site that has seen more shapes than it holds: the caches every site shares. An own data slot the read cache knows (a
+        // receiver with no descriptor map has the shape's default attributes, writable among them), or the property-adding
+        // transition some spent site learned for this shape, name and prototype in this epoch (VM::set_named learns both).
+        if (obj->get_type() == Object::ObjectType::Ordinary && !obj->has_any_descriptor_override()) {
+            if (Shape* shape = obj->get_shape()) {
+                const Value v = std::bit_cast<Value>(val);
+                const VM::MegaEntry& e = VM::mega_entry(shape, d->name, obj->get_prototype_raw());
+                if (e.kind == VM::MegaEntry::Own && e.shape == shape && e.name == d->name && e.generation == Collector::sweep_generation()) {
+                    if (Value* slot = obj->get_shape_slot_unchecked(e.slot)) {
+                        VM::write_barrier_for(obj, v);
+                        obj->note_slot_store(slot, v);
+                        *slot = v;
+                        return std::bit_cast<uint64_t>(Value());
+                    }
+                }
+                if (fb && fb->transition_mega) {
+                    if (Shape* to = VM::mega_transition_probe(obj, d->name)) {
+                        VM::write_barrier_for(obj, v);
+                        obj->add_shape_property_cached(*d->name, v, to);
+                        return std::bit_cast<uint64_t>(Value());
+                    }
+                }
+            }
+        }
     }
     return helper_rt_setnamed_slow(f, recv, val, desc);
 }

@@ -1718,8 +1718,20 @@ void set_named(Context& ctx, const Value& receiver, const std::string& name,
             *obj->get_shape_slot_unchecked(idx) = value;
             if (fb_slot && !(fb && fb->mega)) {
                 learn_feedback(fb_slot, shape, static_cast<uint32_t>(idx), false, obj);
+            } else if (obj->get_type() == Object::ObjectType::Ordinary && mega_name_ok(name)) {
+                // A spent site: the shared cache the optimized store asks next time (keyed on the interned name).
+                if (const std::string* key = Shape::intern_existing(name)) mega_learn(obj, key);
             }
             return;
+        }
+    }
+    // A spent site adding a property: the transition some site learned for this shape, name and prototype in this epoch.
+    if (fb && fb->transition_mega && ordinary_recv && mega_name_ok(name)) {
+        if (const std::string* key = Shape::intern_existing(name)) {
+            if (Shape* to = mega_transition_probe(obj, key)) {
+                obj->add_shape_property_cached(name, value, to);
+                return;
+            }
         }
     }
 
