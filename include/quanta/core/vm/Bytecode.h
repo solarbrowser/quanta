@@ -522,6 +522,10 @@ enum class Op : uint8_t {
     // element. Operands: start (u16), count (u16).
     CreateArrayConst,
 
+    // JumpIfNotNumber for a switch whose case literals are all int32 values: jumps also for a number that is not an exact int32 (none of the cases can be strictly
+    // equal to it), so what falls through is a whole number the optimizing tier can compare as an integer. Operand: the jump offset (i16).
+    JumpIfNotInt32,
+
     kCount
 };
 

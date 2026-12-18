@@ -6405,14 +6405,31 @@ bool Parser::try_tape_assignment(ExprTape& tape) {
 bool Parser::try_tape_expression(ExprTape& tape) {
     size_t start_idx = tape.size();
     if (!try_tape_assignment(tape)) return false;
+    if (!match(TokenType::COMMA)) return true;
+    // A long sequence used to insert one COMMA header at start_idx per
+    // element, moving the whole tape each time (quadratic in the
+    // sequence's size: hundreds of MB of memmove on minified bundles).
+    // Gather where each element ends instead, then put all the headers in
+    // with one insert. The layout is the same left-nested prefix form:
+    // header j (outermost first) spans the headers after it plus elements
+    // 0 .. k-1-j.
+    std::vector<size_t> ends;
+    ends.push_back(tape.size());
     while (match(TokenType::COMMA)) {
         advance();
         if (!try_tape_assignment(tape)) return false;
-        uint32_t span = static_cast<uint32_t>(tape.size() - start_idx + 1);
-        tape.insert(tape.begin() + start_idx,
-                    TapeEntry::with_op(TapeTag::Binary, span,
-                                       static_cast<uint8_t>(BinaryExpression::Operator::COMMA)));
+        ends.push_back(tape.size());
     }
+    const size_t k = ends.size();
+    std::vector<TapeEntry> heads;
+    heads.reserve(k - 1);
+    for (size_t j = 0; j + 1 < k; j++) {
+        const size_t elems = ends[k - 1 - j] - start_idx;
+        const uint32_t span = static_cast<uint32_t>((k - 1 - j) + elems);
+        heads.push_back(TapeEntry::with_op(TapeTag::Binary, span,
+                                           static_cast<uint8_t>(BinaryExpression::Operator::COMMA)));
+    }
+    tape.insert(tape.begin() + start_idx, heads.begin(), heads.end());
     return true;
 }
 

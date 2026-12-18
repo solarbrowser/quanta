@@ -6888,6 +6888,31 @@ QUANTA_HANDLER Value h_gen_JumpIfNotNumber(HANDLER_PARAMS) {
     DISPATCH();
 }
 
+// The same for a switch whose cases are all int32 values: a number that is not a whole int32 (a fraction, NaN, an infinity, one past the range) is
+// strictly equal to none of them, and leaves with the non-numbers. A negative zero is a whole number here (it is strictly equal to a `case 0`).
+QUANTA_HANDLER Value h_gen_JumpIfNotInt32(HANDLER_PARAMS) {
+    const BytecodeChunk& chunk = *f.chunk;
+    Context& ctx = *f.ctx;
+    uint32_t& instr_pc = f.instr_pc;
+    instr_pc = pc;
+    pc += 1;
+    do {
+                {
+                int16_t off = read_i16(code, pc);
+                pc += 2;
+                bool whole = false;
+                if (acc.is_number()) {
+                    const double d = acc.as_number();
+                    whole = d >= -2147483648.0 && d <= 2147483647.0 && d == static_cast<double>(static_cast<int32_t>(d));
+                }
+                if (!whole) pc += off;
+                break;
+            }
+    } while (0);
+    CHECK_EXC_TAIL();
+    DISPATCH();
+}
+
 QUANTA_HANDLER Value h_gen_JumpIfNotString(HANDLER_PARAMS) {
     const BytecodeChunk& chunk = *f.chunk;
     Context& ctx = *f.ctx;
@@ -11556,6 +11581,7 @@ constexpr std::array<Handler, 256> make_handler_table() {
     t[static_cast<uint8_t>(Op::JumpIfNotUndefined)] = &h_gen_JumpIfNotUndefined;
     t[static_cast<uint8_t>(Op::JumpIfNotNumber)] = &h_gen_JumpIfNotNumber;
     t[static_cast<uint8_t>(Op::JumpIfNotString)] = &h_gen_JumpIfNotString;
+    t[static_cast<uint8_t>(Op::JumpIfNotInt32)] = &h_gen_JumpIfNotInt32;
     t[static_cast<uint8_t>(Op::CreateClosure)] = &h_gen_CreateClosure;
     t[static_cast<uint8_t>(Op::DeclareFunction)] = &h_gen_DeclareFunction;
     t[static_cast<uint8_t>(Op::DefineClass)] = &h_gen_DefineClass;

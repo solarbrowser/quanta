@@ -142,6 +142,10 @@ enum class K : uint8_t {
     CheckKey,             // Tagged a: deopt unless it is a flat string whose bytes are those of g_.keys[aux] (1 to 16 of them)
     CheckTyped,           // Ptr a: deopt unless it is a plain typed array view of element type aux (TypedArrayBase::ArrayType) on a buffer that is neither resizable nor detached
     TypedData,            // Ptr a (a view CheckTyped vouched for) -> Ptr: where its elements start; the same for as long as nothing runs script
+    RawF64,               // Tagged a -> F64: its 64 bits as a double, unchecked. A number's own double, except that a boxed NaN or infinity and every value that is
+                          // not a number read as a NaN or +Infinity (all ones in the exponent): equal to no whole number
+    TruncKey,             // F64 a -> I32: truncated, unchecked (whatever the machine answers for a fraction, a NaN or out of range: only a compare against a
+                          // whole number may use it, through I32ToF64)
 };
 
 struct Node {
@@ -330,7 +334,7 @@ struct Graph {
 
 inline const char* kname(K k) {
     static const char* names[] = {
-        "ConstTagged", "ConstF64", "ConstBool", "ConstI32", "LoadReg", "LoadAcc", "Phi", "ToNum", "ToTagged", "ToBool", "CheckNum", "BoxF64", "BoxBool", "ToI32", "I32ToF64", "U32ToF64", "AddF", "SubF", "MulF", "DivF", "NegF", "AndI", "OrI", "XorI", "ShlI", "SarI", "ShrI", "NotI", "LtF", "GtF", "LeF", "GeF", "EqF", "NeF", "EqTag", "NeTag", "NotBool", "Truthy", "TruthyF", "NotTdz", "StoreReg", "StoreAcc", "Step", "StepExit", "Poll", "CheckObj", "CheckShape", "LoadSlot", "StoreSlot", "CheckDense", "ToIndex", "LoadElem", "StoreElem", "ArrayLen", "ModF", "LoadThis", "LoadEnv", "StoreEnv", "NonNegI32", "CheckFn", "CheckProto", "CheckEpoch", "LoadHolder", "LoadPoly", "CheckNotNullish", "IsFn", "Trap", "CheckBits", "MathF", "CallNative", "NewLiteral", "NewObject", "IsNullish", "LoadLookup", "LoadTyped", "StoreTyped", "Rt", "CallFn", "AddI", "SubI", "MulI", "CheckI32", "CmpI", "NewArray", "LoadProtoPoly", "CheckDenseSt", "NewArrayConst", "DefineElem", "CheckLookupRes", "StoreLookup", "CheckPlainElems", "LoadElemPlain", "StoreElemPlain", "StoreTrans", "NewEnv", "NewClosure", "NewBlockEnv", "AdvanceEnv", "EnvOuter", "IterElem", "IsIterDone", "LoadEnvName", "InitEnvName", "StoreEnvName", "IsNum", "CheckIterArray", "FnEnv", "FrameOp", "CheckKey", "CheckTyped", "TypedData"};
+        "ConstTagged", "ConstF64", "ConstBool", "ConstI32", "LoadReg", "LoadAcc", "Phi", "ToNum", "ToTagged", "ToBool", "CheckNum", "BoxF64", "BoxBool", "ToI32", "I32ToF64", "U32ToF64", "AddF", "SubF", "MulF", "DivF", "NegF", "AndI", "OrI", "XorI", "ShlI", "SarI", "ShrI", "NotI", "LtF", "GtF", "LeF", "GeF", "EqF", "NeF", "EqTag", "NeTag", "NotBool", "Truthy", "TruthyF", "NotTdz", "StoreReg", "StoreAcc", "Step", "StepExit", "Poll", "CheckObj", "CheckShape", "LoadSlot", "StoreSlot", "CheckDense", "ToIndex", "LoadElem", "StoreElem", "ArrayLen", "ModF", "LoadThis", "LoadEnv", "StoreEnv", "NonNegI32", "CheckFn", "CheckProto", "CheckEpoch", "LoadHolder", "LoadPoly", "CheckNotNullish", "IsFn", "Trap", "CheckBits", "MathF", "CallNative", "NewLiteral", "NewObject", "IsNullish", "LoadLookup", "LoadTyped", "StoreTyped", "Rt", "CallFn", "AddI", "SubI", "MulI", "CheckI32", "CmpI", "NewArray", "LoadProtoPoly", "CheckDenseSt", "NewArrayConst", "DefineElem", "CheckLookupRes", "StoreLookup", "CheckPlainElems", "LoadElemPlain", "StoreElemPlain", "StoreTrans", "NewEnv", "NewClosure", "NewBlockEnv", "AdvanceEnv", "EnvOuter", "IterElem", "IsIterDone", "LoadEnvName", "InitEnvName", "StoreEnvName", "IsNum", "CheckIterArray", "FnEnv", "FrameOp", "CheckKey", "CheckTyped", "TypedData", "RawF64", "TruncKey"};
     return names[static_cast<int>(k)];
 }
 inline const char* rname(Rep r) {
@@ -960,7 +964,7 @@ inline Effects op_effects(Op op, const uint8_t* code, uint32_t pc, uint32_t acc,
         e.rd(acc); e.wr(acc); break;
     case Op::Jump: break;
     case Op::JumpIfTrue: case Op::JumpIfFalse: case Op::Return: case Op::JumpIfNullish: case Op::JumpIfNotNullish:
-    case Op::JumpIfNotUndefined: case Op::JumpIfNotNumber: e.rd(acc); break;
+    case Op::JumpIfNotUndefined: case Op::JumpIfNotNumber: case Op::JumpIfNotInt32: e.rd(acc); break;
     case Op::GetNamed: R(pc + 1); e.wr(acc); break;
     case Op::GetNamedStar: R(pc + 1); e.wr(acc); W(pc + 6); break;
     case Op::SetNamed: R(pc + 1); e.rd(acc); break;
@@ -2350,6 +2354,38 @@ inline bool Builder::translate_fast(const Insn& in, bool& ended) {
         B.term.cond = c;
         B.term.t = B.succs[1];
         B.term.f = B.succs[0];
+        ended = true;
+        return true;
+    }
+    case Op::JumpIfNotInt32: {
+        // The dispatch of a switch whose cases are all int32 values: stays only for a whole number in int32 range. Its bits as a double truncated and widened
+        // again are that double exactly for such a number and for no other value (anything else reads as a fraction, out of range, a NaN or +Infinity), so the
+        // test needs no type check. On the way that stays the discriminant is that widened whole number, which the binary search's compares then narrow to
+        // integer compares (a -0 becomes +0, equal to the same cases).
+        const int32_t v = tagged(value(acc()));
+        const int32_t f = emit(K::RawF64, Rep::F64, v);
+        const int32_t w = emit(K::I32ToF64, Rep::F64, emit(K::TruncKey, Rep::I32, f));
+        const int32_t c = emit(K::EqF, Rep::Bool, w, f);
+        Block& B = g_.b[cb_];
+        B.term.kind = T::Branch;
+        B.term.cond = c;
+        B.term.t = B.succs[1];
+        B.term.f = B.succs[0];
+        // Only the switch's own copy (the temporary the Ldar before this read) and the accumulator are rebound, and only on the way that stays, when it is
+        // entered from here alone.
+        const int32_t ft = B.succs[1];
+        Block& S = g_.b[ft];
+        if (S.preds.size() == 1 && !S.synthetic) {
+            write_var(acc(), ft, w);
+            const int32_t i = in.pc < F().insn_at.size() ? F().insn_at[in.pc] : -1;
+            if (i >= 1) {
+                const Insn& prev = F().insns[i - 1];
+                if (static_cast<Op>(prev.op) == Op::Ldar) {
+                    const uint32_t r = reg(prev.pc + 1);
+                    if (ok_reg(r) && resolve(value(r)) == resolve(v)) write_var(r, ft, w);
+                }
+            }
+        }
         ended = true;
         return true;
     }
@@ -5450,6 +5486,7 @@ inline void Builder::cse() {
         case K::AndI: case K::OrI: case K::XorI: case K::ShlI: case K::SarI: case K::ShrI: case K::NotI:
         case K::LtF: case K::GtF: case K::LeF: case K::GeF: case K::EqF: case K::NeF: case K::EqTag: case K::NeTag:
         case K::NotBool: case K::TruthyF: case K::Truthy: case K::NotTdz: case K::CheckObj: case K::ToIndex: case K::NonNegI32: case K::CheckFn: case K::IsNullish: case K::CheckNotNullish: case K::CheckBits: case K::CheckKey: case K::IsFn: case K::IsNum:
+        case K::RawF64: case K::TruncKey:
             return 1;
         // A variable of an environment is changed only by a store to the environment or by something that runs script, which is what the binding epoch counts: a
         // store to an array's element or an object's slot cannot touch it.
@@ -7919,6 +7956,7 @@ inline void Emitter::compute_fresh_stores() {
             case K::NotTdz: case K::StoreReg: case K::StoreAcc: case K::CheckObj: case K::CheckShape: case K::LoadSlot: case K::ToIndex: case K::ArrayLen:
             case K::LoadThis: case K::NonNegI32: case K::CheckFn: case K::CheckProto: case K::CheckEpoch: case K::LoadHolder: case K::LoadPoly: case K::CheckNotNullish:
             case K::IsFn: case K::CheckBits: case K::IsNullish: case K::AddI: case K::SubI: case K::MulI: case K::CheckI32: case K::CmpI: case K::IsNum:
+            case K::RawF64: case K::TruncKey:
                 break;                                          // nothing that can collect
             default:
                 fresh.clear();
@@ -8773,6 +8811,20 @@ inline void Emitter::emit_node(int32_t id) {
         a_.bind(done);
         const Reg d = def_g(id, RAX);
         if (d != RAX) a_.mov32(d, RAX);
+        commit_g(id, d);
+        return;
+    }
+    case K::RawF64: {
+        const Reg s = use_g(n.a, RAX);
+        const Xmm d = def_x(id, XMM0);
+        a_.movq_to_xmm(d, s);
+        commit_x(id, d);
+        return;
+    }
+    case K::TruncKey: {
+        const Xmm s = use_x(n.a, XMM0);
+        const Reg d = def_g(id, RAX);
+        a_.cvttsd2si32(d, s);
         commit_g(id, d);
         return;
     }
@@ -11468,7 +11520,7 @@ inline bool leaf_graph(const Graph& g, uint8_t& regs) {
             case K::ShrI: case K::NotI: case K::LtF: case K::GtF: case K::LeF: case K::GeF: case K::EqF: case K::NeF: case K::EqTag: case K::NeTag: case K::NotBool:
             case K::Truthy: case K::TruthyF: case K::NotTdz: case K::StoreReg: case K::StoreAcc: case K::CheckObj: case K::CheckShape: case K::LoadSlot:
             case K::CheckDense: case K::ToIndex: case K::LoadElem: case K::ArrayLen: case K::LoadThis: case K::NonNegI32: case K::CheckFn: case K::CheckProto:
-            case K::CheckEpoch: case K::LoadHolder: case K::LoadPoly: case K::LoadProtoPoly: case K::CheckNotNullish: case K::IsFn: case K::IsNum: case K::Trap: case K::CheckBits: case K::CheckKey: case K::MathF:
+            case K::CheckEpoch: case K::LoadHolder: case K::LoadPoly: case K::LoadProtoPoly: case K::CheckNotNullish: case K::IsFn: case K::IsNum: case K::Trap: case K::CheckBits: case K::CheckKey: case K::MathF: case K::RawF64: case K::TruncKey:
             case K::IsNullish: case K::LoadTyped: case K::AddI: case K::SubI: case K::MulI: case K::CheckI32: case K::CmpI: case K::CheckTyped: case K::TypedData:
                 break;
             default:

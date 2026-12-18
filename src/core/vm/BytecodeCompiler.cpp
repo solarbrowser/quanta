@@ -11499,8 +11499,16 @@ bool BytecodeCompiler::compile_statement(const ASTNode* node) {
             if (fast_kind != SwitchFastKind::None) {
                 emit(Op::Ldar);
                 emit_u8(static_cast<uint8_t>(disc_reg));
+                // Every case an int32 (and not a negative zero, which only a number test keeps apart from 0 for the optimizing tier's integer compare):
+                // a number that is not a whole int32 matches none of them, so it goes where a non-number goes.
+                bool all_int32 = fast_kind == SwitchFastKind::Number;
+                if (all_int32)
+                    for (const auto& c : sorted_literals) {
+                        const double d = c.num_value;
+                        if (!(d >= -2147483648.0 && d <= 2147483647.0 && d == static_cast<double>(static_cast<int32_t>(d)) && !(d == 0 && std::signbit(d)))) { all_int32 = false; break; }
+                    }
                 const size_t guard_jump = emit_jump(fast_kind == SwitchFastKind::Number
-                                                    ? Op::JumpIfNotNumber : Op::JumpIfNotString);
+                                                    ? (all_int32 ? Op::JumpIfNotInt32 : Op::JumpIfNotNumber) : Op::JumpIfNotString);
                 if (!emit_switch_binary_search(sorted_literals, 0, sorted_literals.size() - 1,
                                                disc_reg, test_jumps)) return false;
                 if (!patch_jump(guard_jump)) return false;

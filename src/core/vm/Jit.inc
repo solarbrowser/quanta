@@ -1233,7 +1233,7 @@ int branch_offset_pos(Op op) {
     switch (op) {
     case Op::Jump: case Op::JumpIfTrue: case Op::JumpIfFalse:
     case Op::JumpIfNotNullish: case Op::JumpIfNullish: case Op::JumpIfNotUndefined:
-    case Op::JumpIfNotNumber: case Op::JumpIfNotString:
+    case Op::JumpIfNotNumber: case Op::JumpIfNotString: case Op::JumpIfNotInt32:
         return 1;
     case Op::IteratorNextOrJump: return 3;
     case Op::TryCollectRestArray: return 4;

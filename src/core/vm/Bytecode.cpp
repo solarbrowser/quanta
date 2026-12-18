@@ -284,7 +284,8 @@ const OpInfo& op_info(Op op) {
         {"LdaArgLength", 0, '-'}, {"LdaArgAt", 0, '-'}, {"LdaFrameArgsMarker", 0, '-'}, {"CreateArguments", 0, '-'}, {"TestArrayMethod", 3, '-'},
         {"CreateObjectT", 2, 'h'},
         {"JumpLong", 4, 'd'},
-        {"CreateArrayConst", 4, 't'}
+        {"CreateArrayConst", 4, 't'},
+        {"JumpIfNotInt32", 2, 'o'}
     };
     static_assert(sizeof(table) / sizeof(table[0]) == static_cast<size_t>(Op::kCount),
                   "op_info table out of sync with Op enum");
