@@ -315,8 +315,8 @@ private:
             method_super_valid = true;
             method_references_super = references;
         }
-        void record_free(const std::vector<std::string>& names, bool unknown, bool saw_eval, bool saw_class) {
-            for (const auto& n : names) free_names.insert(NamePool::intern(n));
+        void record_free(const std::vector<uint32_t>& names, bool unknown, bool saw_eval, bool saw_class) {
+            for (uint32_t n : names) free_names.insert(n);
             free_valid = true;
             free_unknown = unknown;
             free_saw_eval = saw_eval;

@@ -3,6 +3,7 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/.
  */
+#include "quanta/core/vm/ProfPhase.h"
 #include "quanta/core/engine/builtins/FunctionBuiltin.h"
 #include <span>
 #include "quanta/core/engine/builtins/ArrayBuiltin.h"
@@ -149,6 +150,7 @@ void register_function_builtins(Context& ctx) {
                 std::unique_ptr<ASTNode> expr;
                 {
                     ScriptUnit::BuildScope scope(unit.get());
+                    prof_phase::Scope phase_scope(prof_phase::kParse);
                     expr = parser.parse_expression();
                 }
                 AstArena::trim_pool();

@@ -324,6 +324,12 @@ private:
     static constexpr size_t kRampTotal = kFirstBlock * ((size_t{1} << (kRamp + 1)) - 1);
     std::vector<std::unique_ptr<Token[]>> blocks_;
     size_t count_ = 0;
+    // The block the next token goes into, so appending one is a compare and a
+    // store; push_back_slow finds or makes the next block when it fills.
+    Token* tail_block_ = nullptr;
+    size_t tail_first_ = 0;
+    size_t tail_cap_ = 0;
+    void push_back_slow(const Token& token);
 
     // Streaming: the tokens are pulled from here as they are asked for, and
     // the blocks the parser has moved past are handed back. A script's tokens
@@ -468,7 +474,15 @@ public:
     // otherwise have let them go.
     void pin(size_t first, size_t last);
     void unpin(size_t first, size_t last);
-    void push_back(const Token& token);
+    void push_back(const Token& token) {
+        const size_t rel = count_ - tail_first_;
+        if (rel < tail_cap_) {
+            tail_block_[rel] = token;
+            ++count_;
+            return;
+        }
+        push_back_slow(token);
+    }
     
     std::string to_string() const;
     

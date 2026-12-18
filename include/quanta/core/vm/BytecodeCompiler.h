@@ -7,6 +7,7 @@
 #ifndef QUANTA_VM_BYTECODE_COMPILER_H
 #define QUANTA_VM_BYTECODE_COMPILER_H
 
+#include "quanta/parser/NamePool.h"
 #include "quanta/parser/FunctionExecutable.h"
 #include "quanta/core/vm/Bytecode.h"
 #include "quanta/parser/ScriptUnit.h"
@@ -341,10 +342,10 @@ private:
     // Environment, everything else gets a register. Null = full env_mode
     // (every local in the env) when env_mode is true.
     BytecodeCompiler(const std::vector<std::string>& param_names, bool env_mode,
-                     const std::unordered_set<std::string>* env_resident = nullptr);
+                     const IdNameSet* env_resident = nullptr);
 
     bool full_env_ = true;  // env_mode_ && !full_env_ = selective storage
-    std::unordered_set<std::string> env_resident_;
+    IdNameSet env_resident_;
 
     bool compile_statement(const ASTNode* node);
     // `discard`: the caller will not read the accumulator afterwards. Only the
@@ -828,7 +829,7 @@ bool closure_needs_outer_environment(const ParamList& params,
 // asks the same question of a nested body it can no longer walk, so the answer
 // is filed with the body when it is let go.
 struct FreeNameSummary {
-    std::vector<std::string> names;
+    std::vector<uint32_t> names;   // pool ids
     bool unknown = false;
     bool saw_eval = false;
     bool saw_class = false;

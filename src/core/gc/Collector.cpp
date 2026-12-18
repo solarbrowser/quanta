@@ -4,6 +4,7 @@
  * file, You can obtain one at http://mozilla.org/MPL/2.0/.
  */
 
+#include "quanta/core/vm/ProfPhase.h"
 #include <type_traits>
 #include "quanta/core/runtime/ShapeCaches.h"
 #include "quanta/core/gc/Collector.h"
@@ -408,19 +409,26 @@ private:
     // when everyone has (or when the time is up, giving back what it still holds).
     void worker(ParMarker& me) {
         constexpr size_t kBatch = 256;
+        constexpr size_t kShareMax = 2048;
         unsigned counter = 0;
         for (;;) {
             while (me.step()) {
                 ++counter;
                 // Someone who has run dry is given the older half of this list (a depth-first list is a stack: its bottom holds the biggest pieces of the graph).
-                if ((counter & 7) == 0 && me.local.size() >= 8 && hungry_.load(std::memory_order_relaxed) > 0) {
-                    const size_t half = me.local.size() / 2;
+                // Only while the shared list is empty: until the hungry one wakes and takes from it, every tracer would otherwise go on adding half of its list
+                // every few steps. The share is bounded, and the slots it frees at the bottom are refilled from the top, so it costs what it hands over and
+                // never a shift of everything left (a long list given away half at a time, by shifting, was most of a round).
+                if ((counter & 7) == 0 && me.local.size() >= 16 && hungry_.load(std::memory_order_relaxed) > 0 &&
+                    shared_count_.load(std::memory_order_relaxed) == 0) {
+                    const size_t n = me.local.size();
+                    const size_t give = std::min(n / 2, kShareMax);
                     {
                         std::lock_guard<std::mutex> lock(m_);
-                        shared_.insert(shared_.end(), me.local.begin(), me.local.begin() + static_cast<long>(half));
+                        shared_.insert(shared_.end(), me.local.begin(), me.local.begin() + static_cast<long>(give));
                         shared_count_.store(shared_.size(), std::memory_order_relaxed);
                     }
-                    me.local.erase(me.local.begin(), me.local.begin() + static_cast<long>(half));
+                    std::copy(me.local.end() - static_cast<long>(give), me.local.end(), me.local.begin());
+                    me.local.resize(n - give);
                     if (sleepers_.load(std::memory_order_relaxed) > 0) cv_work_.notify_all();
                 }
                 if ((counter & 63) != 0) continue;
@@ -1567,6 +1575,7 @@ void visit_retired_contexts(MarkVisitor& v) {
 }
 
 void run_minor_collection() {
+    prof_phase::Scope phase_scope(prof_phase::kGC);
     ++Collector::sweep_generation_;
     // (Survivors are marked and the remembered set emptied: what the table says of a container no longer holds.)
     Collector::clear_barrier_seen();
@@ -1994,6 +2003,7 @@ constexpr auto kMaxCycleWallClockBeforeForceFinish = std::chrono::seconds(5);
 // whole conservative stack walk, the context re-trace and the executable
 // table for every one of a cycle's hundreds of slices.
 Collector::SliceResult run_major_slice(std::chrono::microseconds budget) {
+    prof_phase::Scope phase_scope(prof_phase::kGC);
     static const bool prof = env_flag("QUANTA_GC_PROFILE");
 
     MarkVisitor& v = mark_visitor();

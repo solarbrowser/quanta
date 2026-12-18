@@ -279,9 +279,18 @@ inline void pc_probe(Function* fn) {
     }
 }
 inline bool g_on = false;
+// QUANTA_PROF_RIP=file: every sample's instruction address (and whether the thread runs JavaScript) is also kept, and written to the file at exit,
+// for a profile of the whole process by address (the generated code's names come from QUANTA_PERF_MAP's map).
+inline uintptr_t* g_rips = nullptr;
+inline std::atomic<uint32_t> g_nrips{0};
+inline constexpr uint32_t kMaxRips = 1u << 21;
 inline void handler(int, siginfo_t*, void* uc_) {
     auto* uc = static_cast<ucontext_t*>(uc_);
     const uintptr_t rip = static_cast<uintptr_t>(uc->uc_mcontext.gregs[REG_RIP]);
+    if (g_rips) {
+        const uint32_t k = g_nrips.fetch_add(1, std::memory_order_relaxed);
+        if (k < kMaxRips) g_rips[k] = rip | (uintptr_t(prof_phase::g_current & 0x7f) << 56) | (CallStack::current_or_null() ? 0 : (uintptr_t(1) << 63));
+    }
     const bool in_jit = rip >= g_lo && rip < g_hi;
     CallStack* csp = CallStack::current_or_null();
     g_total++;
@@ -323,7 +332,25 @@ inline void start() {
     sa.sa_flags = SA_SIGINFO | SA_RESTART;
     sigemptyset(&sa.sa_mask);
     sigaction(SIGPROF, &sa, nullptr);
-    itimerval tv{{0, 500}, {0, 500}};
+    long us = 500;
+    if (std::getenv("QUANTA_PROF_RIP")) {
+        g_rips = static_cast<uintptr_t*>(std::calloc(kMaxRips, sizeof(uintptr_t)));
+        if (const char* u = std::getenv("QUANTA_PROF_US")) us = std::max(10L, std::atol(u));
+    }
+    if (g_rips) {
+        // The process's CPU timers tick at the kernel's rate (a few milliseconds): a high-resolution timer on the clock, delivered to this thread, samples finer.
+        sigevent sev{};
+        sev.sigev_notify = SIGEV_THREAD_ID;
+        sev.sigev_signo = SIGPROF;
+        sev._sigev_un._tid = static_cast<pid_t>(syscall(SYS_gettid));
+        timer_t tid;
+        if (timer_create(CLOCK_MONOTONIC, &sev, &tid) == 0) {
+            itimerspec its{{0, us * 1000}, {0, us * 1000}};
+            timer_settime(tid, 0, &its, nullptr);
+            return;
+        }
+    }
+    itimerval tv{{0, us}, {0, us}};
     setitimer(ITIMER_PROF, &tv, nullptr);
 }
 inline void note_code(void* p, size_t n) {
@@ -334,6 +361,24 @@ inline void print() {
     if (!g_on) return;
     itimerval tv{};
     setitimer(ITIMER_PROF, &tv, nullptr);
+    if (g_rips) {
+        if (FILE* f = std::fopen(std::getenv("QUANTA_PROF_RIP"), "w")) {
+            const uint32_t n = std::min(g_nrips.load(), kMaxRips);
+            for (uint32_t i = 0; i < n; i++) std::fprintf(f, "%lx\n", static_cast<unsigned long>(g_rips[i]));
+            std::fclose(f);
+        }
+        // Where the program and its libraries were loaded, to name the addresses outside the generated code.
+        std::string mp = std::string(std::getenv("QUANTA_PROF_RIP")) + ".maps";
+        if (FILE* in = std::fopen("/proc/self/maps", "r")) {
+            if (FILE* out = std::fopen(mp.c_str(), "w")) {
+                char buf[4096];
+                size_t n;
+                while ((n = std::fread(buf, 1, sizeof buf, in)) > 0) std::fwrite(buf, 1, n, out);
+                std::fclose(out);
+            }
+            std::fclose(in);
+        }
+    }
     std::vector<const Slot*> order;
     for (const Slot& sl : g_slots) if (sl.fn) order.push_back(&sl);
     std::sort(order.begin(), order.end(), [](const Slot* x, const Slot* y) { return x->jit + x->interp > y->jit + y->interp; });
@@ -2870,6 +2915,7 @@ void free_code(JitCode* c) noexcept {
 
 // Compiles `chunk` now. Leaves jit_state at 1 (compiled) or 2 (never).
 void compile_chunk(const BytecodeChunk& chunk) noexcept {
+    prof_phase::Scope phase_scope(prof_phase::kBaseline);
     const char* why = "";
     std::unique_ptr<JitCode, JitCodeDeleter> compiled;
     const uint32_t ordinal = g_cfg.seen++;

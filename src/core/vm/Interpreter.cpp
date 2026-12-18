@@ -4,6 +4,7 @@
  * file, You can obtain one at http://mozilla.org/MPL/2.0/.
  */
 
+#include "quanta/core/vm/ProfPhase.h"
 #include "quanta/core/runtime/ShapeCaches.h"
 #include "quanta/core/engine/HostHooks.h"
 #include "JitLayout.h"
@@ -58,6 +59,9 @@
 // The sampling profiler (Jit.inc, QUANTA_PROF) needs these, and only builds where they exist.
 #if defined(__linux__) && defined(__x86_64__)
 #include <signal.h>
+#include <sys/syscall.h>
+#include <time.h>
+#include <unistd.h>
 #include <sys/time.h>
 #include <ucontext.h>
 #endif
@@ -78,6 +82,8 @@
 #define UNLIKELY(x) (x)
 #endif
 #endif
+
+namespace Quanta::prof_phase { volatile int g_current = 0; }
 
 namespace Quanta {
 

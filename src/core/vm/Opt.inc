@@ -11320,6 +11320,7 @@ inline bool leaf_graph(const Graph& g, uint8_t& regs) {
 // Builds, allocates and emits. On success the chunk's JitCode has its optimized entry points.
 inline thread_local bool g_budget_pending = false;     // the last compile was turned down for the code budget only: the chunk is offered again later
 inline bool compile(const BytecodeChunk& chunk, uint32_t pc, const Frame* peek, JitCode::OptUnit& unit, const Emitter::NativeInfo* native = nullptr) {
+    prof_phase::Scope phase_scope(prof_phase::kOptCompile);
     {
         const uint32_t ordinal = config().seen++;
         if (config().log) std::fprintf(stderr, "[opt] compile ordinal %u: chunk %p pc %u (%zu bytes of bytecode)%s\n", ordinal, static_cast<const void*>(&chunk), pc, chunk.code.size(), native ? " [native thunk]" : "");

@@ -6,6 +6,7 @@
 
 #define PCRE2_CODE_UNIT_WIDTH 16
 #if defined(__SSE2__)
+#include "quanta/core/vm/ProfPhase.h"
 #include <emmintrin.h>
 #endif
 #include "quanta/core/runtime/ShapeCaches.h"
@@ -2481,6 +2482,7 @@ static void validate_js_modifiers(const std::string& pat) {
 }
 
 void RegExp::do_compile() {
+    prof_phase::Scope phase_scope(prof_phase::kRegExp);
     // Whatever code_ ends up as below, any match_data_ sized for the old one
     // (if this is a recompile, not a fresh construction) no longer fits.
     if (match_data_) {
