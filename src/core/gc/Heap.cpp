@@ -255,6 +255,25 @@ bool Heap::jit_pure_alloc(size_t size, CellKind kind, JitAlloc& out) {
     return true;
 }
 
+void Heap::jit_alloc_base(JitAlloc& out) {
+    out.active = &active_;
+    out.bytes_since_gc = &g_bytes_since_gc;
+    out.gc_budget = &g_gc_budget;
+    out.bytes_since_major = &bytes_since_major_;
+    out.active_block_offset = 0;
+}
+
+bool Heap::jit_pure_alloc(size_t size, CellKind kind, JitAlloc& out, const JitAlloc* base) {
+    if (!base) return jit_pure_alloc(size, kind, out);
+    if (pure_cells_off() || size == 0 || kind == CellKind::Environment || !base->active) return false;
+    const size_t cls = size_class_index(size);
+    if (cls == kNumSizeClasses) return false;
+    out = *base;
+    out.active_block_offset = offsetof(Heap, active_block_) +
+        (static_cast<size_t>(kind) * kLanes + cls + kNumSizeClasses) * sizeof(HeapBlock*);
+    return true;
+}
+
 void Heap::note_impure(const void* cell) {
     if (cell && BlockAllocator::owns_address(cell)) HeapBlock::from_cell(cell)->mark_impure(cell);
 }

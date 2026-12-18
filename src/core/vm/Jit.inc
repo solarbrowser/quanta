@@ -3036,6 +3036,9 @@ struct NativeThunk {
     uint32_t stale_calls = 0;  // calls the helper made for the callee while the thunk was stale and the rebuild budget was spent
     bool closed = false;       // no more rebuilds
     bool cold = false;         // its unit was given back by the reclaim pass for not running: the rebuild it asks for is not charged to the rebuild budget
+    bool building = false;     // its unit is being made on the compile thread (calls go the helper's way until it is taken, native_thunk_poll)
+    bool build_rebuild = false;   // ... as a rebuild
+    Function* build_fn = nullptr; // ... for this callee (the job keeps it alive)
     bool stale = false;        // its unit was found wrong (guards failing, learned from): its caches are cleared and the next call through the helper builds it again
     uint32_t ui = 0;           // the unit that is current, in its chunk's JitCode
     uint8_t rebuilds = 0;
@@ -3049,6 +3052,7 @@ inline thread_local std::unordered_map<uint64_t, std::unique_ptr<NativeThunk>> g
 struct NativeThunkFront { uint64_t key; NativeThunk* nt; };
 inline thread_local NativeThunkFront g_native_thunk_front[256] = {};
 inline void native_thunk_front_clear() noexcept { for (auto& e : g_native_thunk_front) e = {0, nullptr}; }
+inline void forget_pending_thunk_compile(const BytecodeChunk* chunk);
 inline NativeThunkFront& native_thunk_front_slot(uint64_t key) noexcept { return g_native_thunk_front[((key >> 4) ^ (key >> 12)) & 255]; }
 inline NativeThunk* native_thunk_make(Frame& caller, Function* fn, const Value& this_value, const Value* argv, uint32_t argc, bool construct);
 // A thunk roots the functions it stands on. Those of a heap being retired are dead, and so is the thunk: nothing can call it again.
@@ -3059,6 +3063,7 @@ inline void forget_thunks_of(const Heap* heap) noexcept {
         if (nt) for (const Value& v : nt->held) if (v.is_function() && HeapBlock::from_cell(static_cast<const Object*>(v.as_function()))->heap() == heap) { dying = true; break; }
         if (!dying) { ++it; continue; }
         for (auto& [ic, way] : nt->ics) ic->fn_bits[way] = 0;
+        if (nt->building) forget_pending_thunk_compile(nt->chunk.get());
         std::erase_if(g_native_by_chunk, [nt](const auto& entry) { return entry.second == nt; });
         it = g_native_thunks.erase(it);
         native_thunk_front_clear();
@@ -3066,8 +3071,10 @@ inline void forget_thunks_of(const Heap* heap) noexcept {
 }
 inline QUANTA_JIT_ABI uint64_t native_exit(Frame* f, uint64_t status, JitRt* rt) noexcept;
 inline bool native_thunk_rebuild(Frame& caller, NativeThunk& t, Function* fn, const Value& this_value, const Value* argv, uint32_t argc);
+inline void native_thunk_poll(Frame& caller, NativeThunk& t, const Value& this_value, const Value* argv, uint32_t argc);
 bool opt_reclaim();
 #include "Opt.inc"
+inline void forget_pending_thunk_compile(const BytecodeChunk* chunk) { opt::g_pending_compiles.erase({chunk, 0u, true}); }
 
 // The interpreter's offer at a hot back edge (see osr_try in Interpreter.cpp).
 int osr(Frame& f, uint32_t target, const Value& acc);
@@ -3364,6 +3371,7 @@ bool opt_reclaim() {
 
 int opt_osr(Frame& f, uint32_t target, const Value& acc) {
     const BytecodeChunk& chunk = *f.chunk;
+    opt::g_compile_pending = false;
     auto& refused = opt_refused();
     JitCode* jc = chunk.jit.get();
     if (jc && (jc->opt_state == 2 || jc->owner_thread != &g_thread_marker)) return 0;
@@ -3385,18 +3393,33 @@ int opt_osr(Frame& f, uint32_t target, const Value& acc) {
     if (ui < 0) {
         if (refused.count({&chunk, target})) return 0;
         init_once();
-        // The first offer only starts the profile phase: call sites note what they call, and the loop gets another
-        // budget to run with them noting it.
-        if (!(chunk.inline_state & kInlineRecordCalls) && opt::has_calls(chunk)) {
-            chunk.inline_state |= kInlineRecordCalls;
-            return 2;
-        }
-        if (chunk.ic_feedback && chunk.ic_feedback->deopt) {
-            opt::Avoid& av = opt::deopt_feedback(chunk);
-            if (av.wait) { av.wait--; return 2; }
-        }
         JitCode::OptUnit made;
-        const bool compiled = opt::compile(chunk, target, &f, made);
+        bool compiled;
+        // A compile of this entry on the compile thread: taken when it is done, and the interpreter goes on until then.
+        const int polled = opt::g_pending_compiles.empty() ? -1 : opt::compile_poll(chunk, target, false, &f, made);
+        if (polled == 0 || polled == 3) return 0;
+        if (polled >= 0) {
+            compiled = polled == 1;
+        } else {
+            // The first offer only starts the profile phase: call sites note what they call, and the loop gets another
+            // budget to run with them noting it.
+            if (!(chunk.inline_state & kInlineRecordCalls) && opt::has_calls(chunk)) {
+                chunk.inline_state |= kInlineRecordCalls;
+                return 2;
+            }
+            if (chunk.ic_feedback && chunk.ic_feedback->deopt) {
+                opt::Avoid& av = opt::deopt_feedback(chunk);
+                if (av.wait) { av.wait--; return 2; }
+            }
+            if (opt::concurrent_compiles()) {
+                compiled = false;
+                const bool handed = opt::compile_submit(chunk, target, &f, nullptr);
+                if (chunk.opt_entry != 1) chunk.inline_state &= ~kInlineRecordCalls;       // the profile has been used (a function-entry profile is still running)
+                if (handed) return 0;
+            } else {
+                compiled = opt::compile(chunk, target, &f, made);
+            }
+        }
         if (chunk.opt_entry != 1) chunk.inline_state &= ~kInlineRecordCalls;       // the profile has been used (a function-entry profile is still running)
         if (!compiled && opt::g_budget_pending) return 0;       // (only the code budget: it is offered again, and the budget grows for a chunk that keeps being offered)
         if (!compiled) {
@@ -4414,6 +4437,37 @@ const void* compiled_call_entry() {
 // chunk of two instructions, `CallResolved r0(this r1, args r2..)` and `Return`, whose call the tier inlines (the callee is seeded as the site's only target),
 // so the unit is the callee's body with the call's arguments as its registers. Whatever the inlined body cannot do, the interpreter does by resuming the thunk.
 
+// What a thunk's compile is made with (and put back after it).
+struct ThunkCompileConfig {
+    bool inl, sta;
+    decltype(opt::config().max_helper_calls) calls;
+    ThunkCompileConfig() : inl(opt::config().inl), sta(opt::config().sta_lookup), calls(opt::config().max_helper_calls) {
+        opt::config().max_helper_calls = ~0u;      // (the calls out of a thunk's unit go to other thunks' native entries: the limit is for dispatchers that call through the helper)
+        opt::config().sta_lookup = true;       // (a callee that assigns a global stays in the thunk's unit: as a step it would refuse the inline, and every call would take the helper's way)
+        opt::config().inl = true;       // (the thunk exists to have its callee inlined, whatever the call sites around it were allowed)
+    }
+    ~ThunkCompileConfig() { opt::config().inl = inl; opt::config().sta_lookup = sta; opt::config().max_helper_calls = calls; }
+};
+
+// A unit made for a thunk becomes its current one.
+inline void native_thunk_take(NativeThunk& t, Function* fn, JitCode* jc, JitCode::OptUnit& made, bool rebuild) {
+    t.held.push_back(Value(fn));
+    for (const auto& d : made.rtdescs) if (d->owner) t.held.push_back(Value(d->owner));
+    for (Function* k : made.inl_keep) t.held.push_back(Value(k));
+    t.entry = reinterpret_cast<decltype(t.entry)>(made.base + made.native_off);
+    t.slim = made.base + made.native_slim_off;
+    jc->opt_units.push_back(std::move(made));
+    t.ui = static_cast<uint32_t>(jc->opt_units.size() - 1);
+    t.ok = true;
+    t.big = opt::g_last_thunk_big;
+    if (!rebuild) return;
+    t.deopts = 0;
+    t.stale = false;
+    t.rebuilds++;
+    g_thunk_rebuilt_total++;
+    if (t.cold) { t.cold = false; t.rebuilds--; g_thunk_rebuilt_total--; }
+}
+
 inline NativeThunk* native_thunk_make(Frame& caller, Function* fn, const Value& this_value, const Value* argv, uint32_t argc, bool construct) {
     const FunctionExecutable* exe = fn->get_executable().get();
     if (!exe || !exe->bytecode_chunk || argc > opt::kCallFnMaxArgs) return nullptr;
@@ -4465,16 +4519,16 @@ inline NativeThunk* native_thunk_make(Frame& caller, Function* fn, const Value& 
     ninfo.rt = made.rt.get();
     ninfo.argc = argc;
     ninfo.nregs = 2 + argc;
-    const bool saved_inl = opt::config().inl, saved_sta = opt::config().sta_lookup;
-    const auto saved_calls = opt::config().max_helper_calls;
-    opt::config().max_helper_calls = ~0u;      // (the calls out of a thunk's unit go to other thunks' native entries: the limit is for dispatchers that call through the helper)
-    opt::config().sta_lookup = true;       // (a callee that assigns a global stays in the thunk's unit: as a step it would refuse the inline, and every call would take the helper's way)
-    opt::config().inl = true;       // (the thunk exists to have its callee inlined, whatever the call sites around it were allowed)
-    const bool compiled = opt::compile(*ch, 0, &peek, made, &ninfo);
-    opt::config().inl = saved_inl;
-    opt::config().sta_lookup = saved_sta;
-    opt::config().max_helper_calls = saved_calls;
-    if (opt::config().log) std::fprintf(stderr, "[native] thunk for \"%s\" argc %u: %s\n", fn->get_name().c_str(), argc, compiled ? "compiled" : "refused");
+    bool compiled = false;
+    {
+        ThunkCompileConfig cfg;
+        if (opt::concurrent_compiles()) {
+            if (opt::compile_submit(*ch, 0, &peek, &ninfo)) { t->building = true; t->build_rebuild = false; t->build_fn = fn; }
+        } else {
+            compiled = opt::compile(*ch, 0, &peek, made, &ninfo);
+        }
+    }
+    if (opt::config().log) std::fprintf(stderr, "[native] thunk for \"%s\" argc %u: %s\n", fn->get_name().c_str(), argc, t->building ? "handed to the compile thread" : compiled ? "compiled" : "refused");
     if (compiled && made.native_off) {
         t->held.push_back(Value(fn));
         for (const auto& d : made.rtdescs) if (d->owner) t->held.push_back(Value(d->owner));
@@ -4483,6 +4537,7 @@ inline NativeThunk* native_thunk_make(Frame& caller, Function* fn, const Value& 
         t->entry = reinterpret_cast<decltype(t->entry)>(made.base + made.native_off);
         t->slim = made.base + made.native_slim_off;
         jc->opt_units.push_back(std::move(made));
+        t->ui = static_cast<uint32_t>(jc->opt_units.size() - 1);
         g_opt_codes[jc] = ch.get();
         t->ok = true;
         t->big = opt::g_last_thunk_big;
@@ -4521,11 +4576,15 @@ inline bool native_thunk_rebuild(Frame& caller, NativeThunk& t, Function* fn, co
     ninfo.rt = made.rt.get();
     ninfo.argc = t.argc;
     ninfo.nregs = 2 + t.argc;
-    const bool saved_inl = opt::config().inl, saved_sta = opt::config().sta_lookup;
-    const auto saved_calls = opt::config().max_helper_calls;
-    opt::config().max_helper_calls = ~0u;      // (the calls out of a thunk's unit go to other thunks' native entries: the limit is for dispatchers that call through the helper)
-    opt::config().sta_lookup = true;       // (a callee that assigns a global stays in the thunk's unit: as a step it would refuse the inline, and every call would take the helper's way)
-    opt::config().inl = true;
+    ThunkCompileConfig cfg;
+    if (opt::concurrent_compiles()) {
+        // (the stale unit's calls go the helper's way until the new one is taken: native_thunk_poll)
+        if (!opt::compile_submit(ch, 0, &peek, &ninfo)) return false;
+        t.building = true;
+        t.build_rebuild = true;
+        t.build_fn = fn;
+        return true;
+    }
     bool compiled = opt::compile(ch, 0, &peek, made, &ninfo);
     if (!compiled) {
         // An instruction that the interpreter's generic operations cannot do for it (the callee would need a step) stays as the feedback now says: the unit is built without what was
@@ -4539,26 +4598,56 @@ inline bool native_thunk_rebuild(Frame& caller, NativeThunk& t, Function* fn, co
             compiled = opt::compile(ch, 0, &peek, made, &ninfo);
         }
     }
-    opt::config().inl = saved_inl;
-    opt::config().sta_lookup = saved_sta;
-    opt::config().max_helper_calls = saved_calls;
     if (opt::config().log) std::fprintf(stderr, "[native] thunk for \"%s\" rebuilt (%u): %s\n", fn->get_name().c_str(), static_cast<unsigned>(t.rebuilds) + 1, compiled ? "compiled" : "refused");
     if (!compiled || !made.native_off) return false;
-    t.held.push_back(Value(fn));
-    for (const auto& d : made.rtdescs) if (d->owner) t.held.push_back(Value(d->owner));
-    for (Function* k : made.inl_keep) t.held.push_back(Value(k));
-    t.entry = reinterpret_cast<decltype(t.entry)>(made.base + made.native_off);
-    t.slim = made.base + made.native_slim_off;
-    jc->opt_units.push_back(std::move(made));
-    t.ui = static_cast<uint32_t>(jc->opt_units.size() - 1);
-    t.deopts = 0;
-    t.stale = false;
-    t.ok = true;
-    t.big = opt::g_last_thunk_big;
-    t.rebuilds++;
-    g_thunk_rebuilt_total++;
-    if (t.cold) { t.cold = false; t.rebuilds--; g_thunk_rebuilt_total--; }
+    native_thunk_take(t, fn, jc, made, true);
     return true;
+}
+
+// The compile of a thunk's unit that the compile thread was given, taken if it is done (with the call now made as the peek a build started again would need).
+inline void native_thunk_poll(Frame& caller, NativeThunk& t, const Value& this_value, const Value* argv, uint32_t argc) {
+    BytecodeChunk& ch = *t.chunk;
+    Value bank[2 + opt::kCallFnMaxArgs];
+    bank[0] = Value(t.build_fn);
+    bank[1] = this_value;
+    for (uint32_t i = 0; i < argc && i < opt::kCallFnMaxArgs; i++) bank[2 + i] = argv[i];
+    Frame peek{nullptr, nullptr, std::span<const Value>(), nullptr, true, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, Value(), Value(), 0, 0, 0, true};
+    peek.chunk = &ch;
+    peek.ctx = caller.ctx;
+    peek.regs = bank;
+    peek.code = ch.code.data();
+    peek.constants = ch.constants.data();
+    peek.this_value = this_value;
+    opt::Emitter::NativeInfo ninfo;
+    ninfo.tmpl = t.tmpl.get();
+    ninfo.argc = t.argc;
+    ninfo.nregs = 2 + t.argc;
+    JitCode::OptUnit made;
+    ThunkCompileConfig cfg;
+    const int r = opt::compile_poll(ch, 0, true, &peek, made, &ninfo);
+    if (r == 0 || r == 3) return;
+    t.building = false;
+    Function* fn = t.build_fn;
+    t.build_fn = nullptr;
+    const bool rebuild = t.build_rebuild;
+    if (r == 1 && made.native_off) {
+        JitCode* jc = opt::ensure_jitcode(ch);
+        if (opt::config().log) std::fprintf(stderr, "[native] thunk for \"%s\" %s: compiled\n", fn->get_name().c_str(), rebuild ? "rebuilt" : "made");
+        native_thunk_take(t, fn, jc, made, rebuild);
+        if (!rebuild) g_opt_codes[jc] = &ch;
+        return;
+    }
+    if (rebuild) {
+        // As native_thunk_rebuild does: an instruction the interpreter's generic operations cannot do for it is built as the feedback now says.
+        auto& av = opt::deopt_feedback(ch);
+        if (r == 2 && !av.generic_in.empty()) {
+            av.no_generic.insert(av.generic_in.begin(), av.generic_in.end());
+            av.generic_in.clear();
+            if (opt::compile_submit(ch, 0, &peek, &ninfo)) { t.building = true; t.build_fn = fn; return; }
+        }
+    }
+    if (opt::config().log) std::fprintf(stderr, "[native] thunk for \"%s\" %s: refused\n", fn ? fn->get_name().c_str() : "?", rebuild ? "rebuilt" : "made");
+    t.closed = true;        // (as a refused make or rebuild: the callee is the helper's from now on)
 }
 
 #endif
@@ -4789,6 +4878,8 @@ int osr_try(Frame& f, uint32_t target_pc, const Value& acc) {
         if (r == 3) { f.osr_budget = g_osr_budget_init; return 3; }
         // Turned down for the code budget only: asked again later. A loop that runs for seconds in one activation has no other chance.
         if (r == 0 && jit::opt::g_budget_pending) { jit::opt::g_budget_pending = false; f.osr_budget = g_osr_budget_init * 16; return 0; }
+        // Its compile is running on the compile thread: offered again soon, the interpreter running the loop until then.
+        if (r == 0 && jit::opt::g_compile_pending) { jit::opt::g_compile_pending = false; f.osr_budget = g_osr_budget_init; return 0; }
     }
 #endif
     if (const int r = jit::osr(f, target_pc, acc)) {

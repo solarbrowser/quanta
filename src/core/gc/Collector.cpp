@@ -1125,6 +1125,7 @@ class GcEntryScope {
 public:
     [[gnu::always_inline]] GcEntryScope() {
         if (g_gc_entry.depth++ != 0) return;
+        if (Collector::quiesce_hook_) Collector::quiesce_hook_();
         g_gc_entry.sp = reinterpret_cast<const char*>(this);
         g_gc_entry.deepest = g_gc_entry.sp;
         capture_entry_registers(g_gc_entry);

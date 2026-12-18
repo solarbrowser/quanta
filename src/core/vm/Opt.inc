@@ -289,6 +289,7 @@ struct Graph {
     std::vector<std::unique_ptr<JitCode::OptUnit::NewDesc>> descs;
     std::vector<std::unique_ptr<JitCode::OptUnit::NativeDesc>> natives;
     std::vector<std::unique_ptr<JitCode::OptUnit::RtDesc>> rtdescs;
+    std::vector<Function*> keep_fns;      // getters copied into the unit (their chunks' templates and feedback are read by its code): kept alive with it
     std::vector<std::unique_ptr<JitCallIC>> call_ics;
     struct Poly { uint8_t n = 0; uint64_t word[4] = {}; uint32_t slot[4] = {}; JitCode::OptUnit::RtDesc* miss = nullptr; };   // miss: the name, for a receiver of none of the shapes (helper_poly_miss)
     std::vector<Poly> polys;             // the shapes a polymorphic property read serves
@@ -311,6 +312,20 @@ struct Graph {
     uint32_t inl_words = 0, inl_depth = 0, inl_count = 0;
     bool inl_strict = false;
     std::pair<const BytecodeChunk*, uint32_t> failed_site{nullptr, 0};
+    // What the back half of a compile (finalize and the emitter) would otherwise read of the JS thread or of what it goes on changing: captured on that thread when the graph is
+    // made, so that the back half can run on the compile thread (see CompileJob).
+    struct ThreadView {
+        const void* realm = nullptr;            // &g_current_realm
+        const void* live_engines = nullptr;     // &Engine::live_engines_
+        const void* desc_epoch = nullptr;       // JitObjectLayout::descriptor_epoch_addr()
+        const void* proto_epoch = nullptr;      // JitObjectLayout::proto_epoch_addr()
+        const void* call_entry = nullptr;       // compiled_call_entry()
+        Heap::JitAlloc alloc;                   // the JS thread's allocation words (Heap::jit_alloc_base)
+    } tv;
+    uint32_t max_helper_calls = 0;              // config().max_helper_calls (a thunk's build changes it for its own compile)
+    bool unit_callee = false;                   // chunk->unit_callee
+    bool too_small = false;                     // finalize found the function too small to enter: chunk->entry_too_small is set when the result is taken
+    void capture_thread();
 };
 
 inline const char* kname(K k) {
@@ -450,6 +465,7 @@ struct Config {
     bool inline_apply = true;          // QUANTA_OPT_INLINE_APPLY=0: `f.apply(this, arguments)` in an inlined callee is not inlined
     bool strict_any = true;            // QUANTA_OPT_STRICT_ANY=0: `===` assumes numbers unless one side is undefined, null or a boolean
     bool inline_charcode = true;       // QUANTA_OPT_CHARCODE=0: s.charCodeAt(i) always calls the helper
+    bool inline_getters = true;        // QUANTA_OPT_GETTERS=0: a getter found on the prototype is always called (no straight-line copy of a simple one)
     uint32_t tiny_insns = 16;          // QUANTA_OPT_TINY: a callee this small may still go in once the unit's budgets are spent, up to twice them (a call costs more than its body)
     uint32_t hoist_mask = 15;         // QUANTA_OPT_HOIST_MASK: which kinds are moved out of loops (1 object and array checks, 2 number checks and index conversions, 4 loads of variables, 8 arithmetic)
     bool hoist_every = false;         // QUANTA_OPT_HOIST=2: from every loop, not only a hot one or one inside another (a test mode)
@@ -578,6 +594,7 @@ inline void config_init() {
         if (const char* e = std::getenv("QUANTA_OPT_THUNK_ENV")) c.thunk_env = e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_THUNK_INSNS")) c.thunk_insns = static_cast<uint32_t>(std::atoi(e));
         if (const char* e = std::getenv("QUANTA_OPT_CHARCODE")) c.inline_charcode = std::atoi(e) != 0;
+        if (const char* e = std::getenv("QUANTA_OPT_GETTERS")) c.inline_getters = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_INSTANCEOF")) c.inline_instanceof = e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_FRESH_BARRIER")) c.fresh_barrier = e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_INSTANCEOF_BOOL")) c.instanceof_bool = e[0] != '0';
@@ -620,6 +637,10 @@ public:
     // Decodes, builds the CFG for the region reachable from `entry_pcs`, constructs SSA, picks
     // representations. False (with g.why set) when the chunk is not something the tier takes.
     bool build(const std::vector<uint32_t>& entry_pcs, size_t max_insns);
+    // The back half on its own: build() stops before finalize() when asked to, and finish() runs it (on the compile thread, with the Avoid it was given a copy of).
+    void defer_finalize() { defer_finalize_ = true; }
+    void set_avoid(const Avoid* a) { avoid_ = a; }
+    bool finish() { finalize(); return g_.why == nullptr; }
 
 private:
     Graph& g_;
@@ -760,6 +781,7 @@ private:
     bool resolve_forwarder(Function* fn, Object* proto, Graph::CtorPlan& plan);
     bool poly_dispatch(int32_t site, int32_t t, bool& ended);
     int32_t make_instance(int32_t fi, const Insn& call, Function* target, std::vector<int32_t>& added);
+    int32_t inline_plain_getter(Function* getter, uint64_t receiver_word, int32_t obj, int32_t thisv);
     int32_t poly_of(int32_t fi, uint32_t pc) const {
         const auto& ps = g_.funcs[fi].polys;
         for (size_t k = 0; k < ps.size(); k++) if (ps[k].pc == pc) return static_cast<int32_t>(k);
@@ -853,6 +875,7 @@ private:
         return cf_ == 0 ? avoid_->nonarrow.count(pc) != 0 : !avoid_->nonarrow_in.empty() && avoid_->nonarrow_in.count({g_.funcs[cf_].chunk, pc});
     }
     const Avoid* avoid_ = nullptr;
+    bool defer_finalize_ = false;
     void step(const Insn& in, bool& ended);
     // What the unit does not do itself and an inlined callee can still have, as a call of the generic operation: a keyed read, a regular expression literal.
     // No registers to write back and read again.
@@ -2059,6 +2082,17 @@ inline bool Builder::translate_fast(const Insn& in, bool& ended) {
                 guarded(K::CheckProto, Rep::None, gobj, -1, 0, reinterpret_cast<uint64_t>(ge.prototype));
                 epoch_guard(0, ge.proto_epoch);
                 epoch_guard(1, ge.desc_epoch);
+                // A getter that only reads own data properties of `this` and builds a literal of them (`get loc() { return {line: this.line, ...}; }`, `get x() { return this._x; }`)
+                // is copied in straight: nothing in it runs script, throws or can be seen before it returns, so every check it needs is made here, before the read, and one that
+                // fails leaves at this read -- which the interpreter then makes as the call of the getter it is.
+                if (config().inline_getters) {
+                    const int32_t got = inline_plain_getter(ge.cached_value.as_function(), ge.receiver_word, gobj, tagged(value(rcv)));
+                    if (got >= 0) {
+                        set(acc(), got);
+                        if (fused) set(dst, got);
+                        return true;
+                    }
+                }
                 uint32_t root_pc = pc;
                 for (int32_t k = cf_; k > 0; k = g_.funcs[k].parent) root_pc = g_.funcs[k].call_pc;
                 const int32_t calleev = const_of(ge.cached_value);
@@ -3432,6 +3466,121 @@ inline bool Builder::inline_scan(const Function* scan_fn, const BytecodeChunk& c
 // Makes one inlined instance of `target` for the call `call` of function `fi`: its variables, its blocks (appended to the
 // graph, the reachable ones listed in `added`), its returns wired to the block after the call. Returns its function
 // number, or -1 (with nothing wired) when the callee does not fit the budgets.
+// The value of a getter `getter` called on `obj` (whose shape word is `receiver_word`, already checked), made in the unit when the getter's body is plain: it reads own
+// data properties of `this` that its own feedback found under that shape, builds object literals from templates and puts values in them, moves values between its
+// registers and returns one. Such a body runs no script, cannot throw and leaves nothing another piece of code could see before it returns: the guards it needs (the
+// literals' shapes) are made at the read that called it, which is where a failing one resumes the interpreter. -1 when the body is anything else.
+inline int32_t Builder::inline_plain_getter(Function* getter, uint64_t receiver_word, int32_t obj, int32_t thisv) {
+    if (!getter || getter->is_native() || getter->get_function_kind() != Function::FunctionKind::Plain || getter->is_arrow()) return -1;
+    const FunctionExecutable* exe = getter->get_executable().get();
+    if (!exe || !exe->bytecode_chunk || exe->owner_realm() != g_current_realm) return -1;
+    const BytecodeChunk& c = *exe->bytecode_chunk;
+    const auto* ic = c.ic_feedback.get();
+    const uint8_t* code = c.code.data();
+    const uint32_t size = static_cast<uint32_t>(c.code.size());
+    const uint32_t nregs = std::max<uint32_t>(c.register_count, c.parameter_count);
+    if (size == 0 || size > 160 || nregs > 16 || c.handlers) return -1;
+    auto u16at = [&](uint32_t at) -> uint32_t { return static_cast<uint32_t>(code[at]) | (static_cast<uint32_t>(code[at + 1]) << 8); };
+    // Two passes over the same instructions: the first only decides (and emits nothing), the second makes the nodes.
+    for (int pass = 0; pass < 2; pass++) {
+        const bool make = pass == 1;
+        // What each register and the accumulator hold: -2 nothing known, -3 `this`, -4 a literal made here (lit[] says which), else a node.
+        int32_t regs[16];
+        int32_t lit_of_reg[16];
+        for (uint32_t k = 0; k < 16; k++) { regs[k] = -2; lit_of_reg[k] = -1; }
+        int32_t acc = -2, acc_lit = -1;
+        // The literals made so far: node, the shape they have now (a template's, then what each DefineOwn's feedback says).
+        struct Lit { int32_t node; const Shape* shape; };
+        Lit lits[4];
+        int32_t nlits = 0;
+        auto node_of = [&](int32_t v, int32_t litk) -> int32_t {
+            if (v == -3) return thisv;
+            if (v == -4) return litk >= 0 && litk < nlits ? lits[litk].node : -1;
+            return v;
+        };
+        uint32_t steps = 0;
+        for (uint32_t at = 0; at < size;) {
+            const uint8_t raw = code[at];
+            if (raw >= static_cast<uint8_t>(Op::kCount)) return -1;
+            const Op o = static_cast<Op>(raw);
+            const uint32_t len = 1 + static_cast<uint32_t>(op_operand_bytes(o));
+            if (at + len > size || ++steps > 48) return -1;
+            auto R = [&](uint32_t off) -> int32_t { const uint32_t r = code[at + off]; return r < nregs && r < 16 ? static_cast<int32_t>(r) : -1; };
+            switch (o) {
+            case Op::LdaThis: acc = -3; acc_lit = -1; break;
+            case Op::LdaThisStar: { const int32_t r = R(1); if (r < 0) return -1; acc = regs[r] = -3; acc_lit = lit_of_reg[r] = -1; break; }
+            case Op::Star: { const int32_t r = R(1); if (r < 0 || acc == -2) return -1; regs[r] = acc; lit_of_reg[r] = acc_lit; break; }
+            case Op::Ldar: { const int32_t r = R(1); if (r < 0 || regs[r] == -2) return -1; acc = regs[r]; acc_lit = lit_of_reg[r]; break; }
+            case Op::LdaUndefined: acc = make ? const_of(Value()) : 0; acc_lit = -1; break;
+            case Op::LdaNull: acc = make ? const_of(Value::null()) : 0; acc_lit = -1; break;
+            case Op::LdaZero: acc = make ? const_of(Value(0.0)) : 0; acc_lit = -1; break;
+            case Op::LdaTrue: acc = make ? const_of(Value(true)) : 0; acc_lit = -1; break;
+            case Op::LdaFalse: acc = make ? const_of(Value(false)) : 0; acc_lit = -1; break;
+            case Op::LdaSmi: acc = make ? const_of(Value(static_cast<double>(static_cast<int8_t>(code[at + 1])))) : 0; acc_lit = -1; break;
+            case Op::LdaConst: {
+                const uint32_t k = u16at(at + 1);
+                if (k >= c.constants.size()) return -1;
+                const Value cv = c.constants[k];
+                if (!cv.is_number() && !cv.is_string() && !cv.is_boolean() && !cv.is_undefined() && !cv.is_null()) return -1;
+                acc = make ? const_of(cv) : 0; acc_lit = -1;
+                break;
+            }
+            case Op::CreateObjectT: {
+                const uint32_t ti = u16at(at + 1);
+                if (!ic || ti >= ic->literal_templates.size() || !ic->literal_templates[ti].shape || nlits >= 4) return -1;
+                const int32_t nd = make ? guarded(K::NewLiteral, Rep::Tagged, -1, -1, 0, reinterpret_cast<uint64_t>(&ic->literal_templates[ti])) : 0;
+                lits[nlits] = {nd, ic->literal_templates[ti].shape};
+                acc = -4; acc_lit = nlits++;
+                break;
+            }
+            case Op::GetNamed: case Op::GetNamedStar: {
+                // A read of an own data property of `this` under the receiver's shape, as the getter's own feedback learned it.
+                const int32_t r = R(1);
+                const uint32_t fbi = u16at(at + 4);
+                if (r < 0 || regs[r] != -3 || fbi >= c.feedback.size()) return -1;
+                const FeedbackBody* fb = c.feedback[fbi].peek();
+                if (!fb || fb->mega) return -1;
+                int32_t hit = -1;
+                for (uint8_t k = 0; k < fb->count; k++)
+                    if (fb->entries[k].word == receiver_word && !fb->entries[k].is_accessor && !(fb->entries[k].word & FeedbackBody::Entry::kSlow)) hit = k;
+                if (hit < 0) return -1;
+                int32_t v = 0;
+                if (make) v = emit(K::LoadSlot, Rep::Tagged, obj, -1, fb->entries[hit].slot_index);
+                acc = v; acc_lit = -1;
+                if (o == Op::GetNamedStar) { const int32_t d = R(6); if (d < 0) return -1; regs[d] = v; lit_of_reg[d] = -1; }
+                break;
+            }
+            case Op::DefineOwn: {
+                // A property of a literal made above, at the slot the site's feedback learned for the shape the literal has (the template's, a property at a time).
+                const int32_t r = R(1);
+                const uint32_t fbi = u16at(at + 4);
+                if (r < 0 || regs[r] != -4 || lit_of_reg[r] < 0 || fbi >= c.feedback.size() || acc == -2 || acc == -4) return -1;
+                const FeedbackBody* fb = c.feedback[fbi].peek();
+                if (!fb || !fb->lit_shape() || fb->lit_shape() != lits[lit_of_reg[r]].shape) return -1;
+                if (make) {
+                    const int32_t lo = guarded(K::CheckObj, Rep::Ptr, lits[lit_of_reg[r]].node);
+                    guarded(K::CheckShape, Rep::None, lo, -1, 0, reinterpret_cast<uint64_t>(fb->lit_shape()) | JitObjectLayout::kOrdinaryType);
+                    emit(K::StoreSlot, Rep::None, lo, tagged(node_of(acc, acc_lit)), fb->lit_slot());
+                }
+                break;
+            }
+            case Op::Return: {
+                if (acc == -2) return -1;
+                if (!make) goto next_pass;
+                if (std::find(g_.keep_fns.begin(), g_.keep_fns.end(), getter) == g_.keep_fns.end()) g_.keep_fns.push_back(getter);
+                return node_of(acc, acc_lit);
+            }
+            default:
+                return -1;
+            }
+            at += len;
+        }
+        return -1;       // (fell off the end without a return)
+    next_pass:;
+    }
+    return -1;
+}
+
 inline int32_t Builder::make_instance(int32_t fi, const Insn& call, Function* target, std::vector<int32_t>& added) {
     const bool is_super = static_cast<Op>(call.op) == Op::SuperCall;
     const bool is_ctor = is_super || static_cast<Op>(call.op) == Op::Construct;
@@ -3450,7 +3599,7 @@ inline int32_t Builder::make_instance(int32_t fi, const Insn& call, Function* ta
     if (!is_ctor || generic || is_super) inline_scan(target, c, n);
     const uint32_t nregs = std::max<uint32_t>(c.register_count, c.parameter_count);
     const bool env_callee = !is_ctor && (c.inline_state & kInlineEnv) != 0;
-    if (env_callee && c.needs_arguments) return false;      // (its frame makes the object; an inlined copy has none)
+    if (env_callee && c.needs_arguments) return -1;      // (its frame makes the object; an inlined copy has none)
     // A body that opens block scopes but has no call environment of its own (its bindings are all in blocks): it runs in the scope its function captured, and its blocks are made inside it.
     const bool block_callee = !g_.native_thunk && !env_callee && !is_ctor && c.env_mode && c.env && !c.env->loop_envs.empty() && config().callee_envmode;
     const uint32_t nextra = (env_callee || block_callee) ? 5 : 3;      // (registers, the accumulator, `this`, the function, and for an environment-mode callee its environment)
@@ -3468,10 +3617,21 @@ inline int32_t Builder::make_instance(int32_t fi, const Insn& call, Function* ta
         default: break;
         }
     }
+    // A body that reads its arguments at all (passes them on, or asks `arguments.length`) keeps them: a deoptimization inside it rebuilds its frame, and the
+    // interpreter answers both from the frame's arguments. One that cannot keep them is not inlined (rebuilt without them, it would see none).
     bool keep_args = false;
-    if (config().inline_apply && !g_.native_thunk && call_argc <= 8 && (!is_ctor || generic)) {
-        for (uint32_t at = 0; at < c.code.size(); at += 1 + static_cast<uint32_t>(op_operand_bytes(static_cast<Op>(c.code[at]))))
-            if (static_cast<Op>(c.code[at]) == Op::LdaFrameArgsMarker) { keep_args = true; break; }
+    {
+        bool marker = false, arglen = false;
+        for (uint32_t at = 0; at < c.code.size(); at += 1 + static_cast<uint32_t>(op_operand_bytes(static_cast<Op>(c.code[at])))) {
+            const Op o = static_cast<Op>(c.code[at]);
+            if (o == Op::LdaFrameArgsMarker) marker = true;
+            else if (o == Op::LdaArgLength) arglen = true;
+        }
+        if (marker || arglen) {
+            const bool can_keep = call_argc <= 8 && (!is_ctor || generic) && (!marker || (config().inline_apply && !g_.native_thunk));
+            if (!can_keep) return -1;
+            keep_args = true;
+        }
     }
     const uint32_t nargs = keep_args ? call_argc : 0;
     if (g_.native_thunk && fi == 0 && g_.thunk_big) {
@@ -4110,6 +4270,7 @@ inline bool Builder::build(const std::vector<uint32_t>& entry_pcs, size_t max_in
     for (int32_t blk : g_.rpo)
         if (!g_.b[blk].sealed) return fail("unsealed block");
 
+    if (defer_finalize_) return g_.why == nullptr;
     finalize();
     return g_.why == nullptr;
 }
@@ -4167,14 +4328,14 @@ inline void Builder::finalize() {
         size_t calls = 0;
         for (int32_t blk : g_.rpo) for (int32_t id : g_.b[blk].nodes) if (g_.n[id].op == K::CallFn) calls++;
         if (config().log) std::fprintf(stderr, "[opt] %zu calls left to helpers, %zu instructions\n", calls, insns);
-        if (calls > config().max_helper_calls) fail("too many calls left to helpers");
+        if (calls > g_.max_helper_calls) fail("too many calls left to helpers");
     }
     // Entering and leaving a unit costs a few dozen instructions; a body that is not much longer than that, with
     // nothing inlined into it, is cheaper to interpret.
-    if (g_.fn_entry && !g_.why && g_.inl_count == 0 && insns < config().entry_min_insns && !F().chunk->unit_callee) {
+    if (g_.fn_entry && !g_.why && g_.inl_count == 0 && insns < config().entry_min_insns && !g_.unit_callee) {
         bool loops = false;
         for (int32_t blk : g_.rpo) if (g_.b[blk].loop_header) loops = true;
-        if (!loops) { F().chunk->entry_too_small = true; fail("too small to enter"); }
+        if (!loops) { g_.too_small = true; fail("too small to enter"); }
     }
     // A call the unit has to leave to a step runs on the native stack and through the slow call path, which costs
     // more than the interpreter's own stackless call. A loop pays for that with the iterations around it; a whole
@@ -5818,6 +5979,7 @@ inline QUANTA_JIT_ABI uint64_t helper_call_fn(VM::Frame* f, uint64_t fn_bits, ui
                 if (front.key == key && front.nt) fnt = front.nt;
                 else if ((it = g_native_thunks.find(key)) != g_native_thunks.end()) { fnt = it->second.get(); if (fnt) front = {key, fnt}; }
             }
+            if (fnt && fnt->building) native_thunk_poll(*f, *fnt, th, args, argc);
             if (!fnt && it == g_native_thunks.end()) {
                 // (A thunk of a closure is no use to the next closure of the same code: a program that makes closures all the time gets a few thunks per function.)
                 if (nstate == 0 && ++ncalls >= g_native_at) {
@@ -5829,7 +5991,7 @@ inline QUANTA_JIT_ABI uint64_t helper_call_fn(VM::Frame* f, uint64_t fn_bits, ui
                         if (!g_native_thunks.count(key)) {
                             g_native_thunks[key].reset(native_thunk_make(*f, fn, th, args, argc, is_new));
                             native_thunk_front_clear();
-                            if (!g_native_thunks[key] || !g_native_thunks[key]->ok) { nstate = 2; const_cast<BytecodeChunk*>(nc0)->native_off |= is_new ? 2 : 1; }       // (nothing to look for any more)
+                            if (!g_native_thunks[key] || (!g_native_thunks[key]->ok && !g_native_thunks[key]->building)) { nstate = 2; const_cast<BytecodeChunk*>(nc0)->native_off |= is_new ? 2 : 1; }       // (nothing to look for any more)
                         }
                     }
                 } else if (nstate == 1 && nmade < 3 && ++ncalls >= g_native_at) {
@@ -5843,6 +6005,8 @@ inline QUANTA_JIT_ABI uint64_t helper_call_fn(VM::Frame* f, uint64_t fn_bits, ui
                     // looked for here no more; one that has a thunk still gets it from the call sites that cached it).
                     const_cast<BytecodeChunk::DirectCall*>(nc0->direct)->no_thunk = true;
                 }
+            } else if (fnt && fnt->building) {
+                // Its unit is being made on the compile thread: the helper's way until it is taken.
             } else if (fnt && fnt->closed) {
                 // No more rebuilds: the callee is the helper's from now on, and the thunk table is not asked again.
                 { nstate = 2; const_cast<BytecodeChunk*>(nc0)->native_off |= is_new ? 2 : 1; }
@@ -7206,20 +7370,20 @@ private:
         if (size % 8 != 0) return false;
         const size_t words = size / 8;
         Heap::JitAlloc ja;
-        if (!Heap::jit_pure_alloc(size, CellKind::Object, ja)) return false;
+        if (!Heap::jit_pure_alloc(size, CellKind::Object, ja, &g_.tv.alloc)) return false;
         auto D = [](size_t v) { return static_cast<int32_t>(v); };
         const AI* im = &ObjectFactory::g_array_literal_images[n];
         a_.mov_imm64(R11, reinterpret_cast<uint64_t>(im));
         a_.cmp_mem_imm(mem(R11, D(offsetof(AI, words))), D(words));
         a_.jcc(CC_NE, slow);
-        a_.mov_imm64(RAX, reinterpret_cast<uint64_t>(&g_current_realm));
+        a_.mov_imm64(RAX, reinterpret_cast<uint64_t>(g_.tv.realm));
         a_.mov_load(RAX, mem(RAX, 0));
         a_.test(RAX, RAX);
         a_.jcc(CC_E, slow);
         a_.mov_load(RAX, mem(RAX, D(offsetof(Realm, array_proto))));
         a_.cmp_load(RAX, mem(R11, D(offsetof(AI, proto))));
         a_.jcc(CC_NE, slow);
-        a_.mov_imm64(RAX, reinterpret_cast<uint64_t>(&Engine::live_engines_));
+        a_.mov_imm64(RAX, reinterpret_cast<uint64_t>(g_.tv.live_engines));
         a_.cmp_mem_imm(mem(RAX, 0), 1);
         a_.jcc(CC_A, slow);
         emit_alloc_cell(size, ja, slow);
@@ -7244,7 +7408,7 @@ private:
         if (size == 0 || (size & 7) || size > sizeof(d->tmpl) || size < sizeof(Object) + sizeof(ButterflyCore)) return false;
         if (d->tmpl_bytes && (d->proto_bits >> 48) != kTopObject) return false;
         Heap::JitAlloc ja;
-        if (!Heap::jit_pure_alloc(size, CellKind::Object, ja)) return false;
+        if (!Heap::jit_pure_alloc(size, CellKind::Object, ja, &g_.tv.alloc)) return false;
         auto D = [](size_t v) { return static_cast<int32_t>(v); };
         a_.mov_load(R11, mem(RSP, 0));
         a_.mov_imm64(RCX, 0x0000FFFFFFFFFFFFull);
@@ -7261,7 +7425,7 @@ private:
         a_.jcc(CC_NE, slow);
         a_.cmp8_mem_imm(mem(RDX, D(offsetof(ND, plain))), 0);
         a_.jcc(CC_NE, slow);
-        a_.mov_imm64(RAX, reinterpret_cast<uint64_t>(&Engine::live_engines_));
+        a_.mov_imm64(RAX, reinterpret_cast<uint64_t>(g_.tv.live_engines));
         a_.cmp_mem_imm(mem(RAX, 0), 1);
         a_.jcc(CC_A, slow);
         emit_alloc_cell(size, ja, slow);
@@ -7285,7 +7449,7 @@ private:
         if (words * 8 < sizeof(Object) + sizeof(ButterflyCore) || words > 64) return false;
         const size_t size = words * 8;
         Heap::JitAlloc ja;
-        if (!Heap::jit_pure_alloc(size, CellKind::Object, ja)) return false;
+        if (!Heap::jit_pure_alloc(size, CellKind::Object, ja, &g_.tv.alloc)) return false;
         static_assert(sizeof(std::vector<uint64_t>) == 3 * sizeof(void*), "the image vector is begin, end, capacity");
         const int32_t img = static_cast<int32_t>(offsetof(LT, image));
         auto D = [](size_t v) { return static_cast<int32_t>(v); };
@@ -7305,14 +7469,14 @@ private:
         a_.sub(RAX, RCX);
         a_.cmp_imm(RAX, D(size));
         a_.jcc(CC_NE, slow);
-        a_.mov_imm64(RAX, reinterpret_cast<uint64_t>(&g_current_realm));
+        a_.mov_imm64(RAX, reinterpret_cast<uint64_t>(g_.tv.realm));
         a_.mov_load(RAX, mem(RAX, 0));
         a_.test(RAX, RAX);
         a_.jcc(CC_E, slow);
         a_.mov_load(RAX, mem(RAX, D(offsetof(Realm, object_proto))));
         a_.cmp_load(RAX, mem(R11, D(offsetof(LT, image_proto))));
         a_.jcc(CC_NE, slow);
-        a_.mov_imm64(RAX, reinterpret_cast<uint64_t>(&Engine::live_engines_));
+        a_.mov_imm64(RAX, reinterpret_cast<uint64_t>(g_.tv.live_engines));
         a_.cmp_mem_imm(mem(RAX, 0), 1);
         a_.jcc(CC_A, slow);
         emit_alloc_cell(size, ja, slow);
@@ -9254,12 +9418,12 @@ inline void Emitter::emit_node(int32_t id) {
             a_.mov_store(mem(RSP, bytes + area + 8 * kCallFnIcSlot), RAX);        // (the helper learns which cache it is for)
             a_.mov_imm64(RAX, static_cast<uint64_t>(n.aux));       // (and the call's count of arguments, flags and pc: a native entry needs none of it)
             a_.mov_store(mem(RSP, bytes + area + 8 * kCallFnMetaSlot), RAX);
-            call_c(compiled_call_entry());
+            call_c(g_.tv.call_entry);
             a_.bind(after);
         } else {
             a_.mov_imm64(RAX, static_cast<uint64_t>(n.aux));
             a_.mov_store(mem(RSP, bytes + area + 8 * kCallFnMetaSlot), RAX);
-            call_c(compiled_call_entry());
+            call_c(g_.tv.call_entry);
         }
         restore_live(bytes, &cur_ls_);
         {
@@ -10131,7 +10295,7 @@ inline void Emitter::emit_node(int32_t id) {
             a_.shl_imm(RAX, 5);
             a_.test(RAX, RAX);
             a_.jcc(CC_NE, dl);                       // it must still have no shape
-            a_.mov_imm64(RAX, reinterpret_cast<uint64_t>(JitObjectLayout::descriptor_epoch_addr()));
+            a_.mov_imm64(RAX, reinterpret_cast<uint64_t>(g_.tv.desc_epoch));
             a_.mov_load(RAX, mem(RAX));
             a_.cmp_load(RAX, mem(RCX, static_cast<int32_t>(JitLookupLayout::descriptor_epoch())));
             a_.jcc(CC_NE, reval_ok ? reval : dl);
@@ -10154,7 +10318,7 @@ inline void Emitter::emit_node(int32_t id) {
             a_.shl_imm(RAX, 5);
             a_.cmp(RAX, RDX);
             a_.jcc(CC_NE, dl);
-            a_.mov_imm64(RAX, reinterpret_cast<uint64_t>(JitObjectLayout::descriptor_epoch_addr()));
+            a_.mov_imm64(RAX, reinterpret_cast<uint64_t>(g_.tv.desc_epoch));
             a_.mov_load(RAX, mem(RAX));
             a_.cmp_load(RAX, mem(RCX, static_cast<int32_t>(JitLookupLayout::descriptor_epoch())));
             a_.jcc(CC_NE, reval_ok ? reval : dl);
@@ -10230,7 +10394,7 @@ inline void Emitter::emit_node(int32_t id) {
             a_.mov_load(R11, mem(R11, static_cast<int32_t>(JitEnvLayout::binding_object())));
             a_.test(R11, R11);
             a_.jcc(CC_E, slow);
-            a_.mov_imm64(RAX, reinterpret_cast<uint64_t>(JitObjectLayout::descriptor_epoch_addr()));
+            a_.mov_imm64(RAX, reinterpret_cast<uint64_t>(g_.tv.desc_epoch));
             a_.mov_load(RAX, mem(RAX));
             a_.cmp_load(RAX, mem(RCX, static_cast<int32_t>(JitLookupLayout::descriptor_epoch())));
             a_.jcc(CC_NE, slow);
@@ -10287,7 +10451,7 @@ inline void Emitter::emit_node(int32_t id) {
             a_.mov_load(R11, mem(R11, static_cast<int32_t>(JitEnvLayout::binding_object())));
             a_.test(R11, R11);
             a_.jcc(CC_E, ask);
-            a_.mov_imm64(RAX, reinterpret_cast<uint64_t>(JitObjectLayout::descriptor_epoch_addr()));
+            a_.mov_imm64(RAX, reinterpret_cast<uint64_t>(g_.tv.desc_epoch));
             a_.mov_load(RAX, mem(RAX));
             a_.cmp_load(RAX, mem(RCX, static_cast<int32_t>(JitLookupLayout::descriptor_epoch())));
             a_.jcc(CC_NE, ask);
@@ -10444,7 +10608,7 @@ inline void Emitter::emit_node(int32_t id) {
             auto* guard = reinterpret_cast<HeldPropertyGuard*>(n.imm);
             Label& moved = new_label();
             Label& back = new_label();
-            a_.mov_imm64(RCX, reinterpret_cast<uint64_t>(JitObjectLayout::descriptor_epoch_addr()));
+            a_.mov_imm64(RCX, reinterpret_cast<uint64_t>(g_.tv.desc_epoch));
             a_.mov_load(RCX, mem(RCX));
             a_.mov_imm64(RDX, reinterpret_cast<uint64_t>(&guard->epoch));
             a_.mov_load(RDX, mem(RDX));
@@ -10473,7 +10637,7 @@ inline void Emitter::emit_node(int32_t id) {
             a_.jcc(CC_NE, dl);
             return;
         }
-        a_.mov_imm64(RCX, reinterpret_cast<uint64_t>(eaux ? JitObjectLayout::descriptor_epoch_addr() : JitObjectLayout::proto_epoch_addr()));
+        a_.mov_imm64(RCX, reinterpret_cast<uint64_t>(eaux ? g_.tv.desc_epoch : g_.tv.proto_epoch));
         a_.mov_load(RCX, mem(RCX));
         a_.mov_imm64(RDX, n.imm);
         a_.cmp(RCX, RDX);
@@ -11318,9 +11482,54 @@ inline bool leaf_graph(const Graph& g, uint8_t& regs) {
 
 #ifdef QUANTA_OPT_BACKEND
 // Builds, allocates and emits. On success the chunk's JitCode has its optimized entry points.
+// ---- compiles, and the compile thread ----
+// A compile has a front half that reads what the JS thread goes on changing (the frame it was asked from, the caches the interpreter fills, the heap) and runs
+// there: Builder::build. The back half -- the passes of finalize() and the emitter -- reads only the graph, the bytecode, and objects the graph names (kept alive
+// by the job's roots, and not freed while the job runs: the collector waits for it, see compile_quiesce). With QUANTA_OPT_CONCURRENT (on by default) it runs on a
+// thread of its own while the JS thread goes on interpreting, and the unit is installed at the next offer of the same chunk and pc (compile_poll).
+struct CompileJob {
+    enum Result : int { kOk = 0, kRefused, kRetry, kCodegen };
+    std::unique_ptr<Graph> g;
+    std::unique_ptr<Builder> b;
+    std::set<Builder::Site> no_inline;
+    int attempt = 0;
+    bool deferred = false;              // build() left finalize() to the back half
+    Avoid avoid;                        // (deferred) the chunk's Avoid as it was when the graph was built
+    const BytecodeChunk* chunk = nullptr;
+    uint32_t pc = 0;
+    bool native = false;
+    Emitter::NativeInfo ninfo;
+    std::unique_ptr<JitCode::OptUnit> made;     // (deferred) the unit the code is made for: ninfo.rt is its rt
+    Function* owner = nullptr;          // the function of the frame the compile was asked from
+    bool has_peek = false;
+    std::vector<Value> held;            // what the graph names that only it may keep alive until the unit is installed
+    std::unique_ptr<ValueVectorRoot> root;
+    std::unique_ptr<Emitter> em;
+    std::vector<uint8_t> bytes;
+    std::vector<std::pair<uint32_t, uint32_t>> entries;
+    Result result = kRefused;
+    std::atomic<int> state{0};          // 0 queued, 1 running, 2 done
+    std::atomic<int>* inflight = nullptr;
+    std::chrono::steady_clock::time_point t0;
+    double back_ms = 0;
+};
+
+inline void Graph::capture_thread() {
+    tv.realm = &g_current_realm;
+    tv.live_engines = &Engine::live_engines_;
+    tv.desc_epoch = JitObjectLayout::descriptor_epoch_addr();
+    tv.proto_epoch = JitObjectLayout::proto_epoch_addr();
+    tv.call_entry = compiled_call_entry();
+    Heap::jit_alloc_base(tv.alloc);
+    max_helper_calls = config().max_helper_calls;
+    unit_callee = chunk && chunk->unit_callee;
+}
+
 inline thread_local bool g_budget_pending = false;     // the last compile was turned down for the code budget only: the chunk is offered again later
-inline bool compile(const BytecodeChunk& chunk, uint32_t pc, const Frame* peek, JitCode::OptUnit& unit, const Emitter::NativeInfo* native = nullptr) {
-    prof_phase::Scope phase_scope(prof_phase::kOptCompile);
+inline thread_local bool g_compile_pending = false;    // the last offer found (or left) the chunk's compile running on the compile thread: offer it again soon
+
+// Whether a compile may start now (the bisecting limits, the code budgets).
+inline bool compile_admit(const BytecodeChunk& chunk, uint32_t pc, bool native) {
     {
         const uint32_t ordinal = config().seen++;
         if (config().log) std::fprintf(stderr, "[opt] compile ordinal %u: chunk %p pc %u (%zu bytes of bytecode)%s\n", ordinal, static_cast<const void*>(&chunk), pc, chunk.code.size(), native ? " [native thunk]" : "");
@@ -11358,41 +11567,71 @@ inline bool compile(const BytecodeChunk& chunk, uint32_t pc, const Frame* peek, 
         offers = 0;
         if (config().log) std::fprintf(stderr, "[opt] code budget grows to %zu bytes (chunk %p is hot)\n", config().code_budget + g_budget_extra, static_cast<const void*>(&chunk));
     }
-    const auto t0 = std::chrono::steady_clock::now();
-    struct Timer { std::chrono::steady_clock::time_point t0; ~Timer() { if (config().log) { long rss = 0; if (FILE* sf = std::fopen("/proc/self/statm", "r")) { long a; if (std::fscanf(sf, "%ld %ld", &a, &rss) != 2) rss = 0; std::fclose(sf); } std::fprintf(stderr, "[opt] compile took %.3f ms (rss %ld KB)\n", std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(), rss * 4); } } } timer{t0};
-    // A callee that turns out to need a step makes its call site not worth inlining, and the build starts over.
-    std::set<Builder::Site> no_inline;
-    auto gp = std::make_unique<Graph>();
-    for (int attempt = 0;; attempt++) {
-        gp = std::make_unique<Graph>();
-        gp->chunk = &chunk;
-        gp->frame = peek;
-        if (peek) gp->snapshot_entry(*peek);
-        gp->entry_pc = pc;
-        gp->fn_entry = pc == 0;
-        gp->native_thunk = native != nullptr;
-        Builder b(*gp, &no_inline);
-        if (b.build({pc}, config().max_insns)) break;
-        if (gp->failed_site.first && attempt < 8) {
-            if (config().log) std::fprintf(stderr, "[opt] not inlining the call at pc %u of chunk %p: %s\n", gp->failed_site.second, static_cast<const void*>(gp->failed_site.first), gp->why ? gp->why : "?");
-            no_inline.insert(gp->failed_site);
+    return true;
+}
+
+// The front half: the graph, built on this thread (retrying without a call site that turns out to need a step). False when refused (logged).
+inline bool compile_build(CompileJob& j, const Frame* peek, bool defer) {
+    for (;; j.attempt++) {
+        j.b.reset();
+        j.g = std::make_unique<Graph>();
+        Graph& g = *j.g;
+        g.chunk = j.chunk;
+        g.frame = peek;
+        if (peek) g.snapshot_entry(*peek);
+        g.entry_pc = j.pc;
+        g.fn_entry = j.pc == 0;
+        g.native_thunk = j.native;
+        g.capture_thread();
+        j.b = std::make_unique<Builder>(g, &j.no_inline);
+        if (defer) j.b->defer_finalize();
+        j.deferred = defer;
+        if (j.b->build({j.pc}, config().max_insns)) return true;
+        if (g.failed_site.first && j.attempt < 8) {
+            if (config().log) std::fprintf(stderr, "[opt] not inlining the call at pc %u of chunk %p: %s\n", g.failed_site.second, static_cast<const void*>(g.failed_site.first), g.why ? g.why : "?");
+            j.no_inline.insert(g.failed_site);
             continue;
         }
-        if (config().log) std::fprintf(stderr, "[opt] refused (%s): %u bytes of bytecode at pc %u chunk=%p\n", gp->why ? gp->why : "?", static_cast<unsigned>(chunk.code.size()), pc, static_cast<const void*>(&chunk));
+        if (g.too_small) j.chunk->entry_too_small = true;
+        if (config().log) std::fprintf(stderr, "[opt] refused (%s): %u bytes of bytecode at pc %u chunk=%p\n", g.why ? g.why : "?", static_cast<unsigned>(j.chunk->code.size()), j.pc, static_cast<const void*>(j.chunk));
         return false;
     }
-    Graph& g = *gp;
-    if (config().dump) dump(g, stderr);
-    Emitter em(g);
-    em.set_native(native);
-    std::vector<uint8_t> bytes;
-    std::vector<std::pair<uint32_t, uint32_t>> entries;
-    if (!em.emit(bytes, entries)) {
-        if (config().log) std::fprintf(stderr, "[opt] refused in codegen (%s): %u bytes of bytecode at pc %u chunk=%p\n", em.why() ? em.why() : "?", static_cast<unsigned>(chunk.code.size()), pc, static_cast<const void*>(&chunk));
-        return false;
+}
+
+// The back half: finalize() (when the build left it) and the code. Reads nothing the JS thread changes.
+inline void compile_back(CompileJob& j) {
+    const auto t0 = std::chrono::steady_clock::now();
+    Graph& g = *j.g;
+    j.result = CompileJob::kOk;
+    if (j.deferred && !j.b->finish()) j.result = g.failed_site.first && j.attempt < 8 ? CompileJob::kRetry : CompileJob::kRefused;
+    if (j.result == CompileJob::kOk) {
+        if (config().dump) dump(g, stderr);
+        j.em = std::make_unique<Emitter>(g);
+        j.em->set_native(j.native ? &j.ninfo : nullptr);
+        if (!j.em->emit(j.bytes, j.entries)) j.result = CompileJob::kCodegen;
     }
+    j.back_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+}
+
+// What a back half that did not make code says (logged); the chunk learns that it is too small to enter.
+inline void compile_refused(CompileJob& j) {
+    Graph& g = *j.g;
+    if (j.result == CompileJob::kCodegen) {
+        if (config().log) std::fprintf(stderr, "[opt] refused in codegen (%s): %u bytes of bytecode at pc %u chunk=%p\n", j.em && j.em->why() ? j.em->why() : "?", static_cast<unsigned>(j.chunk->code.size()), j.pc, static_cast<const void*>(j.chunk));
+        return;
+    }
+    if (g.too_small) j.chunk->entry_too_small = true;
+    if (config().log) std::fprintf(stderr, "[opt] refused (%s): %u bytes of bytecode at pc %u chunk=%p\n", g.why ? g.why : "?", static_cast<unsigned>(j.chunk->code.size()), j.pc, static_cast<const void*>(j.chunk));
+}
+
+// The code made into a unit (on the JS thread).
+inline bool compile_install(CompileJob& j, JitCode::OptUnit& unit) {
+    Graph& g = *j.g;
+    std::vector<uint8_t>& bytes = j.bytes;
+    std::vector<std::pair<uint32_t, uint32_t>>& entries = j.entries;
+    const uint32_t pc = j.pc;
     if (config().log && bytes.size() > 100000) {
-        const auto& cm = em.code_map();
+        const auto& cm = j.em->code_map();
         for (size_t k = 0; k < cm.size(); k++) std::fprintf(stderr, "[opt]   section %-32s %8u bytes\n", cm[k].second, (k + 1 < cm.size() ? cm[k + 1].first : static_cast<uint32_t>(bytes.size())) - cm[k].first);
         std::fprintf(stderr, "[opt]   states %zu nodes %zu blocks %zu\n", g.states.size(), g.n.size(), g.b.size());
     }
@@ -11401,33 +11640,34 @@ inline bool compile(const BytecodeChunk& chunk, uint32_t pc, const Frame* peek, 
     uint8_t* start = nullptr;
     if (!alloc_exec(bytes, mem, size, start)) return false;
     if (perfmap::enabled()) {
-        const Function* owner = peek ? peek->owner : nullptr;
+        const Function* owner = j.owner;
         // (A native thunk is named for the callee it stands for.)
-        const BytecodeChunk* named = &chunk;
-        if (native && g.funcs.size() > 1 && g.funcs[1].fnp) { owner = g.funcs[1].fnp; if (g.funcs[1].chunk) named = g.funcs[1].chunk; }
-        perfmap::note(start, bytes.size(), native ? "opt-native" : "opt", owner ? owner->get_name().c_str() : (peek ? "(top level)" : nullptr), named, pc);
+        const BytecodeChunk* named = j.chunk;
+        if (j.native && g.funcs.size() > 1 && g.funcs[1].fnp) { owner = g.funcs[1].fnp; if (g.funcs[1].chunk) named = g.funcs[1].chunk; }
+        perfmap::note(start, bytes.size(), j.native ? "opt-native" : "opt", owner ? owner->get_name().c_str() : (j.has_peek ? "(top level)" : nullptr), named, pc);
     }
     g_cfg.opt_live_bytes += size;
     g_cfg.opt_made_bytes += size;
-    unit.deopt = em.take_deopt_table();
+    unit.deopt = j.em->take_deopt_table();
     unit.rt->deopt = unit.deopt.get();
     unit.mem = mem;
     unit.mem_size = size;
     unit.code_bytes = bytes.size();
     unit.base = start;
     unit.entry = reinterpret_cast<decltype(unit.entry)>(start);
-    if (native) { unit.native_off = em.native_entry_off(); unit.native_slim_off = em.native_slim_off(); }
+    if (j.native) { unit.native_off = j.em->native_entry_off(); unit.native_slim_off = j.em->native_slim_off(); }
     unit.rt->sp_counter = g_cfg.safepoint_reload;
     unit.rt->stress = static_cast<int32_t>(config().stress);
     unit.rt->opt_pc = pc;
     all_rts().push_back(unit.rt.get());
     unit.entries = std::move(entries);
     unit.leaf = config().leaf && leaf_graph(g, unit.leaf_regs);
-    unit.guards = em.guard_kinds;
-    unit.guard_origins = std::move(em.guard_origins);
+    unit.guards = j.em->guard_kinds;
+    unit.guard_origins = std::move(j.em->guard_origins);
     unit.descs = std::move(g.descs);
     unit.natives = std::move(g.natives);
     g_last_thunk_big = g.thunk_big;
+    for (Function* f : g.keep_fns) unit.inl_keep.push_back(f);
     unit.rtdescs = std::move(g.rtdescs);
     unit.call_ics = std::move(g.call_ics);
     if (g.funcs.size() > 1) {
@@ -11462,22 +11702,187 @@ inline bool compile(const BytecodeChunk& chunk, uint32_t pc, const Frame* peek, 
             std::fwrite(bytes.data(), 1, bytes.size(), out);
             std::fclose(out);
             if (FILE* mf = std::fopen((config().bin_dir + "/unit_" + std::to_string(n) + ".map").c_str(), "wb")) {
-                for (auto& [off, kind] : em.code_map()) std::fprintf(mf, "%u %s\n", off, kind);
+                for (auto& [off, kind] : j.em->code_map()) std::fprintf(mf, "%u %s\n", off, kind);
                 std::fclose(mf);
             }
             if (FILE* idx = std::fopen((config().bin_dir + "/index.txt").c_str(), "ab")) {
-                std::fprintf(idx, "%u %s pc=%u bytecode=%u code=%zu inlined=%u base=%llx entries=", n, (peek && peek->owner) ? peek->owner->get_name().c_str() : "?", pc,
-                             static_cast<unsigned>(chunk.code.size()), bytes.size(), g.inl_count, static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(start)));
+                std::fprintf(idx, "%u %s pc=%u bytecode=%u code=%zu inlined=%u base=%llx entries=", n, j.owner ? j.owner->get_name().c_str() : "?", pc,
+                             static_cast<unsigned>(j.chunk->code.size()), bytes.size(), g.inl_count, static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(start)));
                 for (size_t e = 0; e < unit.entries.size(); e++) std::fprintf(idx, "%s%u:%u", e ? "," : "", unit.entries[e].first, unit.entries[e].second);
                 std::fprintf(idx, "\n");
                 std::fclose(idx);
             }
         }
     }
-    if (config().log && peek && peek->owner) std::fprintf(stderr, "[opt] compiling function \"%s\"\n", peek->owner->get_name().c_str());
+    if (config().log && j.owner) std::fprintf(stderr, "[opt] compiling function \"%s\"\n", j.owner->get_name().c_str());
     if (config().log) std::fprintf(stderr, "[opt] compiled loop at pc %u of %u bytes of bytecode -> %zu bytes of code, %zu entries, %u calls inlined\n",
-                                   pc, static_cast<unsigned>(chunk.code.size()), bytes.size(), unit.entries.size(), g.inl_count);
+                                   pc, static_cast<unsigned>(j.chunk->code.size()), bytes.size(), unit.entries.size(), g.inl_count);
     return true;
+}
+
+inline bool compile(const BytecodeChunk& chunk, uint32_t pc, const Frame* peek, JitCode::OptUnit& unit, const Emitter::NativeInfo* native = nullptr) {
+    prof_phase::Scope phase_scope(prof_phase::kOptCompile);
+    if (!compile_admit(chunk, pc, native != nullptr)) return false;
+    const auto t0 = std::chrono::steady_clock::now();
+    struct Timer { std::chrono::steady_clock::time_point t0; ~Timer() { if (config().log) { long rss = 0; if (FILE* sf = std::fopen("/proc/self/statm", "r")) { long a; if (std::fscanf(sf, "%ld %ld", &a, &rss) != 2) rss = 0; std::fclose(sf); } std::fprintf(stderr, "[opt] compile took %.3f ms (rss %ld KB)\n", std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(), rss * 4); } } } timer{t0};
+    CompileJob j;
+    j.chunk = &chunk;
+    j.pc = pc;
+    j.native = native != nullptr;
+    if (native) j.ninfo = *native;
+    j.owner = peek ? peek->owner : nullptr;
+    j.has_peek = peek != nullptr;
+    if (!compile_build(j, peek, false)) return false;
+    compile_back(j);
+    if (j.result != CompileJob::kOk) { compile_refused(j); return false; }
+    return compile_install(j, unit);
+}
+
+// ---- the compile thread ----
+struct CompileQueue {
+    std::mutex m;
+    std::condition_variable work, done;
+    std::deque<CompileJob*> q;
+    bool started = false;
+};
+inline CompileQueue& compile_queue() { static CompileQueue* q = new CompileQueue; return *q; }      // (never destroyed: the thread waits on it until the process ends)
+inline thread_local std::atomic<int> t_compiles_inflight{0};       // this JS thread's jobs queued or running
+// The JS thread's jobs, by (chunk, pc, native thunk).
+inline thread_local std::map<std::tuple<const BytecodeChunk*, uint32_t, bool>, std::unique_ptr<CompileJob>> g_pending_compiles;
+
+inline bool concurrent_compiles() {
+    static const bool on = [] { const char* e = std::getenv("QUANTA_OPT_CONCURRENT"); return !(e && e[0] == '0'); }();
+    return on;
+}
+
+inline void* compile_thread_main(void*) {
+    CompileQueue& Q = compile_queue();
+    for (;;) {
+        CompileJob* j;
+        {
+            std::unique_lock<std::mutex> lk(Q.m);
+            Q.work.wait(lk, [&] { return !Q.q.empty(); });
+            j = Q.q.front();
+            Q.q.pop_front();
+            j->state.store(1, std::memory_order_relaxed);
+        }
+        compile_back(*j);
+        j->b.reset();       // (what only the passes needed)
+        {
+            std::lock_guard<std::mutex> lk(Q.m);
+            std::atomic<int>* inflight = j->inflight;
+            j->state.store(2, std::memory_order_release);      // (the job is the JS thread's from here)
+            inflight->fetch_sub(1, std::memory_order_release);
+        }
+        Q.done.notify_all();
+    }
+    return nullptr;
+}
+
+// The collector's entry: nothing is marked or freed while one of this thread's jobs reads the heap.
+inline void compile_quiesce() {
+    if (t_compiles_inflight.load(std::memory_order_acquire) == 0) return;
+    CompileQueue& Q = compile_queue();
+    std::unique_lock<std::mutex> lk(Q.m);
+    Q.done.wait(lk, [] { return t_compiles_inflight.load(std::memory_order_acquire) == 0; });
+}
+inline void compile_wait_all_at_exit() {
+    CompileQueue& Q = compile_queue();
+    std::unique_lock<std::mutex> lk(Q.m);
+    Q.done.wait_for(lk, std::chrono::seconds(5), [&] { return Q.q.empty(); });
+}
+
+inline bool compile_thread_start() {
+    CompileQueue& Q = compile_queue();
+    if (Q.started) return true;
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setstacksize(&attr, 64u << 20);       // (the passes recurse no deeper than the JS thread's build did, but that one has a large stack)
+    pthread_t t;
+    const int rc = pthread_create(&t, &attr, &compile_thread_main, nullptr);
+    pthread_attr_destroy(&attr);
+    if (rc != 0) return false;
+    pthread_detach(t);
+    Q.started = true;
+    Collector::quiesce_hook_ = &compile_quiesce;
+    std::atexit(&compile_wait_all_at_exit);
+    return true;
+}
+
+// Starts the compile of (chunk, pc) on the compile thread. True when it was handed over (g_compile_pending is set); false when refused here.
+inline bool compile_submit(const BytecodeChunk& chunk, uint32_t pc, const Frame* peek, const Emitter::NativeInfo* native, std::set<Builder::Site> no_inline = {}, int attempt = 0) {
+    prof_phase::Scope phase_scope(prof_phase::kOptCompile);
+    {
+        std::lock_guard<std::mutex> lk(compile_queue().m);
+        if (!compile_thread_start()) return false;
+    }
+    if (!compile_admit(chunk, pc, native != nullptr)) return false;
+    auto j = std::make_unique<CompileJob>();
+    j->t0 = std::chrono::steady_clock::now();
+    j->chunk = &chunk;
+    j->pc = pc;
+    j->native = native != nullptr;
+    j->made = std::make_unique<JitCode::OptUnit>();
+    if (native) { j->ninfo = *native; j->ninfo.rt = j->made->rt.get(); }
+    j->owner = peek ? peek->owner : nullptr;
+    j->has_peek = peek != nullptr;
+    j->no_inline = std::move(no_inline);
+    j->attempt = attempt;
+    if (!compile_build(*j, peek, true)) return false;
+    Graph& g = *j->g;
+    g.frame = nullptr;
+    if (chunk.ic_feedback && chunk.ic_feedback->deopt) {
+        j->avoid = *static_cast<const Avoid*>(chunk.ic_feedback->deopt.get());
+        j->b->set_avoid(&j->avoid);
+    } else {
+        j->b->set_avoid(nullptr);
+    }
+    if (j->owner) j->held.push_back(Value(j->owner));
+    for (const Func& fn : g.funcs) {
+        if (fn.fnp) j->held.push_back(Value(fn.fnp));
+        if (fn.gbody) j->held.push_back(Value(fn.gbody));
+    }
+    for (const auto& d : g.rtdescs) if (d->owner) j->held.push_back(Value(d->owner));
+    for (Function* f : g.keep_fns) j->held.push_back(Value(f));
+    j->root = std::make_unique<ValueVectorRoot>(&j->held);
+    j->inflight = &t_compiles_inflight;
+    CompileJob* raw = j.get();
+    g_pending_compiles[{&chunk, pc, native != nullptr}] = std::move(j);
+    t_compiles_inflight.fetch_add(1, std::memory_order_relaxed);
+    {
+        CompileQueue& Q = compile_queue();
+        std::lock_guard<std::mutex> lk(Q.m);
+        Q.q.push_back(raw);
+    }
+    compile_queue().work.notify_one();
+    g_compile_pending = true;
+    return true;
+}
+
+// The compile of (chunk, pc) handed over earlier: -1 none, 0 still running (g_compile_pending), 1 made into `unit`, 2 refused, 3 started again (a call site that needs
+// a step is left out: g_compile_pending).
+inline int compile_poll(const BytecodeChunk& chunk, uint32_t pc, bool native, const Frame* peek, JitCode::OptUnit& unit, const Emitter::NativeInfo* native_info = nullptr) {
+    auto it = g_pending_compiles.find({&chunk, pc, native});
+    if (it == g_pending_compiles.end()) return -1;
+    CompileJob& j = *it->second;
+    if (j.state.load(std::memory_order_acquire) != 2) { g_compile_pending = true; return 0; }
+    prof_phase::Scope phase_scope(prof_phase::kOptCompile);
+    std::unique_ptr<CompileJob> jp = std::move(it->second);
+    g_pending_compiles.erase(it);
+    if (config().log) std::fprintf(stderr, "[opt] compile thread: %.3f ms, taken %.3f ms after it was asked for (chunk %p pc %u)\n", j.back_ms,
+                                   std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - j.t0).count(), static_cast<const void*>(&chunk), pc);
+    if (j.result == CompileJob::kRetry && peek && (!native || native_info)) {
+        if (config().log) std::fprintf(stderr, "[opt] not inlining the call at pc %u of chunk %p: %s\n", j.g->failed_site.second, static_cast<const void*>(j.g->failed_site.first), j.g->why ? j.g->why : "?");
+        std::set<Builder::Site> ni = std::move(j.no_inline);
+        ni.insert(j.g->failed_site);
+        const int attempt = j.attempt + 1;
+        jp.reset();
+        return compile_submit(chunk, pc, peek, native ? native_info : nullptr, std::move(ni), attempt) ? 3 : 2;
+    }
+    if (j.result != CompileJob::kOk) { compile_refused(j); return 2; }
+    if (!compile_install(j, *j.made)) return 2;
+    unit = std::move(*j.made);
+    return 1;
 }
 #endif
 

@@ -16,6 +16,10 @@
 #include "X64Asm.h"
 #endif
 #include <deque>
+#include <mutex>
+#include <condition_variable>
+#include <atomic>
+#include <pthread.h>
 #include <functional>
 #include <unordered_map>
 #include "JitPlatform.h"

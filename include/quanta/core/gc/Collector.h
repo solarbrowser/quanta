@@ -149,6 +149,9 @@ public:
     static uint32_t atomic_trace_serial() { return atomic_trace_serial_; }
     static constinit thread_local uint32_t atomic_trace_serial_;
     static const std::atomic<uint32_t>* majors_open_addr() { return &majors_open_; }
+    // Called at every entry into the collector from outside it (before anything is marked or freed): the optimizing tier waits there for the compiles it has
+    // handed to its compile thread, which read the heap (see CompileJob in Opt.inc). Null when nothing needs it.
+    static inline void (*quiesce_hook_)() = nullptr;
 
     // The collector's own major-generation counter (bumped, skipping 0, each
     // time a new major cycle opens). 0 is permanently reserved and never

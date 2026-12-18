@@ -66,6 +66,9 @@ public:
         size_t active_block_offset = 0;     // of the lane's active block pointer, in a Heap
     };
     static bool jit_pure_alloc(size_t size, CellKind kind, JitAlloc& out);
+    // The same for code made on another thread than the one it allocates on: `base` holds the allocating thread's words (jit_alloc_base, taken on that thread).
+    static void jit_alloc_base(JitAlloc& out);
+    static bool jit_pure_alloc(size_t size, CellKind kind, JitAlloc& out, const JitAlloc* base);
 
     void* allocate(size_t size, CellKind kind,
                    HeapSegment segment = HeapSegment::Core);
