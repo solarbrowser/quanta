@@ -450,6 +450,7 @@ struct Config {
     bool small_callee = true;          // a short function a unit calls is given a unit of its own, so that the call goes unit to unit (QUANTA_OPT_SMALLCALLEE=0 turns it off)
     bool callee_env = true;           // QUANTA_OPT_CALLENV=0: an inlined callee's reads of enclosing variables are steps
     bool callee_envmode = true;       // QUANTA_OPT_ENVCALLEE=0: a callee that runs in an environment of its own is not inlined
+    bool alloc_prefetch = true;       // QUANTA_OPT_PREFETCH=0: an inline allocation does not ask for the lines of the cells after it
     bool rt = true;                   // QUANTA_OPT_RT=0: what the tier cannot compile is stepped
     uint32_t rt_mask = 127;            // QUANTA_OPT_RTMASK: which generic operations: 1 binary, 2 typeof, 4 get named, 8 set named, 16 get keyed
     bool fast_enter = true;           // QUANTA_OPT_FASTENTER=0: the frame of a unit's callee is made by the general entry
@@ -561,6 +562,7 @@ inline void config_init() {
         if (const char* e = std::getenv("QUANTA_OPT_SMALLCALLEE")) c.small_callee = e[0] && e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_CALLENV")) c.callee_env = e[0] && e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_ENVCALLEE")) c.callee_envmode = e[0] && e[0] != '0';
+        if (const char* e = std::getenv("QUANTA_OPT_PREFETCH")) c.alloc_prefetch = e[0] && e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_RT")) c.rt = e[0] && e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_RTMASK")) c.rt_mask = static_cast<uint32_t>(std::atoi(e));
         if (const char* e = std::getenv("QUANTA_OPT_FASTENTER")) c.fast_enter = e[0] && e[0] != '0';
@@ -7385,6 +7387,10 @@ private:
         a_.mov_load32(RCX, mem(RDX, D(HeapBlock::jit_cell_size_offset())));
         a_.imul32(RAX, RCX);
         a_.lea(RAX, mem_idx(RDX, RAX, 1, D(HeapBlock::kHeaderSize)));
+#ifndef QUANTA_JIT_ARCH_A64
+        // The cells after this one are the next ones handed out: their lines are asked for now, so the stores that fill them do not wait on memory.
+        if (config().alloc_prefetch) a_.prefetcht0(mem(RAX, 256));
+#endif
         // Accounted as allocate_in_lane does (the budget test above said no collection is due). One counter: the bytes since the last major are
         // what was folded in when this one was last reset and what it holds now (Heap::bytes_since_major).
         a_.mov_imm64(RCX, reinterpret_cast<uint64_t>(ja.bytes_since_gc));

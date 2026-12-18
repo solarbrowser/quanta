@@ -60,7 +60,10 @@ void* HeapBlock::try_allocate() {
         return nullptr;
     }
     h_.bm[idx / 64].alloc |= (1ULL << (idx % 64));
-    return payload_start() + idx * h_.cell_size;
+    char* p = payload_start() + idx * h_.cell_size;
+    // The cells after this one are the next ones handed out: their lines are asked for now, so the stores that fill them do not wait on memory.
+    __builtin_prefetch(p + 256, 1, 3);
+    return p;
 }
 
 void HeapBlock::free_cell(void* p) {

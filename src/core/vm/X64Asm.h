@@ -106,6 +106,7 @@ public:
         byte(0x0F); byte(0xB6); modrm_rr(dst, src);
     }
     void lea(Reg dst, Mem m) { rex_rm(true, dst, m); byte(0x8D); modrm_mem(dst, m); }
+    void prefetcht0(Mem m) { rex_rm(false, static_cast<Reg>(1), m); byte(0x0F); byte(0x18); modrm_mem(static_cast<Reg>(1), m); }
 
     // ---- ALU (64-bit unless marked) -----------------------------------
     void add(Reg d, Reg s) { alu_rr(0x01, d, s); }
