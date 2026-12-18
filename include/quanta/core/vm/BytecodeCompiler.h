@@ -781,6 +781,10 @@ private:
     // below, and compile() then builds the body again the ordinary way.
     bool elide_arguments_ = false;
     bool arguments_elision_refused_ = false;
+    // `var a = arguments;` at the top of a body whose `arguments` is elided: `a` is never a binding, and
+    // `a.length` / `a[i]` read the frame's argument list like `arguments.length` / `arguments[i]` (see
+    // find_arguments_alias). Any other mention of `a` is a name lookup, which refuses the elision.
+    std::string arguments_alias_;
     // A direct eval here can add a binding between an assignment's reference
     // and its store, so those resolve ahead into a parked environment.
     bool eval_in_body_ = false;

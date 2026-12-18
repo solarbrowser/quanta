@@ -448,6 +448,53 @@ void collect_pattern_target_names(const ASTNode* pattern, std::vector<std::strin
 // give by returning true for whichever single name it was asked about.
 void collect_assigned_identifiers(const ASTNode* node,
                                   const std::unordered_set<std::string>& candidates,
+                                  std::unordered_set<std::string>& out);
+
+// `function f() { var r = null; var a = arguments; ... a.length ... a[i] ... }`: the name a body gives its arguments
+// object in its first statements, before anything else has run that could mention it. Only `var` declarations whose
+// initializers are literals (or absent) may come before; the name must be declared nowhere else, be no parameter, and
+// never be assigned. Whether every later mention is a plain `.length` or `[i]` read is decided while compiling, the
+// same way it is for `arguments` itself. Empty when the body has no such alias.
+// QUANTA_ARGS_ALIAS=0: an alias of `arguments` builds the object, as before.
+const bool g_arguments_alias = [] { const char* e = std::getenv("QUANTA_ARGS_ALIAS"); return !(e && e[0] == '0'); }();
+
+std::string find_arguments_alias(const ASTNode* body, const std::vector<std::string>& param_names) {
+    if (!body || body->get_type() != ASTNode::Type::BLOCK_STATEMENT) return {};
+    auto simple_init = [](const ASTNode* init) {
+        if (!init) return true;
+        switch (init->get_type()) {
+        case ASTNode::Type::NUMBER_LITERAL: case ASTNode::Type::STRING_LITERAL: case ASTNode::Type::BOOLEAN_LITERAL:
+        case ASTNode::Type::NULL_LITERAL: case ASTNode::Type::UNDEFINED_LITERAL:
+            return true;
+        default: return false;
+        }
+    };
+    std::string alias;
+    for (const auto& stmt : static_cast<const BlockStatement*>(body)->get_statements()) {
+        if (!stmt || stmt->get_type() != ASTNode::Type::VARIABLE_DECLARATION) return {};
+        const auto* decl = static_cast<const VariableDeclaration*>(stmt.get());
+        if (decl->get_kind() != VariableDeclarator::Kind::VAR) return {};
+        for (const auto& d : decl->get_declarations()) {
+            const ASTNode* init = d->get_init();
+            if (d->get_id() && init && init->get_type() == ASTNode::Type::IDENTIFIER &&
+                static_cast<const Identifier*>(init)->get_name() == "arguments") {
+                alias = d->get_id()->get_name();
+                break;
+            }
+            if (!d->get_id() || d->get_id()->get_name().empty() || !simple_init(init)) return {};
+        }
+        if (!alias.empty()) break;
+    }
+    if (alias.empty() || alias == "arguments" || alias == "eval") return {};
+    for (const auto& p : param_names) if (p == alias) return {};
+    std::unordered_set<std::string> cand{alias}, written;
+    collect_assigned_identifiers(body, cand, written);
+    if (written.count(alias)) return {};
+    return alias;
+}
+
+void collect_assigned_identifiers(const ASTNode* node,
+                                  const std::unordered_set<std::string>& candidates,
                                   std::unordered_set<std::string>& out) {
     if (!node || candidates.empty()) return;
     switch (node->get_type()) {
@@ -5950,7 +5997,9 @@ std::unique_ptr<BytecodeChunk> BytecodeCompiler::compile_attempt(
         std::unordered_set<std::string> candidates(param_names.begin(), param_names.end());
         std::unordered_set<std::string> written;
         collect_assigned_identifiers(body, candidates, written);
-        params_never_written = written.empty();
+        // (`written` also holds names that are no candidate: only a parameter's own write matters here.)
+        params_never_written = true;
+        for (const auto& w : written) if (candidates.count(w)) params_never_written = false;
         for (const auto& info : declared) {
             if (!info.is_lexical && candidates.count(info.name)) params_never_written = false;
         }
@@ -5963,6 +6012,20 @@ std::unique_ptr<BytecodeChunk> BytecodeCompiler::compile_attempt(
     if (elide_this_body) {
         needs_arguments = false;
         if (attempted_elision) *attempted_elision = true;
+    }
+    // `var a = arguments;` opening the body: `a` is read like `arguments` and never becomes a binding.
+    std::string args_alias;
+    if (elide_this_body && g_arguments_alias) {
+        args_alias = find_arguments_alias(body, param_names);
+        if (!args_alias.empty()) {
+            int count = 0;
+            for (const auto& info : declared) {
+                if (info.name != args_alias) continue;
+                count++;
+                if (info.is_lexical || info.is_catch_param || info.is_annexb_fn || info.is_class) count = 99;
+            }
+            if (count != 1) args_alias.clear();
+        }
     }
     // An `arguments` object that cannot alias a parameter (strict code, or no parameters) is an ordinary value: it goes in a register, made on entry, and the
     // body needs no environment for it.
@@ -6332,6 +6395,9 @@ std::unique_ptr<BytecodeChunk> BytecodeCompiler::compile_attempt(
     if (compiler.failed_) return nullptr;
     compiler.allow_arguments_ = needs_arguments || allow_arguments || arguments_in_register;
     compiler.elide_arguments_ = elide_this_body;
+    // (Only for a body whose names all live in registers: an environment would look the alias up by a slot of its own.)
+    if (!args_alias.empty() && env_mode) return nullptr;
+    compiler.arguments_alias_ = args_alias;
     compiler.eval_in_body_ = an_op.saw_eval;
     // A direct eval anywhere in this body can introduce a sloppy-mode `var`
     // this compiler never saw -- is_local's static answer would stay "not
@@ -6542,6 +6608,7 @@ std::unique_ptr<BytecodeChunk> BytecodeCompiler::compile_attempt(
     };
 
     for (const auto& info : declared) {
+        if (!args_alias.empty() && info.name == args_alias) continue;
         if (info.name == "arguments") {
             // The var form names the object rather than introducing a binding
             // -- except where the scopes are split, since then the body has one
@@ -7634,7 +7701,7 @@ bool BytecodeCompiler::find_ancestor_slot(const std::string& name, int& hops, ui
     // describes either.
     if (class_decl_names_.count(name)) return false;
     // An enclosing function's binding of this name is not this body's `arguments`.
-    if (elide_arguments_ && name == "arguments") return false;
+    if (elide_arguments_ && (name == "arguments" || (!arguments_alias_.empty() && name == arguments_alias_))) return false;
     // Starts from env_depth_, not 0: entry_hop measures each layer's
     // distance from a CHILD's own entry_env (the point a fresh closure
     // starts at), but the read site itself may already be env_depth_ hops
@@ -8614,6 +8681,8 @@ void BytecodeCompiler::emit_u32(uint32_t v) {
 }
 
 uint32_t BytecodeCompiler::intern_name(const std::string& name) {
+    // Any name-based reference to the alias of an elided `arguments` (a lookup, a property of that name) refuses the elision.
+    if (!arguments_alias_.empty() && elide_arguments_ && name == arguments_alias_) arguments_elision_refused_ = true;
     auto it = name_index_.find(name);
     if (it != name_index_.end()) return it->second;
     if (names_.size() >= 0xFFFFFFFEu) { failed_ = true; return 0; }
@@ -8638,7 +8707,7 @@ uint16_t BytecodeCompiler::add_name(const std::string& name) {
     // which is what makes this the place to notice one aimed at `arguments`. A
     // property that happens to share the name refuses too, which only costs the
     // body its shortcut.
-    if (elide_arguments_ && name == "arguments") arguments_elision_refused_ = true;
+    if (elide_arguments_ && (name == "arguments" || (!arguments_alias_.empty() && name == arguments_alias_))) arguments_elision_refused_ = true;
     uint32_t idx = intern_name(name);
     if (idx > 0xFFFFu) { failed_ = true; return 0; }
     return static_cast<uint16_t>(idx);
@@ -10717,6 +10786,12 @@ bool BytecodeCompiler::compile_statement(const ASTNode* node) {
             bool is_const = decl->get_kind() == VariableDeclarator::Kind::CONST;
             for (const auto& d : decl->get_declarations()) {
                 const std::string& name = d->get_id()->get_name();
+                // `var a = arguments;`, the alias find_arguments_alias found: nothing to store, its reads go to the frame.
+                if (!arguments_alias_.empty() && name == arguments_alias_ && d->get_init() &&
+                    d->get_init()->get_type() == ASTNode::Type::IDENTIFIER &&
+                    static_cast<const Identifier*>(d->get_init())->get_name() == "arguments") {
+                    continue;
+                }
 
                 // A `var` inside a `with` resolves its binding before the
                 // initializer runs, and the with object can own that name --
@@ -12360,7 +12435,8 @@ bool BytecodeCompiler::compile_expression(const ASTNode* node, bool discard) {
             // arguments object: read straight off the frame's argument list.
             if (elide_arguments_ && !priv &&
                 mem->get_object()->get_type() == ASTNode::Type::IDENTIFIER &&
-                static_cast<const Identifier*>(mem->get_object())->get_name() == "arguments") {
+                (static_cast<const Identifier*>(mem->get_object())->get_name() == "arguments" ||
+                 (!arguments_alias_.empty() && static_cast<const Identifier*>(mem->get_object())->get_name() == arguments_alias_))) {
                 if (!mem->is_computed()) {
                     if (mem->get_property()->get_type() != ASTNode::Type::IDENTIFIER ||
                         static_cast<const Identifier*>(mem->get_property())->get_name() != "length") {
@@ -13643,7 +13719,8 @@ bool BytecodeCompiler::compile_expression(const ASTNode* node, bool discard) {
                             // real one and builds the object only for anything else.
                             if (elide_arguments_ && arg_no == 1 &&
                                 arg->get_type() == ASTNode::Type::IDENTIFIER &&
-                                static_cast<const Identifier*>(arg.get())->get_name() == "arguments") {
+                                (static_cast<const Identifier*>(arg.get())->get_name() == "arguments" ||
+                                 (!arguments_alias_.empty() && static_cast<const Identifier*>(arg.get())->get_name() == arguments_alias_))) {
                                 emit(Op::LdaFrameArgsMarker);
                             } else if (!compile_expression(arg.get())) {
                                 return false;
@@ -14384,6 +14461,8 @@ bool BytecodeCompiler::compile_expression(const ASTNode* node, bool discard) {
                 if (done != 0) return !failed_;
             }
             if (failed_) return false;
+            // (A tape refused over the alias of an elided `arguments` with a function inside: the retry builds the object.)
+            if (!tp->embedded().empty() && elide_arguments_ && !arguments_alias_.empty()) arguments_elision_refused_ = true;
             // A tape that embeds a function has nothing to fall back to: a
             // reparsed tree would be freed once compiled while the closures
             // made from its functions outlive it, and every reason the tape
@@ -14461,6 +14540,8 @@ bool BytecodeCompiler::tape_compilable(TapeView tape) {
                 const std::string& name = NamePool::text(e.name_id);
                 if (is_local(name) && !lexical_out_of_scope(name)) break;
                 if ((name == "arguments" && !allow_arguments_) || name == "super" || name == "new") return false;
+                // The alias of an elided `arguments` is no binding: only the tree case reads it off the frame.
+                if (elide_arguments_ && !arguments_alias_.empty() && name == arguments_alias_) return false;
                 break;
             }
             case TapeTag::Call:
