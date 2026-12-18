@@ -516,12 +516,66 @@ bool String::jit_layout(JitLayout& out) {
     return true;
 }
 
+namespace {
+// A rope of at least this many bytes that is being appended to piece by piece (a link of the small-append form whose left side is one
+// too) has its bytes moved into an append buffer, after which the appends go to the buffer.
+constexpr size_t kBuilderMinBytes = 1024;
+
+uint8_t joined_ascii(const String* a, const String* b, uint8_t aa, uint8_t ba) {
+    (void)a; (void)b;
+    return aa == 2 || ba == 2 ? 2 : (aa == 1 && ba == 1 ? 1 : 0);
+}
+}
+
+// `a` ends where its buffer ends: `b` goes on the end of the buffer, and the result is the slice over all of it. Null when it cannot
+// (a surrogate pair would form across the seam, which rewrites bytes `a` already shows; past the length a slice can say).
+String* String::builder_append(String* a, String* b) {
+    String* p = a->slice_.parent;
+    std::string& buf = p->data_;
+    const std::string& add = b->data_;
+    if (buf.size() + add.size() >= UINT32_MAX) return nullptr;
+    if (buf.size() >= 3 && add.size() >= 3 && high_surrogate_at(buf, buf.size() - 3) && low_surrogate_at(add, 0)) return nullptr;
+    const size_t cap = buf.capacity();
+    buf.append(add);
+    if (buf.capacity() > cap && buf.capacity() > Heap::kMaxTier1Size) Heap::note_offheap_bytes(buf.capacity() - cap);
+    // What the buffer knew about its bytes is about fewer of them now (a slice asks its parent whether it is single-byte).
+    if (p->ascii_ == 1 && b->ascii_ != 1) p->ascii_ = 0;
+    p->well_formed_ = 0;
+    p->utf16_len_ = UINT32_MAX;
+    p->hash_ = 0;
+    String* s = new (link) String(p, 0u, static_cast<uint32_t>(buf.size()));
+    s->ascii_ = joined_ascii(a, b, a->ascii_, b->ascii_);
+    return s;
+}
+
 String* String::make_concat(String* a, String* b) {
     if (!a || a->empty()) return b;
     if (!b || b->empty()) return a;
     if (__builtin_expect(a->byte_size() + b->byte_size() > kMaxBytes, 0) && Object::current_context_) {
         Object::current_context_->throw_range_error("Invalid string length");
         return a;
+    }
+    // An append to the newest slice of an append buffer: in place.
+    if (a->is_cons_ && a->is_slice_ && !b->is_cons_ && a->slice_.offset == 0 && a->slice_.parent->builder_ &&
+        a->slice_.length == a->slice_.parent->data_.size()) {
+        if (String* s = builder_append(a, b)) return s;
+    }
+    // A rope that a loop keeps appending small pieces to (`out += token`): its bytes go into an append buffer once, and the appends after
+    // this one go there instead of adding a link each. The rope would otherwise be a chain of one link per few bytes, walked link by link
+    // when it is finally read. (Only a link of the small-append form over another one: a string that is joined once or twice stays a rope.)
+    if (a->is_cons_ && a->is_tail_ && !b->is_cons_ && b->data_.size() <= kInlineTail && a->tail_.left->is_cons_ && a->tail_.left->is_tail_ &&
+        a->byte_size() >= kBuilderMinBytes && a->byte_size() + b->byte_size() < UINT32_MAX / 2) {
+        const uint8_t aa = a->ascii_, ba = b->ascii_;
+        std::string buf;
+        buf.reserve(std::max<size_t>((a->byte_size() + b->byte_size()) * 2, 4096));
+        collect_bytes(a, buf);
+        append_joined(buf, b->data_);
+        String* p = new String(std::move(buf));
+        p->builder_ = true;
+        p->ascii_ = (aa == 1 && ba == 1) ? 1 : 0;
+        String* s = new (link) String(p, 0u, static_cast<uint32_t>(p->data_.size()));
+        s->ascii_ = joined_ascii(a, b, aa, ba);
+        return s;
     }
     // Flatten immediately only when BOTH sides are already flat and combined size is small.
     // Don't call str() on a cons node here — that would defeat the whole purpose.

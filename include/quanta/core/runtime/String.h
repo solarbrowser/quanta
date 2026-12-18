@@ -74,6 +74,10 @@ class String {
     // std::string laid over them by hand (libstdc++ only; see make_flat_concat). There is no buffer of its own to free,
     // so nothing may destroy, move from or write through data_: the destructor and the moves look at this bit.
     bool inline_flat_ : 1 = false;
+    // An append buffer: a flat cell no script ever holds, only slices of it that start at 0. Its bytes only grow at the end, so every slice
+    // keeps reading what it was made with, and `s += piece` on the slice that reaches the end (the newest) appends in place instead of
+    // adding a link to a rope (see make_concat). Not copied.
+    bool builder_ : 1 = false;
     // UTF-16 length, computed once. `.length` is a scan of the whole UTF-8
     // buffer, so reading it in a loop over a growing string is quadratic;
     // strings are immutable, so the answer never changes once known. Fits the
@@ -120,6 +124,7 @@ class String {
         if (is_cons_) copy_link(o); else if (o.inline_flat_) new (&data_) std::string(o.data_); else new (&data_) std::string(std::move(o.data_));
     }
     static String* make_flat_parts(const char* a, size_t alen, const char* b, size_t blen, bool ascii = false);
+    static String* builder_append(String* a, String* b);
     void calculate_hash() const noexcept;
     // Charges the bytes this cell holds outside the cell heap to the
     // collector's pacing -- see the definition.
