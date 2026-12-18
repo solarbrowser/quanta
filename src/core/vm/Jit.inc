@@ -859,6 +859,7 @@ int fast_set_named_impl(Frame* f, uint32_t pc) noexcept {
         if (obj->has_any_descriptor_override()) break;
         if (Value* slot = obj->get_shape_slot_unchecked(e.slot_index)) {
             write_barrier_for(obj, acc);
+            obj->note_slot_store(slot, acc);
             *slot = acc;
             return 1;
         }
@@ -994,6 +995,7 @@ QUANTA_JIT_ABI int fast_define_own(Frame* f, uint32_t pc, uint32_t) noexcept {
     if (!fb) return 0;
     const Value& acc = f->acc;
     if (fb->lit_shape() && fb->lit_shape() == obj->get_shape()) {
+        obj->note_slot_store(obj->shape_slot_for_cached_index(fb->lit_slot()), acc);
         *obj->shape_slot_for_cached_index(fb->lit_slot()) = acc;
         if (store_needs_barrier(acc)) Collector::write_barrier(obj);
         return 1;
@@ -1415,7 +1417,7 @@ bool build_stubs() {
         stub_find_way(a, miss);
         a.cmp32_mem_imm(mem(RDX, offsetof(JitIC, kind)), JitIC::Own);
         a.jcc(CC_NE, miss);
-        a.test8_mem_imm(mem(RAX, static_cast<int32_t>(JitObjectLayout::proto())), static_cast<uint8_t>(JitObjectLayout::kHasDescriptors));
+        a.test8_mem_imm(mem(RAX, static_cast<int32_t>(JitObjectLayout::proto())), static_cast<uint8_t>(JitObjectLayout::kHasDescriptors | Object::kUsedAsPrototype));   // (a prototype's store goes the long way: Object::note_slot_store)
         a.jcc(CC_NE, miss);
         stub_slots(a, RAX, miss);
         a.mov_load32(RDI, mem(RDX, offsetof(JitIC, slot)));

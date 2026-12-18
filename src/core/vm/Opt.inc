@@ -41,6 +41,14 @@ constexpr int32_t kNoRepl = -3;   // a node that has not been replaced by anothe
 
 enum class Rep : uint8_t { None, Tagged, F64, I32, Bool, Ptr };
 
+// The function a prototype's slot holds now, when it is one (a method): the unit takes it as a constant, under the prototype epoch the inherited read
+// is guarded by already. A store that replaces a function in a prototype's slot moves that epoch (Object::note_slot_store), so the guard is all it needs.
+inline const Value* held_method(const Object* holder, uint32_t slot) {
+    if (!holder) return nullptr;
+    const Value* p = holder->get_shape_slot_unchecked(slot);
+    return p && p->is_function() ? p : nullptr;
+}
+
 enum class K : uint8_t {
     ConstTagged, ConstF64, ConstBool, ConstI32,
     LoadReg, LoadAcc,
@@ -437,6 +445,7 @@ struct Config {
     uint32_t hoist_mask = 15;         // QUANTA_OPT_HOIST_MASK: which kinds are moved out of loops (1 object and array checks, 2 number checks and index conversions, 4 loads of variables, 8 arithmetic)
     bool hoist_every = false;         // QUANTA_OPT_HOIST=2: from every loop, not only a hot one or one inside another (a test mode)
     bool hoist_pure = true;           // QUANTA_OPT_HOIST_PURE=0: a loop that can run script keeps everything (as before)
+    bool const_method = true;         // QUANTA_OPT_CONST_METHOD=0: a method found on a prototype is loaded and checked each time instead of being the function the prototype holds now (Object::note_slot_store keeps that honest)
     bool epoch_gvn = true;            // QUANTA_OPT_EPOCH_GVN=0: an epoch check is repeated after every store (as before)
     bool entry_only = true;           // QUANTA_OPT_ENTRY_ONLY=0: a function's entry unit also has a way into each of its loops (as before)
     bool native_calls = true;         // QUANTA_OPT_NATIVECALLS=0: a call that a native entry could take is made through the helper
@@ -536,6 +545,7 @@ inline void config_init() {
         if (const char* e = std::getenv("QUANTA_OPT_ENTRY_ONLY")) c.entry_only = e[0] && e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_HOIST_PURE")) c.hoist_pure = e[0] && e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_EPOCH_GVN")) c.epoch_gvn = e[0] && e[0] != '0';
+        if (const char* e = std::getenv("QUANTA_OPT_CONST_METHOD")) c.const_method = e[0] && e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_NATIVECALLS")) c.native_calls = e[0] && e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_LOOPPHIS")) c.loop_phis = e[0] && e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_HOIST_MASK")) c.hoist_mask = static_cast<uint32_t>(std::atoi(e));
@@ -1355,6 +1365,8 @@ inline bool Builder::runtime_op(const Insn& in) {
             if (inh->from_descriptor) {
                 epoch_guard(1, inh->desc_epoch);
                 v = const_of(inh->cached_value);
+            } else if (const Value* hv = config().const_method ? held_method(inh->holder, inh->slot_index) : nullptr) {
+                v = const_of(*hv);
             } else {
                 v = emit(K::LoadHolder, Rep::Tagged, -1, -1, inh->slot_index, reinterpret_cast<uint64_t>(inh->holder));
             }
@@ -2068,6 +2080,8 @@ inline bool Builder::translate_fast(const Insn& in, bool& ended) {
             if (inh->from_descriptor) {
                 epoch_guard(1, inh->desc_epoch);
                 v = const_of(inh->cached_value);
+            } else if (const Value* hv = config().const_method ? held_method(inh->holder, inh->slot_index) : nullptr) {
+                v = const_of(*hv);
             } else {
                 v = emit(K::LoadHolder, Rep::Tagged, -1, -1, inh->slot_index, reinterpret_cast<uint64_t>(inh->holder));
             }
@@ -5293,6 +5307,16 @@ inline void Builder::cse() {
                         if (p.word[k] == it->second.first) { nd.op = K::LoadSlot; nd.aux = p.slot[k]; nd.state = -1; nd.imm = 0; break; }
                 }
             }
+            // A function check of a constant the check passes for: nothing to check.
+            if (nd.op == K::CheckFn && nd.a >= 0 && g_.n[nd.a].op == K::ConstTagged) {
+                const Value cv = std::bit_cast<Value>(g_.n[nd.a].imm);
+                if (cv.is_function()) {
+                    const Function* cf = cv.as_function();
+                    const bool pass = nd.aux == 1 ? reinterpret_cast<uint64_t>(cf) == nd.imm
+                                                  : reinterpret_cast<uint64_t>(cf->get_executable().get()) == nd.imm;
+                    if (pass) { nd.dead = true; continue; }
+                }
+            }
             const int kind = kind_of(nd);
             if (kind) {
                 Key k{nd.op, nd.a, nd.b, nd.c, nd.aux, nd.imm, kind == 2 ? epoch : kind == 3 ? bepoch : kind == 4 ? gepoch : kind == 5 ? oepoch : kind == 6 ? pepoch : 0};
@@ -6077,6 +6101,7 @@ inline QUANTA_JIT_ABI uint64_t helper_rt_setnamed(VM::Frame* f, uint64_t recv, u
                     if (!fb->entries[i].is_accessor) {
                         if (Value* slot = obj->get_shape_slot_unchecked(fb->entries[i].slot_index)) {
                             VM::write_barrier_for(obj, v);
+                            obj->note_slot_store(slot, v);
                             *slot = v;
                             return std::bit_cast<uint64_t>(Value());
                         }
@@ -6297,6 +6322,7 @@ inline QUANTA_JIT_ABI uint64_t helper_rt_setkeyed(VM::Frame* f, uint64_t recv_bi
                 if (KeyedFeedback::Entry* e = find_keyed_entry_hashed(fb, shape, name, ks->hash()))
                     if (Value* slot = obj->get_shape_slot_unchecked(e->slot_index)) {
                         write_barrier_for(obj, v);
+                        obj->note_slot_store(slot, v);
                         *slot = v;
                         return std::bit_cast<uint64_t>(Value());
                     }
@@ -6674,6 +6700,18 @@ inline QUANTA_JIT_ABI uint64_t helper_dense_check(Object* obj, uint64_t for_stor
     std::memcpy(&word, bf - sizeof(Value), sizeof(word));
     const uint32_t want = JitObjectLayout::kDenseVerifiedBit | JitObjectLayout::kExtrasBit;
     return (word & want) == want;
+}
+
+// A store into a slot of an object somebody inherits from: a function replaced there moves the epoch the units that took it as a constant check
+// (Object::note_slot_store), and the store and its barrier are done here.
+inline QUANTA_JIT_ABI void helper_proto_slot_store(Object* obj, uint64_t bits, uint64_t index) noexcept {
+    Value v;
+    std::memcpy(&v, &bits, 8);
+    Value* slot = obj->get_shape_slot_unchecked(static_cast<uint32_t>(index));
+    if (!slot) return;
+    obj->note_slot_store(slot, v);
+    *slot = v;
+    VM::write_barrier_for(obj, v);
 }
 
 inline QUANTA_JIT_ABI void helper_barrier_value(Object* obj, uint64_t bits) noexcept {
@@ -10256,9 +10294,29 @@ inline void Emitter::emit_node(int32_t id) {
     case K::StoreSlot: {
         const Reg o = use_g(n.a, RAX);
         const Reg v = use_g(n.b, RDX);
+        // An object somebody inherits from takes the store out of line (helper_proto_slot_store): its methods are constants elsewhere.
+        Label& proto_store = new_label();
+        Label& stored = new_label();
+        a_.test8_mem_imm(mem(o, static_cast<int32_t>(JitObjectLayout::proto())), static_cast<uint8_t>(Object::kUsedAsPrototype));
+        a_.jcc(CC_NE, proto_store);
         a_.mov_load(RCX, mem(o, static_cast<int32_t>(JitObjectLayout::butterfly())));
         a_.mov_store(mem(RCX, static_cast<int32_t>(n.aux * sizeof(Value))), v);
         emit_barrier_check(n.b, o, v);
+        a_.bind(stored);
+        const uint32_t slot = n.aux;
+        cold_.push_back([this, o, v, slot, &proto_store, &stored]() {
+            a_.bind(proto_store);
+            int32_t bytes;
+            save_live(bytes);
+            a_.push(o);
+            a_.push(v);
+            a_.pop(abi::A1);
+            a_.pop(abi::A0);
+            a_.mov_imm64(abi::A2, slot);
+            call_c(reinterpret_cast<const void*>(&helper_proto_slot_store));
+            restore_live(bytes);
+            a_.jmp(stored);
+        });
         return;
     }
     case K::StoreTrans: {

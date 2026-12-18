@@ -1678,6 +1678,7 @@ void set_named(Context& ctx, const Value& receiver, const std::string& name,
                             return;
                         }
                     } else if (slot) {
+                        obj->note_slot_store(slot, value);
                         *slot = value;
                         return;
                     }
@@ -1693,7 +1694,7 @@ void set_named(Context& ctx, const Value& receiver, const std::string& name,
             if (fb->entries[i].shape() == shape) {
                 if (fb->entries[i].is_accessor) break;
                 Value* slot = obj->get_shape_slot_unchecked(fb->entries[i].slot_index);
-                if (slot) { *slot = value; return; }
+                if (slot) { obj->note_slot_store(slot, value); *slot = value; return; }
                 break;
             }
         }
@@ -1713,6 +1714,7 @@ void set_named(Context& ctx, const Value& receiver, const std::string& name,
         Shape* shape = obj->get_shape();
         int32_t idx = shape ? shape->find_data_slot(name) : -1;
         if (idx >= 0) {
+            obj->note_slot_store(obj->get_shape_slot_unchecked(idx), value);
             *obj->get_shape_slot_unchecked(idx) = value;
             if (fb_slot && !(fb && fb->mega)) {
                 learn_feedback(fb_slot, shape, static_cast<uint32_t>(idx), false, obj);
@@ -2212,7 +2214,7 @@ void set_keyed(Context& ctx, const Value& receiver, const std::string& key,
         Shape* shape = obj->get_shape();
         if (KeyedFeedback::Entry* e = find_keyed_entry(fb, shape, key)) {
             Value* slot = obj->get_shape_slot_unchecked(e->slot_index);
-            if (slot) { write_barrier_for(obj, value); *slot = value; return; }
+            if (slot) { write_barrier_for(obj, value); obj->note_slot_store(slot, value); *slot = value; return; }
         }
     }
     // New-property transition cache: mirrors SetNamed's own (see the
@@ -5046,6 +5048,7 @@ QUANTA_HANDLER Value h_gen_LdaLookupTypeof(HANDLER_PARAMS) {
     Value* slot = bo->get_shape_slot_unchecked(entry.obj_slot_index);
     if (!slot) return false;
     write_barrier_for(bo, acc);
+    bo->note_slot_store(slot, acc);
     *slot = acc;
     return true;
 }
@@ -9523,6 +9526,7 @@ QUANTA_HANDLER Value h_SetNamedFast(HANDLER_PARAMS) {
         // Same word compare as the read side; the stamp is global and never revived, the
         // receiver's own map answers for itself.
         if (LIKELY(e.word == obj->raw_shape_word() && !obj->has_any_descriptor_override())) {
+            obj->note_slot_store(obj->shape_slot_for_cached_index(e.slot_index), acc);
             *obj->shape_slot_for_cached_index(e.slot_index) = acc;
             if (store_needs_barrier(acc)) [[clang::musttail]] return h_SetNamedBarrier(f, pc, acc, regs, code);
             pc += 6;
@@ -9553,6 +9557,7 @@ QUANTA_HANDLER Value h_SetNamedFast(HANDLER_PARAMS) {
                 if (fo->has_any_descriptor_override() || cand.is_accessor) break;
                 if (Value* slot = fo->get_shape_slot_unchecked(cand.slot_index)) {
                     write_barrier_for(fo, acc);
+                    fo->note_slot_store(slot, acc);
                     *slot = acc;
                     pc += 6;
                     DISPATCH();
@@ -9582,6 +9587,7 @@ QUANTA_HANDLER Value h_SetNamedRest(HANDLER_PARAMS) {
                 if (obj->has_any_descriptor_override()) break;
                 if (Value* slot = obj->get_shape_slot_unchecked(e.slot_index)) {
                     write_barrier_for(obj, acc);
+                    obj->note_slot_store(slot, acc);
                     *slot = acc;
                     pc += 6;
                     DISPATCH();
@@ -10368,6 +10374,7 @@ QUANTA_HANDLER Value h_DefineOwnFast(HANDLER_PARAMS) {
             // An object that already has the literal's final shape (Op::CreateObjectT made it so):
             // this property is in its slot, and the value goes there.
             if (fb && fb->lit_shape() && fb->lit_shape() == obj->get_shape()) {
+                obj->note_slot_store(obj->shape_slot_for_cached_index(fb->lit_slot()), acc);
                 *obj->shape_slot_for_cached_index(fb->lit_slot()) = acc;
                 if (UNLIKELY(store_needs_barrier(acc))) [[clang::musttail]] return h_SetNamedBarrier(f, pc, acc, regs, code);
                 pc += 6;

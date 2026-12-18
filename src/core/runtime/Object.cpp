@@ -402,7 +402,7 @@ bool Object::set_shape_slot(const std::string& key, const Value& value) {
     // replaces the property properly. The test leads with a flag the shape
     // keeps, so a shape with no accessor at all pays one bool.
     if (shape_->is_accessor_slot(key)) return false;
-    if (Value* existing = find_shape_slot(key)) { *existing = value; return true; }
+    if (Value* existing = find_shape_slot(key)) { note_slot_store(existing, value); *existing = value; return true; }
     Shape* next = shape_->transition(key);
     if (!next) return false;
     shape_ = next;

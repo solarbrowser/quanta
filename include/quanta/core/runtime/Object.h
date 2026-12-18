@@ -893,6 +893,13 @@ public:
     // The shape pointer together with the object-type bits, as stored: one compare of this
     // against a cached word checks shape and type at once (FeedbackBody::Entry).
     uint64_t raw_shape_word() const { return shape_.raw(); }
+    // A store into a slot this object already has, over the value in it. A prototype's method is a constant to the
+    // optimizing tier (held_method), which is guarded by proto_epoch() alone: a different value over a function there moves it.
+    // Every path that writes a known slot past set_property calls this first; anything else is the same as before.
+    [[gnu::always_inline]] void note_slot_store(const Value* slot, const Value& v) const {
+        if (__builtin_expect(proto_.flag(kUsedAsPrototype), 0) && slot->is_function() &&
+            std::bit_cast<uint64_t>(*slot) != std::bit_cast<uint64_t>(v)) bump_proto_epoch();
+    }
     // Whether a for-in reaching this object would report anything of its own.
     // A prototype that would not contributes nothing to the objects below it,
     // and answering that cheaply is what lets an ordinary for-in skip the
