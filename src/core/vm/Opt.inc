@@ -436,6 +436,8 @@ struct Config {
     uint32_t tiny_insns = 16;          // QUANTA_OPT_TINY: a callee this small may still go in once the unit's budgets are spent, up to twice them (a call costs more than its body)
     uint32_t hoist_mask = 15;         // QUANTA_OPT_HOIST_MASK: which kinds are moved out of loops (1 object and array checks, 2 number checks and index conversions, 4 loads of variables, 8 arithmetic)
     bool hoist_every = false;         // QUANTA_OPT_HOIST=2: from every loop, not only a hot one or one inside another (a test mode)
+    bool hoist_pure = true;           // QUANTA_OPT_HOIST_PURE=0: a loop that can run script keeps everything (as before)
+    bool epoch_gvn = true;            // QUANTA_OPT_EPOCH_GVN=0: an epoch check is repeated after every store (as before)
     bool entry_only = true;           // QUANTA_OPT_ENTRY_ONLY=0: a function's entry unit also has a way into each of its loops (as before)
     bool native_calls = true;         // QUANTA_OPT_NATIVECALLS=0: a call that a native entry could take is made through the helper
     bool loop_phis = true;            // QUANTA_OPT_LOOPPHIS=0: a loop variable that is a number on every turn is a double from its entry, whatever the entry holds (checked on its edge)
@@ -532,6 +534,8 @@ inline void config_init() {
         if (const char* e = std::getenv("QUANTA_OPT_RECUR")) c.inline_recursion = static_cast<uint32_t>(std::atoi(e));
         if (const char* e = std::getenv("QUANTA_OPT_HOIST")) { c.hoist = e[0] && e[0] != '0'; c.hoist_every = e[0] == '2'; }
         if (const char* e = std::getenv("QUANTA_OPT_ENTRY_ONLY")) c.entry_only = e[0] && e[0] != '0';
+        if (const char* e = std::getenv("QUANTA_OPT_HOIST_PURE")) c.hoist_pure = e[0] && e[0] != '0';
+        if (const char* e = std::getenv("QUANTA_OPT_EPOCH_GVN")) c.epoch_gvn = e[0] && e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_NATIVECALLS")) c.native_calls = e[0] && e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_LOOPPHIS")) c.loop_phis = e[0] && e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_HOIST_MASK")) c.hoist_mask = static_cast<uint32_t>(std::atoi(e));
@@ -2956,7 +2960,7 @@ inline bool Builder::native_call(const Insn& in) {
         d->argc = static_cast<uint8_t>(argc);
         d->recv = rule.recv;
         d->any_arg = rule.any_arg;
-        d->special = name == "charCodeAt" ? 1 : name == "push" ? 2 : 0;
+        d->special = name == "charCodeAt" ? 1 : name == "push" ? 2 : name == "pop" && argc == 0 ? 6 : 0;
         if (name == "hasOwn") {
             // Object.hasOwn(o, key) is answered in place for an ordinary object and a string key; it must be the real one for that.
             Object* global = g_.frame->ctx->get_global_object();
@@ -4315,18 +4319,19 @@ inline void Builder::hoist_invariants() {
         if (g_.b[H].synthetic) continue;
         if (avoid_ && avoid_->nohoist.count(g_.b[H].start_pc)) continue;
         // Nothing may run script, and nothing may store a variable, in the loop.
-        bool opaque = false, env_store = false, reg_store = false, slot_store = false, elem_store = false;
+        bool opaque = false, stepping = false, env_store = false, reg_store = false, slot_store = false, elem_store = false;
         // For a global on an object (forms 1 and 2): the names the loop assigns, and whether anything else in it can write a named property (a store to an object's
         // slot, a store or a load through a name the unit resolves at run time) -- with none of that, a global the loop does not assign is the same every turn.
         std::vector<uint64_t> lookup_names;
         bool named_store = false;
         for (int32_t b : L.body) {
-            if (g_.b[b].term.kind == T::StepBranch) opaque = true;
+            if (g_.b[b].term.kind == T::StepBranch) opaque = stepping = true;
             for (int32_t id : g_.b[b].nodes) {
                 const Node& nd = g_.n[id];
                 if (nd.dead) continue;
                 switch (nd.op) {
-                case K::Step: case K::StepExit: case K::CallNative: case K::CallFn: case K::Rt: case K::FrameOp: case K::LoadElemPlain: case K::StoreElemPlain: case K::NewLiteral: case K::NewObject: case K::NewArray: case K::NewArrayConst: opaque = true; break;
+                case K::Step: case K::StepExit: case K::FrameOp: opaque = stepping = true; break;
+                case K::CallNative: case K::CallFn: case K::Rt: case K::LoadElemPlain: case K::StoreElemPlain: case K::NewLiteral: case K::NewObject: case K::NewArray: case K::NewArrayConst: opaque = true; break;
                 case K::StoreEnv: case K::NewBlockEnv: case K::AdvanceEnv: env_store = true; break;      // (a new block environment answers the next read with other bindings)
                 case K::StoreLookup: env_store = true; slot_store = true; if (nd.imm2) lookup_names.push_back(nd.imm2); else named_store = true; break;
                 case K::StoreSlot: case K::StoreTrans: slot_store = true; named_store = true; break;
@@ -4338,7 +4343,9 @@ inline void Builder::hoist_invariants() {
                 }
             }
         }
-        if (opaque) continue;
+        // A loop that can run script keeps everything that reads memory; what only looks at a value's own bits (its type, its range) is the same on every turn
+        // whatever runs, and so is the running function's `this` when no step of the interpreter (a super() among them) is in the loop.
+        if (opaque && !config().hoist_pure) continue;
         // The ways into the loop, and the edge blocks that will hold what is moved.
         std::vector<size_t> fwd;                       // indices into the header's preds
         for (size_t i = 0; i < g_.b[H].preds.size(); i++) if (!L.body.count(g_.b[H].preds[i])) fwd.push_back(i);
@@ -4466,6 +4473,15 @@ inline void Builder::hoist_invariants() {
                 default: movable = false; break;
                 }
                 if (movable && !(config().hoist_mask & cls)) movable = false;
+                if (opaque) {
+                    switch (nd.op) {
+                    case K::CheckObj: case K::CheckNum: case K::CheckI32: case K::NonNegI32: case K::ToIndex: case K::ToI32:
+                    case K::I32ToF64: case K::U32ToF64: case K::AddF: case K::SubF: case K::MulF: case K::DivF: case K::NegF: case K::AndI: case K::OrI: case K::XorI: case K::ShlI: case K::SarI:
+                    case K::ShrI: case K::NotI: break;
+                    case K::LoadThis: if (stepping) movable = false; break;
+                    default: movable = false; break;
+                    }
+                }
                 if (nd.op == K::CheckShape && nd.imm2 == 1 && named_store) movable = false;   // (the global object's shape: a loop that can add a global keeps it)
                 if (!movable) continue;
                 guard = guard || nd.state >= 0;       // (a load of an environment variable leaves when there is no such slot)
@@ -5152,7 +5168,7 @@ inline void Builder::cse() {
     };
     std::unordered_map<Key, int32_t, KeyHash> table;
     uint64_t next_epoch = 1;
-    std::vector<uint64_t> end_epoch(nb, 0), end_bepoch(nb, 0), end_gepoch(nb, 0), end_oepoch(nb, 0);
+    std::vector<uint64_t> end_epoch(nb, 0), end_bepoch(nb, 0), end_gepoch(nb, 0), end_oepoch(nb, 0), end_pepoch(nb, 0);
     auto kind_of = [](const Node& nd) {   // 0 not shared, 1 pure, 2 memory-dependent, 3 binding-dependent, 4 guard (shape, density, prototype), 5 global on an object
         const K op = nd.op;
         // A variable held in an environment slot (form 0) changes only by an assignment to it, which is a store to the
@@ -5160,6 +5176,10 @@ inline void Builder::cse() {
         // property -- by a store to a named slot, by an assignment to a name, by what runs script -- so it has an epoch of its own (5) that those move, and not the
         // stores to elements (of an array or a typed array) a loop over globals is full of, which never reach a named property.
         if (op == K::LoadLookup) return (nd.aux & 3) == 0 ? 3 : 5;
+        // The prototype and descriptor epochs move only when a property is added to, removed from or redefined on an object used as a prototype, when a
+        // prototype is set, or when a descriptor appears anywhere: what runs script, or a store of this tier that adds -- not one that writes a slot or an
+        // element that is there.
+        if (op == K::CheckEpoch && config().epoch_gvn) return 6;
         // The guard on the global object's shape and the read of its slot a global was split into go with what can write a global, not only with memory.
         if ((op == K::LoadSlot || op == K::CheckShape) && nd.imm2 == 1) return 5;
         switch (op) {
@@ -5197,6 +5217,10 @@ inline void Builder::cse() {
                op == K::CallNative || op == K::CallFn || op == K::Rt || op == K::FrameOp || op == K::LoadElemPlain ||
                op == K::StoreEnvName || op == K::InitEnvName || op == K::LoadEnvName || op == K::IterElem || op == K::Trap;
     };
+    auto breaks_epochs = [&](K op) {   // what can move the prototype or descriptor epoch
+        return breaks_guards(op) || op == K::StoreElem || op == K::StoreTrans || op == K::DefineElem || op == K::StoreLookup || op == K::StoreEnvName || op == K::InitEnvName ||
+               op == K::NewObject || op == K::NewLiteral || op == K::NewArray || op == K::NewArrayConst || op == K::Trap || op == K::IterElem || op == K::LoadEnvName;
+    };
     auto breaks_memory = [](K op) {
         return op == K::Step || op == K::StoreSlot || op == K::StoreTrans || op == K::StoreElem || op == K::StoreElemPlain || op == K::StoreEnv || op == K::StoreLookup || op == K::StoreReg || op == K::StoreAcc ||
                op == K::CallNative || op == K::CallFn || op == K::Rt || op == K::FrameOp || op == K::LoadElemPlain || op == K::StoreTyped || op == K::DefineElem;
@@ -5207,7 +5231,7 @@ inline void Builder::cse() {
     for (int32_t blk : g_.rpo)
         for (int32_t id : g_.b[blk].nodes) {
             const K op = g_.n[id].op;
-            breaks[blk] |= (breaks_memory(op) ? 1 : 0) | (breaks_bindings(op) ? 2 : 0) | (breaks_guards(op) ? 4 : 0) | (breaks_globals(op) ? 8 : 0);
+            breaks[blk] |= (breaks_memory(op) ? 1 : 0) | (breaks_bindings(op) ? 2 : 0) | (breaks_guards(op) ? 4 : 0) | (breaks_globals(op) ? 8 : 0) | (breaks_epochs(op) ? 16 : 0);
         }
     std::vector<int32_t> seen_mark(nb, -1);
     auto merged_breaks = [&](int32_t blk, int32_t d) -> uint8_t {
@@ -5219,10 +5243,10 @@ inline void Builder::cse() {
             const int32_t x = work.back();
             work.pop_back();
             if (x == d || seen_mark[x] == blk) continue;
-            if (x == blk || g_.b[x].loop_header || g_.b[x].preds.empty() || rpo_num[x] < 0 || rpo_num[x] <= rpo_num[d]) return 0xF;
+            if (x == blk || g_.b[x].loop_header || g_.b[x].preds.empty() || rpo_num[x] < 0 || rpo_num[x] <= rpo_num[d]) return 0x1F;
             seen_mark[x] = blk;
             acc |= breaks[x];
-            if (acc == 0xF) return acc;
+            if (acc == 0x1F) return acc;
             for (int32_t p : g_.b[x].preds) work.push_back(p);
         }
         return acc;
@@ -5237,8 +5261,9 @@ inline void Builder::cse() {
         uint64_t bepoch = next_epoch++;
         uint64_t gepoch = next_epoch++;
         uint64_t oepoch = next_epoch++;
+        uint64_t pepoch = next_epoch++;
         const Block& B = g_.b[blk];
-        if (B.preds.size() == 1 && idom[blk] == B.preds[0]) { epoch = end_epoch[B.preds[0]]; bepoch = end_bepoch[B.preds[0]]; gepoch = end_gepoch[B.preds[0]]; oepoch = end_oepoch[B.preds[0]]; }
+        if (B.preds.size() == 1 && idom[blk] == B.preds[0]) { epoch = end_epoch[B.preds[0]]; bepoch = end_bepoch[B.preds[0]]; gepoch = end_gepoch[B.preds[0]]; oepoch = end_oepoch[B.preds[0]]; pepoch = end_pepoch[B.preds[0]]; }
         else if (B.preds.size() > 1 && !B.loop_header && idom[blk] >= 0 && idom[blk] < kRoot && config().cse_merge) {
             const int32_t d = idom[blk];
             const uint8_t br = merged_breaks(blk, d);
@@ -5246,6 +5271,7 @@ inline void Builder::cse() {
             if (!(br & 2)) bepoch = end_bepoch[d];
             if (!(br & 4)) gepoch = end_gepoch[d];
             if (!(br & 8)) oepoch = end_oepoch[d];
+            if (!(br & 16)) pepoch = end_pepoch[d];
         }
         stack.push_back({blk, 0, {}, {}});
         Frame2& fr = stack.back();
@@ -5269,7 +5295,7 @@ inline void Builder::cse() {
             }
             const int kind = kind_of(nd);
             if (kind) {
-                Key k{nd.op, nd.a, nd.b, nd.c, nd.aux, nd.imm, kind == 2 ? epoch : kind == 3 ? bepoch : kind == 4 ? gepoch : kind == 5 ? oepoch : 0};
+                Key k{nd.op, nd.a, nd.b, nd.c, nd.aux, nd.imm, kind == 2 ? epoch : kind == 3 ? bepoch : kind == 4 ? gepoch : kind == 5 ? oepoch : kind == 6 ? pepoch : 0};
                 auto it = table.find(k);
                 // A dense array is also dense enough for a store.
                 if (nd.op == K::CheckDenseSt && it == table.end()) it = table.find(Key{K::CheckDense, nd.a, nd.b, nd.c, nd.aux, nd.imm, gepoch});
@@ -5291,11 +5317,13 @@ inline void Builder::cse() {
             if (breaks_bindings(nd.op)) bepoch = next_epoch++;
             if (breaks_guards(nd.op)) gepoch = next_epoch++;
             if (breaks_globals(nd.op)) oepoch = next_epoch++;
+            if (breaks_epochs(nd.op)) pepoch = next_epoch++;
         }
         end_epoch[blk] = epoch;
         end_oepoch[blk] = oepoch;
         end_bepoch[blk] = bepoch;
         end_gepoch[blk] = gepoch;
+        end_pepoch[blk] = pepoch;
     };
     for (int32_t e : kids[kRoot]) {
         enter(e);
@@ -5476,6 +5504,17 @@ inline QUANTA_JIT_ABI uint64_t helper_call_native(VM::Frame* f, const JitCode::O
                 uint64_t bits;
                 std::memcpy(&bits, &r, 8);
                 return bits;
+            }
+        }
+    }
+    if (d->special == 6) {
+        // a.pop() on a dense array with an ordinary length: the last element and the length one less, as the native's own dense case does.
+        Object* arr = th.as_object();
+        if (arr->has_only_dense_elements() && arr->has_plain_array_length()) {
+            const uint32_t len = static_cast<uint32_t>(arr->element_count());
+            if (len > 0 && static_cast<double>(arr->get_length()) == static_cast<double>(len)) {
+                const Value last = arr->get_element_unchecked(len - 1);
+                if (arr->set_array_length_coerced(len - 1)) return std::bit_cast<uint64_t>(last);
             }
         }
     }
@@ -5864,6 +5903,16 @@ inline QUANTA_JIT_ABI uint64_t helper_rt_binary(VM::Frame* f, uint64_t l, uint64
         if (lv.is_object_like() && rv.is_object_like()) {
             const bool eq = l == r;
             return std::bit_cast<uint64_t>(Value(bop == BinaryExpression::Operator::STRICT_EQUAL ? eq : !eq));
+        }
+    }
+    if (bop == BinaryExpression::Operator::EQUAL || bop == BinaryExpression::Operator::NOT_EQUAL) {
+        // Loose (in)equality where no conversion happens: two objects are equal when they are the same one, and an object is never equal to null
+        // or undefined (IsLooselyEqual steps 1 and 2; nothing here is an [[IsHTMLDDA]] object).
+        const Value lv = std::bit_cast<Value>(l), rv = std::bit_cast<Value>(r);
+        const bool lo = lv.is_object_like(), ro = rv.is_object_like();
+        if ((lo && ro) || (lo && rv.is_nullish()) || (ro && lv.is_nullish())) {
+            const bool eq = l == r;
+            return std::bit_cast<uint64_t>(Value(bop == BinaryExpression::Operator::EQUAL ? eq : !eq));
         }
     }
     if (Value quick; VM::binary_primitive_quick(bop, std::bit_cast<Value>(l), std::bit_cast<Value>(r), quick)) return std::bit_cast<uint64_t>(quick);
