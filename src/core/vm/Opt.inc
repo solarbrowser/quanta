@@ -4104,6 +4104,9 @@ inline bool Builder::setup_func(int32_t fi, size_t max_insns) {
 inline bool Builder::build(const std::vector<uint32_t>& entry_pcs, size_t max_insns) {
     const BytecodeChunk& c = *g_.chunk;
     const uint32_t size = static_cast<uint32_t>(c.code.size());
+    // Room for about as many nodes as a unit of this much bytecode ends with (inlined callees add to it): growing the node vector a step at a time
+    // moved every node (each holds a vector of its own) once per doubling.
+    g_.n.reserve(std::min<size_t>(size_t{size} * 2 + 256, size_t{1} << 16));
     {
         Func root;
         root.chunk = &c;
@@ -6360,6 +6363,12 @@ inline QUANTA_JIT_ABI uint64_t helper_rt_getnamed(VM::Frame* f, uint64_t recv, u
     if (rv.is_object_like()) {
         Object* obj = rv.is_function() ? static_cast<Object*>(rv.as_function()) : rv.as_object();
         if (const FeedbackBody* fb = d->slot->peek()) {
+            // A site that has seen too many shapes is answered from the shared cache first: its own entries are a handful of the shapes it meets, and walking
+            // them (and its prototype entries) before the probe was most of what such a read cost.
+            if (fb->mega) {
+                Value shared;
+                if (VM::mega_probe(obj, d->name, shared)) return std::bit_cast<uint64_t>(shared);
+            }
             const uint64_t word = obj->raw_shape_word();
             if (!obj->has_any_descriptor_override()) {
                 for (uint8_t k = 0; k < fb->count; k++) {
@@ -7363,16 +7372,22 @@ private:
         a_.and_imm(R11, 63);
         // RAX: the slot, RCX: its bitmap word pair's offset, R11: its bit there.
         a_.bind(take);
+#ifdef QUANTA_JIT_ARCH_A64
         a_.bts_store(mem_idx(RDX, RCX, 1, alloc_w), R11);
+#else
+        // bts with a memory operand and a register bit index is microcoded (it may address past the word): the word is set in a register instead.
+        a_.push(RAX);
+        a_.mov_load(RAX, mem_idx(RDX, RCX, 1, alloc_w));
+        a_.bts_rr(RAX, R11);
+        a_.mov_store(mem_idx(RDX, RCX, 1, alloc_w), RAX);
+        a_.pop(RAX);
+#endif
         a_.mov_load32(RCX, mem(RDX, D(HeapBlock::jit_cell_size_offset())));
         a_.imul32(RAX, RCX);
         a_.lea(RAX, mem_idx(RDX, RAX, 1, D(HeapBlock::kHeaderSize)));
-        // Accounted as allocate_in_lane does (the budget test above said no collection is due).
+        // Accounted as allocate_in_lane does (the budget test above said no collection is due). One counter: the bytes since the last major are
+        // what was folded in when this one was last reset and what it holds now (Heap::bytes_since_major).
         a_.mov_imm64(RCX, reinterpret_cast<uint64_t>(ja.bytes_since_gc));
-        a_.mov_load(R11, mem(RCX, 0));
-        a_.add_imm(R11, D(size));
-        a_.mov_store(mem(RCX, 0), R11);
-        a_.mov_imm64(RCX, reinterpret_cast<uint64_t>(ja.bytes_since_major));
         a_.mov_load(R11, mem(RCX, 0));
         a_.add_imm(R11, D(size));
         a_.mov_store(mem(RCX, 0), R11);
@@ -9442,36 +9457,49 @@ inline void Emitter::emit_node(int32_t id) {
             // The site's cache: a callee that has a native entry is called through it, directly; anything else through the helper (which fills the cache when it finds one).
             g_.call_ics.push_back(std::make_unique<JitCallIC>());
             JitCallIC* ic = g_.call_ics.back().get();
-            Label& generic = new_label();
+            Label& rest = new_label();
             Label& after = new_label();
-            a_.mov_imm64(RAX, reinterpret_cast<uint64_t>(ic));
-            Label* hit[JitCallIC::kWays];
-            for (int w = 0; w < JitCallIC::kWays; w++) {
-                hit[w] = &new_label();
-                a_.cmp_load(abi::A1, mem(RAX, static_cast<int32_t>(offsetof(JitCallIC, fn_bits) + 8 * w)));
-                a_.jcc(CC_E, *hit[w]);
-                if (w == 0) {       // (a site that has found nothing: one test, not four compares)
-                    a_.cmp32_mem_imm(mem(RAX, static_cast<int32_t>(offsetof(JitCallIC, any))), 0);
-                    a_.jcc(CC_E, generic);
-                }
-            }
-            a_.jmp(generic);
-            for (int w = 0; w < JitCallIC::kWays; w++) {
-                a_.bind(*hit[w]);
+            // In line: the cache's first way only, which is the callee nearly every site has. The other ways and the helper are on the cold side,
+            // so a call costs the code it runs and not four ways of it (a unit makes dozens of these).
+            const uint32_t instr_pc = n.aux >> 8;
+            auto direct = [this, instr_pc](int w) {
                 a_.mov_load(RAX, mem(RAX, static_cast<int32_t>(offsetof(JitCallIC, entry) + 8 * w)));
-                a_.mov_store32_imm(mem(RBX, static_cast<int32_t>(FrameOff::instr_pc)), n.aux >> 8);      // (where a stack trace names the call)
+                a_.mov_store32_imm(mem(RBX, static_cast<int32_t>(FrameOff::instr_pc)), instr_pc);      // (where a stack trace names the call)
                 if (abi::kShadow) a_.sub_imm(RSP, abi::kShadow);
                 a_.call_reg(RAX);
                 if (abi::kShadow) a_.add_imm(RSP, abi::kShadow);
-                a_.jmp(after);
-            }
-            a_.bind(generic);
+            };
             a_.mov_imm64(RAX, reinterpret_cast<uint64_t>(ic));
-            a_.mov_store(mem(RSP, bytes + area + 8 * kCallFnIcSlot), RAX);        // (the helper learns which cache it is for)
-            a_.mov_imm64(RAX, static_cast<uint64_t>(n.aux));       // (and the call's count of arguments, flags and pc: a native entry needs none of it)
-            a_.mov_store(mem(RSP, bytes + area + 8 * kCallFnMetaSlot), RAX);
-            call_c(g_.tv.call_entry);
+            a_.cmp_load(abi::A1, mem(RAX, static_cast<int32_t>(offsetof(JitCallIC, fn_bits))));
+            a_.jcc(CC_NE, rest);
+            direct(0);
             a_.bind(after);
+            cold_.push_back([this, &rest, &after, ic, direct, aux = n.aux, slot_ic = bytes + area + 8 * kCallFnIcSlot, slot_meta = bytes + area + 8 * kCallFnMetaSlot]() {
+                Label& generic = new_label();
+                a_.bind(rest);
+                // (a site that has found nothing: one test, not the other compares)
+                a_.cmp32_mem_imm(mem(RAX, static_cast<int32_t>(offsetof(JitCallIC, any))), 0);
+                a_.jcc(CC_E, generic);
+                Label* hit[JitCallIC::kWays];
+                for (int w = 1; w < JitCallIC::kWays; w++) {
+                    hit[w] = &new_label();
+                    a_.cmp_load(abi::A1, mem(RAX, static_cast<int32_t>(offsetof(JitCallIC, fn_bits) + 8 * w)));
+                    a_.jcc(CC_E, *hit[w]);
+                }
+                a_.jmp(generic);
+                for (int w = 1; w < JitCallIC::kWays; w++) {
+                    a_.bind(*hit[w]);
+                    direct(w);
+                    a_.jmp(after);
+                }
+                a_.bind(generic);
+                a_.mov_imm64(RAX, reinterpret_cast<uint64_t>(ic));
+                a_.mov_store(mem(RSP, slot_ic), RAX);        // (the helper learns which cache it is for)
+                a_.mov_imm64(RAX, static_cast<uint64_t>(aux));       // (and the call's count of arguments, flags and pc: a native entry needs none of it)
+                a_.mov_store(mem(RSP, slot_meta), RAX);
+                call_c(g_.tv.call_entry);
+                a_.jmp(after);
+            });
         } else {
             a_.mov_imm64(RAX, static_cast<uint64_t>(n.aux));
             a_.mov_store(mem(RSP, bytes + area + 8 * kCallFnMetaSlot), RAX);

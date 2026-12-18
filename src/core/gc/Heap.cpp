@@ -155,14 +155,25 @@ thread_local size_t g_gc_budget = kGcBudgetFloor;
 
 size_t gc_budget() { return g_gc_budget; }
 
+// The bytes since the last major are not counted twice per allocation: what the budget counter held is folded into them each time
+// it starts over (Heap::bytes_since_major adds what it holds now), so the allocation paths, the generated code's included, keep one counter.
 void account_bytes(size_t size) {
     g_bytes_since_gc += size;
-    Heap::note_bytes_since_major(size);
     if (g_bytes_since_gc >= gc_budget()) {
+        Heap::note_bytes_since_major(g_bytes_since_gc);
         g_bytes_since_gc = 0;
         Heap::request_gc();
     }
 }
+}
+
+size_t Heap::bytes_since_major() { return bytes_since_major_ + g_bytes_since_gc; }
+
+void Heap::note_major_done(size_t live_bytes) {
+    // (what the budget counter holds now was allocated before this point: it is taken off, to be added back when it is folded in)
+    bytes_since_major_ = 0 - g_bytes_since_gc;
+    live_after_major_ = live_bytes;
+    offheap_since_major_ = 0;
 }
 
 void Heap::retune_budget(size_t live_bytes, size_t root_scan_bytes) {

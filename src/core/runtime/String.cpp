@@ -285,6 +285,7 @@ void String::collect_bytes(const String* node, std::string& out) {
 
 void String::ensure_flat() const {
     std::string result;
+    result.reserve(byte_size());
     collect_bytes(this, result);
     // Hand the union over: the children are plain pointers with nothing to
     // destroy, and the bytes have to be constructed in their place before
@@ -434,7 +435,7 @@ StrLayout detect_std_string_layout() {
 
 }  // namespace
 
-String* String::make_flat_parts(const char* a, size_t alen, const char* b, size_t blen) {
+String* String::make_flat_parts(const char* a, size_t alen, const char* b, size_t blen, bool ascii) {
     const size_t n = alen + blen;
     if (n == 0) return nullptr;
     // Up to 15 bytes live in the std::string itself (its small-string buffer): the cell owns nothing to destroy, so it goes in a block the sweep frees by bitmap, and the
@@ -449,7 +450,8 @@ String* String::make_flat_parts(const char* a, size_t alen, const char* b, size_
     if (sizeof(String) + n + 1 > Heap::kMaxTier1Size) return nullptr;
     // canonicalize_pairs joins a high surrogate to a low one into one 4-byte sequence, and a cut can fall inside either:
     // any text that could hold a surrogate (an 0xED lead byte) takes the ordinary constructor, which does that.
-    if ((alen && std::memchr(a, 0xED, alen)) || (blen && std::memchr(b, 0xED, blen))) return nullptr;
+    // (ASCII text has no such byte: the scan is skipped when both sides are known to be ASCII.)
+    if (!ascii && ((alen && std::memchr(a, 0xED, alen)) || (blen && std::memchr(b, 0xED, blen)))) return nullptr;
     const StrLayout layout = detect_std_string_layout();
     if (layout == StrLayout::None) return nullptr;
     void* mem = String::operator new(sizeof(String) + n + 1, PureTag{});
@@ -524,8 +526,14 @@ String* String::make_concat(String* a, String* b) {
     // Flatten immediately only when BOTH sides are already flat and combined size is small.
     // Don't call str() on a cons node here — that would defeat the whole purpose.
     if (!a->is_cons_ && !b->is_cons_ && a->data_.size() + b->data_.size() <= CONS_THRESHOLD) {
-        if (String* flat = make_flat_concat(a->data_, b->data_)) return flat;
-        return new String(a->data_ + b->data_);
+        // Both sides known to be ASCII: the copy needs no look for surrogate halves, and the join is ASCII too (a later charCodeAt or key
+        // comparison does not rescan it). A side known not to be ASCII makes the join not ASCII; otherwise it is left unknown.
+        const bool both_ascii = a->ascii_ == 1 && b->ascii_ == 1;
+        String* flat = make_flat_parts(a->data_.data(), a->data_.size(), b->data_.data(), b->data_.size(), both_ascii);
+        if (!flat) flat = new String(a->data_ + b->data_);
+        if (both_ascii) flat->ascii_ = 1;
+        else if (a->ascii_ == 2 || b->ascii_ == 2) flat->ascii_ = 2;
+        return flat;
     }
     // Whether the joined text is ASCII follows from the two sides, and carrying it keeps `s += c; s.charCodeAt(i)` from
     // rescanning all of s each turn. A side that is itself a link is not flattened to find out.

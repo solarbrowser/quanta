@@ -119,7 +119,7 @@ class String {
         // Moving would take a pointer into the other cell's own allocation.
         if (is_cons_) copy_link(o); else if (o.inline_flat_) new (&data_) std::string(o.data_); else new (&data_) std::string(std::move(o.data_));
     }
-    static String* make_flat_parts(const char* a, size_t alen, const char* b, size_t blen);
+    static String* make_flat_parts(const char* a, size_t alen, const char* b, size_t blen, bool ascii = false);
     void calculate_hash() const noexcept;
     // Charges the bytes this cell holds outside the cell heap to the
     // collector's pacing -- see the definition.

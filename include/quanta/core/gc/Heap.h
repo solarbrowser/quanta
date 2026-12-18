@@ -264,13 +264,9 @@ public:
     // behind. A major is due once the heap has grown by a share of what was
     // live: that is the signal that old-generation garbage is piling up, and
     // it does not depend on how many contexts happened to survive.
-    static size_t bytes_since_major() { return bytes_since_major_; }
+    static size_t bytes_since_major();
     static void note_bytes_since_major(size_t bytes);
-    static void note_major_done(size_t live_bytes) {
-        bytes_since_major_ = 0;
-        live_after_major_ = live_bytes;
-        offheap_since_major_ = 0;
-    }
+    static void note_major_done(size_t live_bytes);
     static size_t live_after_major() { return live_after_major_; }
     // Charges `bytes` toward gc_requested()'s budget for memory the cell heap
     // doesn't see directly (survivor Contexts). An ordinary charge: a minor
