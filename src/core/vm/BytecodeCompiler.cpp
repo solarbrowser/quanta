@@ -7041,6 +7041,33 @@ std::unique_ptr<BytecodeChunk> BytecodeCompiler::compile_attempt(
     // so a plain delegation before the body gives `g(); function g() {}` the
     // right order. Block-nested declarations (Annex B territory) still bail
     // in compile_statement.
+    // A top-level function declaration binds its name in this function's own
+    // environment, after everything the entry sequence seeded, in statement
+    // order. A name declared nowhere else here gets the next slot, so reads of
+    // it -- here and in closures created inside, which is where they matter
+    // (a callback reading a helper declared beside it) -- take the guarded
+    // slot path instead of a per-closure lookup cache. The slot read checks the
+    // binding's key, so a wrong guess only costs the name walk.
+    if (env_mode && !split_param_scope && !lex_scope_split) {
+        std::unordered_map<std::string, int> fn_decl_count;
+        for (const auto& stmt : block->get_statements()) {
+            const FunctionDeclaration* fn = top_level_function(stmt.get());
+            if (!fn || !fn->get_id()) continue;
+            fn_decl_count[fn->get_id()->get_name()]++;
+        }
+        for (const auto& stmt : block->get_statements()) {
+            const FunctionDeclaration* fn = top_level_function(stmt.get());
+            if (!fn || !fn->get_id()) continue;
+            const std::string& n = fn->get_id()->get_name();
+            if (n == "arguments" || fn_decl_count[n] != 1) continue;
+            if (compiler.global_decl_count_.count(n) || env_bound_set.count(n) || compiler.env_names_.count(n)) continue;
+            if (flat_slot_counter >= kEnvSlotPredictMax) break;
+            compiler.global_decl_count_[n] = 1;
+            compiler.env_slot_info_[n] = {static_cast<uint8_t>(flat_slot_counter), 0};
+            compiler.env_names_.insert(n);
+            flat_slot_counter++;
+        }
+    }
     for (const auto& stmt : block->get_statements()) {
         const FunctionDeclaration* fn = top_level_function(stmt.get());
         if (!fn) continue;
@@ -7677,6 +7704,7 @@ void BytecodeCompiler::finalize_ancestor_chains() {
         layer->names = names;
         layer->entry_hop = 1 + creation_depth;
         layer->child_has_self_name_wrapper = closures[index].needs_self_binding;
+        layer->owner_has_env = env_mode_;
         closures[index].outer_scope_chain = std::move(layer);
     }
     pending_ancestor_chain_sites_.clear();
@@ -7721,6 +7749,7 @@ bool BytecodeCompiler::find_ancestor_slot(const std::string& name, int& hops, ui
     // target_depth subtracts from env_depth_ rather than from 0.
     int total = env_depth_;
     bool first_layer = true;
+    bool prev_owner_has_env = true;
     for (const ClosureScopeChain* node = ancestor_chain_.get(); node; node = node->outer.get()) {
         int hop = node->entry_hop;
         if (first_layer) {
@@ -7748,12 +7777,18 @@ bool BytecodeCompiler::find_ancestor_slot(const std::string& name, int& hops, ui
             // way.
             if (has_self_name_wrapper_) hop += 1;
             first_layer = false;
-        } else if (node->child_has_self_name_wrapper) {
-            // Leaving the scope of the function this layer was built for: if it
-            // is a named function expression, the wrapper around its scope is a
-            // hop the layer's entry_hop does not count.
-            hop += 1;
+        } else {
+            if (node->child_has_self_name_wrapper) {
+                // Leaving the scope of the function this layer was built for: if it
+                // is a named function expression, the wrapper around its scope is a
+                // hop the layer's entry_hop does not count.
+                hop += 1;
+            }
+            // The function between the previous layer and this one has no entry
+            // environment of its own to cross (see ClosureScopeChain::owner_has_env).
+            if (!prev_owner_has_env) hop -= 1;
         }
+        prev_owner_has_env = node->owner_has_env;
         total += hop;
         const ClosureNameTable::Entry* found = node->names->Find(name);
         if (found && found->exposed) {

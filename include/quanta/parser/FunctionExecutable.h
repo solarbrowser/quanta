@@ -665,6 +665,14 @@ struct ClosureScopeChain {
     // function accounts for the wrapper itself; a reader further in has to cross
     // it on the way to any layer past this one.
     bool child_has_self_name_wrapper = false;
+    // The function that built this layer runs in an environment of its own. A
+    // register-mode one has none (its calls point the context at its closure
+    // environment), so the next layer out's entry_hop, whose "+1" crosses from
+    // that function's own entry environment into its closure environment,
+    // overcounts by one for it. A read that walked one hop too far could land on
+    // an unrelated environment that happens to hold the same name at the same
+    // slot -- every minified function's first parameter `e` sits in slot 0.
+    bool owner_has_env = true;
 };
 
 // Everything instantiating a function literal needs that is fixed by the
