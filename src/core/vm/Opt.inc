@@ -157,6 +157,7 @@ enum class K : uint8_t {
                           // (deopt for any other shape, an object with descriptors, a prototype, one not extensible, or one whose cell has no room)
     LoadBfly,             // Ptr a -> Ptr: the object's butterfly pointer (where its slots are), shared by the slot reads and writes value numbering finds it for; a memory
                           // load, so a store or a call takes it again (an append can move an array's storage)
+    EnvHop,               // Tagged a (an environment's bits) -> the environment it hangs from (never reassigned once made), deopt when there is none
 };
 
 struct Node {
@@ -357,7 +358,7 @@ struct Graph {
 
 inline const char* kname(K k) {
     static const char* names[] = {
-        "ConstTagged", "ConstF64", "ConstBool", "ConstI32", "LoadReg", "LoadAcc", "Phi", "ToNum", "ToTagged", "ToBool", "CheckNum", "BoxF64", "BoxBool", "ToI32", "I32ToF64", "U32ToF64", "AddF", "SubF", "MulF", "DivF", "NegF", "AndI", "OrI", "XorI", "ShlI", "SarI", "ShrI", "NotI", "LtF", "GtF", "LeF", "GeF", "EqF", "NeF", "EqTag", "NeTag", "NotBool", "Truthy", "TruthyF", "NotTdz", "StoreReg", "StoreAcc", "Step", "StepExit", "Poll", "CheckObj", "CheckShape", "LoadSlot", "StoreSlot", "CheckDense", "ToIndex", "LoadElem", "StoreElem", "ArrayLen", "ModF", "LoadThis", "LoadEnv", "StoreEnv", "NonNegI32", "CheckFn", "CheckProto", "CheckEpoch", "LoadHolder", "LoadPoly", "CheckNotNullish", "IsFn", "Trap", "CheckBits", "MathF", "CallNative", "NewLiteral", "NewObject", "IsNullish", "LoadLookup", "LoadTyped", "StoreTyped", "Rt", "CallFn", "AddI", "SubI", "MulI", "CheckI32", "CmpI", "NewArray", "LoadProtoPoly", "CheckDenseSt", "NewArrayConst", "DefineElem", "CheckLookupRes", "StoreLookup", "CheckPlainElems", "LoadElemPlain", "StoreElemPlain", "StoreTrans", "NewEnv", "NewClosure", "NewBlockEnv", "AdvanceEnv", "EnvOuter", "IterElem", "IsIterDone", "LoadEnvName", "InitEnvName", "StoreEnvName", "IsNum", "CheckIterArray", "FnEnv", "FrameOp", "CheckKey", "CheckTyped", "TypedData", "RawF64", "TruncKey", "StorePoly", "LoadBfly"};
+        "ConstTagged", "ConstF64", "ConstBool", "ConstI32", "LoadReg", "LoadAcc", "Phi", "ToNum", "ToTagged", "ToBool", "CheckNum", "BoxF64", "BoxBool", "ToI32", "I32ToF64", "U32ToF64", "AddF", "SubF", "MulF", "DivF", "NegF", "AndI", "OrI", "XorI", "ShlI", "SarI", "ShrI", "NotI", "LtF", "GtF", "LeF", "GeF", "EqF", "NeF", "EqTag", "NeTag", "NotBool", "Truthy", "TruthyF", "NotTdz", "StoreReg", "StoreAcc", "Step", "StepExit", "Poll", "CheckObj", "CheckShape", "LoadSlot", "StoreSlot", "CheckDense", "ToIndex", "LoadElem", "StoreElem", "ArrayLen", "ModF", "LoadThis", "LoadEnv", "StoreEnv", "NonNegI32", "CheckFn", "CheckProto", "CheckEpoch", "LoadHolder", "LoadPoly", "CheckNotNullish", "IsFn", "Trap", "CheckBits", "MathF", "CallNative", "NewLiteral", "NewObject", "IsNullish", "LoadLookup", "LoadTyped", "StoreTyped", "Rt", "CallFn", "AddI", "SubI", "MulI", "CheckI32", "CmpI", "NewArray", "LoadProtoPoly", "CheckDenseSt", "NewArrayConst", "DefineElem", "CheckLookupRes", "StoreLookup", "CheckPlainElems", "LoadElemPlain", "StoreElemPlain", "StoreTrans", "NewEnv", "NewClosure", "NewBlockEnv", "AdvanceEnv", "EnvOuter", "IterElem", "IsIterDone", "LoadEnvName", "InitEnvName", "StoreEnvName", "IsNum", "CheckIterArray", "FnEnv", "FrameOp", "CheckKey", "CheckTyped", "TypedData", "RawF64", "TruncKey", "StorePoly", "LoadBfly", "EnvHop"};
     return names[static_cast<int>(k)];
 }
 inline const char* rname(Rep r) {
@@ -512,7 +513,10 @@ struct Config {
     bool inline_typeof = true;        // QUANTA_OPT_INLINE_TYPEOF=0: typeof in the unit always calls helper_rt_typeof
     bool inline_atom_eq = true;       // QUANTA_OPT_ATOM_EQ=0: string equality in the unit always saves the registers and asks the helper first
     bool spill_cache = true;          // QUANTA_OPT_SPILL_CACHE=0: a spilled value is always read back from its slot
-    bool fresh_env_ext = true;        // QUANTA_OPT_FRESH_ENV_EXT=0: a binding past the inline ones of an environment the unit made is tested like any other
+    bool env_hops = true;             // QUANTA_OPT_ENV_HOPS=0: an outer scope's variable is reached by a walk made inside its read or write
+    bool env_chains = true;           // QUANTA_OPT_ENV_CHAINS=0: an outer scope's variable is always found by walking the scope chain at run time
+    bool fresh_env_ext = true;
+    bool fresh_env_barrier = true;    // QUANTA_OPT_FRESH_ENV_BARRIER=0: a store into an environment the unit has just made filters through the barrier like any other        // QUANTA_OPT_FRESH_ENV_EXT=0: a binding past the inline ones of an environment the unit made is tested like any other
     bool hoist_fields = true;         // QUANTA_OPT_HOIST_FIELDS=0: a named slot read stays in its loop
     bool poly_facts = true;           // QUANTA_OPT_POLY_FACTS=0: the inlined body of a polymorphic call checks its receiver's shape again
     bool warm_inlined = true;         // QUANTA_OPT_WARM_INLINED=0: an inlined callee's cold block that was entered stops the call being inlined (as before)
@@ -699,6 +703,9 @@ inline void config_init() {
         if (const char* e = std::getenv("QUANTA_OPT_ATOM_EQ")) c.inline_atom_eq = e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_INLINE_TYPEOF")) c.inline_typeof = e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_FRESH_ENV_EXT")) c.fresh_env_ext = e[0] != '0';
+        if (const char* e = std::getenv("QUANTA_OPT_ENV_CHAINS")) c.env_chains = e[0] != '0';
+        if (const char* e = std::getenv("QUANTA_OPT_ENV_HOPS")) c.env_hops = e[0] != '0';
+        if (const char* e = std::getenv("QUANTA_OPT_FRESH_ENV_BARRIER")) c.fresh_env_barrier = e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_POLY_FALLBACK")) c.poly_fallback = e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_TINY")) c.tiny_insns = static_cast<uint32_t>(std::atoi(e));
         if (const char* e = std::getenv("QUANTA_OPT_VARS")) c.inline_vars = static_cast<uint32_t>(std::atoi(e));
@@ -1020,6 +1027,7 @@ private:
     void lower();
     void eliminate_dead();
     void thread_bool_phis();
+    void resolve_env_chains();
     void fold();
     void cse();
     void optimize() { fold(); cse(); fold(); }
@@ -1927,7 +1935,12 @@ inline bool Builder::translate_fast(const Insn& in, bool& ended) {
         if (cf_ != 0 && !eo && !callee_env_hops(hops, true)) return false;
         const uint32_t slot = code[pc + 2], nidx = u16(pc + 3);
         if (nidx >= F().chunk->names.size() || slot >= JitEnvLayout::kMaxSlots || hops > 16) return false;
-        set(acc(), guarded(K::LoadEnv, Rep::Tagged, cf_ != 0 ? tagged(value(static_cast<uint32_t>(eo ? F().cur_env_var : F().fn_var))) : -1, -1, slot | (hops << 8) | (eo ? 0x10000u : 0u), reinterpret_cast<uint64_t>(F().chunk->names[nidx])));
+        int32_t env = cf_ != 0 ? tagged(value(static_cast<uint32_t>(eo ? F().cur_env_var : F().fn_var))) : -1;
+        if (eo && config().env_hops) {
+            // The scopes outward as nodes of their own: value numbering shares them between the reads of one scope, and a loop takes them out with it.
+            for (; hops > 0; hops--) env = guarded(K::EnvHop, Rep::Tagged, env, -1, 0, 0);
+        }
+        set(acc(), guarded(K::LoadEnv, Rep::Tagged, env, -1, slot | (hops << 8) | (eo ? 0x10000u : 0u), reinterpret_cast<uint64_t>(F().chunk->names[nidx])));
         return true;
     }
     case Op::StaEnvSlotAt: {
@@ -1938,7 +1951,9 @@ inline bool Builder::translate_fast(const Insn& in, bool& ended) {
         const uint32_t slot = code[pc + 2], nidx = u16(pc + 3);
         if (nidx >= F().chunk->names.size() || slot >= JitEnvLayout::kMaxSlots || hops > 16) return false;
         const int32_t val = tagged(value(acc()));
-        guarded(K::StoreEnv, Rep::None, val, cf_ != 0 ? tagged(value(static_cast<uint32_t>(eo ? F().cur_env_var : F().fn_var))) : -1, slot | (hops << 8) | (eo ? 0x10000u : 0u), reinterpret_cast<uint64_t>(F().chunk->names[nidx]));
+        int32_t env = cf_ != 0 ? tagged(value(static_cast<uint32_t>(eo ? F().cur_env_var : F().fn_var))) : -1;
+        if (eo && config().env_hops) for (; hops > 0; hops--) env = guarded(K::EnvHop, Rep::Tagged, env, -1, 0, 0);
+        guarded(K::StoreEnv, Rep::None, val, env, slot | (hops << 8) | (eo ? 0x10000u : 0u), reinterpret_cast<uint64_t>(F().chunk->names[nidx]));
         return true;
     }
     case Op::LdaEnv: case Op::LdaEnvStar: {
@@ -4601,6 +4616,7 @@ inline void Builder::finalize() {
     complete_defs();
     remove_trivial_phis();
     remove_dead_phis();
+    if (config().env_chains) resolve_env_chains();
     materialize_mem_operands();
     select_representations();
     lower();
@@ -5177,7 +5193,7 @@ inline void Builder::hoist_invariants() {
                         }
                     guard = true; cls = 4; break;
                 }
-                case K::CheckNum: case K::CheckI32: case K::NonNegI32: case K::ToIndex: case K::ToI32:
+                case K::CheckNum: case K::CheckI32: case K::NonNegI32: case K::ToIndex: case K::ToI32: case K::EnvHop:
                     movable = true; guard = true; cls = 2; break;
                 case K::LoadEnv:
                     movable = !env_store;
@@ -5810,6 +5826,93 @@ inline void Builder::thread_bool_phis() {
     if (changed) std::erase_if(g_.rpo, [&](int32_t b) { return g_.b[b].term.kind == T::None && g_.b[b].preds.empty() && g_.b[b].nodes.empty(); });
 }
 
+// An inlined callee's variable of an enclosing scope, where that scope is one this unit made: the callee is a closure the unit made (K::NewClosure) in an
+// environment the unit holds, so the scope its own environment hangs from is that node, and so on outward. The read or the write then names that environment
+// directly with no hops, which the emitter makes without walking the chain (and, for a scope K::NewEnv laid out from a plan, without testing the entry).
+inline void Builder::resolve_env_chains() {
+    auto strip = [&](int32_t x) {      // (before lowering, a value is reached through its ToTagged)
+        for (int k = 0; k < 4 && x >= 0 && g_.n[x].op == K::ToTagged; k++) x = g_.n[x].a;
+        return x;
+    };
+    // The environment node a value is, seen through what changes nothing: a ToTagged, an EnvOuter of a scope whose outer is known, and a phi whose every way
+    // in is that same environment (the scope variable of a loop that enters and leaves a block scope each time round). -1 when it is not known here.
+    std::function<int32_t(int32_t, int)> canon;
+    std::function<int32_t(int32_t, int)> outer_of;
+    outer_of = [&](int32_t e, int depth) -> int32_t {
+        e = canon(e, depth);
+        if (e < 0 || depth > 24) return -1;
+        const Node& E = g_.n[e];
+        if (E.op == K::NewBlockEnv) return canon(E.a, depth + 1);
+        if (E.op == K::AdvanceEnv) return outer_of(E.a, depth + 1);      // (the next iteration's copy of a loop's scope: the same outer one)
+        if (E.op == K::NewEnv) {
+            const int32_t fv = strip(E.a);
+            if (fv < 0) return -1;
+            const Node& C = g_.n[fv];
+            if (C.dead || C.op != K::NewClosure || !C.imm) return -1;
+            const auto* tpl = reinterpret_cast<const ClosureTemplate*>(C.imm);
+            // (a closure that keeps only the outermost scope, or that puts its own name in a scope of its own, hangs from something else)
+            if (tpl->capture_free || tpl->needs_self_binding) return -1;
+            return canon(C.a, depth + 1);
+        }
+        return -1;
+    };
+    canon = [&](int32_t e, int depth) -> int32_t {
+        e = strip(e);
+        if (e < 0 || depth > 24 || g_.n[e].dead) return -1;
+        const Node& E = g_.n[e];
+        if (E.op == K::EnvOuter || E.op == K::EnvHop) return outer_of(E.a, depth + 1);
+        if (E.op == K::Phi) {
+            // Every value the phi stands for, through the phis it takes (a cycle of them is one variable round a loop): one leaf, and the phi is it.
+            std::vector<int32_t> work{e}, seen;
+            int32_t same = -1;
+            while (!work.empty()) {
+                const int32_t p = work.back();
+                work.pop_back();
+                if (std::find(seen.begin(), seen.end(), p) != seen.end()) continue;
+                seen.push_back(p);
+                if (seen.size() > 32) return -1;
+                for (int32_t in : g_.n[p].ins) {
+                    const int32_t si = strip(in);
+                    if (si < 0) return -1;
+                    if (g_.n[si].op == K::Phi && !g_.n[si].dead) { work.push_back(si); continue; }
+                    // (a way in that leaves a block scope of the loop: EnvOuter of a block scope made from one of these phis)
+                    if (g_.n[si].op == K::EnvOuter) {
+                        int32_t inner = strip(g_.n[si].a);
+                        while (inner >= 0 && g_.n[inner].op == K::AdvanceEnv) inner = strip(g_.n[inner].a);
+                        if (inner >= 0 && g_.n[inner].op == K::NewBlockEnv) {
+                            const int32_t base = strip(g_.n[inner].a);
+                            if (base >= 0 && g_.n[base].op == K::Phi) { work.push_back(base); continue; }
+                        }
+                    }
+                    const int32_t c = canon(si, depth + 1);
+                    if (c < 0 || (same >= 0 && c != same)) return -1;
+                    same = c;
+                }
+            }
+            return same;
+        }
+        return e;
+    };
+    for (int32_t blk : g_.rpo) {
+        for (int32_t id : g_.b[blk].nodes) {
+            Node& n = g_.n[id];
+            if (n.dead || (n.op != K::LoadEnv && n.op != K::StoreEnv)) continue;
+            if (!(n.aux & 0x10000)) continue;
+            uint32_t hops = (n.aux >> 8) & 0xFF;
+            const int32_t start = n.op == K::StoreEnv ? n.b : n.a;
+            int32_t e = canon(start, 0);
+            while (hops > 0 && e >= 0) {
+                e = outer_of(e, 0);
+                hops--;
+            }
+            if (hops != 0 || e < 0 || e == strip(start)) continue;
+            if (n.op == K::StoreEnv) n.b = e;
+            else n.a = e;
+            n.aux &= ~0xFF00u;
+        }
+    }
+}
+
 inline void Builder::eliminate_dead() {
     std::vector<uint8_t> live(g_.n.size(), 0);
     std::vector<int32_t> work;
@@ -6037,7 +6140,7 @@ inline void Builder::cse() {
         case K::AndI: case K::OrI: case K::XorI: case K::ShlI: case K::SarI: case K::ShrI: case K::NotI:
         case K::LtF: case K::GtF: case K::LeF: case K::GeF: case K::EqF: case K::NeF: case K::EqTag: case K::NeTag:
         case K::NotBool: case K::TruthyF: case K::Truthy: case K::NotTdz: case K::CheckObj: case K::ToIndex: case K::NonNegI32: case K::CheckFn: case K::IsNullish: case K::CheckNotNullish: case K::CheckBits: case K::CheckKey: case K::IsFn: case K::IsNum:
-        case K::RawF64: case K::TruncKey:
+        case K::RawF64: case K::TruncKey: case K::EnvHop:
             return 1;
         // A variable of an environment is changed only by a store to the environment or by something that runs script, which is what the binding epoch counts: a
         // store to an array's element or an object's slot cannot touch it.
@@ -8087,6 +8190,17 @@ private:
     void emit_copy_words(size_t words) {
         auto D = [](size_t v) { return static_cast<int32_t>(v); };
         size_t i = 0;
+#ifndef QUANTA_JIT_ARCH_A64
+        // A large image (an environment's is hundreds of bytes) 32 bytes at a time, where the machine has AVX.
+        static const bool avx = [] { const char* e = std::getenv("QUANTA_OPT_AVX_COPY"); return (!e || e[0] != '0') && __builtin_cpu_supports("avx"); }();
+        if (avx && words >= 12) {
+            for (; i + 4 <= words; i += 4) {
+                a_.vmovdqu_load(XMM15, mem(R11, D(i * 8)));
+                a_.vmovdqu_store(mem(RAX, D(i * 8)), XMM15);
+            }
+            a_.vzeroupper();
+        }
+#endif
         for (; i + 2 <= words; i += 2) {
 #ifdef QUANTA_JIT_ARCH_A64
             a_.load_pair(RCX, RDX, mem(R11, D(i * 8)));
@@ -8334,7 +8448,7 @@ private:
     }
     void emit_barrier_filter(Reg o, Reg v, Label& back);
     // The same for a store into the environment whose address is in RAX.
-    void emit_env_barrier_check(int32_t val_node, Reg v);
+    void emit_env_barrier_check(int32_t val_node, Reg v, bool fresh = false);
     void emit_deopt_stub(int32_t state);
     void emit_deopt_routine();
     std::unique_ptr<DeoptTable> deopt_table_ = std::make_unique<DeoptTable>();
@@ -8740,6 +8854,20 @@ inline void Emitter::compute_fresh_stores() {
                 if (r >= 0 && std::find(fresh.begin(), fresh.end(), r) != fresh.end()) fresh_store_[id] = 1;
                 break;
             }
+            // An environment the unit makes (inline, or by helper_new_call_env, which runs no script) is fresh the same way, and a closure made into it
+            // (helper_new_closure: an allocation, no script, no safepoint) collects nothing: the stores of an inlined callee's closures into its scope ask no barrier.
+            case K::NewEnv:
+                if (config().fresh_env_barrier) fresh.push_back(id);
+                break;
+            case K::NewClosure:
+                if (!config().fresh_env_barrier) fresh.clear();
+                break;
+            case K::StoreEnv:
+                if (nd.b >= 0 && (nd.aux & 0x10000) && ((nd.aux >> 8) & 0xFF) == 0) {
+                    const int32_t r = root(nd.b);
+                    if (r >= 0 && g_.n[r].op == K::NewEnv && std::find(fresh.begin(), fresh.end(), r) != fresh.end()) fresh_store_[id] = 1;
+                }
+                break;
             case K::ConstTagged: case K::ConstF64: case K::ConstBool: case K::ConstI32: case K::LoadReg: case K::LoadAcc: case K::Phi:
             case K::CheckNum: case K::BoxF64: case K::BoxBool: case K::ToI32: case K::I32ToF64: case K::U32ToF64:
             case K::AddF: case K::SubF: case K::MulF: case K::DivF: case K::NegF: case K::AndI: case K::OrI: case K::XorI: case K::ShlI: case K::SarI: case K::ShrI: case K::NotI:
@@ -8747,7 +8875,7 @@ inline void Emitter::compute_fresh_stores() {
             case K::NotTdz: case K::StoreReg: case K::StoreAcc: case K::CheckObj: case K::CheckShape: case K::LoadSlot: case K::ToIndex: case K::ArrayLen:
             case K::LoadThis: case K::NonNegI32: case K::CheckFn: case K::CheckProto: case K::CheckEpoch: case K::LoadHolder: case K::LoadPoly: case K::CheckNotNullish:
             case K::IsFn: case K::CheckBits: case K::IsNullish: case K::AddI: case K::SubI: case K::MulI: case K::CheckI32: case K::CmpI: case K::IsNum:
-            case K::RawF64: case K::TruncKey: case K::LoadBfly:
+            case K::RawF64: case K::TruncKey: case K::LoadBfly: case K::EnvHop:
                 break;                                          // nothing that can collect
             default:
                 fresh.clear();
@@ -8880,7 +9008,7 @@ inline void Emitter::emit_barrier_filter(Reg o, Reg v, Label& back) {
     a_.bind(call);
 }
 
-inline void Emitter::emit_env_barrier_check(int32_t val_node, Reg v) {
+inline void Emitter::emit_env_barrier_check(int32_t val_node, Reg v, bool fresh) {
     const Node& vn = g_.n[val_node];
     if (vn.op == K::BoxF64 || vn.op == K::BoxBool) return;
     if (vn.op == K::ConstTagged) {
@@ -8890,6 +9018,28 @@ inline void Emitter::emit_env_barrier_check(int32_t val_node, Reg v) {
     }
     Label& cold = new_label();
     Label& back = new_label();
+    if (fresh) {
+        // An environment this unit has just made (compute_fresh_stores): unmarked, so nothing to record unless a major cycle is open.
+        a_.mov_imm64(R11, reinterpret_cast<uint64_t>(Collector::majors_open_addr()));
+        a_.cmp32_mem_imm(mem(R11), 0);
+        a_.jcc(CC_NE, cold);
+        a_.bind(back);
+        cold_.push_back([this, v, &cold, &back]() {
+            a_.bind(cold);
+            a_.push(RAX);          // the environment
+            a_.push(v);
+            int32_t bytes;
+            save_live(bytes);
+            a_.mov_load(abi::A1, mem(RSP, bytes));
+            a_.mov_load(abi::A0, mem(RSP, bytes + kPushBytes));
+            call_c(reinterpret_cast<const void*>(&helper_barrier_env));
+            restore_live(bytes);
+            a_.pop(v);
+            a_.pop(RAX);
+            a_.jmp(back);
+        });
+        return;
+    }
     a_.mov(RCX, v);
     a_.shr_imm(RCX, 48);
     a_.sub32_imm(RCX, 0x7FF4);
@@ -10974,6 +11124,16 @@ inline void Emitter::emit_node(int32_t id) {
         commit_g(id, d);
         return;
     }
+    case K::EnvHop: {
+        Label& dl = deopt_label(n.state);
+        const Reg e = use_g(n.a, RAX);
+        const Reg d = def_g(id, RAX);
+        a_.mov_load(d, mem(e, static_cast<int32_t>(JitEnvLayout::outer())));
+        a_.test(d, d);
+        a_.jcc(CC_E, dl);
+        commit_g(id, d);
+        return;
+    }
     case K::FrameOp: {
         int32_t bytes;
         save_live(bytes, &cur_ls_);
@@ -11403,7 +11563,7 @@ inline void Emitter::emit_node(int32_t id) {
             }
             a_.mov_store(mem(base, disp + static_cast<int32_t>(JitEnvLayout::value())), v);
             if (init_store) a_.mov_store8_imm(mem(base, disp + static_cast<int32_t>(JitEnvLayout::initialized())), 1);
-            emit_env_barrier_check(n.a, v);
+            emit_env_barrier_check(n.a, v, fresh_store(id));
             if (soft_init || soft_store) {
                 a_.bind(done);
                 const uint64_t key = n.imm;
@@ -11891,8 +12051,12 @@ inline void Emitter::emit_node(int32_t id) {
         if (fault_obj_ >= 0) { fault_sites_.push_back({static_cast<uint32_t>(a_.size()), fault_label_}); fault_obj_ = -1; }
         a_.mov_load(RCX, mem(o, static_cast<int32_t>(JitObjectLayout::proto())));
         a_.and_imm(RCX, desc_by_proto_[id] == 2 ? -8 : -16);       // (the flags off; but the descriptor flag, for the shape check before it)
-        a_.mov_imm64(RDX, n.imm);
-        a_.cmp(RCX, RDX);
+        if (n.imm <= 0x7FFFFFFFull) {
+            a_.cmp_imm(RCX, static_cast<int32_t>(n.imm));
+        } else {
+            a_.mov_imm64(RDX, n.imm);
+            a_.cmp(RCX, RDX);
+        }
         a_.jcc(CC_NE, dl);
         return;
     }
@@ -12911,7 +13075,7 @@ inline bool leaf_graph(const Graph& g, uint8_t& regs) {
             case K::Truthy: case K::TruthyF: case K::NotTdz: case K::StoreReg: case K::StoreAcc: case K::CheckObj: case K::CheckShape: case K::LoadSlot: case K::LoadBfly:
             case K::CheckDense: case K::ToIndex: case K::LoadElem: case K::ArrayLen: case K::LoadThis: case K::NonNegI32: case K::CheckFn: case K::CheckProto:
             case K::CheckEpoch: case K::LoadHolder: case K::LoadPoly: case K::LoadProtoPoly: case K::CheckNotNullish: case K::IsFn: case K::IsNum: case K::Trap: case K::CheckBits: case K::CheckKey: case K::MathF: case K::RawF64: case K::TruncKey:
-            case K::IsNullish: case K::LoadTyped: case K::AddI: case K::SubI: case K::MulI: case K::CheckI32: case K::CmpI: case K::CheckTyped: case K::TypedData:
+            case K::IsNullish: case K::LoadTyped: case K::AddI: case K::SubI: case K::MulI: case K::CheckI32: case K::CmpI: case K::CheckTyped: case K::TypedData: case K::EnvHop:
                 break;
             default:
                 return false;

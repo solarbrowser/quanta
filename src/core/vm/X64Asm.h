@@ -215,6 +215,19 @@ public:
     // Full 128-bit moves, for saving the callee-saved xmm registers of the Microsoft convention.
     void movups_load(Xmm d, Mem m) { rex_rm(false, static_cast<Reg>(d), m); byte(0x0F); byte(0x10); modrm_mem(static_cast<Reg>(d), m); }
     void movups_store(Mem m, Xmm s) { rex_rm(false, static_cast<Reg>(s), m); byte(0x0F); byte(0x11); modrm_mem(static_cast<Reg>(s), m); }
+    // vmovdqu ymm, m256 and m256, ymm (AVX: VEX.256.F3.0F 6F / 7F): 32 bytes at a time. Follow a run of them with vzeroupper, or the SSE code after pays for the
+    // upper halves.
+    void vmovdqu_load(Xmm d, Mem m) { vex256_f3_0f(static_cast<Reg>(d), m, 0x6F); }
+    void vmovdqu_store(Mem m, Xmm s) { vex256_f3_0f(static_cast<Reg>(s), m, 0x7F); }
+    void vzeroupper() { byte(0xC5); byte(0xF8); byte(0x77); }
+    void vex256_f3_0f(Reg reg, const Mem& m, uint8_t op) {
+        const int r = (reg >> 3) & 1, x = m.index >= 0 ? (m.index >> 3) & 1 : 0, b = (m.base >> 3) & 1;
+        byte(0xC4);
+        byte(static_cast<uint8_t>(((r ^ 1) << 7) | ((x ^ 1) << 6) | ((b ^ 1) << 5) | 0x01));
+        byte(0x7E);      // W0, vvvv unused (1111), L 256, pp F3
+        byte(op);
+        modrm_mem(reg, m);
+    }
     void movsd_load(Xmm d, Mem m) { byte(0xF2); rex_rm(false, static_cast<Reg>(d), m); byte(0x0F); byte(0x10); modrm_mem(static_cast<Reg>(d), m); }
     void movss_load(Xmm d, Mem m) { byte(0xF3); rex_rm(false, static_cast<Reg>(d), m); byte(0x0F); byte(0x10); modrm_mem(static_cast<Reg>(d), m); }
     void movss_store(Mem m, Xmm s) { byte(0xF3); rex_rm(false, static_cast<Reg>(s), m); byte(0x0F); byte(0x11); modrm_mem(static_cast<Reg>(s), m); }
