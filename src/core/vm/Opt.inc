@@ -8508,13 +8508,30 @@ private:
         if (config().alloc_prefetch) a_.prefetcht0(mem(RAX, 256));
 #endif
     }
+#ifndef QUANTA_JIT_ARCH_A64
+    // Whether the processor has AVX and the system saves its registers (CPUID leaf 1: AVX and OSXSAVE; XCR0: the SSE and AVX state). Asked with CPUID itself:
+    // __builtin_cpu_supports needs the compiler's runtime library, which a Windows link with lld-link does not bring (__cpu_model).
+    static bool cpu_has_avx() {
+#if defined(_MSC_VER) && !defined(__clang__)
+        return false;       // (no GNU inline assembly: the copy is made 8 bytes at a time)
+#else
+        unsigned a = 1, b = 0, c = 0, d = 0;
+        __asm__ volatile("cpuid" : "+a"(a), "=b"(b), "+c"(c), "=d"(d));
+        if (!(c & (1u << 27)) || !(c & (1u << 28))) return false;
+        unsigned lo = 0, hi = 0;
+        __asm__ volatile("xgetbv" : "=a"(lo), "=d"(hi) : "c"(0));
+        (void)hi;
+        return (lo & 6) == 6;
+#endif
+    }
+#endif
     // `words` words from the address in R11 to the cell in RAX. Uses RCX and RDX (XMM15 on x86-64).
     void emit_copy_words(size_t words) {
         auto D = [](size_t v) { return static_cast<int32_t>(v); };
         size_t i = 0;
 #ifndef QUANTA_JIT_ARCH_A64
         // A large image (an environment's is hundreds of bytes) 32 bytes at a time, where the machine has AVX.
-        static const bool avx = [] { const char* e = std::getenv("QUANTA_OPT_AVX_COPY"); return (!e || e[0] != '0') && __builtin_cpu_supports("avx"); }();
+        static const bool avx = [] { const char* e = std::getenv("QUANTA_OPT_AVX_COPY"); return (!e || e[0] != '0') && cpu_has_avx(); }();
         if (avx && words >= 12) {
             for (; i + 4 <= words; i += 4) {
                 a_.vmovdqu_load(XMM15, mem(R11, D(i * 8)));
