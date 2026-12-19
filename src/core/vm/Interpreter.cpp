@@ -4822,8 +4822,14 @@ QUANTA_HANDLER Value h_CheckObjectCoercibleFast(HANDLER_PARAMS) {
 
 // A chunk whose closures share its lookup cache (shared_lookups) keeps only the global object's entries there: a binding of a scope is a different
 // one for each closure. A frame reading through the shared cache that finds one caches nothing, and the chunk's later closures keep caches of their own.
+#ifdef QUANTA_JIT_PLATFORM_OK
+namespace jit { void forget_code_ways(const BytecodeChunk* chunk) noexcept; }
+#endif
 [[gnu::always_inline]] inline bool shared_slot_refused(const BytecodeChunk& chunk, const BytecodeChunk::LookupCacheEntry* data) {
     if (__builtin_expect(!chunk.shared_lookups, 1) || data != chunk.lookup_cache.data()) return false;
+#ifdef QUANTA_JIT_PLATFORM_OK
+    if (!chunk.uses_lookup_cache) jit::forget_code_ways(&chunk);
+#endif
     chunk.uses_lookup_cache = true;
     return true;
 }

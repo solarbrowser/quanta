@@ -3080,6 +3080,20 @@ inline thread_local std::unordered_map<uint64_t, std::unique_ptr<NativeThunk>> g
 struct NativeThunkFront { uint64_t key; NativeThunk* nt; };
 inline thread_local NativeThunkFront g_native_thunk_front[256] = {};
 inline void native_thunk_front_clear() noexcept { for (auto& e : g_native_thunk_front) e = {0, nullptr}; }
+// A chunk whose closures stopped sharing their caches (shared_slot_refused): an entry the call sites found for its code is no longer every closure's, so the code ways that name it go.
+void forget_code_ways(const BytecodeChunk* chunk) noexcept {
+    for (auto& [key, nt] : g_native_thunks) {
+        if (!nt) continue;
+        std::erase_if(nt->ics, [chunk](const std::pair<JitCallIC*, int>& pr) {
+            auto [ic, w] = pr;
+            if (w < JitCallIC::kWays || ic->code_chunk[w - JitCallIC::kWays] != chunk) return false;
+            ic->fn_bits[w] = 0;
+            ic->entry[w] = nullptr;
+            ic->code_chunk[w - JitCallIC::kWays] = nullptr;
+            return true;
+        });
+    }
+}
 inline void forget_pending_thunk_compile(const BytecodeChunk* chunk);
 inline NativeThunkFront& native_thunk_front_slot(uint64_t key) noexcept { return g_native_thunk_front[((key >> 4) ^ (key >> 12)) & 255]; }
 inline NativeThunk* native_thunk_make(Frame& caller, Function* fn, const Value& this_value, const Value* argv, uint32_t argc, bool construct);

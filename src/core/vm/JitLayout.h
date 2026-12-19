@@ -135,9 +135,14 @@ static_assert(sizeof(JitIC) == 64, "generated code scales an IC index by 64");
 // The cache of one call site of generated code (K::CallFn): the callee it last found a native entry for (the Value's bits) and that entry. Filled by helper_call_fn.
 struct JitCallIC {
     static constexpr int kWays = 8;
-    uint64_t fn_bits[kWays] = {};     // the callees it has found a native entry for (the Values' bits; 0 for none)
-    void* entry[kWays] = {};
+    // Ways kWays and on name a callee by its code (its FunctionExecutable's address) instead of its identity: the closures a function makes at every call share
+    // one entry when the entry stands on the code alone (helper_call_fn's thunk key is the executable). The cold side of a call compares them.
+    static constexpr int kCodeWays = 4;
+    uint64_t fn_bits[kWays + kCodeWays] = {};     // the callees it has found a native entry for (the Values' bits; 0 for none), then the code ways' executables
+    void* entry[kWays + kCodeWays] = {};
+    const void* code_chunk[kCodeWays] = {};       // a code way's bytecode chunk (jit::forget_code_ways empties the ways of a chunk whose entry comes to need the closure)
     uint32_t any = 0;                 // nonzero once a way is bound: a site that never found a native entry skips the compares
+    uint32_t code_any = 0;            // nonzero once a code way is bound
 };
 
 struct JitCode {
