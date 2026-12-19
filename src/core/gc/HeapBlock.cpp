@@ -95,7 +95,14 @@ bool HeapBlock::carve_run(uint32_t max, uint32_t& s, uint32_t& e) {
         // The run goes on while the slots are free: below the bump cursor by their bits, and from it, to the end of the block.
         uint32_t end = s + 1;
         const uint32_t cap = s + max < h_.capacity ? s + max : h_.capacity;
-        while (end < cap && end < h_.bump_cursor && !((h_.bm[end / 64].alloc >> (end % 64)) & 1)) end++;
+        // (A word of the bitmap at a time: the next allocated slot after the run's start is where it ends.)
+        const uint32_t lim = cap < h_.bump_cursor ? cap : h_.bump_cursor;
+        while (end < lim) {
+            const uint64_t alloc = h_.bm[end / 64].alloc >> (end % 64);
+            if (alloc) { end += static_cast<uint32_t>(__builtin_ctzll(alloc)); if (end > lim) end = lim; break; }
+            end = (end / 64 + 1) * 64;
+            if (end > lim) end = lim;
+        }
         if (end == h_.bump_cursor) end = cap;
         e = end;
         return true;
