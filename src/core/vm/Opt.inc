@@ -146,6 +146,8 @@ enum class K : uint8_t {
                           // not a number read as a NaN or +Infinity (all ones in the exponent): equal to no whole number
     TruncKey,             // F64 a -> I32: truncated, unchecked (whatever the machine answers for a fraction, a NaN or out of range: only a compare against a
                           // whole number may use it, through I32ToF64)
+    StorePoly,            // Ptr a, Tagged b: the store of b to the property store_polys[aux] names, by a's shape: into an own slot, or adding it along a transition
+                          // (deopt for any other shape, an object with descriptors, a prototype, one not extensible, or one whose cell has no room)
 };
 
 struct Node {
@@ -239,6 +241,8 @@ struct Func {
     uint32_t params = 0;
     uint32_t argc = 0;                   // how many arguments the call passes (what `arguments.length` is here)
     int32_t args_var = -1;               // a body that passes its own arguments on (`f.apply(this, arguments)`): the first of argc variables holding them
+    bool needs_argarr = false;           // a body that reads `arguments[i]` (Op::LdaArgAt): its arguments are also put in an array at the call (argarr)
+    int32_t argarr = -1;                 // ... that array's node
     std::vector<std::pair<uint32_t, Function*>> cand;   // call pc -> what the feedback says it calls (and the tier may inline)
     std::vector<std::pair<uint32_t, int32_t>> sites;          // call pc -> the inlined instance
     struct PolySite {                                         // a call with several callees, told apart by identity checks
@@ -301,6 +305,10 @@ struct Graph {
     // (kind 0 a slot of a holder, 1 a value the site has cached, 2 absent: undefined, 3 the function a holder's slot has now: a constant under the proto epoch).
     struct ProtoPoly { uint8_t n = 0; uint64_t word[4] = {}; uint64_t proto[4] = {}; uint8_t kind[4] = {}; uint64_t holder[4] = {}; uint32_t slot[4] = {}; uint64_t value[4] = {}; };
     std::vector<ProtoPoly> proto_polys;
+    // A named store of a few receiver shapes (K::StorePoly): for each, the shape word, and either the own slot (kind 0) or the transition (kind 1: the
+    // prototype the object must have, the shape it goes to and its slot count, the new property's slot being the last).
+    struct StorePolyDesc { uint8_t n = 0; uint64_t word[4] = {}; uint8_t kind[4] = {}; uint32_t slot[4] = {}; uint64_t proto[4] = {}; uint64_t to[4] = {}; };
+    std::vector<StorePolyDesc> store_polys;
     struct KeyBytes { uint32_t len; uint64_t q1, q2; };
     std::vector<KeyBytes> keys;          // the keys CheckKey compares with
     std::vector<State> states;
@@ -337,7 +345,7 @@ struct Graph {
 
 inline const char* kname(K k) {
     static const char* names[] = {
-        "ConstTagged", "ConstF64", "ConstBool", "ConstI32", "LoadReg", "LoadAcc", "Phi", "ToNum", "ToTagged", "ToBool", "CheckNum", "BoxF64", "BoxBool", "ToI32", "I32ToF64", "U32ToF64", "AddF", "SubF", "MulF", "DivF", "NegF", "AndI", "OrI", "XorI", "ShlI", "SarI", "ShrI", "NotI", "LtF", "GtF", "LeF", "GeF", "EqF", "NeF", "EqTag", "NeTag", "NotBool", "Truthy", "TruthyF", "NotTdz", "StoreReg", "StoreAcc", "Step", "StepExit", "Poll", "CheckObj", "CheckShape", "LoadSlot", "StoreSlot", "CheckDense", "ToIndex", "LoadElem", "StoreElem", "ArrayLen", "ModF", "LoadThis", "LoadEnv", "StoreEnv", "NonNegI32", "CheckFn", "CheckProto", "CheckEpoch", "LoadHolder", "LoadPoly", "CheckNotNullish", "IsFn", "Trap", "CheckBits", "MathF", "CallNative", "NewLiteral", "NewObject", "IsNullish", "LoadLookup", "LoadTyped", "StoreTyped", "Rt", "CallFn", "AddI", "SubI", "MulI", "CheckI32", "CmpI", "NewArray", "LoadProtoPoly", "CheckDenseSt", "NewArrayConst", "DefineElem", "CheckLookupRes", "StoreLookup", "CheckPlainElems", "LoadElemPlain", "StoreElemPlain", "StoreTrans", "NewEnv", "NewClosure", "NewBlockEnv", "AdvanceEnv", "EnvOuter", "IterElem", "IsIterDone", "LoadEnvName", "InitEnvName", "StoreEnvName", "IsNum", "CheckIterArray", "FnEnv", "FrameOp", "CheckKey", "CheckTyped", "TypedData", "RawF64", "TruncKey"};
+        "ConstTagged", "ConstF64", "ConstBool", "ConstI32", "LoadReg", "LoadAcc", "Phi", "ToNum", "ToTagged", "ToBool", "CheckNum", "BoxF64", "BoxBool", "ToI32", "I32ToF64", "U32ToF64", "AddF", "SubF", "MulF", "DivF", "NegF", "AndI", "OrI", "XorI", "ShlI", "SarI", "ShrI", "NotI", "LtF", "GtF", "LeF", "GeF", "EqF", "NeF", "EqTag", "NeTag", "NotBool", "Truthy", "TruthyF", "NotTdz", "StoreReg", "StoreAcc", "Step", "StepExit", "Poll", "CheckObj", "CheckShape", "LoadSlot", "StoreSlot", "CheckDense", "ToIndex", "LoadElem", "StoreElem", "ArrayLen", "ModF", "LoadThis", "LoadEnv", "StoreEnv", "NonNegI32", "CheckFn", "CheckProto", "CheckEpoch", "LoadHolder", "LoadPoly", "CheckNotNullish", "IsFn", "Trap", "CheckBits", "MathF", "CallNative", "NewLiteral", "NewObject", "IsNullish", "LoadLookup", "LoadTyped", "StoreTyped", "Rt", "CallFn", "AddI", "SubI", "MulI", "CheckI32", "CmpI", "NewArray", "LoadProtoPoly", "CheckDenseSt", "NewArrayConst", "DefineElem", "CheckLookupRes", "StoreLookup", "CheckPlainElems", "LoadElemPlain", "StoreElemPlain", "StoreTrans", "NewEnv", "NewClosure", "NewBlockEnv", "AdvanceEnv", "EnvOuter", "IterElem", "IsIterDone", "LoadEnvName", "InitEnvName", "StoreEnvName", "IsNum", "CheckIterArray", "FnEnv", "FrameOp", "CheckKey", "CheckTyped", "TypedData", "RawF64", "TruncKey", "StorePoly"};
     return names[static_cast<int>(k)];
 }
 inline const char* rname(Rep r) {
@@ -351,7 +359,7 @@ inline bool is_pure_removable(K k) {
     case K::StoreSlot: case K::StoreElem: case K::CheckObj: case K::CheckShape: case K::CheckDense:
     case K::ToIndex: case K::LoadElem: case K::LoadThis: case K::LoadEnv: case K::StoreEnv: case K::NonNegI32: case K::CheckFn: case K::CheckProto: case K::CheckEpoch: case K::Trap: case K::CheckNotNullish:
     case K::CallNative: case K::CheckBits: case K::CheckKey: case K::CallFn: case K::Rt: case K::LoadTyped: case K::StoreTyped: case K::CheckI32: case K::DefineElem: case K::CheckDenseSt: case K::CheckTyped:
-    case K::CheckLookupRes: case K::StoreLookup: case K::CheckPlainElems: case K::LoadElemPlain: case K::StoreElemPlain: case K::StoreTrans: case K::IterElem: case K::CheckIterArray: case K::LoadEnvName: case K::InitEnvName: case K::StoreEnvName: case K::FrameOp:
+    case K::CheckLookupRes: case K::StoreLookup: case K::CheckPlainElems: case K::LoadElemPlain: case K::StoreElemPlain: case K::StoreTrans: case K::StorePoly: case K::IterElem: case K::CheckIterArray: case K::LoadEnvName: case K::InitEnvName: case K::StoreEnvName: case K::FrameOp:
         return false;
     default: return true;
     }
@@ -420,7 +428,7 @@ inline const KeyIcLayout& keyic_layout() noexcept {
     }();
     return l;
 }
-constexpr uint32_t kRtBinary = 0, kRtTypeof = 1, kRtGetNamed = 2, kRtSetNamed = 3, kRtGetSuper = 4, kRtGetKeyed = 5, kRtRegExp = 6, kRtNewObject = 7, kRtArgLength = 8, kRtIterClose = 9, kRtSetKeyed = 10, kRtUnary = 11, kRtDefineOwn = 12;
+constexpr uint32_t kRtBinary = 0, kRtTypeof = 1, kRtGetNamed = 2, kRtSetNamed = 3, kRtGetSuper = 4, kRtGetKeyed = 5, kRtRegExp = 6, kRtNewObject = 7, kRtArgLength = 8, kRtIterClose = 9, kRtSetKeyed = 10, kRtUnary = 11, kRtDefineOwn = 12, kRtSetFnName = 13;
 constexpr uint64_t kStatusFinished = 0, kStatusRethrow = 1, kStatusResume = 2, kStatusDeopt = 3;
 constexpr uint64_t kStatusThrew = 4;      // (a native unit) it finished with an exception pending in the context
 
@@ -474,6 +482,7 @@ struct Config {
     bool strict_any = true;            // QUANTA_OPT_STRICT_ANY=0: `===` assumes numbers unless one side is undefined, null or a boolean
     bool inline_charcode = true;       // QUANTA_OPT_CHARCODE=0: s.charCodeAt(i) always calls the helper
     bool inline_pushpop = true;        // QUANTA_OPT_PUSHPOP=0: a.push(x) and a.pop() always call the helper
+    bool inline_array_const = true;    // QUANTA_OPT_ARRAY_CONST=0: an array literal of constants always calls helper_new_array_const
     bool isfn_consts = true;           // QUANTA_OPT_ISFN_CONSTS=0: the callee test of a method read by receiver shape always looks at the function
     bool fuse_not = true;              // QUANTA_OPT_FUSENOT=0: a branch on the not of a comparison tests the not's value
     bool direct_slots = true;          // QUANTA_OPT_DIRECTSLOT=0: a slot is always read through the butterfly pointer
@@ -499,6 +508,7 @@ struct Config {
     bool proto_poly = true;           // QUANTA_OPT_PROTOPOLY=0: a method read of several receiver shapes goes through the runtime
     bool unwrap_call = true;          // QUANTA_OPT_UNWRAPCALL=0: a call of Function.prototype.call known to the unit is made to call itself
     bool set_transition_rt = true;    // QUANTA_OPT_SETRT=0: a store site that adds and overwrites is compiled on its first entry
+    bool store_poly = true;           // QUANTA_OPT_STOREPOLY=0: a store site of several shapes, or one that adds the property, goes through the runtime
     bool leaf = true;                 // QUANTA_OPT_LEAF=0: a unit that only reads is entered like any other
     bool gctor = true;                // QUANTA_OPT_GCTOR=0: a constructor of no plan is not inlined
     bool mixed_strict = true;         // QUANTA_OPT_MIXSTRICT=0: a callee of the other strictness (a class method called from sloppy code) is not inlined
@@ -599,6 +609,7 @@ inline void config_init() {
         if (const char* e = std::getenv("QUANTA_OPT_PROTOPOLY")) c.proto_poly = e[0] && e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_UNWRAPCALL")) c.unwrap_call = e[0] && e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_SETRT")) c.set_transition_rt = e[0] && e[0] != '0';
+        if (const char* e = std::getenv("QUANTA_OPT_STOREPOLY")) c.store_poly = e[0] && e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_MIXSTRICT")) c.mixed_strict = e[0] && e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_LEAF")) c.leaf = e[0] && e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_DEOPT_RATIO")) c.deopt_ratio = static_cast<uint32_t>(std::atoi(e));
@@ -611,6 +622,7 @@ inline void config_init() {
         if (const char* e = std::getenv("QUANTA_OPT_THUNK_INSNS")) c.thunk_insns = static_cast<uint32_t>(std::atoi(e));
         if (const char* e = std::getenv("QUANTA_OPT_CHARCODE")) c.inline_charcode = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_PUSHPOP")) c.inline_pushpop = std::atoi(e) != 0;
+        if (const char* e = std::getenv("QUANTA_OPT_ARRAY_CONST")) c.inline_array_const = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_ISFN_CONSTS")) c.isfn_consts = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_FUSENOT")) c.fuse_not = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_DIRECTSLOT")) c.direct_slots = std::atoi(e) != 0;
@@ -2220,6 +2232,38 @@ inline bool Builder::translate_fast(const Insn& in, bool& ended) {
             }
         }
         const FeedbackBody& fb = F().chunk->feedback[fbi].read();
+        if (config().store_poly && !fb.mega && !fb.transition_mega && (fb.transition_count > 0 || fb.count >= 2) && fb.count + fb.transition_count <= 4 &&
+            object_value(value(rcv))) {
+            // A store of a few receiver shapes (an object that has the property, or one it is added to along a learned transition), each by its own shape word
+            // (K::StorePoly). Only ordinary objects: a function's or an array's header is other.
+            Graph::StorePolyDesc sp;
+            bool plain = true;
+            const uint64_t ord = static_cast<uint64_t>(Object::ObjectType::Ordinary);
+            for (uint8_t k = 0; k < fb.count && plain; k++) {
+                const auto& e = fb.entries[k];
+                if (e.is_accessor || (e.word & FeedbackBody::Entry::kSlow) || (e.word & FeedbackBody::Entry::kTypeBits) != ord) { plain = false; break; }
+                sp.word[sp.n] = e.word; sp.kind[sp.n] = 0; sp.slot[sp.n] = e.slot_index; sp.n++;
+            }
+            uint64_t epoch = 0;
+            for (uint8_t k = 0; k < fb.transition_count && plain; k++) {
+                const auto& te = fb.transitions[k];
+                const uint32_t nc = te.to_shape ? te.to_shape->slot_count() : 0;
+                if (!te.from_shape || !te.to_shape || !te.prototype || nc < 1 || nc > 64 || te.proto_epoch != Object::proto_epoch()) { plain = false; break; }
+                epoch = te.proto_epoch;
+                sp.word[sp.n] = (reinterpret_cast<uint64_t>(te.from_shape) & ~JitObjectLayout::kShapeTypeMask) | ord;
+                sp.kind[sp.n] = 1; sp.slot[sp.n] = nc;
+                sp.proto[sp.n] = reinterpret_cast<uint64_t>(te.prototype);
+                sp.to[sp.n] = reinterpret_cast<uint64_t>(te.to_shape) & ~JitObjectLayout::kShapeTypeMask;
+                sp.n++;
+            }
+            if (plain && sp.n >= 1) {
+                const int32_t obj = guarded(K::CheckObj, Rep::Ptr, tagged(value(rcv)));
+                if (fb.transition_count) epoch_guard(0, epoch);
+                g_.store_polys.push_back(sp);
+                guarded(K::StorePoly, Rep::None, obj, tagged(value(acc())), static_cast<uint32_t>(g_.store_polys.size() - 1));
+                return true;
+            }
+        }
         if (fb.count < 1 || fb.mega || fb.entries[0].is_accessor || (fb.entries[0].word & FeedbackBody::Entry::kSlow)) return false;
         // A site that also adds the property (a constructor's `this.x = ...` sees both: an object that has it, and a new one) would leave the unit for every object
         // of the other kind; the runtime's store does both.
@@ -2520,6 +2564,14 @@ inline bool Builder::translate_fast(const Insn& in, bool& ended) {
             g_.b[cb_].term.kind = T::Bail;
             ended = true;
         }
+        return true;
+    }
+    case Op::LdaArgAt: {
+        if (cf_ == 0 || F().argarr < 0 || !numeric_value(value(acc()))) return false;
+        const int32_t idx = guarded(K::ToIndex, Rep::I32, num(value(acc())));
+        const int32_t obj = guarded(K::CheckObj, Rep::Ptr, F().argarr);
+        guarded(K::CheckDense, Rep::None, obj);
+        set(acc(), guarded(K::LoadElem, Rep::Tagged, obj, idx));
         return true;
     }
     case Op::LdaFrameArgsMarker: {
@@ -3003,6 +3055,19 @@ inline bool Builder::generic_op(const Insn& in) {
         const auto* ic = F().chunk->ic_feedback.get();
         if (!(config().rt_mask & 2) || !ic || ti >= ic->literal_templates.size()) return false;
         set(acc(), runtime(-1, -1, kRtNewObject, ic->literal_templates[ti].count));
+        return true;
+    }
+    case Op::SetFunctionNameIfUnnamed: {
+        // `f = function () {}`: the closure takes the binding's name when it has none of its own (helper_rt_setfnname, as the handler does).
+        const uint32_t nidx = read_u16(code, pc + 1);
+        static const bool off = std::getenv("QUANTA_OPT_NO_SETFNNAME") != nullptr;
+        if (off || nidx >= F().chunk->names.size()) return false;
+        auto d = std::make_unique<JitCode::OptUnit::RtDesc>();
+        d->name = F().chunk->names[nidx];
+        d->pc = root_pc;
+        JitCode::OptUnit::RtDesc* dp = d.get();
+        g_.rtdescs.push_back(std::move(d));
+        set(acc(), runtime(tagged(value(acc())), -1, kRtSetFnName, reinterpret_cast<uint64_t>(dp)));
         return true;
     }
     case Op::DefineOwn: {
@@ -3698,15 +3763,18 @@ inline int32_t Builder::make_instance(int32_t fi, const Insn& call, Function* ta
     }
     // A body that reads its arguments at all (passes them on, or asks `arguments.length`) keeps them: a deoptimization inside it rebuilds its frame, and the
     // interpreter answers both from the frame's arguments. One that cannot keep them is not inlined (rebuilt without them, it would see none).
-    bool keep_args = false;
+    bool keep_args = false, argat_body = false;
     {
-        bool marker = false, arglen = false;
+        bool marker = false, arglen = false, argat = false;
+        static const bool argat_off = std::getenv("QUANTA_OPT_NO_ARGAT") != nullptr;
         for (uint32_t at = 0; at < c.code.size(); at += 1 + static_cast<uint32_t>(op_operand_bytes(static_cast<Op>(c.code[at])))) {
             const Op o = static_cast<Op>(c.code[at]);
             if (o == Op::LdaFrameArgsMarker) marker = true;
             else if (o == Op::LdaArgLength) arglen = true;
+            else if (o == Op::LdaArgAt && !argat_off) argat = true;
         }
-        if (marker || arglen) {
+        argat_body = argat;
+        if (marker || arglen || argat) {
             const bool can_keep = call_argc <= 8 && (!is_ctor || generic) && (!marker || (config().inline_apply && !g_.native_thunk));
             if (!can_keep) return -1;
             keep_args = true;
@@ -3735,6 +3803,7 @@ inline int32_t Builder::make_instance(int32_t fi, const Insn& call, Function* ta
     if (env_callee) f.env_var = static_cast<int32_t>(f.acc_var + 3);
     if (env_callee || block_callee) f.cur_env_var = static_cast<int32_t>(f.acc_var + 4);
     if (keep_args) f.args_var = static_cast<int32_t>(f.var_base + nregs + nextra);
+    f.needs_argarr = keep_args && argat_body;
     f.argc = call_argc;
     f.call_pc = call.pc;
     f.call_len = call.len;
@@ -3961,7 +4030,7 @@ inline bool Builder::inline_define(const Insn& in, int32_t ci, int32_t fv_in, bo
         if (C.fnp) {
             // (the bare object new_construct_object makes: room for the hint rounded to even, in its cell, which is what the template the first `new` leaves is)
             const uint32_t hint = C.fnp->get_construct_slot_hint();
-            const uint32_t room = (hint + 1) & ~1u;
+            const uint32_t room = C.fnp->construct_room(hint);
             if (hint <= 12 && room > 0) pd->guess_bytes = static_cast<uint32_t>(sizeof(Object) + sizeof(ButterflyCore) + room * sizeof(Value));
         }
         JitCode::OptUnit::NewDesc* plain_desc = pd.get();
@@ -3981,7 +4050,7 @@ inline bool Builder::inline_define(const Insn& in, int32_t ci, int32_t fv_in, bo
         if (plan.desc && C.fnp) {
             // (new_construct_object makes the cell with room for the hint, rounded to even, and the template is that cell when the plan's slots fit in it)
             const uint32_t hint = C.fnp->get_construct_slot_hint();
-            const uint32_t room = (hint + 1) & ~1u;
+            const uint32_t room = C.fnp->construct_room(hint);
             if (hint <= 12 && room >= plan.desc->nslots) plan.desc->guess_bytes = static_cast<uint32_t>(sizeof(Object) + sizeof(ButterflyCore) + room * sizeof(Value));
         }
         thisv = guarded(K::NewObject, Rep::Tagged, fv, -1, 0, reinterpret_cast<uint64_t>(plan.desc));
@@ -4004,6 +4073,12 @@ inline bool Builder::inline_define(const Insn& in, int32_t ci, int32_t fv_in, bo
     if (C.args_var >= 0) {
         if (C.argc != argc) return false;
         for (uint32_t i = 0; i < argc; i++) set(static_cast<uint32_t>(C.args_var) + i, value(start + i));
+        if (C.needs_argarr) {
+            // `arguments[i]` of the callee: its arguments in an array of their own, made here (Op::LdaArgAt reads it, and leaves the unit for an index it does not have).
+            const int32_t arr = guarded(K::NewArray, Rep::Tagged, -1, -1, argc);
+            for (uint32_t i = 0; i < argc; i++) guarded(K::DefineElem, Rep::None, arr, tagged(value(start + i)), i);
+            g_.funcs[ci].argarr = arr;
+        }
     }
     set(C.acc_var, undef);
     set(static_cast<uint32_t>(C.this_var), thisv);
@@ -4773,6 +4848,7 @@ inline void Builder::hoist_invariants() {
                 case K::StoreEnv: case K::NewBlockEnv: case K::AdvanceEnv: env_store = true; break;      // (a new block environment answers the next read with other bindings)
                 case K::StoreLookup: env_store = true; slot_store = true; if (nd.imm2) lookup_names.push_back(nd.imm2); else named_store = true; break;
                 case K::StoreSlot: case K::StoreTrans: slot_store = true; named_store = true; break;
+                case K::StorePoly: slot_store = true; named_store = true; opaque = true; break;      // (it can change the shape of an object the loop checks)
                 case K::StoreEnvName: case K::InitEnvName: env_store = true; named_store = true; break;
                 case K::LoadEnvName: case K::IterElem: case K::Trap: named_store = true; break;
                 case K::StoreElem: case K::StoreTyped: case K::DefineElem: elem_store = true; break;
@@ -5660,19 +5736,19 @@ inline void Builder::cse() {
         return op == K::Step || op == K::StoreEnv || op == K::StoreEnvName || op == K::InitEnvName || op == K::NewBlockEnv || op == K::AdvanceEnv || op == K::StoreLookup || op == K::CallNative || op == K::CallFn || op == K::Rt || op == K::FrameOp || op == K::LoadElemPlain || op == K::StoreElemPlain;
     };
     auto breaks_guards = [](K op) {   // what can change an object's shape, density or prototype
-        return op == K::Step || op == K::CallNative || op == K::CallFn || op == K::Rt || op == K::FrameOp || op == K::LoadElemPlain || op == K::StoreElemPlain;
+        return op == K::Step || op == K::StorePoly || op == K::CallNative || op == K::CallFn || op == K::Rt || op == K::FrameOp || op == K::LoadElemPlain || op == K::StoreElemPlain;
     };
     auto breaks_globals = [](K op) {   // what can write a named property of the global object or its descriptor
-        return op == K::Step || op == K::StoreSlot || op == K::StoreTrans || op == K::StoreElemPlain || op == K::StoreEnv || op == K::StoreLookup ||
+        return op == K::Step || op == K::StoreSlot || op == K::StoreTrans || op == K::StorePoly || op == K::StoreElemPlain || op == K::StoreEnv || op == K::StoreLookup ||
                op == K::CallNative || op == K::CallFn || op == K::Rt || op == K::FrameOp || op == K::LoadElemPlain ||
                op == K::StoreEnvName || op == K::InitEnvName || op == K::LoadEnvName || op == K::IterElem || op == K::Trap;
     };
     auto breaks_epochs = [&](K op) {   // what can move the prototype or descriptor epoch
-        return breaks_guards(op) || op == K::StoreElem || op == K::StoreTrans || op == K::DefineElem || op == K::StoreLookup || op == K::StoreEnvName || op == K::InitEnvName ||
+        return breaks_guards(op) || op == K::StoreElem || op == K::StoreTrans || op == K::StorePoly || op == K::DefineElem || op == K::StoreLookup || op == K::StoreEnvName || op == K::InitEnvName ||
                op == K::NewObject || op == K::NewLiteral || op == K::NewArray || op == K::NewArrayConst || op == K::Trap || op == K::IterElem || op == K::LoadEnvName;
     };
     auto breaks_memory = [](K op) {
-        return op == K::Step || op == K::StoreSlot || op == K::StoreTrans || op == K::StoreElem || op == K::StoreElemPlain || op == K::StoreEnv || op == K::StoreLookup || op == K::StoreReg || op == K::StoreAcc ||
+        return op == K::Step || op == K::StoreSlot || op == K::StoreTrans || op == K::StorePoly || op == K::StoreElem || op == K::StoreElemPlain || op == K::StoreEnv || op == K::StoreLookup || op == K::StoreReg || op == K::StoreAcc ||
                op == K::CallNative || op == K::CallFn || op == K::Rt || op == K::FrameOp || op == K::LoadElemPlain || op == K::StoreTyped || op == K::DefineElem;
     };
     // What each block can break (bit 0 memory, 1 bindings, 2 guards, 3 globals): a block where paths meet again keeps what its dominator knew of every
@@ -5772,7 +5848,7 @@ inline void Builder::cse() {
                 if (it == table.end()) { table.emplace(k, id); fr.added.push_back(k); }
                 if (nd.op == K::CheckShape && nd.aux == 0) note_shape(nd.a, nd.imm, gepoch);
             }
-            if (nd.op == K::StoreTrans) note_shape(nd.a, 0, 0);
+            if (nd.op == K::StoreTrans || nd.op == K::StorePoly) note_shape(nd.a, 0, 0);
             const K eop = effect_op(nd);
             if (breaks_memory(eop)) epoch = next_epoch++;
             if (breaks_bindings(eop)) bepoch = next_epoch++;
@@ -6474,6 +6550,19 @@ inline QUANTA_JIT_ABI uint64_t helper_rt_unary(VM::Frame* f, uint64_t v, uint64_
         }
     });
 }
+// Op::SetFunctionNameIfUnnamed, as h_gen_SetFunctionNameIfUnnamed does it: the value back, named when it is a function with no name.
+inline QUANTA_JIT_ABI uint64_t helper_rt_setfnname(VM::Frame* f, uint64_t v, uint64_t, uint64_t desc) noexcept {
+    const auto* d = reinterpret_cast<const JitCode::OptUnit::RtDesc*>(desc);
+    const Value fv = std::bit_cast<Value>(v);
+    if (!fv.is_function()) return v;
+    Function* fn = fv.as_function();
+    const std::string& cur = fn->get_name();
+    if (!cur.empty() && cur != "<arrow>") return v;
+    return rt_run(f, d->pc, [&](Context&) -> Value {
+        fn->set_name(*d->name);
+        return fv;
+    });
+}
 // Op::DefineOwn of a literal the unit has no final shape for, as h_gen_DefineOwn does it.
 inline QUANTA_JIT_ABI uint64_t helper_rt_defineown(VM::Frame* f, uint64_t obj_bits, uint64_t v, uint64_t desc) noexcept {
     const auto* d = reinterpret_cast<const JitCode::OptUnit::RtDesc*>(desc);
@@ -6855,7 +6944,8 @@ inline const void* const kRtHelpers[] = {reinterpret_cast<const void*>(&helper_r
                                          reinterpret_cast<const void*>(&helper_rt_getsuper), reinterpret_cast<const void*>(&helper_rt_getkeyed),
                                          reinterpret_cast<const void*>(&helper_rt_regexp), reinterpret_cast<const void*>(&helper_rt_newobject), reinterpret_cast<const void*>(&helper_rt_arglength),
                                          reinterpret_cast<const void*>(&helper_rt_iterclose), reinterpret_cast<const void*>(&helper_rt_setkeyed),
-                                         reinterpret_cast<const void*>(&helper_rt_unary), reinterpret_cast<const void*>(&helper_rt_defineown)};
+                                         reinterpret_cast<const void*>(&helper_rt_unary), reinterpret_cast<const void*>(&helper_rt_defineown),
+                                         reinterpret_cast<const void*>(&helper_rt_setfnname)};
 
 // An inlined `new`: the constructor's object, already of the shape its stores would give it. 0 when the constructor's
 // prototype or the fresh object's shape is not what the unit was built for (the caller deoptimizes to run the `new`).
@@ -8143,7 +8233,7 @@ inline void Emitter::compute_fresh_stores() {
                 fresh.clear();                                  // (its allocation may have collected: what was fresh before it is not any more)
                 fresh.push_back(id);
                 break;
-            case K::StoreSlot: case K::StoreTrans: {
+            case K::StoreSlot: case K::StoreTrans: case K::StorePoly: {
                 const int32_t r = root(nd.a);
                 if (r >= 0 && std::find(fresh.begin(), fresh.end(), r) != fresh.end()) fresh_store_[id] = 1;
                 break;
@@ -9879,6 +9969,29 @@ inline void Emitter::emit_node(int32_t id) {
     }
     case K::NewArrayConst: {
         Label& dl = deopt_label(n.state);
+        // A literal of numbers, booleans, null and undefined (nothing a barrier has to hear of) small enough for an image: made in place as `new_array_literal` makes
+        // it, its elements written from the constants, its count set and the array marked dense (every index below the length is there, nothing else is).
+        const auto* cvals = reinterpret_cast<const Value*>(n.imm);
+        bool plain_consts = config().inline_array_const && n.aux >= 1 && n.aux <= ObjectFactory::kInlineArrayMax;
+        for (uint32_t i = 0; plain_consts && i < n.aux; i++)
+            if (!(cvals[i].is_finite_double() || cvals[i].is_boolean() || cvals[i].is_nullish())) plain_consts = false;
+        Label slowc, madec;
+        if (plain_consts && emit_inline_array(n.aux, slowc)) {
+            a_.mov(RCX, RAX);
+            a_.shl_imm(RCX, 16);
+            a_.shr_imm(RCX, 16);
+            a_.mov_load(RDX, mem(RCX, static_cast<int32_t>(JitObjectLayout::butterfly())));
+            for (uint32_t i = 0; i < n.aux; i++) {
+                a_.mov_imm64(R11, std::bit_cast<uint64_t>(cvals[i]));
+                a_.mov_store(mem(RDX, -static_cast<int32_t>((JitObjectLayout::kElementBase + i) * sizeof(Value))), R11);
+            }
+            a_.mov_store32_imm(mem(RDX, -static_cast<int32_t>(JitObjectLayout::kExtrasBack) + static_cast<int32_t>(JitObjectLayout::kElementsLengthOff)), n.aux);
+            a_.mov_load32(R11, mem(RDX, -static_cast<int32_t>(sizeof(Value))));
+            a_.or32_imm(R11, static_cast<int32_t>(JitObjectLayout::kDenseVerifiedBit));
+            a_.mov_store32(mem(RDX, -static_cast<int32_t>(sizeof(Value))), R11);
+            a_.jmp(madec);
+            a_.bind(slowc);
+        }
         int32_t bytes;
         save_live(bytes, &cur_ls_);
         a_.mov_imm64(abi::A0, n.imm);
@@ -9888,6 +10001,7 @@ inline void Emitter::emit_node(int32_t id) {
         restore_live(bytes, &cur_ls_);
         a_.test(RAX, RAX);
         a_.jcc(CC_E, dl);
+        a_.bind(madec);
         const Reg d = def_g(id, RAX);
         if (d != RAX) a_.mov(d, RAX);
         commit_g(id, d);
@@ -11170,6 +11284,46 @@ inline void Emitter::emit_node(int32_t id) {
         a_.mov_imm64(R11, n.imm);
         a_.or_(RCX, R11);
         a_.mov_store(mem(o, static_cast<int32_t>(JitObjectLayout::shape())), RCX);
+        emit_barrier_check(n.b, o, v, false, fresh_store(id));
+        return;
+    }
+    case K::StorePoly: {
+        const Reg o = use_g(n.a, RAX);
+        const Reg v = use_g(n.b, RDX);
+        const Graph::StorePolyDesc& sp = g_.store_polys[n.aux];
+        Label& dl = deopt_label(n.state);
+        Label& done = new_label();
+        a_.mov_load(RCX, mem(o, static_cast<int32_t>(JitObjectLayout::shape())));
+        for (uint8_t k = 0; k < sp.n; k++) {
+            Label& miss = new_label();
+            a_.mov_imm64(R11, sp.word[k]);
+            a_.cmp(RCX, R11);
+            a_.jcc(CC_NE, miss);
+            if (sp.kind[k] == 0) {
+                // An own slot: an object with descriptors of its own, or one somebody inherits from, is the runtime's.
+                a_.test8_mem_imm(mem(o, static_cast<int32_t>(JitObjectLayout::proto())), static_cast<uint8_t>(JitObjectLayout::kHasDescriptors | Object::kUsedAsPrototype));
+                a_.jcc(CC_NE, dl);
+                a_.mov_load(RCX, mem(o, static_cast<int32_t>(JitObjectLayout::butterfly())));
+                a_.mov_store(mem(RCX, static_cast<int32_t>(sp.slot[k] * sizeof(Value))), v);
+            } else {
+                // Adding it: the prototype word (with its flags all clear: extensible, nobody's prototype, no descriptors) is the transition's, and the cell has the room.
+                a_.mov_imm64(R11, sp.proto[k]);
+                a_.cmp_load(R11, mem(o, static_cast<int32_t>(JitObjectLayout::proto())));
+                a_.jcc(CC_NE, dl);
+                a_.mov_load(RCX, mem(o, static_cast<int32_t>(JitObjectLayout::butterfly())));
+                a_.mov_load32(R11, mem(RCX, -static_cast<int32_t>(sizeof(Value))));
+                a_.and32_imm(R11, 0x1FFFFFFF);
+                a_.cmp32_imm(R11, static_cast<int32_t>(sp.slot[k]));
+                a_.jcc(CC_B, dl);
+                a_.mov_store(mem(RCX, static_cast<int32_t>((sp.slot[k] - 1) * sizeof(Value))), v);
+                a_.mov_imm64(R11, sp.to[k] | static_cast<uint64_t>(Object::ObjectType::Ordinary));
+                a_.mov_store(mem(o, static_cast<int32_t>(JitObjectLayout::shape())), R11);
+            }
+            a_.jmp(done);
+            a_.bind(miss);
+        }
+        a_.jmp(dl);
+        a_.bind(done);
         emit_barrier_check(n.b, o, v, false, fresh_store(id));
         return;
     }

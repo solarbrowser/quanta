@@ -1,3 +1,4 @@
+#include <cstdlib>
 /*
  * This Source Code Form is subject to the terms of the Mozilla Public
  * License, v. 2.0. If a copy of the MPL was not distributed with this
@@ -54,6 +55,17 @@ void* HeapBlock::try_allocate() {
         assert(idx < h_.bump_cursor && "free_count promised a free slot below the bump cursor");
         h_.scan_word = w;
         h_.free_count--;
+        h_.bm[idx / 64].alloc |= (1ULL << (idx % 64));
+        char* p = payload_start() + idx * h_.cell_size;
+        // The free slots after this one in the bitmap are the next ones handed out (not the cells next to it, which can be live): the second and third of
+        // them are asked for now, so the stores that fill them do not wait on memory when their turn comes.
+        static const int ahead = [] { const char* e = std::getenv("QUANTA_ALLOC_AHEAD"); return e ? std::atoi(e) : 2; }();
+        uint64_t rest = free_bits & (free_bits - 1);
+        for (int k = 0; k < ahead + 1 && rest; k++) {
+            if (k >= 1) __builtin_prefetch(payload_start() + (static_cast<size_t>(w) * 64 + static_cast<size_t>(__builtin_ctzll(rest))) * h_.cell_size, 1, 3);
+            rest &= rest - 1;
+        }
+        return p;
     } else if (h_.bump_cursor < h_.capacity) {
         idx = h_.bump_cursor++;
     } else {

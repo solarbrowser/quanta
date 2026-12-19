@@ -596,6 +596,8 @@ void Object::release_butterfly_block() {
 void Object::ensure_shape_capacity(uint32_t needed) {
     uint32_t cur = shape_capacity();
     if (needed <= cur) return;
+    // (The object's shape is already the one it grows into: the one it had, and those above it, learn that their objects grow.)
+    if (cur && shape_ && shape_->parent_shape()) shape_->parent_shape()->note_growth();
     uint32_t new_cap = cur == 0 ? 4 : cur;
     while (new_cap < needed) new_cap *= 2;
     realloc_butterfly(elements_capacity(), new_cap);

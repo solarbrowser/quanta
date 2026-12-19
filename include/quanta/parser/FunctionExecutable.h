@@ -406,8 +406,9 @@ public:
     // declaration/expression (only ever set on a class constructor's own
     // executable; plain functions leave this at 0).
     mutable uint32_t construct_slot_hint = 0;
-
     mutable bool vm_incompatible = false;
+    // Objects this constructor made have been given properties after it returned, past the room they had (their shape at its end says so: Shape::grew_after).
+    mutable bool construct_grows = false;
     mutable bool suspendable_incompatible = false;
     // Set together with the token range below, describing the context the body
     // was originally parsed in -- a body's grammar depends on it, since yield

@@ -2118,6 +2118,10 @@ public:
     // (never class constructors with instance fields).
     void set_construct_slot_hint(uint32_t count) { if (executable_) executable_->construct_slot_hint = count; }
     uint32_t get_construct_slot_hint() const { return executable_ ? executable_->construct_slot_hint : 0; }
+    // The slots a constructed object's cell is given room for, from the hint: rounded to even, with slack for a property or two added after the constructor
+    // (a tree node's links, set by the code that inserts it) when objects this constructor made have had to grow, so that adding them does not move the
+    // slots to a block of their own. An object nothing is added to stays as small as its fields.
+    uint32_t construct_room(uint32_t hint) const;
     const std::string& get_source_text() const {
         if (auto* d = instance_data()) { if (d->overrides && d->overrides->has_source_text) return d->overrides->source_text; }
         static const std::string empty;

@@ -145,7 +145,10 @@ constinit thread_local size_t g_bytes_since_gc = 0;
 // absolute. Clamped at both ends: a small heap still collects on a floor
 // rather than continuously, and a large one does not let garbage grow
 // without bound between collections.
-constexpr size_t kGcBudgetFloor = 1 * 1024 * 1024;
+// 8 MB: at 1 MB a program with a few MB live (a term rewriter, a parser's state sets) ran a minor every megabyte and a third of what it had just made was
+// still in use each time, so most of the collector's time went into marking cells that would have died a little later (EarleyBoyer: 1244 minors and
+// 0.64 s of them at 1 MB, 192 and 0.43 s at 8 MB). The young garbage it lets pile up is a few MB more at most; code_beautiful's peak is unchanged.
+constexpr size_t kGcBudgetFloor = 8 * 1024 * 1024;
 // 16 MB: with 8 a heap past 64 MB live ran a minor every 8 MB, and in a program that keeps most of what it allocates (a
 // growing tree) each of those marked and promoted nearly everything young anyway; at 16 the splay workload runs 12 % faster
 // for 8 % more peak RSS. Below 128 MB live the cap is not reached and nothing changes.
@@ -194,9 +197,13 @@ void Heap::retune_budget(size_t live_bytes, size_t root_scan_bytes) {
         if (const char* e = std::getenv("QUANTA_GC_BUDGET_DIV")) { const long d = std::atol(e); if (d > 0) return static_cast<size_t>(d); }
         return kLiveShareDivisor;
     }();
+    static const size_t floor = [] {
+        if (const char* e = std::getenv("QUANTA_GC_BUDGET_FLOOR_KB")) { const long kb = std::atol(e); if (kb > 0) return static_cast<size_t>(kb) << 10; }
+        return kGcBudgetFloor;
+    }();
     want = live_bytes / div;
     if (want < root_scan_bytes) want = root_scan_bytes;
-    if (want < kGcBudgetFloor) want = kGcBudgetFloor;
+    if (want < floor) want = floor;
     if (want > cap) want = cap;
     g_gc_budget = want;
 }

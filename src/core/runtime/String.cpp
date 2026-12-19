@@ -445,7 +445,9 @@ String* String::make_flat_parts(const char* a, size_t alen, const char* b, size_
         if (alen) std::memcpy(small, a, alen);
         if (blen) std::memcpy(small + alen, b, blen);
         void* mem = String::operator new(sizeof(String), PureTag{});
-        return ::new (mem) String(std::string_view(small, n));
+        String* s = ::new (mem) String(std::string_view(small, n));
+        if (ascii) s->ascii_ = 1;
+        return s;
     }
     if (sizeof(String) + n + 1 > Heap::kMaxTier1Size) return nullptr;
     // canonicalize_pairs joins a high surrogate to a low one into one 4-byte sequence, and a cut can fall inside either:
@@ -455,13 +457,14 @@ String* String::make_flat_parts(const char* a, size_t alen, const char* b, size_
     const StrLayout layout = detect_std_string_layout();
     if (layout == StrLayout::None) return nullptr;
     void* mem = String::operator new(sizeof(String) + n + 1, PureTag{});
-    String* s = ::new (mem) String(InlineTag{});
+    String* s = ::new (mem) String(InlineTag{}, ascii ? 1 : 0);
     char* bytes = reinterpret_cast<char*>(mem) + sizeof(String);
     if (alen) std::memcpy(bytes, a, alen);
     if (blen) std::memcpy(bytes + alen, b, blen);
     bytes[n] = '\0';
     fill_std_string(layout, static_cast<void*>(&s->data_), bytes, n);
-    s->inline_flat_ = true;
+    // (The flags were given to the constructor: setting them here, or in the caller, read the flag word back while the store of it was still on its way,
+    // and waited for every store before it to land, the new cell's bytes among them.)
     return s;
 }
 
@@ -548,6 +551,24 @@ String* String::builder_append(String* a, String* b) {
     return s;
 }
 
+String* String::concat_number(String* s, double number, bool number_first) {
+    char buf[Value::kNumberCharsMax];
+    const size_t n = Value::number_to_chars(number, buf);
+    if (!s->is_cons_ && s->data_.size() + n <= CONS_THRESHOLD) {
+        const bool ascii = s->ascii_ == 1;
+        String* flat = number_first ? make_flat_parts(buf, n, s->data_.data(), s->data_.size(), ascii)
+                                    : make_flat_parts(s->data_.data(), s->data_.size(), buf, n, ascii);
+        if (flat) {
+            if (!ascii && s->ascii_ == 2) flat->ascii_ = 2;
+            return flat;
+        }
+    }
+    String* num = make_flat_parts(buf, n, nullptr, 0, true);
+    if (!num) num = new String(std::string(buf, n));
+    num->ascii_ = 1;
+    return number_first ? make_concat(num, s) : make_concat(s, num);
+}
+
 String* String::make_concat(String* a, String* b) {
     if (!a || a->empty()) return b;
     if (!b || b->empty()) return a;
@@ -580,13 +601,19 @@ String* String::make_concat(String* a, String* b) {
     // Flatten immediately only when BOTH sides are already flat and combined size is small.
     // Don't call str() on a cons node here — that would defeat the whole purpose.
     if (!a->is_cons_ && !b->is_cons_ && a->data_.size() + b->data_.size() <= CONS_THRESHOLD) {
+        // (A side not yet asked whether it is ASCII is asked now, once: it is small, the answer stays on it -- a literal or a key joined again and again is
+        // scanned the first time only -- and with both answers the copy looks for no surrogate halves and the join is known ASCII, so its length is its size.)
+        if (!a->ascii_) (void)a->is_ascii();
+        if (!b->ascii_) (void)b->is_ascii();
         // Both sides known to be ASCII: the copy needs no look for surrogate halves, and the join is ASCII too (a later charCodeAt or key
         // comparison does not rescan it). A side known not to be ASCII makes the join not ASCII; otherwise it is left unknown.
         const bool both_ascii = a->ascii_ == 1 && b->ascii_ == 1;
         String* flat = make_flat_parts(a->data_.data(), a->data_.size(), b->data_.data(), b->data_.size(), both_ascii);
-        if (!flat) flat = new String(a->data_ + b->data_);
-        if (both_ascii) flat->ascii_ = 1;
-        else if (a->ascii_ == 2 || b->ascii_ == 2) flat->ascii_ = 2;
+        if (!flat) {
+            flat = new String(a->data_ + b->data_);
+            if (both_ascii) flat->ascii_ = 1;
+        }
+        if (!both_ascii && (a->ascii_ == 2 || b->ascii_ == 2)) flat->ascii_ = 2;
         return flat;
     }
     // Whether the joined text is ASCII follows from the two sides, and carrying it keeps `s += c; s.charCodeAt(i)` from
@@ -674,9 +701,10 @@ bool String::is_ascii() const {
 
 size_t String::utf16_length() const {
     if (utf16_len_ != UINT32_MAX) return utf16_len_;
-    if (is_ascii()) {   // one unit per byte; a link that knew it was ASCII has not stored the count
-        if (utf16_len_ == UINT32_MAX && str().size() < UINT32_MAX) utf16_len_ = static_cast<uint32_t>(str().size());
-        return str().size();
+    if (is_ascii()) {   // one unit per byte; a link that knew it was ASCII has not stored the count (and its size is known without flattening it)
+        const size_t n = byte_size();
+        if (n < UINT32_MAX) utf16_len_ = static_cast<uint32_t>(n);
+        return n;
     }
     size_t n = Quanta::utf16_length(str());
     if (n < UINT32_MAX) utf16_len_ = static_cast<uint32_t>(n);

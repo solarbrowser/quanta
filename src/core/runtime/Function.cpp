@@ -1741,7 +1741,7 @@ Object* Function::new_construct_object(Object* pending_proto) {
     const uint32_t construct_slot_hint = get_construct_slot_hint();
     std::unique_ptr<Object> new_object;
     if (construct_slot_hint <= 12) {
-        new_object = ObjectFactory::create_object_with_slots((construct_slot_hint + 1) & ~1u);
+        new_object = ObjectFactory::create_object_with_slots(construct_room(construct_slot_hint));
     } else {
         new_object = ObjectFactory::create_object();
         new_object->reserve_property_slots(construct_slot_hint);
@@ -1760,7 +1760,7 @@ bool Function::construct_plain(Context& ctx, std::span<const Value> args, Value&
     const uint32_t construct_slot_hint = get_construct_slot_hint();
     std::unique_ptr<Object> new_object;
     if (construct_slot_hint <= 12) {
-        new_object = ObjectFactory::create_object_with_slots((construct_slot_hint + 1) & ~1u);
+        new_object = ObjectFactory::create_object_with_slots(construct_room(construct_slot_hint));
     } else {
         new_object = ObjectFactory::create_object();
         new_object->reserve_property_slots(construct_slot_hint);
@@ -1894,7 +1894,7 @@ bool Function::has_empty_default_body() const {
         // the size-class math (this hint is adaptive, learned from the
         // previous construction, so it undershoots even less often than a
         // literal's static count does).
-        new_object = ObjectFactory::create_object_with_slots((construct_slot_hint + 1) & ~1u);
+        new_object = ObjectFactory::create_object_with_slots(construct_room(construct_slot_hint));
     } else {
         new_object = ObjectFactory::create_object();
         new_object->reserve_property_slots(construct_slot_hint);
@@ -2096,6 +2096,13 @@ void Function::learn_construct_slot_hint(const Object* built) {
     if (!shape) return;
     const uint32_t slots = shape->slot_count();
     if (slots > get_construct_slot_hint()) set_construct_slot_hint(slots);
+    if (executable_ && shape->grew_after()) executable_->construct_grows = true;
+}
+
+uint32_t Function::construct_room(uint32_t hint) const {
+    static const uint32_t slack = [] { const char* e = std::getenv("QUANTA_CTOR_SLACK"); return e ? static_cast<uint32_t>(std::atoi(e)) : 2u; }();
+    const bool grows = executable_ && executable_->construct_grows;
+    return (hint + (hint && grows ? slack : 0) + 1) & ~1u;
 }
 
 // Whether `name` can stand in the text of a NativeFunction: nothing, a bracketed computed name, or an IdentifierName,

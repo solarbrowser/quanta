@@ -78,6 +78,9 @@ class String {
     // keeps reading what it was made with, and `s += piece` on the slice that reaches the end (the newest) appends in place instead of
     // adding a link to a rope (see make_concat). Not copied.
     bool builder_ : 1 = false;
+    // The rest of the flag word, never used: given a value so that a new cell's flags are one plain store. With bits left unset the constructor
+    // cleared the ones it owns by reading the word first, and on a cell fresh from the allocator that read waits for the line to come in.
+    uint8_t spare_bits_ : 5 = 0;
     // UTF-16 length, computed once. `.length` is a scan of the whole UTF-8
     // buffer, so reading it in a loop over a growing string is quadratic;
     // strings are immutable, so the answer never changes once known. Fits the
@@ -169,6 +172,8 @@ public:
     String() { new (&data_) std::string(); }
     struct InlineTag {};
     explicit String(InlineTag) noexcept {}   // data_ is laid over the cell's own bytes by make_flat_concat
+    // The same with its flags given at once (one store of the flag word, no read of the new cell): `ascii` is 1 for text known to be ASCII.
+    String(InlineTag, uint8_t ascii) noexcept : ascii_(ascii), inline_flat_(true) {}
     explicit String(const std::string& str);
     void gc_trace(class Visitor& v) const;
     explicit String(std::string&& str) noexcept;
@@ -293,6 +298,9 @@ public:
 
     // O(1) when both sides are large; flattens lazily on first read
     static String* make_concat(String* a, String* b);
+    // `s + number` (number_first: `number + s`): the join, with the number's text made in place (Value::number_to_chars) and no cell of its own when the
+    // join is small enough to be flat.
+    static String* concat_number(String* s, double number, bool number_first);
     // Where generated code finds what an indexed read of a flat single-byte string needs: the byte and bit of is_cons_, the byte, bits and
     // "single-byte" value of ascii_, and the std::string's pointer and size. False when the layout could not be told (the code then calls).
     struct JitLayout { uint32_t cons_off, ascii_off, data_ptr_off, data_size_off; uint8_t cons_mask, ascii_mask, ascii_one; };

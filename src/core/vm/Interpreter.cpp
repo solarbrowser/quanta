@@ -31,6 +31,7 @@
 #include "quanta/core/runtime/DOMObject.h"
 #include "quanta/core/vm/BytecodeCompiler.h"
 #include "quanta/core/engine/CallStack.h"
+#include "quanta/core/runtime/StackFloor.h"
 #include "quanta/core/engine/Context.h"
 #include "quanta/core/engine/Engine.h"
 #include "quanta/core/gc/Collector.h"
@@ -330,12 +331,23 @@ inline bool add_strings_fast(const Value& l, const Value& r, Value& out) {
     switch (op) {
     case BinOp::STRICT_EQUAL: case BinOp::STRICT_NOT_EQUAL: case BinOp::EQUAL: case BinOp::NOT_EQUAL: {
         if (!l.is_string() || !r.is_string()) return false;
-        const bool equal = l.as_string() == r.as_string() || l.as_string()->str() == r.as_string()->str();
+        const String* ls = l.as_string();
+        const String* rs = r.as_string();
+        const bool equal = ls == rs || (!(ls->interned() && rs->interned() && !Engine::multi_engine()) && ls->str() == rs->str());
         out = Value(equal == (op == BinOp::STRICT_EQUAL || op == BinOp::EQUAL));
         return true;
     }
     case BinOp::ADD: case BinOp::SUBTRACT: case BinOp::MULTIPLY:
     case BinOp::LESS_THAN: case BinOp::GREATER_THAN: case BinOp::LESS_EQUAL: case BinOp::GREATER_EQUAL: {
+        // A string and a number joined: the number's text made in place (nothing to observe; far from the length limit, nothing to throw).
+        if (op == BinOp::ADD && l.is_string() && r.is_number() && l.as_string()->byte_size() < String::kMaxBytes - Value::kNumberCharsMax) {
+            out = Value(String::concat_number(l.as_string(), r.as_number(), false));
+            return true;
+        }
+        if (op == BinOp::ADD && l.is_number() && r.is_string() && r.as_string()->byte_size() < String::kMaxBytes - Value::kNumberCharsMax) {
+            out = Value(String::concat_number(r.as_string(), l.as_number(), true));
+            return true;
+        }
         auto number = [](const Value& v, double& n) {
             if (v.is_number()) n = v.as_number();
             else if (v.is_boolean()) n = v.as_boolean() ? 1.0 : 0.0;
@@ -11825,6 +11837,21 @@ template <bool Fast>
                 planned.emplace(b.env_local_keys[i], static_cast<int>(b.env_seed_plan.size()));
                 b.env_seed_plan.push_back({b.env_local_keys[i], static_cast<int16_t>(-1),
                                            static_cast<uint8_t>((l.is_lexical ? 1 : 0) | (l.is_lexical && l.is_const ? 2 : 0))});
+            }
+            // The captured parameters the entry copies in after the locals: bound here, after them, holding their arguments (a `var` of the same name is that
+            // binding, as it is when the copy finds it). The copy then stores the same value into an entry that is already there.
+            static const bool late_off = std::getenv("QUANTA_NO_LATE_SEED") != nullptr;
+            for (size_t i = 0; i < b.env_late_params.size() && !late_off; i++) {
+                const std::string* k = Shape::intern(b.env_late_params[i].first);
+                const int16_t idx = static_cast<int16_t>(b.env_late_params[i].second);
+                const int at = find_planned(k);
+                if (at >= 0) {
+                    if (b.env_seed_plan[at].flags) continue;      // (a lexical name cannot be a parameter's; left as it was)
+                    b.env_seed_plan[at].param_index = idx;
+                } else {
+                    planned.emplace(k, static_cast<int>(b.env_seed_plan.size()));
+                    b.env_seed_plan.push_back({k, idx, 0});
+                }
             }
             b.env_seed_ok = !chunk.env_params_tdz && !chunk.lex_scope_split;
             b.env_keys_ready = true;

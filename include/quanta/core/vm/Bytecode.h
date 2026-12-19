@@ -1401,6 +1401,10 @@ struct BytecodeChunk {
     // these three share a single real trigger condition.
     struct EnvBundle {
         std::vector<std::string> env_params;
+        // A function whose other names live in registers keeps its captured parameters in the environment too: the entry bytecode copies each one's argument
+        // in, after the locals (BytecodeCompiler, late_bound_params). Their names and argument indices, so that the seed plan below binds them as well, in the
+        // same place, and the copy finds its entry already there.
+        std::vector<std::pair<std::string, uint16_t>> env_late_params;
         struct EnvLocal { std::string name; bool is_lexical; bool is_const; };
         std::vector<EnvLocal> env_locals;
         // The same names, interned once (Shape::intern). Every call through

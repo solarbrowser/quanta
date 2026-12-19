@@ -1398,6 +1398,34 @@ void stub_slots(Assembler& a, Reg obj, Label& miss) {
 
 static_assert(sizeof(std::span<const Value>) == 2 * sizeof(void*), "the stub stores a span as two words");
 static constexpr uint32_t kEntryMaxDepth = 96;      // (see the optimizing tier's native entries: how deep calls nest on the native stack)
+// Past kEntryMaxDepth a unit is still entered (through the runtime's entries, not the generated call's) while the thread's own stack has room to spare: a
+// recursive function (a term rewriter, a tree walk) otherwise runs every level past the first few dozen in the interpreter. Not on a fiber's stack (a
+// generator's or an async function's, a fraction of the thread's), and not on a thread whose stack is small or not known.
+static const uint32_t kEntryDeepMax = [] { const char* e = std::getenv("QUANTA_ENTRY_DEPTH"); return e ? static_cast<uint32_t>(std::atoi(e)) : 800u; }();
+static uintptr_t deep_entry_floor() {
+    static thread_local uintptr_t floor = 0;
+    if (__builtin_expect(floor == 0, 0)) {
+        floor = UINTPTR_MAX;
+#if defined(__linux__)
+        pthread_attr_t attr;
+        if (pthread_getattr_np(pthread_self(), &attr) == 0) {
+            void* addr = nullptr;
+            size_t size = 0;
+            // (Half the stack kept free: the levels past the first ones run with the room the first ones would have had.)
+            if (pthread_attr_getstack(&attr, &addr, &size) == 0 && size >= (4u << 20)) floor = reinterpret_cast<uintptr_t>(addr) + size / 2;
+            pthread_attr_destroy(&attr);
+        }
+#endif
+    }
+    return floor;
+}
+static inline bool entry_depth_ok() {
+    const uint32_t depth = CallStack::established().depth();
+    if (__builtin_expect(depth <= kEntryMaxDepth, 1)) return true;
+    if (depth > kEntryDeepMax || current_stack_floor()) return false;
+    const char probe = 0;
+    return reinterpret_cast<uintptr_t>(&probe) > deep_entry_floor();
+}
 alignas(16) inline const uint64_t g_undefined_pair[2] = {kUndefinedBits, kUndefinedBits};      // two undefined values, for filling a register bank two at a time
 
 bool build_stubs() {
@@ -3615,7 +3643,7 @@ int opt_unit_exit(Frame& f, const BytecodeChunk& chunk, JitCode* jc, long ui, ui
                 learned = !kf->plain_failed;
                 kf->plain_failed = true;
             }
-        } else if ((!std::strcmp(kind, "LoadProtoPoly") || !std::strcmp(kind, "LoadPoly")) && av.poly_retry[{sc, site_in_sc}]++ < opt::config().poly_retries) {
+        } else if ((!std::strcmp(kind, "LoadProtoPoly") || !std::strcmp(kind, "LoadPoly") || !std::strcmp(kind, "StorePoly")) && av.poly_retry[{sc, site_in_sc}]++ < opt::config().poly_retries) {
             learned = true;          // (a new receiver shape: the site's feedback now holds it, and the next build speculates on it too)
         } else if (call_guard && opt::config().fallback) {
             learned = av.fallback.insert({sc, site_in_sc}).second || !av.fallback_all;
@@ -3802,7 +3830,7 @@ inline bool env_stub_ok(const BytecodeChunk& chunk) {
     if (LIKELY(d && d->fast && chunk.opt_entry == 3 && d->owner == &g_thread_marker)) {
         // Decided once for the declaration site (below): nothing of the chunk is asked again.
         if (d->leaf && unit_leaf_call(caller, fn, *exe, d->verdict, *d, this_value, argv, argc, out)) return true;
-        if (CallStack::established().depth() > kEntryMaxDepth) return false;
+        if (!entry_depth_ok()) return false;
         if (!inline_call_enter<false>(caller, fn, argv, argc, this_value, 0, cf)) return false;
     } else {
         if (chunk.opt_entry != 3) return false;
@@ -3842,7 +3870,7 @@ inline bool env_stub_ok(const BytecodeChunk& chunk) {
             m.fast = true;
         }
         if (d && d->leaf && unit_leaf_call(caller, fn, *exe, verdict, *d, this_value, argv, argc, out)) return true;
-        if (CallStack::established().depth() > kEntryMaxDepth) return false;
+        if (!entry_depth_ok()) return false;
         if (!inline_call_enter<false>(caller, fn, argv, argc, this_value, 0, cf)) return false;
     }
     return unit_run_entered(caller, cf, chunk, d, out);
@@ -3870,7 +3898,7 @@ bool compiled_construct(Frame& caller, Function* fn, const Value* argv, uint32_t
     }
     const BytecodeChunk& chunk = *fn->get_executable()->bytecode_chunk;
     const BytecodeChunk::DirectCall* d = chunk.direct;
-    if (chunk.opt_entry != 3 || !d || d->owner != &g_thread_marker || CallStack::established().depth() > kEntryMaxDepth) return false;
+    if (chunk.opt_entry != 3 || !d || d->owner != &g_thread_marker || !entry_depth_ok()) return false;
     Context& ctx = *caller.ctx;
     const Value proto_value = fn->constructor_prototype();
     Object* proto = proto_value.is_function() ? static_cast<Object*>(proto_value.as_function()) : proto_value.is_object() ? proto_value.as_object() : nullptr;
@@ -4810,7 +4838,7 @@ void note_unit_callee(const BytecodeChunk& chunk) {
 int opt_fn_enter(Frame& f) {
     const BytecodeChunk& chunk = *f.chunk;
     if (chunk.opt_entry == 3) {
-        if (CallStack::established().depth() > kEntryMaxDepth) return 0;
+        if (!entry_depth_ok()) return 0;
         const int r = opt_osr(f, 0, f.acc);
         if (r == 0 && opt_refused().count({&chunk, 0})) opt_entry_settled(chunk, 2);
         return r;
@@ -4818,7 +4846,7 @@ int opt_fn_enter(Frame& f) {
     if (chunk.opt_entry != 1) return 0;
     if (chunk.opt_calls < opt::config().entry_compile_at) { chunk.opt_calls++; return 0; }
     if (opt_refused().count({&chunk, 0})) { opt_entry_settled(chunk, 2); return 0; }
-    if (CallStack::established().depth() > kEntryMaxDepth) return 0;
+    if (!entry_depth_ok()) return 0;
     const int r = opt_osr(f, 0, f.acc);
     if (JitCode* jc = chunk.jit.get()) {
         for (auto& u : jc->opt_units)

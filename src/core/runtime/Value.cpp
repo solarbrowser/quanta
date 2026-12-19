@@ -91,6 +91,61 @@ bool Value::to_string_checked(Context& ctx, std::string& out) const {
     return !ctx.has_exception();
 }
 
+// Number::toString(10) (ECMA-262 6.1.6.1.20) into `out` (kNumberCharsMax bytes), its length returned: no allocation. An integer in the safe range is its digits;
+// anything else is the shortest round-tripping significant digits (to_chars scientific) placed by the spec's rules.
+size_t Value::number_to_chars(double num, char* out) {
+    const uint64_t bits = std::bit_cast<uint64_t>(num);
+    if (((bits >> 52) & 0x7FF) == 0x7FF) {
+        const char* t = (bits & 0xFFFFFFFFFFFFFULL) ? "NaN" : (bits >> 63) ? "-Infinity" : "Infinity";
+        const size_t n = std::strlen(t);
+        std::memcpy(out, t, n);
+        return n;
+    }
+    if (num == 0.0) { out[0] = '0'; return 1; }       // (-0 too)
+    if (num >= -9007199254740992.0 && num <= 9007199254740992.0) {
+        const int64_t as_int = static_cast<int64_t>(num);
+        if (static_cast<double>(as_int) == num) return static_cast<size_t>(std::to_chars(out, out + kNumberCharsMax, as_int).ptr - out);
+    }
+    char sci[40];
+    const char* end = std::to_chars(sci, sci + sizeof sci, num, std::chars_format::scientific).ptr;
+    const char* p = sci;
+    const bool neg = *p == '-';
+    if (neg) p++;
+    // d[.ddd]e[+-]xx: the digits, and the exponent.
+    char digits[24];
+    int k = 0;
+    digits[k++] = *p++;
+    if (*p == '.') { p++; while (*p != 'e') digits[k++] = *p++; }
+    p++;      // 'e'
+    const bool eneg = *p == '-';
+    if (*p == '+' || *p == '-') p++;
+    int e = 0;
+    while (p < end) e = e * 10 + (*p++ - '0');
+    if (eneg) e = -e;
+    const int n = e + 1;      // value = 0.digits * 10^n
+    char* o = out;
+    if (neg) *o++ = '-';
+    if (k <= n && n <= 21) {
+        std::memcpy(o, digits, static_cast<size_t>(k)); o += k;
+        for (int i = k; i < n; i++) *o++ = '0';
+    } else if (0 < n && n <= 21) {
+        std::memcpy(o, digits, static_cast<size_t>(n)); o += n;
+        *o++ = '.';
+        std::memcpy(o, digits + n, static_cast<size_t>(k - n)); o += k - n;
+    } else if (-6 < n && n <= 0) {
+        *o++ = '0'; *o++ = '.';
+        for (int i = 0; i < -n; i++) *o++ = '0';
+        std::memcpy(o, digits, static_cast<size_t>(k)); o += k;
+    } else {
+        *o++ = digits[0];
+        if (k > 1) { *o++ = '.'; std::memcpy(o, digits + 1, static_cast<size_t>(k - 1)); o += k - 1; }
+        *o++ = 'e';
+        *o++ = n - 1 >= 0 ? '+' : '-';
+        o = std::to_chars(o, out + kNumberCharsMax, std::abs(n - 1)).ptr;
+    }
+    return static_cast<size_t>(o - out);
+}
+
 std::string Value::to_string() const {
     if (is_undefined()) {
         return "undefined";
@@ -100,70 +155,8 @@ std::string Value::to_string() const {
         return as_boolean() ? "true" : "false";
     }
     if (is_number()) {
-        double num = as_number();
-
-        uint64_t bits = std::bit_cast<uint64_t>(num);
-
-        uint64_t exponent = (bits >> 52) & 0x7FF;
-        uint64_t mantissa = bits & 0xFFFFFFFFFFFFFULL;
-
-        if (exponent == 0x7FF) {
-            if (mantissa != 0) {
-                return "NaN";
-            } else {
-                return (bits & 0x8000000000000000ULL) ? "-Infinity" : "Infinity";
-            }
-        }
-
-        // -0 should convert to "0"
-        if (num == 0.0) {
-            return "0";
-        }
-
-        // An integer's shortest round-tripping form is its digits, and the
-        // general path below arrives at exactly that -- after formatting the
-        // double in scientific notation, finding the exponent, re-parsing it,
-        // and reassembling the digits through several temporary strings. Every
-        // integer within the safe range has at most 16 digits, well under the
-        // 21 where the spec switches to exponential form, so the digits are
-        // the whole answer and integer to_chars produces them directly.
-        if (num >= -9007199254740992.0 && num <= 9007199254740992.0) {
-            const int64_t as_int = static_cast<int64_t>(num);
-            if (static_cast<double>(as_int) == num) {
-                char ibuf[24];
-                auto ires = std::to_chars(ibuf, ibuf + sizeof(ibuf), as_int);
-                return std::string(ibuf, ires.ptr);
-            }
-        }
-
-        // Number::toString(10): shortest round-tripping significant digits
-        // (to_chars scientific), placed by the spec 6.1.6.1.20 rules. Fixed-format
-        // to_chars would print large integers exactly (more digits than needed).
-        char buf[64];
-        auto res = std::to_chars(buf, buf + sizeof(buf), num, std::chars_format::scientific);
-        std::string sci(buf, res.ptr);
-        bool neg = sci[0] == '-';
-        size_t pos = neg ? 1 : 0;
-        size_t e_pos = sci.find('e', pos);
-        std::string digits(1, sci[pos]);
-        if (pos + 1 < e_pos && sci[pos + 1] == '.') digits += sci.substr(pos + 2, e_pos - pos - 2);
-        int n = std::stoi(sci.substr(e_pos + 1)) + 1;  // value = 0.digits * 10^n
-        int k = static_cast<int>(digits.size());
-
-        std::string result;
-        if (k <= n && n <= 21) {
-            result = digits + std::string(n - k, '0');
-        } else if (0 < n && n <= 21) {
-            result = digits.substr(0, n) + "." + digits.substr(n);
-        } else if (-6 < n && n <= 0) {
-            result = "0." + std::string(-n, '0') + digits;
-        } else {
-            result = digits.substr(0, 1);
-            if (k > 1) result += "." + digits.substr(1);
-            result += (n - 1 >= 0) ? "e+" : "e-";
-            result += std::to_string(std::abs(n - 1));
-        }
-        return neg ? "-" + result : result;
+        char buf[kNumberCharsMax];
+        return std::string(buf, number_to_chars(as_number(), buf));
     }
     if (is_string()) {
         String* str_ptr = as_string();

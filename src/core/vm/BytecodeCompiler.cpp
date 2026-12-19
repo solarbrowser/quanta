@@ -6815,6 +6815,7 @@ std::unique_ptr<BytecodeChunk> BytecodeCompiler::compile_attempt(
         // them); seed the env binding every read/write will resolve to.
         for (size_t i = 0; i < param_names.size(); i++) {
             if (!env_resident.count(param_names[i])) continue;
+            compiler.chunk_->ensure_env().env_late_params.emplace_back(param_names[i], static_cast<uint16_t>(i));
             compiler.emit(Op::Ldar);
             compiler.emit_u8(static_cast<uint8_t>(i));
             compiler.emit_write_local(param_names[i], /*is_declaration=*/true);

@@ -90,6 +90,14 @@ public:
     int32_t find_data_slot(const std::string& key) const { return slots_.find_data(key, slot_count_); }
 
     uint32_t slot_count() const { return slot_count_; }
+    // Whether objects that had this shape went on to need more slot room than they had (a constructor's objects given properties later): a constructor
+    // whose objects end at such a shape makes them with a little room to spare. note_growth() marks the shape an object grew from and the ones above it.
+    bool grew_after() const { return grew_after_; }
+    const Shape* parent_shape() const { return parent_; }
+    void note_growth() const {
+        int n = 0;
+        for (const Shape* s = this; s && !s->grew_after_ && n < 16; s = s->parent_, n++) s->grew_after_ = true;
+    }
 
     // Keys in insertion order (root-to-here), for Object.keys()/for-in over
     // a shape-mode object. O(slot_count) -- an enumeration op, not the
@@ -204,6 +212,8 @@ private:
     // has_descriptor_override's guard), so answering from a bit spares those
     // hits a keyed probe of the slot table.
     bool has_any_accessor_ : 1 = false;
+    // An object of this shape, or of one below it, had to grow its slots to take a property: see grew_after().
+    mutable bool grew_after_ : 1 = false;
 
     // Slot table (key -> flattened slot index), same inline+overflow idiom
     // as HybridDescriptorMap (Object.h). No migration/erase needed --
