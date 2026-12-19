@@ -2044,6 +2044,13 @@ public:
     // construction) and set_name() (a later NamedEvaluation rename). No-op
     // for native functions (native_data()->name is set directly by whichever
     // constructor built it, never shared).
+    // SetFunctionName on a closure the optimizing tier just made (helper_rt_setfnname): set_name's work when the function has no descriptor map, which is
+    // then all of it -- nothing runs and nothing is allocated on the heap. False when it has one (the runtime path rewrites the "name" entry there).
+    bool set_name_plain(const std::string& name) {
+        if (!executable_ || descriptors()) return false;
+        assign_decl_site_name(name);
+        return true;
+    }
     void assign_decl_site_name(const std::string& name) {
         if (!executable_) return;
         // An empty name needs no storage of its own: the bit answers for it,

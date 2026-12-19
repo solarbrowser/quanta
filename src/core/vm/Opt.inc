@@ -509,6 +509,10 @@ struct Config {
     bool direct_slots = true;          // QUANTA_OPT_DIRECTSLOT=0: a slot is always read through the butterfly pointer
     bool bool_phis = true;             // QUANTA_OPT_BOOLPHIS=0: a phi of booleans stays tagged (boxed on the way in, tested generically after)
     bool poly_fallback = false;       // QUANTA_OPT_POLY_FALLBACK=1: a polymorphic call is built with the call through the runtime from the start
+    bool inline_typeof = true;        // QUANTA_OPT_INLINE_TYPEOF=0: typeof in the unit always calls helper_rt_typeof
+    bool inline_atom_eq = true;       // QUANTA_OPT_ATOM_EQ=0: string equality in the unit always saves the registers and asks the helper first
+    bool spill_cache = true;          // QUANTA_OPT_SPILL_CACHE=0: a spilled value is always read back from its slot
+    bool hoist_fields = true;         // QUANTA_OPT_HOIST_FIELDS=0: a named slot read stays in its loop
     bool poly_facts = true;           // QUANTA_OPT_POLY_FACTS=0: the inlined body of a polymorphic call checks its receiver's shape again
     bool warm_inlined = true;         // QUANTA_OPT_WARM_INLINED=0: an inlined callee's cold block that was entered stops the call being inlined (as before)
     bool inline_env = true;            // QUANTA_OPT_INLINE_ENV=0: an inlined call's environment always comes from helper_new_call_env
@@ -689,6 +693,10 @@ inline void config_init() {
         if (const char* e = std::getenv("QUANTA_OPT_INLINE_ENV")) c.inline_env = e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_WARM_INLINED")) c.warm_inlined = e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_POLY_FACTS")) c.poly_facts = e[0] != '0';
+        if (const char* e = std::getenv("QUANTA_OPT_HOIST_FIELDS")) c.hoist_fields = e[0] != '0';
+        if (const char* e = std::getenv("QUANTA_OPT_SPILL_CACHE")) c.spill_cache = e[0] != '0';
+        if (const char* e = std::getenv("QUANTA_OPT_ATOM_EQ")) c.inline_atom_eq = e[0] != '0';
+        if (const char* e = std::getenv("QUANTA_OPT_INLINE_TYPEOF")) c.inline_typeof = e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_POLY_FALLBACK")) c.poly_fallback = e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_TINY")) c.tiny_insns = static_cast<uint32_t>(std::atoi(e));
         if (const char* e = std::getenv("QUANTA_OPT_VARS")) c.inline_vars = static_cast<uint32_t>(std::atoi(e));
@@ -3164,8 +3172,13 @@ inline bool Builder::generic_op(const Insn& in) {
     switch (op) {
     case Op::TypeOf:
         if (!(config().rt_mask & 2)) return false;
-        set(acc(), runtime(tagged(value(acc())), -1, kRtTypeof, 0));
+    {
+        const int32_t tv = runtime(tagged(value(acc())), -1, kRtTypeof, 0);
+        // (imm2: the thread's typeof answers, read here on the thread that runs the unit, for the inline typeof)
+        if (config().inline_typeof) g_.n[tv].imm2 = reinterpret_cast<uint64_t>(Value::typeof_names());
+        set(acc(), tv);
         return true;
+    }
     case Op::CreateObjectT: {
         // A literal whose template has no shape (yet, or for good): an ordinary object of the template's size, its properties added one by one.
         const uint32_t ti = read_u16(code, pc + 1);
@@ -4982,6 +4995,10 @@ inline void Builder::hoist_invariants() {
         if (avoid_ && avoid_->nohoist.count(g_.b[H].start_pc)) continue;
         // Nothing may run script, and nothing may store a variable, in the loop.
         bool opaque = false, stepping = false, env_store = false, reg_store = false, slot_store = false, elem_store = false;
+        // For a named slot's read (and its butterfly): what moves a butterfly or changes a shape (bfly_move), what writes a property other than through a slot of a
+        // shape the unit checked (other_named), and the slot stores, by index.
+        bool bfly_move = false, other_named = false;
+        std::vector<int32_t> field_stores;
         // For a global on an object (forms 1 and 2): the names the loop assigns, and whether anything else in it can write a named property (a store to an object's
         // slot, a store or a load through a name the unit resolves at run time) -- with none of that, a global the loop does not assign is the same every turn.
         std::vector<uint64_t> lookup_names;
@@ -4995,12 +5012,12 @@ inline void Builder::hoist_invariants() {
                 case K::Step: case K::StepExit: case K::FrameOp: opaque = stepping = true; break;
                 case K::CallNative: case K::CallFn: case K::Rt: case K::LoadElemPlain: case K::StoreElemPlain: case K::NewLiteral: case K::NewObject: case K::NewArray: case K::NewArrayConst: opaque = true; break;
                 case K::StoreEnv: case K::NewBlockEnv: case K::AdvanceEnv: env_store = true; break;      // (a new block environment answers the next read with other bindings)
-                case K::StoreLookup: env_store = true; slot_store = true; if (nd.imm2) lookup_names.push_back(nd.imm2); else named_store = true; break;
-                case K::StoreSlot: case K::StoreTrans: slot_store = true; named_store = true; break;
+                case K::StoreLookup: env_store = true; slot_store = true; if ((nd.aux & 3) != 0) other_named = true; if (nd.imm2) lookup_names.push_back(nd.imm2); else named_store = true; break;
+                case K::StoreSlot: case K::StoreTrans: slot_store = true; named_store = true; field_stores.push_back(id); if (nd.op == K::StoreTrans) bfly_move = true; break;
                 case K::StorePoly: slot_store = true; named_store = true; opaque = true; break;      // (it can change the shape of an object the loop checks)
-                case K::StoreEnvName: case K::InitEnvName: env_store = true; named_store = true; break;
+                case K::StoreEnvName: case K::InitEnvName: env_store = true; named_store = true; other_named = true; break;
                 case K::LoadEnvName: case K::IterElem: case K::Trap: named_store = true; break;
-                case K::StoreElem: case K::StoreTyped: case K::DefineElem: elem_store = true; break;
+                case K::StoreElem: case K::StoreTyped: case K::DefineElem: elem_store = true; if (nd.op != K::StoreTyped) bfly_move = true; break;
                 case K::StoreReg: case K::StoreAcc: reg_store = true; break;
                 default: break;
                 }
@@ -5087,6 +5104,43 @@ inline void Builder::hoist_invariants() {
             return x;
         };
         bool edges_made = false;
+        // The shapes the unit's guards give each object, and where: a guard outside the loop vouches for the whole of it, one inside for what it dominates.
+        std::unordered_map<int32_t, std::vector<std::pair<uint64_t, int32_t>>> shape_guards;
+        auto collect_shapes = [&]() {
+            shape_guards.clear();
+            for (int32_t b : g_.rpo)
+                for (int32_t id : g_.b[b].nodes) {
+                    const Node& g2 = g_.n[id];
+                    if (!g2.dead && g2.op == K::CheckShape && g2.aux == 0) shape_guards[resolve(g2.a)].push_back({g2.imm, b});
+                }
+        };
+        const bool field_hoist = config().hoist_fields && !opaque && !other_named;
+        if (field_hoist) collect_shapes();
+        // The one shape a guard that dominates `at` gives obj (0: none, or two that disagree); `outside`: only a guard outside the loop counts.
+        auto shape_at = [&](int32_t obj, int32_t at, bool outside_only) -> uint64_t {
+            auto it = shape_guards.find(resolve(obj));
+            if (it == shape_guards.end()) return 0;
+            uint64_t sh = 0;
+            for (const auto& [w, gb] : it->second) {
+                if (outside_only && L.body.count(gb)) continue;
+                if (!dominates(gb, at)) continue;
+                if (sh && sh != w) return 0;
+                sh = w;
+            }
+            return sh;
+        };
+        // Whether no slot store of the loop can write the slot `idx` of obj (read in block `at`): each such store is into an object of another shape.
+        auto no_field_alias = [&](int32_t obj, uint32_t idx, int32_t at) {
+            const uint64_t mine = shape_at(obj, at, true);
+            if (!mine) return false;
+            for (int32_t sid : field_stores) {
+                const Node& st = g_.n[sid];
+                if (st.dead || st.aux != idx) continue;
+                const uint64_t theirs = shape_at(st.a, st.blk, false);
+                if (!theirs || theirs == mine) return false;
+            }
+            return true;
+        };
         // Candidates, in the order the blocks come, so that what one takes from another has been moved already.
         std::vector<int32_t> order(g_.rpo.begin(), g_.rpo.end());
         for (int32_t b : order) {
@@ -5135,6 +5189,12 @@ inline void Builder::hoist_invariants() {
                     cls = 4; break;
                 case K::LoadReg: movable = !reg_store; cls = 4; break;
                 case K::LoadThis: movable = true; guard = true; cls = 4; break;
+                // An object's butterfly, where nothing in the loop moves one; a named slot of it, where every store to that slot in the loop is into an object of
+                // another shape than the one a guard before the loop gives this one (a plan's list of constraints, read while the constraints' values are written).
+                case K::LoadBfly: movable = field_hoist && !bfly_move; cls = 4; break;
+                case K::LoadSlot:
+                    movable = field_hoist && !bfly_move && !(nd.imm2 == 1) && no_field_alias(nd.a, nd.aux, b);
+                    cls = 4; break;
                 case K::LoadLookup:
                     // (a global or a module variable: nothing in the loop writes an object's property or an environment's slot)
                     movable = !env_store && !slot_store;
@@ -5193,6 +5253,7 @@ inline void Builder::hoist_invariants() {
                 }
                 g_.n[id].dead = true;
                 hoisted_total++;
+                if (field_hoist && nd.op == K::CheckShape) collect_shapes();
             }
         }
     }
@@ -6915,6 +6976,7 @@ inline QUANTA_JIT_ABI uint64_t helper_rt_setfnname(VM::Frame* f, uint64_t v, uin
     Function* fn = fv.as_function();
     const std::string& cur = fn->get_name();
     if (!cur.empty() && cur != "<arrow>") return v;
+    if (fn->set_name_plain(*d->name)) return v;
     return rt_run(f, d->pc, [&](Context&) -> Value {
         fn->set_name(*d->name);
         return fv;
@@ -7946,7 +8008,20 @@ private:
     Xmm use_x(int32_t id, Xmm scratch);
     Reg def_g(int32_t id, Reg scratch) { const Loc& l = loc_[id]; return l.kind == kGpr ? static_cast<Reg>(l.reg) : scratch; }
     Xmm def_x(int32_t id, Xmm scratch) { const Loc& l = loc_[id]; return l.kind == kXmm ? static_cast<Xmm>(l.reg) : scratch; }
-    void commit_g(int32_t id, Reg r) { const Loc& l = loc_[id]; if (l.kind == kStack) a_.mov_store(slot_mem(l), r); }
+    void commit_g(int32_t id, Reg r) {
+        const Loc& l = loc_[id];
+        if (l.kind != kStack) return;
+        a_.mov_store(slot_mem(l), r);
+        // (The value is still in r: a use right after, with nothing emitted or bound between, takes it from there and not from the stack.)
+        spill_cache_id_ = id;
+        spill_cache_reg_ = r;
+        spill_cache_pos_ = a_.size();
+        spill_cache_binds_ = a_.binds;
+    }
+    int32_t spill_cache_id_ = -1;
+    Reg spill_cache_reg_ = RAX;
+    size_t spill_cache_pos_ = 0;
+    uint32_t spill_cache_binds_ = 0;
     void commit_x(int32_t id, Xmm x) { const Loc& l = loc_[id]; if (l.kind == kStack) a_.movsd_store(slot_mem(l), x); }
 
     // ---- what the ranges (Builder::compute_ranges) let a check leave out ----
@@ -8590,7 +8665,11 @@ inline Reg Emitter::use_g(int32_t id, Reg scratch) {
     }
     const Loc& l = loc_[id];
     if (l.kind == kGpr) return static_cast<Reg>(l.reg);
-    if (l.kind == kStack) { a_.mov_load(scratch, slot_mem(l)); return scratch; }
+    if (l.kind == kStack) {
+        if (spill_cache_id_ == id && spill_cache_reg_ == scratch && spill_cache_pos_ == a_.size() && spill_cache_binds_ == a_.binds && config().spill_cache) return scratch;
+        a_.mov_load(scratch, slot_mem(l));
+        return scratch;
+    }
     if (config().log) std::fprintf(stderr, "[opt] no general register for v%d %s %s (used by %s)\n", id, kname(n.op), rname(n.rep), cur_kind_ ? cur_kind_ : "?");
     why_ = "operand without a location";
     return scratch;
@@ -9575,8 +9654,35 @@ inline void Emitter::emit_node(int32_t id) {
             a_.jcc(CC_NE, no);                                                          // of two kinds
             a_.mov(R11, a);
             a_.shr_imm(R11, 48);
-            a_.cmp32_imm(R11, kTopString);
-            a_.jcc(CC_E, deopt_label(n.state));
+            if (config().inline_atom_eq) {
+                // Two atoms (literals, names, symbols of a Scheme program) are other text exactly as other cells, with one engine: not equal, and no need to leave.
+                static const auto ib = [] { size_t bb; uint8_t m; String::jit_interned_bit(bb, m); return std::pair<size_t, uint8_t>(bb, m); }();
+                Label& not_str = new_label();
+                a_.cmp32_imm(R11, kTopString);
+                a_.jcc(CC_NE, not_str);
+                if (ib.second) {
+                    a_.mov(R11, a);
+                    a_.shl_imm(R11, 16);
+                    a_.shr_imm(R11, 16);
+                    a_.test8_mem_imm(mem(R11, static_cast<int32_t>(ib.first)), ib.second);
+                    a_.jcc(CC_E, deopt_label(n.state));
+                    a_.mov(R11, b);
+                    a_.shl_imm(R11, 16);
+                    a_.shr_imm(R11, 16);
+                    a_.test8_mem_imm(mem(R11, static_cast<int32_t>(ib.first)), ib.second);
+                    a_.jcc(CC_E, deopt_label(n.state));
+                    a_.mov_imm64(R11, reinterpret_cast<uint64_t>(g_.tv.live_engines));
+                    a_.cmp_mem_imm(mem(R11, 0), 1);
+                    a_.jcc(CC_A, deopt_label(n.state));
+                    a_.jmp(no);
+                } else {
+                    a_.jmp(deopt_label(n.state));
+                }
+                a_.bind(not_str);
+            } else {
+                a_.cmp32_imm(R11, kTopString);
+                a_.jcc(CC_E, deopt_label(n.state));
+            }
             a_.cmp32_imm(R11, kTopBigInt);
             a_.jcc(CC_E, deopt_label(n.state));
             a_.bind(no);
@@ -10109,6 +10215,88 @@ inline void Emitter::emit_node(int32_t id) {
                 a_.jmp(*fast_done);
                 a_.bind(no);
                 if (n.rep == Rep::Bool) a_.mov_imm32(RAX, 0); else a_.mov_imm64(RAX, kFalseBits);
+                a_.jmp(*fast_done);
+                a_.bind(slow);
+            }
+        }
+        // typeof, from the tag: one of the thread's eight answers (Value::typeof_names), with nothing saved; a proxy (typeof asks whether its target was
+        // callable) goes on below.
+        if (n.aux == kRtTypeof && n.a >= 0 && n.imm2) {
+            static constexpr uint8_t kTypeofOfTop[16] = {0, 1, 3, 3, 5, 6, 7, 1, 4, 2, 4, 4, 4, 4, 4, 4};     // 0x7FF0.. -> the answer's index (0x7FF7 checked first)
+            Label& slow = new_label();
+            Label& number = new_label();
+            Label& object = new_label();
+            Label& load = new_label();
+            if (!fast_done) fast_done = &new_label();
+            const Reg v = use_g(n.a, RAX);
+            a_.mov(RCX, v);
+            a_.shr_imm(RCX, 48);
+            a_.sub32_imm(RCX, 0x7FF0);
+            a_.cmp32_imm(RCX, 15);
+            a_.jcc(CC_A, number);
+            a_.cmp32_imm(RCX, 7);
+            a_.jcc(CC_E, object);
+            a_.mov_imm64(R11, reinterpret_cast<uint64_t>(&kTypeofOfTop[0]));
+            a_.movzx8_load(RCX, mem_idx(R11, RCX, 1, 0));
+            a_.bind(load);
+            a_.mov_imm64(R11, n.imm2);
+            a_.mov_load(RAX, mem_idx(R11, RCX, 8, 0));
+            a_.jmp(*fast_done);
+            a_.bind(number);
+            a_.mov_imm32(RCX, 4);
+            a_.jmp(load);
+            a_.bind(object);
+            a_.mov(RCX, v);
+            a_.shl_imm(RCX, 16);
+            a_.shr_imm(RCX, 16);
+            a_.mov_load32(RCX, mem(RCX, static_cast<int32_t>(JitObjectLayout::shape())));
+            a_.and32_imm(RCX, 0x1F);
+            a_.cmp32_imm(RCX, static_cast<int32_t>(Object::ObjectType::Proxy));
+            a_.jcc(CC_E, slow);
+            a_.mov_imm32(RCX, 1);
+            a_.jmp(load);
+            a_.bind(slow);
+        }
+        // Two strings compared for equality, answered before anything is saved when helper_str_equal's first answers decide it: the same cell is equal, and two
+        // atoms (string literals, property names, a Scheme program's symbols) are equal only as the same cell, with one engine. Anything else goes on below.
+        if (n.aux == 0 && n.a >= 0 && n.b >= 0 && n.c < 0 && config().inline_charcode && config().inline_atom_eq) {
+            using BO = BinaryExpression::Operator;
+            const auto bop = static_cast<BO>(n.imm & 0xFF);
+            static const auto ib = [] { size_t b; uint8_t m; String::jit_interned_bit(b, m); return std::pair<size_t, uint8_t>(b, m); }();
+            if ((bop == BO::STRICT_EQUAL || bop == BO::EQUAL || bop == BO::STRICT_NOT_EQUAL || bop == BO::NOT_EQUAL) && ib.second) {
+                const bool want = bop == BO::STRICT_EQUAL || bop == BO::EQUAL;
+                Label& slow = new_label();
+                Label& same = new_label();
+                if (!fast_done) fast_done = &new_label();
+                const Reg l = use_g(n.a, RAX);
+                const Reg r = use_g(n.b, RDX);
+                a_.mov(RCX, l);
+                a_.shr_imm(RCX, 48);
+                a_.cmp32_imm(RCX, kTopString);
+                a_.jcc(CC_NE, slow);
+                a_.mov(RCX, r);
+                a_.shr_imm(RCX, 48);
+                a_.cmp32_imm(RCX, kTopString);
+                a_.jcc(CC_NE, slow);
+                a_.cmp(l, r);
+                a_.jcc(CC_E, same);
+                a_.mov(RCX, l);
+                a_.shl_imm(RCX, 16);
+                a_.shr_imm(RCX, 16);
+                a_.test8_mem_imm(mem(RCX, static_cast<int32_t>(ib.first)), ib.second);
+                a_.jcc(CC_E, slow);
+                a_.mov(RCX, r);
+                a_.shl_imm(RCX, 16);
+                a_.shr_imm(RCX, 16);
+                a_.test8_mem_imm(mem(RCX, static_cast<int32_t>(ib.first)), ib.second);
+                a_.jcc(CC_E, slow);
+                a_.mov_imm64(R11, reinterpret_cast<uint64_t>(g_.tv.live_engines));
+                a_.cmp_mem_imm(mem(R11, 0), 1);
+                a_.jcc(CC_A, slow);
+                if (n.rep == Rep::Bool) a_.mov_imm32(RAX, want ? 0 : 1); else a_.mov_imm64(RAX, want ? kFalseBits : kTrueBits);
+                a_.jmp(*fast_done);
+                a_.bind(same);
+                if (n.rep == Rep::Bool) a_.mov_imm32(RAX, want ? 1 : 0); else a_.mov_imm64(RAX, want ? kTrueBits : kFalseBits);
                 a_.jmp(*fast_done);
                 a_.bind(slow);
             }

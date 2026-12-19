@@ -419,6 +419,9 @@ public:
     Value unary_minus() const;
     Value logical_not() const;
     Value typeof_op() const;
+    // typeof's eight answers, one cell each for the thread's life (undefined, object, function, boolean, number, string, symbol, bigint): what the optimizing
+    // tier's inline typeof reads its answer from.
+    static const Value* typeof_names();
     
     bool operator==(const Value& other) const { return strict_equals(other); }
     bool operator!=(const Value& other) const { return !strict_equals(other); }

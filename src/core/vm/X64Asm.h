@@ -64,7 +64,9 @@ public:
     void u64(uint64_t v) { for (int i = 0; i < 8; i++) buf.push_back(static_cast<uint8_t>(v >> (8 * i))); }
 
     // ---- labels --------------------------------------------------------
+    uint32_t binds = 0;      // labels bound so far (a place another path can come in at)
     void bind(Label& l) {
+        binds++;
         l.pos = static_cast<int32_t>(buf.size());
         for (uint32_t at : l.fixups) patch32(at, static_cast<int32_t>(l.pos) - static_cast<int32_t>(at + 4));
         l.fixups.clear();

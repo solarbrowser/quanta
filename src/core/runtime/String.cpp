@@ -1229,4 +1229,12 @@ std::string encode_utf16_unit(uint32_t unit) {
     return r;
 }
 
+
+void String::jit_interned_bit(size_t& byte, uint8_t& mask) {
+    // A bit-field has no offset to take: the flag is set on a zeroed copy of the layout, and the byte that changed is it.
+    alignas(String) unsigned char a[sizeof(String)] = {}, b[sizeof(String)] = {};
+    reinterpret_cast<String*>(b)->interned_ = true;
+    byte = 0; mask = 0;
+    for (size_t k = 0; k < sizeof(String); k++) if (a[k] != b[k]) { byte = k; mask = static_cast<uint8_t>(a[k] ^ b[k]); break; }
+}
 }

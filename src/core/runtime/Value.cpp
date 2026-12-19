@@ -11,6 +11,7 @@
 #include "quanta/core/runtime/ProxyReflect.h"
 #include "quanta/core/engine/Context.h"
 #include "quanta/core/runtime/String.h"
+#include "quanta/core/runtime/AtomTable.h"
 #include "quanta/core/gc/Collector.h"
 #include "quanta/core/runtime/BigInt.h"
 #include "quanta/core/runtime/Symbol.h"
@@ -466,11 +467,14 @@ const Value& typeof_name(TypeofName which) {
         static const char* const kNames[] = { "undefined", "object", "function", "boolean",
                                               "number", "string", "symbol", "bigint" };
         cache.reserve(sizeof(kNames) / sizeof(kNames[0]));
-        for (const char* n : kNames) cache.push_back(Value(std::string(n)));
+        // (Atoms: `typeof x === "number"` compares two atoms, and two atoms are the same text exactly when they are the same cell.)
+        for (const char* n : kNames) cache.push_back(Value(AtomTable::intern(n)));
     }
     return cache[static_cast<size_t>(which)];
 }
 }
+
+const Value* Value::typeof_names() { return &typeof_name(kUndefined); }
 
 Value Value::typeof_op() const {
     if (is_undefined()) return typeof_name(kUndefined);

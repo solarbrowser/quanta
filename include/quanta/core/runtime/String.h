@@ -240,6 +240,8 @@ public:
         return hash_;
     }
     [[nodiscard]] bool               interned() const noexcept { return interned_; }
+    // Where interned_ lives, for the optimizing tier's inline string equality (two atoms are equal only as the same cell): its byte and bit.
+    static void jit_interned_bit(size_t& byte, uint8_t& mask);
 
     // One shared cell per single-byte character, instead of a fresh 64-byte
     // cell every time one is produced. Splitting, scanning or indexing a

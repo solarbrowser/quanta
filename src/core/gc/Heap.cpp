@@ -151,11 +151,12 @@ constinit thread_local size_t g_bytes_since_gc = 0;
 // 16 MB: a minor's cost is marking what is still young and alive, and that is about the same whether it runs after 8 MB or after 16, so
 // at 8 EarleyBoyer spent 246 ms of 282 minors marking and at 16 it spends 135 ms (its instructions -5 %); code_beautiful's peak goes
 // from 203 to 216 MB.
-constexpr size_t kGcBudgetFloor = 16 * 1024 * 1024;
+// 24 MB (and the cap with it): EarleyBoyer -3% and Splay -3% of instructions against 16, code_beautiful's peak 230 -> 246 MB, Splay's 316 -> 363 MB.
+constexpr size_t kGcBudgetFloor = 24 * 1024 * 1024;
 // 16 MB: with 8 a heap past 64 MB live ran a minor every 8 MB, and in a program that keeps most of what it allocates (a
 // growing tree) each of those marked and promoted nearly everything young anyway; at 16 the splay workload runs 12 % faster
 // for 8 % more peak RSS. Below 128 MB live the cap is not reached and nothing changes.
-constexpr size_t kGcBudgetCap = 16 * 1024 * 1024;
+constexpr size_t kGcBudgetCap = 24 * 1024 * 1024;
 constexpr size_t kLiveShareDivisor = 8;
 thread_local size_t g_gc_budget = kGcBudgetFloor;
 
