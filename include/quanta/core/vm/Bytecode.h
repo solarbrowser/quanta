@@ -1227,6 +1227,9 @@ struct BytecodeChunk {
     mutable uint8_t jit_state = 0;
     mutable uint8_t inline_state = 0;
     mutable uint8_t opt_entry = 0;
+    // Set by optimized code when an enclosing scope a unit read through a layout test (K::CheckEnvLayout) was laid out some other way: the chunk's reads are
+    // built with their per-read tests from then on. A byte of its own: generated code stores to it.
+    mutable uint8_t no_env_layout = 0;
     mutable bool bl_compiled : 1 = false;
     // Whether each closure of the chunk keeps its own lookup cache (a name found in an enclosing call's scope is a different binding for each).
     // Mutable: a chunk that started with one shared cache (shared_lookups) turns to a cache per closure the first time a lookup finds such a binding.
@@ -1437,6 +1440,8 @@ struct BytecodeChunk {
         };
         bool env_seed_ok = false;
         std::vector<SeedEntry> env_seed_plan;
+        // The plan's Environment::register_layout id, stamped on every environment laid out by it (0: none, the plan is not used by index).
+        uint32_t layout_id = 0;
         // Per-iteration Environment locals for one loop/block (Op::EnterLoopEnv).
         // copy_forward: a `for` header's own let/const carries across iterations;
         // everything else starts fresh each time.

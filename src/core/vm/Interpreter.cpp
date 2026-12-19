@@ -3148,7 +3148,8 @@ inline bool super_frame_ok(const FunctionExecutable& exe, const BytecodeChunk& c
 
 // Lays a fresh call environment down by index: the parameters' values, the locals as the plan says.
 template <typename Plan>
-[[gnu::always_inline]] inline void seed_call_env(Environment* call_env, const Plan& plan, const Value* argv, uint32_t argc) {
+[[gnu::always_inline]] inline void seed_call_env(Environment* call_env, const Plan& plan, const Value* argv, uint32_t argc, uint32_t layout_id) {
+    call_env->stamp_layout(layout_id);
     size_t at = 0;
     for (const auto& se : plan) {
         Environment::BindingSlot slot{Value(), true, true, false};
@@ -3246,7 +3247,7 @@ template <typename Plan>
     } else if (!existing && !chunk.env->env_seed_ok) {
         for (const auto* k : chunk.env->env_param_keys) call_env->create_uninitialized_binding_interned(k, true);
     } else if (!existing) {
-        seed_call_env(call_env, plan, argv, argc);
+        seed_call_env(call_env, plan, argv, argc, chunk.env->layout_id);
     }
     ctx.consume_pending_construct_call();
 
@@ -11882,6 +11883,18 @@ template <bool Fast>
                 }
             }
             b.env_seed_ok = !chunk.env_params_tdz && !chunk.lex_scope_split;
+            if (b.env_seed_ok) {
+                std::vector<const std::string*> lkeys;
+                std::vector<uint8_t> lflags;
+                lkeys.reserve(b.env_seed_plan.size());
+                lflags.reserve(b.env_seed_plan.size());
+                for (const auto& se : b.env_seed_plan) {
+                    lkeys.push_back(se.key);
+                    const bool param = se.param_index >= 0;
+                    lflags.push_back(static_cast<uint8_t>(((param || !(se.flags & 1)) ? 1 : 0) | ((param || !(se.flags & 2)) ? 2 : 0)));
+                }
+                b.layout_id = Environment::register_layout(std::move(lkeys), std::move(lflags));
+            }
             b.env_keys_ready = true;
         }
         if (chunk.env->env_seed_ok && env->fresh_with_room(chunk.env->env_seed_plan.size())) {
@@ -11899,6 +11912,7 @@ template <bool Fast>
                 }
                 env->seed_binding(at++, se.key, slot);
             }
+            env->stamp_layout(chunk.env->layout_id);
         } else if (chunk.env_params_tdz) {
             // Spec FDI ordering: params start uninitialized (their raw values
             // sit in registers), the entry bytecode initializes each one left

@@ -4122,7 +4122,7 @@ static void compiled_env_enter(Frame* callee, Function* fn, const BytecodeChunk:
     Environment* outer = fn->get_closure_environment();
     if (!d->no_closures) outer->mark_escaped();
     Environment* call_env = Environment::create(Environment::Type::Function, outer, chunk.env->env_slot_total, 4);
-    seed_call_env(call_env, chunk.env->env_seed_plan, callee->args.data(), static_cast<uint32_t>(callee->args.size()));
+    seed_call_env(call_env, chunk.env->env_seed_plan, callee->args.data(), static_cast<uint32_t>(callee->args.size()), chunk.env->layout_id);
     if (!d->strict && (callee->this_value.is_undefined() || callee->this_value.is_null())) {
         callee->this_value = Value(ctx.get_global_this());
         callee->regs[-2] = callee->this_value;

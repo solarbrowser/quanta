@@ -86,6 +86,8 @@ public:
     // The same for code made on another thread than the one it allocates on: `base` holds the allocating thread's words (jit_alloc_base, taken on that thread).
     static void jit_alloc_base(JitAlloc& out);
     static bool jit_pure_alloc(size_t size, CellKind kind, JitAlloc& out, const JitAlloc* base);
+    // The same for a cell whose destructor the sweep runs (the lane Heap::allocate hands out of): a function the optimizing tier makes in place.
+    static bool jit_impure_alloc(size_t size, CellKind kind, JitAlloc& out, const JitAlloc* base);
 
     void* allocate(size_t size, CellKind kind,
                    HeapSegment segment = HeapSegment::Core);

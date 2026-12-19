@@ -191,6 +191,8 @@ public:
     // Backs ExecutableRef<T> above -- intentionally not atomic, see that
     // template's own doc comment.
     void ref() const { ++ref_count_; }
+    // (Where generated code finds the count: the optimizing tier takes a reference for each closure it makes in place.)
+    static size_t jit_ref_count_offset() { return offsetof(FunctionExecutable, ref_count_); }
     void unref() const { if (--ref_count_ == 0) delete this; }
 
     // Field order below is deliberately grouped widest-first (pointers and
@@ -742,6 +744,10 @@ struct ClosureTemplate {
     bool needs_own_context() const;
     // Function::make_plain_closure's own answer to whether this is its kind: 0 not yet asked, 1 it is, 2 it is not.
     mutable uint8_t plain_closure_state = 0;
+    // A copy of the first closure make_plain_closure made from this template, for the optimizing tier to make the next ones in place (Function::kClosureImageWords
+    // words: the function's own bytes with is_strict_ clear, then the realm it belongs to). Made once, on the thread that runs the code, and never changed: null
+    // until then, and for a template whose closures take the context that makes them or walk to the outermost scope.
+    mutable std::unique_ptr<uint64_t[]> jit_image;
 };
 
 }

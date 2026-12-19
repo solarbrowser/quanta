@@ -24,6 +24,7 @@
 #include <chrono>
 #include <unordered_set>
 #include <cstdio>
+#include <cstring>
 #include <cstdlib>
 
 #define UNLIKELY_NATIVE(x) (__builtin_expect(!!(x), 0))
@@ -274,6 +275,18 @@ Function::Function(const std::string& name,
     }
 }
 
+void Function::jit_closure_bits(size_t& strict_byte, uint8_t& strict_mask, size_t& empty_byte, uint8_t& empty_mask) {
+    // A bit-field has no offset to take: the flag is set on a zeroed copy of the layout, and the byte that changed is it (Context::jit_class_field_init_bit).
+    auto find = [](auto set, size_t& byte, uint8_t& mask) {
+        alignas(Function) unsigned char a[sizeof(Function)] = {}, b[sizeof(Function)] = {};
+        set(reinterpret_cast<Function*>(b));
+        byte = 0; mask = 0;
+        for (size_t i = 0; i < sizeof(Function); i++) if (a[i] != b[i]) { byte = i; mask = static_cast<uint8_t>(a[i] ^ b[i]); break; }
+    };
+    find([](Function* f) { f->is_strict_ = true; }, strict_byte, strict_mask);
+    find([](Function* f) { f->name_is_empty_ = true; }, empty_byte, empty_mask);
+}
+
 Function* Function::make_plain_closure(Context& ctx, const ClosureTemplate& tpl, Environment* env,
                                        bool ctx_is_borrowed) {
     if (tpl.plain_closure_state != 1) {
@@ -313,6 +326,22 @@ Function* Function::make_plain_closure(Context& ctx, const ClosureTemplate& tpl,
                                 !tpl.is_method_shorthand);
     fn->name_is_empty_ = name_empty;
     if (tpl.needs_outer_env) ce->mark_escaped();
+    // The optimizing tier's image of this closure (ClosureTemplate::jit_image): taken from the first one, before anything else can touch it, where the next
+    // ones differ from it only in the scope they capture and the strictness of the code that makes them.
+    // (Taken whoever made this one: the context word is the one a closure made from generated code has, the realm's own context, the code's context being one
+    // it borrows -- helper_new_closure's case.)
+    if (!tpl.jit_image && !tpl.needs_own_context() && !tpl.capture_free && ctx.realm() && ctx.realm() == g_current_realm && ctx.realm()->global_ctx) {
+        static_assert(sizeof(Function) % 8 == 0 && sizeof(Function) / 8 + 1 == kClosureImageWords, "the image is the function's words and its realm");
+        auto img = std::make_unique<uint64_t[]>(kClosureImageWords);
+        std::memcpy(img.get(), static_cast<const void*>(fn), sizeof(Function));
+        size_t sb, eb;
+        uint8_t sm, em;
+        jit_closure_bits(sb, sm, eb, em);
+        reinterpret_cast<unsigned char*>(img.get())[sb] &= static_cast<uint8_t>(~sm);
+        img[offsetof(Function, closure_context_) / 8] = reinterpret_cast<uint64_t>(ctx.realm()->global_ctx);
+        img[kClosureImageWords - 1] = reinterpret_cast<uint64_t>(ctx.realm());
+        tpl.jit_image = std::move(img);
+    }
     if (ctx.is_strict_mode() || tpl.body_is_strict) fn->is_strict_ = true;
     return fn;
 }

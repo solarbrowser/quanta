@@ -380,16 +380,24 @@ private:
     static constexpr uint32_t kInlineButterflyBit = 1u << 30;
     // Says the two Values below the core are there to be read.
     static constexpr uint32_t kButterflyExtrasBit = 1u << 29;
+    // An array dense up to elements_length() with only holes after it, up to its length (V8's holey kind for an array being filled front to back:
+    // `new Array(n)` and then a[0], a[1], ... in order). The same facts as kDenseVerifiedBit but for the length: no index descriptor, no hole
+    // recorded, nothing sparse. Cleared wherever that bit is (invalidate_dense), which is everywhere those facts can stop holding, and set only
+    // where they were just checked. Generated code stores into such an array below elements_length() and appends at it while it has room.
+    static constexpr uint32_t kDensePrefixBit = 1u << 28;
     static constexpr uint32_t kButterflyFlagBits =
-        kDenseVerifiedBit | kInlineButterflyBit | kButterflyExtrasBit;
+        kDenseVerifiedBit | kInlineButterflyBit | kButterflyExtrasBit | kDensePrefixBit;
     bool dense_verified() const {
         return butterfly_ && (butterfly_core()->shape_capacity & kDenseVerifiedBit);
     }
     void mark_dense_verified() const {
         if (butterfly_) butterfly_core()->shape_capacity |= kDenseVerifiedBit;
     }
+    void mark_dense_prefix() const {
+        if (butterfly_ && has_butterfly_extras()) butterfly_core()->shape_capacity |= kDensePrefixBit;
+    }
     void invalidate_dense() {
-        if (butterfly_) butterfly_core()->shape_capacity &= ~kDenseVerifiedBit;
+        if (butterfly_) butterfly_core()->shape_capacity &= ~(kDenseVerifiedBit | kDensePrefixBit);
     }
     uint32_t shape_capacity() const {
         return butterfly_ ? (butterfly_core()->shape_capacity & ~kButterflyFlagBits) : 0;
@@ -726,6 +734,9 @@ public:
     // Interpreter.cpp on each one (no LTO). The verified case is two loads and
     // a branch; everything that has to look at holes, sparse storage or the
     // length stays behind the out-of-line half below.
+    // (For the runtime helpers of the optimizing tier: see kDensePrefixBit.)
+    void note_dense_prefix() const { mark_dense_prefix(); }
+    bool is_dense_verified() const { return dense_verified(); }
     bool has_only_dense_elements() const {
         if (get_type() != ObjectType::Array) return false;
         if (dense_verified()) return true;
@@ -1999,6 +2010,10 @@ public:
     // and no private names around it. What instantiate_closure makes of it, from the environment it closes over and the
     // context's strictness, with no trip through the context's lexical environment. Null when the template is of another
     // kind (or its name disagrees with the declaration site's), and the caller takes the general path.
+    // ClosureTemplate::jit_image's length, and where the generated code finds the two bits of a closure it sets for itself (bit-fields have no offset).
+    static constexpr size_t kClosureImageWords = 11;
+    static void jit_closure_bits(size_t& strict_byte, uint8_t& strict_mask, size_t& empty_byte, uint8_t& empty_mask);
+    static const bool* jit_private_brands_addr() { return &any_private_brands_; }
     static Function* make_plain_closure(class Context& ctx, const struct ClosureTemplate& tpl, class Environment* env,
                                         bool ctx_is_borrowed);
     // Whether any function has been given private names: until one has, no closure can inherit them from its maker.

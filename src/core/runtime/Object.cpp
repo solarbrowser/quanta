@@ -2585,6 +2585,8 @@ bool Object::store_dense_element(uint32_t index, const Value& value) {
         // store. Elements exist only alongside the extras that hold them.
         const bool in_capacity = index < elements_capacity();
         const bool was_dense = dense_verified();
+        // (Dense up to its element count with holes after it: the append keeps it so, and makes it dense when it fills the last hole.)
+        const bool was_prefix = butterfly_ && (butterfly_core()->shape_capacity & kDensePrefixBit);
         if (!in_capacity) resize_elements(index + 1);
         ButterflyExtras& header = in_capacity ? *butterfly_extras() : ensure_butterfly_extras();
         if (in_capacity) header.elements_length = index + 1;
@@ -2596,7 +2598,8 @@ bool Object::store_dense_element(uint32_t index, const Value& value) {
         // one and filling it cannot. That holds only for an array already known
         // dense: a literal still building has not been asked, and an earlier
         // hole in it would go unseen.
-        if (was_dense && header.array_length == index + 1) mark_dense_verified();
+        if ((was_dense || was_prefix) && header.array_length == index + 1) mark_dense_verified();
+        else if (was_dense || was_prefix) mark_dense_prefix();
         // An index this object did not have before -- see set_element's own
         // bump for why a prototype's new index has to move the epoch.
         if (__builtin_expect(used_as_prototype(), 0)) note_prototype_changed();
@@ -3756,6 +3759,12 @@ void Object::set_length(uint32_t length) {
         if (length < elements_length()) resize_elements(length);
         ensure_butterfly_extras().array_length = length;
         invalidate_dense();
+        // An array with no hole, nothing sparse and no index descriptor is dense up to its element count whatever its length (kDensePrefixBit).
+        if (!has_index_descriptor()) {
+            auto* holes = deleted_elements();
+            auto* sparse = sparse_overflow();
+            if ((!holes || holes->empty()) && (!sparse || sparse->empty())) mark_dense_prefix();
+        }
         return;
     }
     PropertyDescriptor length_desc(Value(static_cast<double>(length)),

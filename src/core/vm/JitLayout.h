@@ -324,6 +324,7 @@ struct JitObjectLayout {
         return f;
     }
     static size_t function_closure_environment() { return offsetof(Function, closure_environment_); }
+    static size_t function_closure_context() { return offsetof(Function, closure_context_); }
     static size_t function_executable() { return offsetof(Function, executable_); }
     static size_t function_prototype() { return offsetof(Function, prototype_); }       // Object*: the `prototype` object, null while it is pending or not an object   // FunctionExecutable* (the ref holds only it)
     // The instance's name caches, as compiled_call_lookup finds them: instance_data_ (a NonNativeInstanceData* for a function with bytecode, or null), then the
@@ -341,6 +342,7 @@ struct JitObjectLayout {
     // word is shape_capacity with three flag bits on top.
     static constexpr uint32_t kShapeCapacityMask = ~Object::kButterflyFlagBits;
     static constexpr uint32_t kDenseVerifiedBit = Object::kDenseVerifiedBit;
+    static constexpr uint32_t kDensePrefixBit = Object::kDensePrefixBit;
     static constexpr uint32_t kExtrasBit = Object::kButterflyExtrasBit;
     // element i lives at butterfly_[-kElementBase - i]; the extras (elements_length
     // first) sit at byte offset -kExtrasBack from butterfly_.

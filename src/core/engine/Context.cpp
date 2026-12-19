@@ -7,6 +7,8 @@
 #include "quanta/parser/NamePool.h"
 #include "quanta/core/gc/FiberRegistry.h"
 #include <span>
+#include <deque>
+#include <mutex>
 #include "quanta/wasm/JSApi.h"
 #include "quanta/core/engine/Context.h"
 #include "quanta/core/gc/Collector.h"
@@ -198,6 +200,24 @@ bool Environment::build_image(size_t total_slots, size_t seeds, void (*seed)(Env
     return true;
 }
 size_t Environment::jit_outer_offset() { return offsetof(Environment, outer_environment_); }
+size_t Environment::jit_layout_id_offset() { return offsetof(Environment, layout_id_); }
+namespace {
+std::mutex& layout_registry_mutex() { static std::mutex m; return m; }
+std::deque<Environment::LayoutRecord>& layout_registry() { static auto* r = new std::deque<Environment::LayoutRecord>(); return *r; }
+}
+uint32_t Environment::register_layout(std::vector<const std::string*> keys, std::vector<uint8_t> flags) {
+    std::lock_guard<std::mutex> lock(layout_registry_mutex());
+    auto& r = layout_registry();
+    if (r.size() >= 0xFFFFFFF0u) return 0;
+    r.push_back(LayoutRecord{std::move(keys), std::move(flags)});
+    return static_cast<uint32_t>(r.size());
+}
+const Environment::LayoutRecord* Environment::layout_record(uint32_t id) {
+    if (id == 0) return nullptr;
+    std::lock_guard<std::mutex> lock(layout_registry_mutex());
+    auto& r = layout_registry();
+    return id <= r.size() ? &r[id - 1] : nullptr;
+}
 size_t Environment::jit_ext_offset() { return offsetof(Environment, slots_) + offsetof(SlotMap, ext); }
 size_t Environment::jit_escaped_offset() { return offsetof(Environment, escaped_); }
 size_t Environment::jit_referenced_offset() { return offsetof(Environment, referenced_); }
@@ -208,6 +228,13 @@ void Context::jit_class_field_init_bit(size_t& byte, uint8_t& mask) {
     // A bit-field has no offset to take: the flag is set on a zeroed copy of the layout, and the byte that changed is it.
     alignas(Context) unsigned char a[sizeof(Context)] = {}, b[sizeof(Context)] = {};
     reinterpret_cast<Context*>(b)->in_class_field_init_ = true;
+    byte = 0; mask = 0;
+    for (size_t i = 0; i < sizeof(Context); i++) if (a[i] != b[i]) { byte = i; mask = static_cast<uint8_t>(a[i] ^ b[i]); break; }
+}
+
+void Context::jit_param_eval_bit(size_t& byte, uint8_t& mask) {
+    alignas(Context) unsigned char a[sizeof(Context)] = {}, b[sizeof(Context)] = {};
+    reinterpret_cast<Context*>(b)->in_param_eval_ = true;
     byte = 0; mask = 0;
     for (size_t i = 0; i < sizeof(Context); i++) if (a[i] != b[i]) { byte = i; mask = static_cast<uint8_t>(a[i] ^ b[i]); break; }
 }
