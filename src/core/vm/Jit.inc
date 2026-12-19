@@ -3130,7 +3130,7 @@ bool opt_reclaim();
 struct EpochSiteReg { uint8_t* at; uint8_t* target; void* mem; uint8_t kind; uint64_t expect; };
 struct EpochSiteOut { uint32_t off; uint32_t target; uint8_t kind; uint64_t expect; };      // (a unit's, by offset: Emitter::epoch_sites)
 inline void epoch_sites_add(void* mem, uint8_t* start, const std::vector<EpochSiteOut>& sites);
-inline thread_local std::vector<EpochSiteReg> g_epoch_sites;
+static thread_local std::vector<EpochSiteReg> g_epoch_sites;   // (static: an inline one left lld-link with ThinLTO on Windows an associative COMDAT whose symbol was gone)
 // The jump written over the no-op at `at` (code at offset `off` of its unit) to the unit's offset `target`.
 inline void epoch_site_jump(uint8_t* at, uint32_t off, uint32_t target) {
     const int32_t rel = static_cast<int32_t>(static_cast<int64_t>(target) - static_cast<int64_t>(off + 5));
