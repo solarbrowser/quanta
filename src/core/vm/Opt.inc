@@ -457,6 +457,9 @@ struct Config {
     bool slot_alias = true;           // QUANTA_OPT_SLOT_ALIAS=0: a store to a named slot forgets every read of memory, not only the reads of its own index (and the butterfly loads)
     bool store_forward = true;        // QUANTA_OPT_STORE_FORWARD=0: a read of a slot just stored is made again instead of being the value stored
     bool thread_bools = true;         // QUANTA_OPT_THREAD_BOOLS=0: `if (a || b)` makes the boolean and branches on it, instead of each way going straight to its side
+    bool implicit_obj = true;         // QUANTA_OPT_IMPLICIT_OBJ=0: an object check before a shape check compares the tag itself, instead of leaving it to the shape check's load (Linux x86-64)
+    bool const_instanceof = true;     // QUANTA_OPT_CONST_INSTANCEOF=0: `x instanceof F` of a known F saves the live registers and marshals its operands like any other
+    bool desc_by_proto = true;        // QUANTA_OPT_DESC_BY_PROTO=0: a shape check tests the descriptor flag itself even when a prototype check of the same object follows
     bool global_const = true;         // QUANTA_OPT_GLOBAL_CONST=0: a global on the object that nothing has changed is read from its slot instead of being the value it holds (Object::fold_global_slot)
     bool const_props = true;          // QUANTA_OPT_CONST_PROPS=0: an own property of an object the unit knows (a global function's static) is read from its slot instead of being the value it holds
     bool global_split = true;         // QUANTA_OPT_GLOBAL_SPLIT=0: a global on the object read through its cache entry, instead of guards a region shares and a slot read
@@ -599,6 +602,9 @@ inline void config_init() {
         if (const char* e = std::getenv("QUANTA_OPT_GLOBAL_CONST")) c.global_const = e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_SHADOW_PATCH")) c.shadow_patch = e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_SLOT_ALIAS")) c.slot_alias = e[0] != '0';
+        if (const char* e = std::getenv("QUANTA_OPT_DESC_BY_PROTO")) c.desc_by_proto = e[0] != '0';
+        if (const char* e = std::getenv("QUANTA_OPT_CONST_INSTANCEOF")) c.const_instanceof = e[0] != '0';
+        if (const char* e = std::getenv("QUANTA_OPT_IMPLICIT_OBJ")) c.implicit_obj = e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_THREAD_BOOLS")) c.thread_bools = e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_STORE_FORWARD")) c.store_forward = e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_CONST_PROPS")) c.const_props = e[0] != '0';
@@ -7792,8 +7798,21 @@ public:
         for (const EpochSite& e : epoch_sites_) if (e.target->pos >= 0) out.push_back({e.off, static_cast<uint32_t>(e.target->pos), e.kind, e.expect});
         return out;
     }
+    // A type check left to the memory access that follows it (implicit_obj): the access at `off` faults on a value of another type, and the fault handler
+    // (jit::fault_sites) sends it to the check's deoptimization.
+    std::vector<FaultSiteOut> fault_sites() const {
+        std::vector<FaultSiteOut> out;
+        for (const auto& [off, l] : fault_sites_) if (l->pos >= 0) out.push_back({off, static_cast<uint32_t>(l->pos)});
+        return out;
+    }
 private:
     std::vector<EpochSite> epoch_sites_;
+    std::vector<std::pair<uint32_t, Label*>> fault_sites_;
+    std::vector<uint8_t> fault_ok_;          // per node: a CheckObj whose next code is a CheckShape of its result (see compute_fault_pairs)
+    std::vector<uint8_t> desc_by_proto_;     // per node: 1 a CheckShape whose descriptor test the CheckProto right after it makes, 2 that CheckProto
+    int32_t fault_obj_ = -1;                 // the CheckObj whose check the next CheckShape's access makes
+    Label* fault_label_ = nullptr;
+    void compute_fault_pairs();
     void mark(const char* kind) { code_map_.push_back({static_cast<uint32_t>(a_.size()), kind}); }
 public:
     const std::vector<std::pair<uint32_t, const char*>>& code_map() const { return code_map_; }
@@ -8620,19 +8639,21 @@ inline void Emitter::emit_barrier_filter(Reg o, Reg v, Label& back) {
     Label& call = new_label();
     Label& skip = new_label();
     Label& seen = new_label();
-    a_.mov_imm64(R11, reinterpret_cast<uint64_t>(&Heap::any_large_cell()));
-    a_.cmp8_mem_imm(mem(R11), 0);
-    a_.jcc(CC_NE, call);
-    a_.mov_imm64(R11, reinterpret_cast<uint64_t>(Collector::majors_open_addr()));
-    a_.cmp32_mem_imm(mem(R11), 0);
-    a_.jcc(CC_NE, call);
-    // A container the table knows (one this filter or the helper has settled since the last cycle): nothing to do.
+    // A container the table knows (one this filter or the helper has settled since the last cycle): nothing to do. Asked first: the table is emptied when
+    // a major cycle opens and nothing is put in it while one is open, and what it holds is a container of a block (remembered until the next cycle),
+    // which a large cell somewhere does not change.
     a_.mov(RCX, o);
     a_.shr_imm(RCX, 4);
     a_.and_imm(RCX, static_cast<int32_t>(Collector::kBarrierSeen - 1));
     a_.mov_imm64(R11, reinterpret_cast<uint64_t>(Collector::barrier_seen_addr()));
     a_.cmp_load(o, mem_idx(R11, RCX, 8, 0));
     a_.jcc(CC_E, back);
+    a_.mov_imm64(R11, reinterpret_cast<uint64_t>(&Heap::any_large_cell()));
+    a_.cmp8_mem_imm(mem(R11), 0);
+    a_.jcc(CC_NE, call);
+    a_.mov_imm64(R11, reinterpret_cast<uint64_t>(Collector::majors_open_addr()));
+    a_.cmp32_mem_imm(mem(R11), 0);
+    a_.jcc(CC_NE, call);
     a_.push(t);
     a_.mov(R11, o);
     a_.and_imm(R11, static_cast<int32_t>(~static_cast<int64_t>(HeapBlock::kBlockSize - 1)));
@@ -8951,8 +8972,55 @@ inline void Emitter::emit_phi_moves(int32_t from, int32_t to) {
     }
 }
 
+// The CheckObj (of an object, a function or a string) whose next code is a CheckShape of its result: its tag is taken off with one xor, and the
+// shape compare's own load is the check (a value of another tag leaves a pointer the hardware refuses, and the fault handler goes to the deoptimization).
+inline void Emitter::compute_fault_pairs() {
+    fault_ok_.assign(g_.n.size(), 0);
+    desc_by_proto_.assign(g_.n.size(), 0);
+    // A CheckShape and the CheckProto of the same object right after it, for the same state: the prototype compare keeps the descriptor flag in the word it
+    // compares (a set flag fails it), so the shape check does not test the flag itself.
+    if (config().desc_by_proto) {
+        for (int32_t blk : order_) {
+            const auto& ns = g_.b[blk].nodes;
+            for (size_t k = 0; k < ns.size(); k++) {
+                const Node& n = g_.n[ns[k]];
+                if (n.dead || n.op != K::CheckShape || (n.aux & 1) || n.state < 0) continue;
+                for (size_t j = k + 1; j < ns.size(); j++) {
+                    const int32_t x = ns[j];
+                    const Node& m = g_.n[x];
+                    if (m.dead || x == fused_cmp_[blk] || x == fused_not_[blk]) continue;
+                    if (m.op == K::ConstTagged || m.op == K::ConstF64 || m.op == K::ConstBool || m.op == K::ConstI32) continue;
+                    if (m.op == K::CheckProto && m.a == n.a && m.state == n.state) { desc_by_proto_[ns[k]] = 1; desc_by_proto_[x] = 2; }
+                    break;
+                }
+            }
+        }
+    }
+#if defined(__linux__) && defined(__x86_64__)
+    if (!config().implicit_obj) return;
+    for (int32_t blk : order_) {
+        const auto& ns = g_.b[blk].nodes;
+        for (size_t k = 0; k < ns.size(); k++) {
+            const Node& n = g_.n[ns[k]];
+            if (n.dead || n.op != K::CheckObj || n.aux == 4 || n.state < 0) continue;
+            if (g_.n[n.a].op == K::ConstTagged) continue;
+            for (size_t j = k + 1; j < ns.size(); j++) {
+                const int32_t x = ns[j];
+                const Node& m = g_.n[x];
+                if (m.dead || x == fused_cmp_[blk] || x == fused_not_[blk]) continue;
+                if (m.op == K::ConstTagged || m.op == K::ConstF64 || m.op == K::ConstBool || m.op == K::ConstI32) continue;
+                if ((m.op == K::CheckShape || m.op == K::CheckProto || m.op == K::LoadBfly) && m.a == ns[k]) fault_ok_[ns[k]] = 1;
+                break;
+            }
+        }
+    }
+#endif
+}
+
 inline void Emitter::emit_node(int32_t id) {
     const Node& n = g_.n[id];
+    // (A CheckObj left to the access of the CheckShape after it: anything else in between would use an unchecked pointer.)
+    if (fault_obj_ >= 0 && !((n.op == K::CheckShape || n.op == K::CheckProto || n.op == K::LoadBfly) && n.a == fault_obj_)) { why_ = "a type check left to an access that did not follow"; return; }
     cur_kind_ = kname(n.op);
     cur_op_ = n.op;
     cur_origin_ = 0;
@@ -9850,6 +9918,51 @@ inline void Emitter::emit_node(int32_t id) {
     }
     case K::Rt: {
         const int32_t area = native_args_ * 8;
+        // `obj instanceof F` of a constructor the unit knows (a global the unit was compiled as, see Object::fold_slot) with a body: F's `prototype` looked for
+        // up the chain of an object here, with no call and nothing saved; anything else (not an object, Symbol.hasInstance defined anywhere, no prototype
+        // made yet, a proxy on the chain) goes the generic way below.
+        Label* fast_done = nullptr;
+        if (n.aux == kRtBinary && n.a >= 0 && n.b >= 0 && config().inline_instanceof && config().const_instanceof &&
+            static_cast<BinaryExpression::Operator>(n.imm & 0xFF) == BinaryExpression::Operator::INSTANCEOF && g_.n[n.b].op == K::ConstTagged) {
+            const Value fv = std::bit_cast<Value>(g_.n[n.b].imm);
+            if (fv.is_function() && fv.as_function()->get_executable()) {
+                Label& slow = new_label();
+                Label& loop = new_label();
+                Label& no = new_label();
+                fast_done = &new_label();
+                const Reg l = use_g(n.a, RAX);
+                a_.mov(RCX, l);
+                a_.shr_imm(RCX, 48);
+                a_.cmp32_imm(RCX, kTopObject);
+                a_.jcc(CC_NE, slow);
+                a_.mov_imm64(R11, reinterpret_cast<uint64_t>(Object::has_instance_broken_anywhere_addr()));
+                a_.cmp8_mem_imm(mem(R11), 0);
+                a_.jcc(CC_NE, slow);
+                a_.mov_imm64(R11, reinterpret_cast<uint64_t>(fv.as_function()));
+                a_.mov_load(R11, mem(R11, static_cast<int32_t>(JitObjectLayout::function_prototype())));
+                a_.test(R11, R11);
+                a_.jcc(CC_E, slow);
+                a_.mov(RDX, l);
+                a_.shl_imm(RDX, 16);
+                a_.shr_imm(RDX, 16);                                                      // obj
+                a_.bind(loop);
+                a_.mov_load32(RCX, mem(RDX, static_cast<int32_t>(JitObjectLayout::shape())));
+                a_.and32_imm(RCX, 0x1F);
+                a_.cmp32_imm(RCX, static_cast<int32_t>(Object::ObjectType::Proxy));
+                a_.jcc(CC_E, slow);
+                a_.mov_load(RDX, mem(RDX, static_cast<int32_t>(JitObjectLayout::proto())));
+                a_.and_imm(RDX, -16);
+                a_.jcc(CC_E, no);
+                a_.cmp(RDX, R11);
+                a_.jcc(CC_NE, loop);
+                if (n.rep == Rep::Bool) a_.mov_imm32(RAX, 1); else a_.mov_imm64(RAX, kTrueBits);
+                a_.jmp(*fast_done);
+                a_.bind(no);
+                if (n.rep == Rep::Bool) a_.mov_imm32(RAX, 0); else a_.mov_imm64(RAX, kFalseBits);
+                a_.jmp(*fast_done);
+                a_.bind(slow);
+            }
+        }
         // A third operand (kRtSetKeyed's value) goes to the frame's accumulator, where the helper reads it.
         if (n.c >= 0) { const Reg r = use_g(n.c, RAX); a_.mov_store(mem(RBX, static_cast<int32_t>(kOffAcc)), r); }
         if (n.a >= 0) { const Reg r = use_g(n.a, RAX); a_.mov_store(mem(RSP, area), r); }
@@ -10105,6 +10218,7 @@ inline void Emitter::emit_node(int32_t id) {
         if (rt_done) a_.bind(*rt_done);
         restore_live(bytes, &cur_ls_);
         emit_rt_exits(n.state);
+        if (fast_done) a_.bind(*fast_done);
         const Reg d = def_g(id, RAX);
         if (d != RAX) a_.mov(d, RAX);
         commit_g(id, d);
@@ -11464,9 +11578,9 @@ inline void Emitter::emit_node(int32_t id) {
     case K::CheckProto: {
         const Reg o = use_g(n.a, RAX);
         Label& dl = deopt_label(n.state);
+        if (fault_obj_ >= 0) { fault_sites_.push_back({static_cast<uint32_t>(a_.size()), fault_label_}); fault_obj_ = -1; }
         a_.mov_load(RCX, mem(o, static_cast<int32_t>(JitObjectLayout::proto())));
-        a_.shr_imm(RCX, 4);
-        a_.shl_imm(RCX, 4);
+        a_.and_imm(RCX, desc_by_proto_[id] == 2 ? -8 : -16);       // (the flags off; but the descriptor flag, for the shape check before it)
         a_.mov_imm64(RDX, n.imm);
         a_.cmp(RCX, RDX);
         a_.jcc(CC_NE, dl);
@@ -11552,6 +11666,16 @@ inline void Emitter::emit_node(int32_t id) {
             return;
         }
 #else
+        if (n.aux != 4 && fault_ok_[id] && d != s) {
+            // The tag taken off with one xor: of the right tag, the pointer; of any other, a value whose high bits make an address the hardware refuses,
+            // which the CheckShape right after loads through (see compute_fault_pairs).
+            a_.mov_imm64(d, static_cast<uint64_t>(n.aux == 2 ? 0x7FF4u : n.aux == 3 ? 0x7FF9u : 0x7FF7u) << 48);
+            a_.xor_(d, s);
+            fault_obj_ = id;
+            fault_label_ = &deopt_label(n.state);
+            commit_g(id, d);
+            return;
+        }
         if (n.aux != 4) {
             // Rotated, the tag is the low 16 bits (one 16-bit compare) and the pointer the high 48 (one shift): the checked value itself stays intact for the
             // deoptimization when the result goes to another register than the operand.
@@ -11589,6 +11713,7 @@ inline void Emitter::emit_node(int32_t id) {
     case K::CheckShape: {
         const Reg o = use_g(n.a, RAX);
         Label& dl = deopt_label(n.state);
+        if (fault_obj_ >= 0) { fault_sites_.push_back({static_cast<uint32_t>(a_.size()), fault_label_}); fault_obj_ = -1; }
         if (n.imm <= 0x7FFFFFFFull) {
             a_.cmp_mem_imm(mem(o, static_cast<int32_t>(JitObjectLayout::shape())), static_cast<int32_t>(n.imm));
         } else {
@@ -11598,6 +11723,7 @@ inline void Emitter::emit_node(int32_t id) {
         }
         a_.jcc(CC_NE, dl);
         if (n.aux & 1) return;       // (the global object's guard: its descriptors are the descriptor epoch's)
+        if (desc_by_proto_[id] == 1) return;     // (the CheckProto right after tests the flag: see compute_fault_pairs)
         a_.test8_mem_imm(mem(o, static_cast<int32_t>(JitObjectLayout::proto())), static_cast<uint8_t>(JitObjectLayout::kHasDescriptors));
         a_.jcc(CC_NE, dl);
         return;
@@ -11605,6 +11731,7 @@ inline void Emitter::emit_node(int32_t id) {
     case K::LoadBfly: {
         const Reg o = use_g(n.a, RAX);
         const Reg d = def_g(id, RAX);
+        if (fault_obj_ >= 0) { fault_sites_.push_back({static_cast<uint32_t>(a_.size()), fault_label_}); fault_obj_ = -1; }
         a_.mov_load(d, mem(o, static_cast<int32_t>(JitObjectLayout::butterfly())));
         commit_g(id, d);
         return;
@@ -12285,6 +12412,7 @@ inline bool Emitter::emit(std::vector<uint8_t>& out, std::vector<std::pair<uint3
     a_.jmp_reg(abi::A2);
 
     compute_fresh_stores();
+    compute_fault_pairs();
     for (size_t i = 0; i < order_.size() && !why_; i++) {
         const int32_t blk = order_[i];
         a_.bind(*blk_label_[blk]);
@@ -12645,6 +12773,7 @@ inline bool compile_install(CompileJob& j, JitCode::OptUnit& unit) {
     size_t size = 0;
     uint8_t* start = nullptr;
     // An epoch check compiled to a no-op whose epoch has moved since the build is a jump already.
+    const std::vector<FaultSiteOut> fsites = j.em->fault_sites();
     std::vector<EpochSiteOut> esites = j.em->epoch_sites();
     for (auto it = esites.begin(); it != esites.end();) {
         const uint64_t now = epoch_now(it->kind);
@@ -12653,6 +12782,7 @@ inline bool compile_install(CompileJob& j, JitCode::OptUnit& unit) {
     }
     if (!alloc_exec(bytes, mem, size, start)) return false;
     epoch_sites_add(mem, start, esites);
+    fault_sites_add(mem, start, fsites);
     if (perfmap::enabled()) {
         const Function* owner = j.owner;
         // (A native thunk is named for the callee it stands for.)

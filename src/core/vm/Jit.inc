@@ -3139,8 +3139,20 @@ void epoch_moved() noexcept;
 inline uint64_t epoch_now(uint8_t kind) {
     return kind == 4 ? Object::const_epoch() : kind == 3 ? Environment::binding_shadow_epoch() : kind ? Object::descriptor_epoch() : Object::proto_epoch();
 }
+inline void fault_sites_forget(void* mem);
 inline void epoch_sites_forget(void* mem) {
     if (!g_epoch_sites.empty()) std::erase_if(g_epoch_sites, [mem](const EpochSiteReg& r) { return r.mem == mem; });
+    fault_sites_forget(mem);
+}
+// ---- type checks left to a memory access (Emitter::fault_sites) ----
+// Each unit's accesses that stand for a type check, by address: a fault at one of them (a value of another tag made an address the hardware refuses)
+// continues at the check's deoptimization. Kept sorted for the handler, which runs on the thread whose code faulted and only reads.
+struct FaultSiteOut { uint32_t off; uint32_t target; };
+struct FaultSiteReg { uintptr_t at; uintptr_t target; void* mem; };
+inline constinit thread_local std::vector<FaultSiteReg>* g_fault_sites = nullptr;
+inline void fault_sites_add(void* mem, uint8_t* start, const std::vector<FaultSiteOut>& sites);
+inline void fault_sites_forget(void* mem) {
+    if (g_fault_sites && !g_fault_sites->empty()) std::erase_if(*g_fault_sites, [mem](const FaultSiteReg& r) { return r.mem == mem; });
 }
 #include "Opt.inc"
 #if defined(__linux__) && defined(__x86_64__)
@@ -3173,6 +3185,49 @@ void epoch_moved() noexcept {
 #else
 inline void epoch_sites_add(void*, uint8_t*, const std::vector<EpochSiteOut>&) {}
 void epoch_moved() noexcept {}
+#endif
+#if defined(__linux__) && defined(__x86_64__)
+inline struct sigaction g_old_segv{};
+inline void fault_handler(int sig, siginfo_t* info, void* ucv) {
+    auto* uc = static_cast<ucontext_t*>(ucv);
+    const uintptr_t pc = static_cast<uintptr_t>(uc->uc_mcontext.gregs[REG_RIP]);
+    if (const std::vector<FaultSiteReg>* v = g_fault_sites; v && !v->empty()) {
+        size_t lo = 0, hi = v->size();
+        while (lo < hi) {
+            const size_t mid = (lo + hi) / 2;
+            if ((*v)[mid].at < pc) lo = mid + 1; else hi = mid;
+        }
+        if (lo < v->size() && (*v)[lo].at == pc) {
+            uc->uc_mcontext.gregs[REG_RIP] = static_cast<greg_t>((*v)[lo].target);
+            return;
+        }
+    }
+    // Not one of ours: what was there before.
+    if ((g_old_segv.sa_flags & SA_SIGINFO) && g_old_segv.sa_sigaction) { g_old_segv.sa_sigaction(sig, info, ucv); return; }
+    if (!(g_old_segv.sa_flags & SA_SIGINFO) && g_old_segv.sa_handler != SIG_DFL && g_old_segv.sa_handler != SIG_IGN) { g_old_segv.sa_handler(sig); return; }
+    struct sigaction dfl{};
+    dfl.sa_handler = SIG_DFL;
+    sigemptyset(&dfl.sa_mask);
+    sigaction(sig, &dfl, nullptr);      // (the access runs again and the default action takes the process)
+}
+inline void fault_sites_add(void* mem, uint8_t* start, const std::vector<FaultSiteOut>& sites) {
+    if (sites.empty()) return;
+    static std::once_flag once;
+    std::call_once(once, [] {
+        struct sigaction sa{};
+        sa.sa_sigaction = &fault_handler;
+        sa.sa_flags = SA_SIGINFO | SA_NODEFER;
+        sigemptyset(&sa.sa_mask);
+        sigaction(SIGSEGV, &sa, &g_old_segv);
+    });
+    if (!g_fault_sites) g_fault_sites = new std::vector<FaultSiteReg>();
+    for (const auto& e : sites) {
+        const FaultSiteReg r{reinterpret_cast<uintptr_t>(start + e.off), reinterpret_cast<uintptr_t>(start + e.target), mem};
+        g_fault_sites->insert(std::lower_bound(g_fault_sites->begin(), g_fault_sites->end(), r, [](const FaultSiteReg& a, const FaultSiteReg& b) { return a.at < b.at; }), r);
+    }
+}
+#else
+inline void fault_sites_add(void*, uint8_t*, const std::vector<FaultSiteOut>&) {}
 #endif
 inline void forget_pending_thunk_compile(const BytecodeChunk* chunk) { opt::g_pending_compiles.erase({chunk, 0u, true}); }
 
