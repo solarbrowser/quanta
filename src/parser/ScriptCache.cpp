@@ -11,6 +11,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <system_error>
+#include <vector>
 #include <string>
 #include <unordered_map>
 #if defined(__unix__) || defined(__APPLE__)
@@ -227,12 +230,47 @@ bool ScriptCache::deserialize(const uint8_t* bytes, size_t size, std::string_vie
 
 namespace {
 
+// QUANTA_PARSE_CACHE=dir puts the files there; =0, =off or set empty turns the cache off. Unset, they go in the user's
+// cache directory: $XDG_CACHE_HOME/quanta or ~/.cache/quanta, %LOCALAPPDATA%\quanta\cache on Windows. Empty when
+// there is nowhere to put them.
 const std::string& cache_dir() {
-    static const std::string dir = [] {
-        const char* e = std::getenv("QUANTA_PARSE_CACHE");
-        return std::string(e && e[0] ? e : "");
+    static const std::string dir = []() -> std::string {
+        if (const char* e = std::getenv("QUANTA_PARSE_CACHE")) {
+            const std::string v(e);
+            if (v.empty() || v == "0" || v == "off") return {};
+            return v;
+        }
+#if defined(_WIN32)
+        if (const char* l = std::getenv("LOCALAPPDATA"); l && l[0]) return std::string(l) + "\\quanta\\cache";
+        return {};
+#else
+        if (const char* x = std::getenv("XDG_CACHE_HOME"); x && x[0] == '/') return std::string(x) + "/quanta";
+        if (const char* h = std::getenv("HOME"); h && h[0] == '/') return std::string(h) + "/.cache/quanta";
+        return {};
+#endif
     }();
     return dir;
+}
+
+// Every rebuild of the engine names its files apart (engine_tag), so the files of older builds stay behind: past
+// kMaxFiles in the directory, the ones used longest ago go.
+constexpr size_t kMaxFiles = 64;
+
+void prune_cache_dir() {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    std::vector<std::pair<fs::file_time_type, fs::path>> files;
+    for (fs::directory_iterator it(cache_dir(), ec), end; !ec && it != end; it.increment(ec)) {
+        const fs::path& p = it->path();
+        if (p.extension() != ".qsc") continue;
+        std::error_code tec;
+        const auto t = fs::last_write_time(p, tec);
+        if (!tec) files.emplace_back(t, p);
+    }
+    // (Room for the one about to be written.)
+    if (files.size() < kMaxFiles) return;
+    std::sort(files.begin(), files.end());
+    for (size_t i = 0; i + kMaxFiles - 1 < files.size(); i++) fs::remove(files[i].second, ec);
 }
 
 size_t cache_min_bytes() {
@@ -277,7 +315,8 @@ bool ScriptCache::file_cache_wanted(size_t source_size) {
 
 bool ScriptCache::load_file(std::string_view source, ScriptCache& out) {
     if (!file_cache_wanted(source.size())) return false;
-    FILE* f = std::fopen(cache_path(source).c_str(), "rb");
+    const std::string path = cache_path(source);
+    FILE* f = std::fopen(path.c_str(), "rb");
     if (!f) return false;
     std::vector<uint8_t> bytes;
     if (std::fseek(f, 0, SEEK_END) == 0) {
@@ -288,7 +327,11 @@ bool ScriptCache::load_file(std::string_view source, ScriptCache& out) {
         }
     }
     std::fclose(f);
-    return !bytes.empty() && deserialize(bytes.data(), bytes.size(), source, out);
+    if (bytes.empty() || !deserialize(bytes.data(), bytes.size(), source, out)) return false;
+    // Used now: the pruning keeps the files used last.
+    std::error_code ec;
+    std::filesystem::last_write_time(path, std::filesystem::file_time_type::clock::now(), ec);
+    return true;
 }
 
 void ScriptCache::save_file(const ScriptUnit& unit, std::string_view source) {
@@ -307,6 +350,9 @@ void ScriptCache::save_file(const ScriptUnit& unit, std::string_view source) {
         0
 #endif
     ));
+    std::error_code ec;
+    std::filesystem::create_directories(cache_dir(), ec);
+    prune_cache_dir();
     FILE* f = std::fopen(tmp.c_str(), "wb");
     if (!f) return;
     const bool ok = std::fwrite(bytes.data(), 1, bytes.size(), f) == bytes.size();

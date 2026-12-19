@@ -697,7 +697,7 @@ Engine::Result Engine::parse_script_unit(std::shared_ptr<const std::string> shar
     // peaked at. Nothing reads `tokens` after this.
     Parser parser(std::move(tokens));
     parser.set_source(shared_source);
-    // An earlier run's record of this same text, when one is kept on disk (QUANTA_PARSE_CACHE): the bodies it knows are stepped over.
+    // An earlier run's record of this same text, when one is kept on disk (ScriptCache::load_file): the bodies it knows are stepped over.
     ScriptCache from_file;
     const bool asked_with_cache = cache != nullptr;
     if (!cache && ScriptCache::load_file(source, from_file)) cache = &from_file;

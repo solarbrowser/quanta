@@ -149,7 +149,7 @@ void register_function_builtins(Context& ctx) {
                 // which is what keeps them from copying themselves later.
                 auto unit = ScriptUnit::create(nullptr);
                 std::unique_ptr<ASTNode> expr;
-                // An earlier run's record of this same text (QUANTA_PARSE_CACHE): the functions inside the body are stepped over, the body
+                // An earlier run's record of this same text (ScriptCache::load_file): the functions inside the body are stepped over, the body
                 // itself is read (the function made below takes it from this tree).
                 ScriptCache recorded;
                 const bool from_cache = ScriptCache::load_file(*func_code, recorded);

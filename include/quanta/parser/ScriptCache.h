@@ -35,8 +35,10 @@ public:
     // False if `bytes` is not a cache this engine wrote for exactly this `source`.
     static bool deserialize(const uint8_t* bytes, size_t size, std::string_view source, ScriptCache& out);
 
-    // A cache kept on disk between runs, for the scripts and `new Function` sources this process parses: only with
-    // QUANTA_PARSE_CACHE=dir, and only for a source of at least QUANTA_PARSE_CACHE_MIN bytes (64 KiB by default). A file is
+    // A cache kept on disk between runs, for the scripts and `new Function` sources this process parses: in the user's
+    // cache directory (~/.cache/quanta, or $XDG_CACHE_HOME/quanta; %LOCALAPPDATA%\quanta\cache on Windows), or in
+    // QUANTA_PARSE_CACHE=dir, off with QUANTA_PARSE_CACHE=0. Only for a source of at least QUANTA_PARSE_CACHE_MIN bytes
+    // (64 KiB by default), and at most 64 files are kept, the ones used last. A file is
     // named for the text's hash and length and for the engine binary it was made by, so a rebuilt engine never reads an
     // older one's. Whether this source is one to look for.
     static bool file_cache_wanted(size_t source_size);
