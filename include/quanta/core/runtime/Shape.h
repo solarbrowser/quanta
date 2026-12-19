@@ -13,6 +13,7 @@
 #include <array>
 #include <cstdint>
 #include <memory>
+#include <new>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -40,6 +41,13 @@ namespace Quanta {
 // across every object with the same layout, not allocated per-object.
 class alignas(32) Shape {
 public:
+    // Shapes come from a region low in the address space where the platform gives one (x86-64 Linux, MAP_32BIT): a shape word then fits a
+    // sign-extended 32-bit immediate, and generated code compares an object's shape with one instruction instead of loading the word first.
+    // Elsewhere, or once that region is full, from the ordinary heap (the code generator checks each word).
+    static void* operator new(size_t size);
+    static void* operator new(size_t size, std::align_val_t) { return operator new(size); }
+    static void operator delete(void* p) noexcept;
+    static void operator delete(void* p, std::align_val_t) noexcept { operator delete(p); }
     // The empty shape every plain object starts from.
     // Read from a plain thread_local pointer: this is asked for every object that is
     // created, and the function-local static it used to be costs a call and an

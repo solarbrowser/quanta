@@ -118,7 +118,11 @@ public:
 public:
     static uint64_t proto_epoch() { return proto_epoch_; }
 private:
-    static void bump_proto_epoch() { ++proto_epoch_; }
+    static void bump_proto_epoch() { ++proto_epoch_; if (epoch_moved_hook_) epoch_moved_hook_(); }
+public:
+    // Called after either epoch moves, when generated code has checks of them that were compiled away (the optimizing tier's patched epoch sites).
+    static constinit thread_local void (*epoch_moved_hook_)();
+private:
 
     // Same idea as proto_epoch_ for a different question: has ANY object
     // anywhere gained a NEW descriptors_ entry (getter/setter install,
@@ -204,7 +208,7 @@ public:
     // shape+descriptor sync) must still move this or a cached descriptor-side
     // read (own_desc_value/own_desc_epoch in h_GetNamedRest) can keep
     // answering the pre-write value.
-    static void bump_descriptor_epoch() { if (!descriptor_epoch_holds_) ++descriptor_epoch_; }
+    static void bump_descriptor_epoch() { if (!descriptor_epoch_holds_) { ++descriptor_epoch_; if (epoch_moved_hook_) epoch_moved_hook_(); } }
     // While one of these is alive, defining descriptors does not move the
     // epoch. Only for an object nothing else can have seen yet -- a cache
     // entry can only have gone stale for something it could already reach, and

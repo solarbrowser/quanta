@@ -11,6 +11,10 @@
 
 #ifdef QUANTA_JIT_ENABLED
 
+#if defined(__linux__)
+#include <sys/mman.h>
+#endif
+
 namespace {
 #if defined(__clang__)
 #pragma clang diagnostic push
@@ -2925,6 +2929,8 @@ std::unique_ptr<JitCode, JitCodeDeleter> Compiler::compile(const char*& why) {
 // Every JitCode of this thread that has optimizing-tier units, with its chunk: what the reclaim pass walks (free_code takes a JitCode out).
 inline thread_local std::unordered_map<JitCode*, const BytecodeChunk*> g_opt_codes;
 
+inline void epoch_sites_forget(void* mem);
+
 void free_code(JitCode* c) noexcept {
     if (!c) return;
     g_opt_codes.erase(c);
@@ -2934,6 +2940,7 @@ void free_code(JitCode* c) noexcept {
     }
     for (auto& u : c->opt_units) {
         if (!u.mem) continue;      // (given back by the reclaim pass)
+        epoch_sites_forget(u.mem);
         platform::unmap(u.mem, u.mem_size);
         g_cfg.mapped_bytes -= u.mem_size;
         g_cfg.opt_live_bytes -= u.mem_size;
@@ -3115,7 +3122,56 @@ inline QUANTA_JIT_ABI uint64_t native_exit(Frame* f, uint64_t status, JitRt* rt)
 inline bool native_thunk_rebuild(Frame& caller, NativeThunk& t, Function* fn, const Value& this_value, const Value* argv, uint32_t argc);
 inline void native_thunk_poll(Frame& caller, NativeThunk& t, const Value& this_value, const Value* argv, uint32_t argc);
 bool opt_reclaim();
+// ---- patched epoch checks (Emitter::EpochSite) ----
+// Every unit's epoch check that was compiled to a five-byte no-op, with where its deoptimization is. When an epoch moves, each site expecting the old
+// value becomes `jmp rel32` to it: the units go on running until they reach such a site and leave there, as a failed check would have left.
+struct EpochSiteReg { uint8_t* at; uint8_t* target; void* mem; uint8_t kind; uint64_t expect; };
+struct EpochSiteOut { uint32_t off; uint32_t target; uint8_t kind; uint64_t expect; };      // (a unit's, by offset: Emitter::epoch_sites)
+inline void epoch_sites_add(void* mem, uint8_t* start, const std::vector<EpochSiteOut>& sites);
+inline thread_local std::vector<EpochSiteReg> g_epoch_sites;
+// The jump written over the no-op at `at` (code at offset `off` of its unit) to the unit's offset `target`.
+inline void epoch_site_jump(uint8_t* at, uint32_t off, uint32_t target) {
+    const int32_t rel = static_cast<int32_t>(static_cast<int64_t>(target) - static_cast<int64_t>(off + 5));
+    at[0] = 0xE9;
+    std::memcpy(at + 1, &rel, 4);
+}
+void epoch_moved() noexcept;
+inline void epoch_sites_forget(void* mem) {
+    if (!g_epoch_sites.empty()) std::erase_if(g_epoch_sites, [mem](const EpochSiteReg& r) { return r.mem == mem; });
+}
 #include "Opt.inc"
+#if defined(__linux__) && defined(__x86_64__)
+inline void epoch_sites_add(void* mem, uint8_t* start, const std::vector<EpochSiteOut>& sites) {
+    for (const auto& e : sites) g_epoch_sites.push_back({start + e.off, start + e.target, mem, e.kind, e.expect});
+    if (!sites.empty()) Object::epoch_moved_hook_ = &epoch_moved;
+}
+void epoch_moved() noexcept {
+    const uint64_t pe = Object::proto_epoch(), de = Object::descriptor_epoch();
+    const size_t page = platform::page_size();
+    std::vector<uintptr_t> pages;
+    for (const EpochSiteReg& r : g_epoch_sites) {
+        if ((r.kind ? de : pe) == r.expect) continue;
+        const uintptr_t p0 = reinterpret_cast<uintptr_t>(r.at) & ~(page - 1), p1 = (reinterpret_cast<uintptr_t>(r.at) + 4) & ~(page - 1);
+        pages.push_back(p0);
+        if (p1 != p0) pages.push_back(p1);
+    }
+    if (pages.empty()) return;
+    std::sort(pages.begin(), pages.end());
+    pages.erase(std::unique(pages.begin(), pages.end()), pages.end());
+    for (uintptr_t pg : pages) mprotect(reinterpret_cast<void*>(pg), page, PROT_READ | PROT_WRITE);
+    std::erase_if(g_epoch_sites, [&](const EpochSiteReg& r) {
+        if ((r.kind ? de : pe) == r.expect) return false;
+        const int32_t rel = static_cast<int32_t>(r.target - (r.at + 5));
+        r.at[0] = 0xE9;
+        std::memcpy(r.at + 1, &rel, 4);
+        return true;
+    });
+    for (uintptr_t pg : pages) mprotect(reinterpret_cast<void*>(pg), page, PROT_READ | PROT_EXEC);
+}
+#else
+inline void epoch_sites_add(void*, uint8_t*, const std::vector<EpochSiteOut>&) {}
+void epoch_moved() noexcept {}
+#endif
 inline void forget_pending_thunk_compile(const BytecodeChunk* chunk) { opt::g_pending_compiles.erase({chunk, 0u, true}); }
 
 // The interpreter's offer at a hot back edge (see osr_try in Interpreter.cpp).
@@ -3336,6 +3392,7 @@ void opt_unit_release(JitCode::OptUnit& u) {
                 return false;
             });
     }
+    epoch_sites_forget(u.mem);
     platform::unmap(u.mem, u.mem_size);
     g_cfg.mapped_bytes -= u.mem_size;
     g_cfg.opt_live_bytes -= u.mem_size;

@@ -148,6 +148,8 @@ enum class K : uint8_t {
                           // whole number may use it, through I32ToF64)
     StorePoly,            // Ptr a, Tagged b: the store of b to the property store_polys[aux] names, by a's shape: into an own slot, or adding it along a transition
                           // (deopt for any other shape, an object with descriptors, a prototype, one not extensible, or one whose cell has no room)
+    LoadBfly,             // Ptr a -> Ptr: the object's butterfly pointer (where its slots are), shared by the slot reads and writes value numbering finds it for; a memory
+                          // load, so a store or a call takes it again (an append can move an array's storage)
 };
 
 struct Node {
@@ -345,7 +347,7 @@ struct Graph {
 
 inline const char* kname(K k) {
     static const char* names[] = {
-        "ConstTagged", "ConstF64", "ConstBool", "ConstI32", "LoadReg", "LoadAcc", "Phi", "ToNum", "ToTagged", "ToBool", "CheckNum", "BoxF64", "BoxBool", "ToI32", "I32ToF64", "U32ToF64", "AddF", "SubF", "MulF", "DivF", "NegF", "AndI", "OrI", "XorI", "ShlI", "SarI", "ShrI", "NotI", "LtF", "GtF", "LeF", "GeF", "EqF", "NeF", "EqTag", "NeTag", "NotBool", "Truthy", "TruthyF", "NotTdz", "StoreReg", "StoreAcc", "Step", "StepExit", "Poll", "CheckObj", "CheckShape", "LoadSlot", "StoreSlot", "CheckDense", "ToIndex", "LoadElem", "StoreElem", "ArrayLen", "ModF", "LoadThis", "LoadEnv", "StoreEnv", "NonNegI32", "CheckFn", "CheckProto", "CheckEpoch", "LoadHolder", "LoadPoly", "CheckNotNullish", "IsFn", "Trap", "CheckBits", "MathF", "CallNative", "NewLiteral", "NewObject", "IsNullish", "LoadLookup", "LoadTyped", "StoreTyped", "Rt", "CallFn", "AddI", "SubI", "MulI", "CheckI32", "CmpI", "NewArray", "LoadProtoPoly", "CheckDenseSt", "NewArrayConst", "DefineElem", "CheckLookupRes", "StoreLookup", "CheckPlainElems", "LoadElemPlain", "StoreElemPlain", "StoreTrans", "NewEnv", "NewClosure", "NewBlockEnv", "AdvanceEnv", "EnvOuter", "IterElem", "IsIterDone", "LoadEnvName", "InitEnvName", "StoreEnvName", "IsNum", "CheckIterArray", "FnEnv", "FrameOp", "CheckKey", "CheckTyped", "TypedData", "RawF64", "TruncKey", "StorePoly"};
+        "ConstTagged", "ConstF64", "ConstBool", "ConstI32", "LoadReg", "LoadAcc", "Phi", "ToNum", "ToTagged", "ToBool", "CheckNum", "BoxF64", "BoxBool", "ToI32", "I32ToF64", "U32ToF64", "AddF", "SubF", "MulF", "DivF", "NegF", "AndI", "OrI", "XorI", "ShlI", "SarI", "ShrI", "NotI", "LtF", "GtF", "LeF", "GeF", "EqF", "NeF", "EqTag", "NeTag", "NotBool", "Truthy", "TruthyF", "NotTdz", "StoreReg", "StoreAcc", "Step", "StepExit", "Poll", "CheckObj", "CheckShape", "LoadSlot", "StoreSlot", "CheckDense", "ToIndex", "LoadElem", "StoreElem", "ArrayLen", "ModF", "LoadThis", "LoadEnv", "StoreEnv", "NonNegI32", "CheckFn", "CheckProto", "CheckEpoch", "LoadHolder", "LoadPoly", "CheckNotNullish", "IsFn", "Trap", "CheckBits", "MathF", "CallNative", "NewLiteral", "NewObject", "IsNullish", "LoadLookup", "LoadTyped", "StoreTyped", "Rt", "CallFn", "AddI", "SubI", "MulI", "CheckI32", "CmpI", "NewArray", "LoadProtoPoly", "CheckDenseSt", "NewArrayConst", "DefineElem", "CheckLookupRes", "StoreLookup", "CheckPlainElems", "LoadElemPlain", "StoreElemPlain", "StoreTrans", "NewEnv", "NewClosure", "NewBlockEnv", "AdvanceEnv", "EnvOuter", "IterElem", "IsIterDone", "LoadEnvName", "InitEnvName", "StoreEnvName", "IsNum", "CheckIterArray", "FnEnv", "FrameOp", "CheckKey", "CheckTyped", "TypedData", "RawF64", "TruncKey", "StorePoly", "LoadBfly"};
     return names[static_cast<int>(k)];
 }
 inline const char* rname(Rep r) {
@@ -507,6 +509,8 @@ struct Config {
     bool proto_poly_shape = true;     // QUANTA_OPT_PROTOPOLY_SHAPE=0: a prototype-polymorphic read of one receiver shape checks the shape in every case, not once before
     bool fresh_env = true;            // QUANTA_OPT_FRESH_ENV=0: a variable of an environment the unit made is tested (key, flags) like any other
     bool arraylen_i32 = true;         // QUANTA_OPT_ARRAYLEN_I32=0: a dense array's length is read as a double
+    bool share_bfly = true;           // QUANTA_OPT_SHARE_BFLY=0: each slot read tests where the slots are, and each write loads the butterfly pointer
+    bool epoch_patch = true;          // QUANTA_OPT_EPOCH_PATCH=0: a prototype or descriptor epoch check loads and compares, instead of a no-op patched into a jump when the epoch moves
     bool code_ways = true;            // QUANTA_OPT_CODE_WAYS=0: a call site's cache names its callees by identity only (no ways by code, JitCallIC::kCodeWays)
     bool fallback = true;             // QUANTA_OPT_FALLBACK=0: an inlined call whose callee is none of those inlined leaves the unit
     bool proto_poly = true;           // QUANTA_OPT_PROTOPOLY=0: a method read of several receiver shapes goes through the runtime
@@ -612,6 +616,8 @@ inline void config_init() {
         if (const char* e = std::getenv("QUANTA_OPT_PROTOPOLY_SHAPE")) c.proto_poly_shape = e[0] && e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_FRESH_ENV")) c.fresh_env = e[0] && e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_ARRAYLEN_I32")) c.arraylen_i32 = e[0] && e[0] != '0';
+        if (const char* e = std::getenv("QUANTA_OPT_SHARE_BFLY")) c.share_bfly = e[0] && e[0] != '0';
+        if (const char* e = std::getenv("QUANTA_OPT_EPOCH_PATCH")) c.epoch_patch = e[0] && e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_CODE_WAYS")) c.code_ways = e[0] && e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_FALLBACK")) { c.fallback = e[0] && e[0] != '0'; c.fallback_every = e[0] == '2'; }
         if (const char* e = std::getenv("QUANTA_OPT_PROTOPOLY")) c.proto_poly = e[0] && e[0] != '0';
@@ -951,6 +957,7 @@ private:
     void fold();
     void cse();
     void optimize() { fold(); cse(); fold(); }
+    void split_butterflies();
     std::vector<int32_t> compute_rpo();
 
     // Bytecode registers 0..nregs-1 plus the accumulator.
@@ -4479,6 +4486,7 @@ inline void Builder::finalize() {
     materialize_mem_operands();
     select_representations();
     lower();
+    split_butterflies();
     optimize();
     narrow_integers();
     hoist_invariants();
@@ -4524,6 +4532,29 @@ inline void Builder::finalize() {
                 const Op op = static_cast<Op>(F().chunk->code[g_.n[id].aux]);
                 if (op == Op::Call || op == Op::CallResolved || op == Op::Construct || op == Op::CallViaFunctionCall || op == Op::CallViaFunctionApply) { fail("calls remain"); return; }
             }
+    }
+}
+
+// A slot read or write names its object's butterfly pointer as an operand of its own (K::LoadBfly, right before it), which value numbering then shares among
+// the reads and writes of one object between stores: one load of the pointer and one of each slot, where each read used to test whether the slots
+// are in the object's own cell and each write loaded the pointer again. (Not the global object's split reads, which go by their own epoch.)
+inline void Builder::split_butterflies() {
+    if (!config().share_bfly) return;
+    for (int32_t blk : g_.rpo) {
+        std::vector<int32_t> out;
+        bool changed = false;
+        for (int32_t id : g_.b[blk].nodes) {
+            const Node nd = g_.n[id];
+            const bool load = nd.op == K::LoadSlot && nd.b < 0;
+            const bool store = nd.op == K::StoreSlot && nd.c < 0;
+            if (nd.dead || (!load && !store) || nd.imm2 == 1 || nd.a < 0) { out.push_back(id); continue; }
+            const int32_t bf = add_node(blk, K::LoadBfly, Rep::Ptr, nd.a, -1, 0, 0);
+            out.push_back(bf);
+            out.push_back(id);
+            if (load) g_.n[id].b = bf; else g_.n[id].c = bf;
+            changed = true;
+        }
+        if (changed) g_.b[blk].nodes = std::move(out);
     }
 }
 
@@ -5742,7 +5773,7 @@ inline void Builder::cse() {
         case K::CheckTyped: case K::TypedData:
             return 4;
         case K::LoadReg: case K::LoadAcc: case K::LoadSlot: case K::LoadElem: case K::ArrayLen:
-        case K::LoadThis: case K::CheckEpoch: case K::LoadHolder: case K::LoadPoly: case K::LoadTyped: case K::LoadProtoPoly:
+        case K::LoadThis: case K::CheckEpoch: case K::LoadHolder: case K::LoadPoly: case K::LoadTyped: case K::LoadProtoPoly: case K::LoadBfly:
             return 2;
         default: return 0;
         }
@@ -7538,6 +7569,17 @@ public:
 private:
     // Where in the code each node's instructions are (offset, the node's kind): for the census of where the instructions of a unit go (QUANTA_OPT_BIN writes it, tools/jit/hotunit.py reads it).
     std::vector<std::pair<uint32_t, const char*>> code_map_;
+public:
+    // A check of the prototype or descriptor epoch compiled to nothing (a five-byte no-op at `off`): when the epoch moves away from `expect`, the
+    // no-op becomes a jump to the check's deoptimization (jit::epoch_moved), so the code that follows never runs on a stale fact.
+    struct EpochSite { uint32_t off; Label* target; uint8_t kind; uint64_t expect; };
+    std::vector<EpochSiteOut> epoch_sites() const {
+        std::vector<EpochSiteOut> out;
+        for (const EpochSite& e : epoch_sites_) if (e.target->pos >= 0) out.push_back({e.off, static_cast<uint32_t>(e.target->pos), e.kind, e.expect});
+        return out;
+    }
+private:
+    std::vector<EpochSite> epoch_sites_;
     void mark(const char* kind) { code_map_.push_back({static_cast<uint32_t>(a_.size()), kind}); }
 public:
     const std::vector<std::pair<uint32_t, const char*>>& code_map() const { return code_map_; }
@@ -7610,6 +7652,11 @@ private:
     bool both_non_negative(const Node& n) const { return g_.n[n.a].rlo >= 0 && g_.n[n.b].rlo >= 0; }
 
     // ---- emission ----
+    // `r` against the word `w`: an immediate when it fits a sign-extended 32 bits (a shape from the low region, an epoch), else through `scratch`.
+    void cmp_word(Reg r, uint64_t w, Reg scratch) {
+        if (w <= 0x7FFFFFFFull) a_.cmp_imm(r, static_cast<int32_t>(w));
+        else { a_.mov_imm64(scratch, w); a_.cmp(r, scratch); }
+    }
     Label& deopt_label(int32_t state);
     void stress_guard(int32_t state);
     // A cell of `size` bytes from the lane's active block, the way HeapBlock::try_allocate picks one, and the bytes accounted the way allocate_in_lane does: RAX holds it.
@@ -8283,7 +8330,7 @@ inline void Emitter::compute_fresh_stores() {
             case K::NotTdz: case K::StoreReg: case K::StoreAcc: case K::CheckObj: case K::CheckShape: case K::LoadSlot: case K::ToIndex: case K::ArrayLen:
             case K::LoadThis: case K::NonNegI32: case K::CheckFn: case K::CheckProto: case K::CheckEpoch: case K::LoadHolder: case K::LoadPoly: case K::CheckNotNullish:
             case K::IsFn: case K::CheckBits: case K::IsNullish: case K::AddI: case K::SubI: case K::MulI: case K::CheckI32: case K::CmpI: case K::IsNum:
-            case K::RawF64: case K::TruncKey:
+            case K::RawF64: case K::TruncKey: case K::LoadBfly:
                 break;                                          // nothing that can collect
             default:
                 fresh.clear();
@@ -8723,11 +8770,11 @@ inline void Emitter::emit_node(int32_t id) {
         const Xmm d = def_x(id, XMM0);
         Label& cold = new_label();
         Label& back = new_label();
-        a_.mov(RCX, s);
-        a_.shr_imm(RCX, 52);
-        a_.cmp32_imm(RCX, 0x7FF);
-        a_.jcc(CC_E, cold);
+        // A number is a double whose exponent is not all ones (NaN and the infinities have tags of their own), so it compares equal to itself; a tagged
+        // value read as a double is a NaN and does not. Three instructions; the cold side tells the tags of NaN and the infinities from the rest.
         a_.movq_to_xmm(d, s);
+        a_.ucomisd(d, d);
+        a_.jcc(CC_P, cold);
         a_.bind(back);
         commit_x(id, d);
         Label* dl = &deopt_label(n.state);
@@ -8736,6 +8783,10 @@ inline void Emitter::emit_node(int32_t id) {
             Label& ninf = new_label();
             Label& pinf = new_label();
             a_.bind(cold);
+            a_.mov(RCX, s);
+            a_.shr_imm(RCX, 52);
+            a_.cmp32_imm(RCX, 0x7FF);
+            a_.jcc(CC_NE, back);          // (exponent all ones with the sign set: a double, as the test it replaces took it)
             a_.mov(RCX, s);
             a_.shr_imm(RCX, 48);
             a_.cmp32_imm(RCX, 0x7FF8);
@@ -10371,8 +10422,7 @@ inline void Emitter::emit_node(int32_t id) {
         a_.jcc(CC_NE, dl);
         for (uint8_t k = 0; k < p.n; k++) {
             Label& miss = new_label();
-            a_.mov_imm64(RDX, p.word[k]);
-            a_.cmp(RCX, RDX);
+            cmp_word(RCX, p.word[k], RDX);
             a_.jcc(CC_NE, miss);
             a_.mov_load(RDX, mem(o, static_cast<int32_t>(JitObjectLayout::proto())));
             a_.shr_imm(RDX, 4);
@@ -10409,8 +10459,7 @@ inline void Emitter::emit_node(int32_t id) {
         a_.jcc(CC_NE, dl);
         for (uint8_t k = 0; k < p.n; k++) {
             Label& miss = new_label();
-            a_.mov_imm64(RDX, p.word[k]);
-            a_.cmp(RCX, RDX);
+            cmp_word(RCX, p.word[k], RDX);
             a_.jcc(CC_NE, miss);
             a_.mov_load(RCX, mem(o, static_cast<int32_t>(JitObjectLayout::butterfly())));
             a_.mov_load(d, mem(RCX, static_cast<int32_t>(p.slot[k] * sizeof(Value))));
@@ -11233,10 +11282,17 @@ inline void Emitter::emit_node(int32_t id) {
             a_.jcc(CC_NE, dl);
             return;
         }
+#if defined(__linux__) && defined(__x86_64__)
+        if (config().epoch_patch) {
+            epoch_sites_.push_back({static_cast<uint32_t>(a_.size()), &dl, static_cast<uint8_t>(eaux), n.imm});
+            static const uint8_t kNop5[5] = {0x0F, 0x1F, 0x44, 0x00, 0x00};
+            for (uint8_t b : kNop5) a_.byte(b);
+            return;
+        }
+#endif
         a_.mov_imm64(RCX, reinterpret_cast<uint64_t>(eaux ? g_.tv.desc_epoch : g_.tv.proto_epoch));
         a_.mov_load(RCX, mem(RCX));
-        a_.mov_imm64(RDX, n.imm);
-        a_.cmp(RCX, RDX);
+        cmp_word(RCX, n.imm, RDX);
         a_.jcc(CC_NE, dl);
         return;
     }
@@ -11307,16 +11363,34 @@ inline void Emitter::emit_node(int32_t id) {
     case K::CheckShape: {
         const Reg o = use_g(n.a, RAX);
         Label& dl = deopt_label(n.state);
-        a_.mov_load(RCX, mem(o, static_cast<int32_t>(JitObjectLayout::shape())));
-        a_.mov_imm64(RDX, n.imm);
-        a_.cmp(RCX, RDX);
+        if (n.imm <= 0x7FFFFFFFull) {
+            a_.cmp_mem_imm(mem(o, static_cast<int32_t>(JitObjectLayout::shape())), static_cast<int32_t>(n.imm));
+        } else {
+            a_.mov_load(RCX, mem(o, static_cast<int32_t>(JitObjectLayout::shape())));
+            a_.mov_imm64(RDX, n.imm);
+            a_.cmp(RCX, RDX);
+        }
         a_.jcc(CC_NE, dl);
         if (n.aux & 1) return;       // (the global object's guard: its descriptors are the descriptor epoch's)
         a_.test8_mem_imm(mem(o, static_cast<int32_t>(JitObjectLayout::proto())), static_cast<uint8_t>(JitObjectLayout::kHasDescriptors));
         a_.jcc(CC_NE, dl);
         return;
     }
+    case K::LoadBfly: {
+        const Reg o = use_g(n.a, RAX);
+        const Reg d = def_g(id, RAX);
+        a_.mov_load(d, mem(o, static_cast<int32_t>(JitObjectLayout::butterfly())));
+        commit_g(id, d);
+        return;
+    }
     case K::LoadSlot: {
+        if (n.b >= 0) {
+            const Reg bf = use_g(n.b, RCX);
+            const Reg d = def_g(id, RAX);
+            a_.mov_load(d, mem(bf, static_cast<int32_t>(n.aux * sizeof(Value))));
+            commit_g(id, d);
+            return;
+        }
         const Reg o = use_g(n.a, RAX);
         const Reg d = def_g(id, RAX);
         if (config().direct_slots && n.aux < 64) {
@@ -11351,8 +11425,13 @@ inline void Emitter::emit_node(int32_t id) {
         const Reg v = use_g(n.b, RDX);
         if (fresh_store(id)) {
             // An object this unit has just made: nobody inherits from it yet, and the collector has not marked it.
-            a_.mov_load(RCX, mem(o, static_cast<int32_t>(JitObjectLayout::butterfly())));
-            a_.mov_store(mem(RCX, static_cast<int32_t>(n.aux * sizeof(Value))), v);
+            if (n.c >= 0) {
+                const Reg bf = use_g(n.c, RCX);
+                a_.mov_store(mem(bf, static_cast<int32_t>(n.aux * sizeof(Value))), v);
+            } else {
+                a_.mov_load(RCX, mem(o, static_cast<int32_t>(JitObjectLayout::butterfly())));
+                a_.mov_store(mem(RCX, static_cast<int32_t>(n.aux * sizeof(Value))), v);
+            }
             emit_barrier_check(n.b, o, v, false, true);
             return;
         }
@@ -11361,8 +11440,13 @@ inline void Emitter::emit_node(int32_t id) {
         Label& stored = new_label();
         a_.test8_mem_imm(mem(o, static_cast<int32_t>(JitObjectLayout::proto())), static_cast<uint8_t>(Object::kUsedAsPrototype));
         a_.jcc(CC_NE, proto_store);
-        a_.mov_load(RCX, mem(o, static_cast<int32_t>(JitObjectLayout::butterfly())));
-        a_.mov_store(mem(RCX, static_cast<int32_t>(n.aux * sizeof(Value))), v);
+        if (n.c >= 0) {
+            const Reg bf = use_g(n.c, RCX);
+            a_.mov_store(mem(bf, static_cast<int32_t>(n.aux * sizeof(Value))), v);
+        } else {
+            a_.mov_load(RCX, mem(o, static_cast<int32_t>(JitObjectLayout::butterfly())));
+            a_.mov_store(mem(RCX, static_cast<int32_t>(n.aux * sizeof(Value))), v);
+        }
         emit_barrier_check(n.b, o, v);
         a_.bind(stored);
         const uint32_t slot = n.aux;
@@ -11408,8 +11492,7 @@ inline void Emitter::emit_node(int32_t id) {
         a_.mov_load(RCX, mem(o, static_cast<int32_t>(JitObjectLayout::shape())));
         for (uint8_t k = 0; k < sp.n; k++) {
             Label& miss = new_label();
-            a_.mov_imm64(R11, sp.word[k]);
-            a_.cmp(RCX, R11);
+            cmp_word(RCX, sp.word[k], R11);
             a_.jcc(CC_NE, miss);
             if (sp.kind[k] == 0) {
                 // An own slot: an object with descriptors of its own, or one somebody inherits from, is the runtime's.
@@ -12160,7 +12243,7 @@ inline bool leaf_graph(const Graph& g, uint8_t& regs) {
             case K::ToNum: case K::ToTagged: case K::ToBool: case K::CheckNum: case K::BoxF64: case K::BoxBool: case K::ToI32: case K::I32ToF64: case K::U32ToF64:
             case K::AddF: case K::SubF: case K::MulF: case K::DivF: case K::NegF: case K::ModF: case K::AndI: case K::OrI: case K::XorI: case K::ShlI: case K::SarI:
             case K::ShrI: case K::NotI: case K::LtF: case K::GtF: case K::LeF: case K::GeF: case K::EqF: case K::NeF: case K::EqTag: case K::NeTag: case K::NotBool:
-            case K::Truthy: case K::TruthyF: case K::NotTdz: case K::StoreReg: case K::StoreAcc: case K::CheckObj: case K::CheckShape: case K::LoadSlot:
+            case K::Truthy: case K::TruthyF: case K::NotTdz: case K::StoreReg: case K::StoreAcc: case K::CheckObj: case K::CheckShape: case K::LoadSlot: case K::LoadBfly:
             case K::CheckDense: case K::ToIndex: case K::LoadElem: case K::ArrayLen: case K::LoadThis: case K::NonNegI32: case K::CheckFn: case K::CheckProto:
             case K::CheckEpoch: case K::LoadHolder: case K::LoadPoly: case K::LoadProtoPoly: case K::CheckNotNullish: case K::IsFn: case K::IsNum: case K::Trap: case K::CheckBits: case K::CheckKey: case K::MathF: case K::RawF64: case K::TruncKey:
             case K::IsNullish: case K::LoadTyped: case K::AddI: case K::SubI: case K::MulI: case K::CheckI32: case K::CmpI: case K::CheckTyped: case K::TypedData:
@@ -12333,7 +12416,15 @@ inline bool compile_install(CompileJob& j, JitCode::OptUnit& unit) {
     void* mem = nullptr;
     size_t size = 0;
     uint8_t* start = nullptr;
+    // An epoch check compiled to a no-op whose epoch has moved since the build is a jump already.
+    std::vector<EpochSiteOut> esites = j.em->epoch_sites();
+    for (auto it = esites.begin(); it != esites.end();) {
+        const uint64_t now = it->kind ? Object::descriptor_epoch() : Object::proto_epoch();
+        if (now != it->expect) { epoch_site_jump(bytes.data() + it->off, it->off, it->target); it = esites.erase(it); }
+        else ++it;
+    }
     if (!alloc_exec(bytes, mem, size, start)) return false;
+    epoch_sites_add(mem, start, esites);
     if (perfmap::enabled()) {
         const Function* owner = j.owner;
         // (A native thunk is named for the callee it stands for.)
