@@ -496,6 +496,7 @@ private:
     // case for a function with no capturing nested closures. Called once, at
     // the tail of compile(), after body compilation has finished.
     void finalize_ancestor_chains();
+    void share_lookups_if_static();
     // Records (or deliberately withholds) a pending chain site for one
     // freshly built ClosureTemplate -- the one call every
     // closure_template_for call site makes right before pushing its result
@@ -688,6 +689,7 @@ private:
     // before the right side runs, which the ordinary write-time resolution
     // cannot express.
     int with_depth_ = 0;
+    bool saw_with_ = false;      // the body has a `with` statement (its lookups depend on the object's contents)
     // A `with` sits in the chain this closure captured, outside the body being
     // compiled. It cannot shadow a local, but it can hold any free name.
     bool outer_with_ = false;

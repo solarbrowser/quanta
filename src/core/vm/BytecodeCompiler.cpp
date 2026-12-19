@@ -6432,7 +6432,17 @@ std::unique_ptr<BytecodeChunk> BytecodeCompiler::compile_attempt(
     // fact that Environment::find_binding_env's chain walk (the path being
     // bypassed) is itself function-wide, not per-scope.
     if (env_mode) {
-        for (const auto& info : declared) compiler.global_decl_count_[info.name]++;
+        // `var x` where x is a parameter of a simple parameter list is the parameter's own binding (see aliases_param below), not a second
+        // declaration: counted as one, the parameter keeps its predicted slot, and a closure reads it by slot instead of by name.
+        bool simple_params = true;
+        for (size_t pidx = 0; pidx < params.size(); pidx++)
+            if (params.is_rest(pidx) || params.has_default(pidx) || params.has_pattern(pidx)) simple_params = false;
+        static const bool alias_off = std::getenv("QUANTA_NO_PARAM_VAR_ALIAS") != nullptr;
+        for (const auto& info : declared) {
+            if (simple_params && !alias_off && !info.is_lexical && !info.is_catch_param && !info.is_annexb_fn && !info.is_class && info.name != "arguments" &&
+                std::find(param_names.begin(), param_names.end(), info.name) != param_names.end()) continue;
+            compiler.global_decl_count_[info.name]++;
+        }
         for (const auto& p : param_names) compiler.global_decl_count_[p]++;
         if (has_rest) compiler.global_decl_count_[rest_name]++;
         // A destructuring parameter's own bound names never appear as `p`
@@ -7023,6 +7033,7 @@ std::unique_ptr<BytecodeChunk> BytecodeCompiler::compile_attempt(
         if (compiler.chunk_->uses_lookup_cache) {
             compiler.chunk_->lookup_cache = FixedArray<BytecodeChunk::LookupCacheEntry>::filled(
                 static_cast<uint32_t>(compiler.names_.size()), BytecodeChunk::LookupCacheEntry{});
+            compiler.share_lookups_if_static();
         }
         compiler.fuse_store_pairs();
         compiler.chunk_->positions = compiler.encode_positions();
@@ -7144,6 +7155,7 @@ std::unique_ptr<BytecodeChunk> BytecodeCompiler::compile_attempt(
     if (compiler.chunk_->uses_lookup_cache) {
         compiler.chunk_->lookup_cache = FixedArray<BytecodeChunk::LookupCacheEntry>::filled(
             static_cast<uint32_t>(compiler.names_.size()), BytecodeChunk::LookupCacheEntry{});
+        compiler.share_lookups_if_static();
     }
     compiler.fuse_store_pairs();
     compiler.chunk_->positions = compiler.encode_positions();
@@ -7667,6 +7679,17 @@ const ClosureNameTable::Entry* ClosureNameTable::Find(std::string_view name) con
     return &*it;
 }
 
+// A function's lookups that no `with` and no eval of its own stand between it and the global object find, for every closure of it, the same
+// binding (an eval that declares a name moves the shadow epoch, which retires every entry): its closures share the chunk's cache. A lookup that
+// finds a binding of an enclosing call's scope (different for each closure) is not cached there, and turns the chunk back to a cache per closure.
+void BytecodeCompiler::share_lookups_if_static() {
+    static const bool off = std::getenv("QUANTA_NO_SHARED_LOOKUPS") != nullptr;
+    chunk_->dynamic_scope = outer_with_ || eval_in_body_ || saw_with_ || (ancestor_chain_ && ancestor_chain_->dynamic);
+    if (off || chunk_->dynamic_scope || !ancestor_chain_) return;
+    chunk_->shared_lookups = true;
+    chunk_->uses_lookup_cache = false;
+}
+
 void BytecodeCompiler::finalize_ancestor_chains() {
     if (pending_ancestor_chain_sites_.empty()) return;
     auto names = std::make_shared<ClosureNameTable>();
@@ -7707,6 +7730,7 @@ void BytecodeCompiler::finalize_ancestor_chains() {
         layer->entry_hop = 1 + creation_depth;
         layer->child_has_self_name_wrapper = closures[index].needs_self_binding;
         layer->owner_has_env = env_mode_;
+        layer->dynamic = eval_in_body_ || outer_with_ || saw_with_ || (ancestor_chain_ && ancestor_chain_->dynamic);
         closures[index].outer_scope_chain = std::move(layer);
     }
     pending_ancestor_chain_sites_.clear();
@@ -10691,6 +10715,7 @@ bool BytecodeCompiler::compile_statement(const ASTNode* node) {
 
             size_t body_start = code_.size();
             with_depth_++;
+            saw_with_ = true;
             bool body_ok = compile_statement(stmt->get_body());
             with_depth_--;
             size_t body_end = code_.size();

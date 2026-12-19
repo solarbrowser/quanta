@@ -674,6 +674,9 @@ struct ClosureScopeChain {
     // an unrelated environment that happens to hold the same name at the same
     // slot -- every minified function's first parameter `e` sits in slot 0.
     bool owner_has_env = true;
+    // This layer's function, or one further out, can have its scopes changed while it runs: a direct eval of its own (which can declare a name
+    // in its scope), or a `with`. A closure below it cannot take its lookups for ones every closure of it answers alike.
+    bool dynamic = false;
 };
 
 // Everything instantiating a function literal needs that is fixed by the

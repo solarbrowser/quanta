@@ -1228,7 +1228,15 @@ struct BytecodeChunk {
     mutable uint8_t inline_state = 0;
     mutable uint8_t opt_entry = 0;
     mutable bool bl_compiled : 1 = false;
-    bool uses_lookup_cache : 1 = false;
+    // Whether each closure of the chunk keeps its own lookup cache (a name found in an enclosing call's scope is a different binding for each).
+    // Mutable: a chunk that started with one shared cache (shared_lookups) turns to a cache per closure the first time a lookup finds such a binding.
+    mutable bool uses_lookup_cache : 1 = false;
+    // The chunk's lookups were expected to find only what every closure of it finds alike (the global object): its closures share the chunk's own
+    // cache, which only ever holds such entries. A lookup that finds anything else is not cached there, and sets uses_lookup_cache for later closures.
+    bool shared_lookups : 1 = false;
+    // The scopes around the chunk can change while it runs: a direct eval (its own, or an enclosing function's) or a `with`. A name another closure of
+    // the chunk found on the global object may then be bound closer in for this one, so a closure does not take another's entries.
+    bool dynamic_scope : 1 = false;
     mutable const DirectCall* direct = nullptr;
 
     // Baseline JIT (Jit.inc). `jit` is the native translation of `code`, if

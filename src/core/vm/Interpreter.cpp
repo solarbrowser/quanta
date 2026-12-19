@@ -4820,6 +4820,14 @@ QUANTA_HANDLER Value h_CheckObjectCoercibleFast(HANDLER_PARAMS) {
     [[clang::musttail]] return h_gen_CheckObjectCoercible(f, pc, acc, regs, code);
 }
 
+// A chunk whose closures share its lookup cache (shared_lookups) keeps only the global object's entries there: a binding of a scope is a different
+// one for each closure. A frame reading through the shared cache that finds one caches nothing, and the chunk's later closures keep caches of their own.
+[[gnu::always_inline]] inline bool shared_slot_refused(const BytecodeChunk& chunk, const BytecodeChunk::LookupCacheEntry* data) {
+    if (__builtin_expect(!chunk.shared_lookups, 1) || data != chunk.lookup_cache.data()) return false;
+    chunk.uses_lookup_cache = true;
+    return true;
+}
+
 QUANTA_HANDLER Value h_gen_LdaLookup(HANDLER_PARAMS) {
     const BytecodeChunk& chunk = *f.chunk;
     Context& ctx = *f.ctx;
@@ -4900,7 +4908,8 @@ QUANTA_HANDLER Value h_gen_LdaLookup(HANDLER_PARAMS) {
                         // See the identical block in the main dispatch loop.
                         if (Value* slot = env->stable_binding_slot(name, &slot_writable)) {
                             env->mark_referenced();
-                            lookup_cache_data[name_idx] = BytecodeChunk::LookupCacheEntry::make_slot(env, slot, slot_writable, Environment::binding_shadow_epoch());
+                            if (!shared_slot_refused(chunk, lookup_cache_data))
+                                lookup_cache_data[name_idx] = BytecodeChunk::LookupCacheEntry::make_slot(env, slot, slot_writable, Environment::binding_shadow_epoch());
                         } else if (bool obj_writable = false;
                                    env->cacheable_object_binding(name, obj_slot, &obj_writable)) {
                             env->mark_referenced();
@@ -4994,7 +5003,8 @@ QUANTA_HANDLER Value h_LdaLookupWide(HANDLER_PARAMS) {
                     bool dict_writable = false;
                     if (Value* slot = env->stable_binding_slot(name, &slot_writable)) {
                         env->mark_referenced();
-                        lookup_cache_data[name_idx] = BytecodeChunk::LookupCacheEntry::make_slot(env, slot, slot_writable, Environment::binding_shadow_epoch());
+                        if (!shared_slot_refused(chunk, lookup_cache_data))
+                            lookup_cache_data[name_idx] = BytecodeChunk::LookupCacheEntry::make_slot(env, slot, slot_writable, Environment::binding_shadow_epoch());
                     } else if (bool obj_writable = false;
                                env->cacheable_object_binding(name, obj_slot, &obj_writable)) {
                         env->mark_referenced();
@@ -5112,7 +5122,8 @@ inline void cache_store_binding(Frame& f, Environment* env, const std::string& n
     Value* slot = beyond_frame ? env->stable_binding_slot(name, &slot_writable) : nullptr;
     if (slot && slot_writable && !env->is_per_call_scope()) {
         env->mark_referenced();  // see Op::LdaLookup's note
-        f.lookup_cache_data[name_idx] = BytecodeChunk::LookupCacheEntry::make_slot(env, slot, true, Environment::binding_shadow_epoch());
+        if (!shared_slot_refused(*f.chunk, f.lookup_cache_data))
+            f.lookup_cache_data[name_idx] = BytecodeChunk::LookupCacheEntry::make_slot(env, slot, true, Environment::binding_shadow_epoch());
         return;
     }
     // A binding on an object environment -- a global `var` or function -- is
@@ -5534,6 +5545,7 @@ bool refill_binding_entry(Frame& f, uint32_t idx) {
         Value* slot = env->stable_binding_slot_interned(key, bound, writable);
         if (!bound) continue;
         if (!slot || !beyond_frame || (env == f.entry_env && !entry_env_cacheable(f)) || env->is_per_call_scope()) return false;
+        if (shared_slot_refused(chunk, f.lookup_cache_data)) return false;
         env->mark_referenced();
         f.lookup_cache_data[idx] = BytecodeChunk::LookupCacheEntry::make_slot(env, slot, writable, Environment::binding_shadow_epoch());
         return true;
@@ -5575,7 +5587,7 @@ QUANTA_HANDLER Value h_LdaLookupFast(HANDLER_PARAMS) {
     }
     // A closure of a chunk that keeps a cache per closure starts with an empty one: a name that resolved to the global object for another closure of the chunk
     // (the scope chain's shape is the same for all of them) is taken from the chunk's shared entry instead of being looked for again.
-    if (UNLIKELY(f.chunk->uses_lookup_cache) && entry.shadow_epoch != Environment::binding_shadow_epoch()) {
+    if (UNLIKELY(f.chunk->uses_lookup_cache) && !f.chunk->dynamic_scope && entry.shadow_epoch != Environment::binding_shadow_epoch()) {
         const auto& shared = f.chunk->lookup_cache.data()[read_u16(code, pc + 1)];
         if (shared.shadow_epoch == Environment::binding_shadow_epoch() && (shared.dict_desc() || shared.obj_shape())) {
             const_cast<BytecodeChunk::LookupCacheEntry&>(entry) = shared;
@@ -5604,7 +5616,7 @@ QUANTA_HANDLER Value h_StaLookupFast(HANDLER_PARAMS) {
         DISPATCH();
     }
     // (As LdaLookup's: a closure's empty cache takes the chunk's shared entry for a global.)
-    if (UNLIKELY(f.chunk->uses_lookup_cache) && entry.shadow_epoch != Environment::binding_shadow_epoch()) {
+    if (UNLIKELY(f.chunk->uses_lookup_cache) && !f.chunk->dynamic_scope && entry.shadow_epoch != Environment::binding_shadow_epoch()) {
         const auto& shared = f.chunk->lookup_cache.data()[read_u16(code, pc + 1)];
         if (shared.shadow_epoch == Environment::binding_shadow_epoch() && (shared.dict_desc() || shared.obj_shape()) && shared.writable) {
             const_cast<BytecodeChunk::LookupCacheEntry&>(entry) = shared;

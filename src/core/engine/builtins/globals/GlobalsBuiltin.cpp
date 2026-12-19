@@ -1019,6 +1019,10 @@ void register_global_builtins(Context& ctx) {
                         return names;
                     };
 
+                    // A direct eval in sloppy code can declare a var in the caller's own scope, where a name that every lookup cache resolved
+                    // further out (a global, for every closure of a chunk) now has a binding closer in: the caches' entries are retired.
+                    if (is_direct) Environment::bump_binding_shadow_epoch();
+
                     // Heap-allocate so functions created inside keep valid closure_context_.
                     // See the strict branch's identical comment on eval_parent: indirect
                     // eval must inherit builtins_root_/global_object_ from its OWN home

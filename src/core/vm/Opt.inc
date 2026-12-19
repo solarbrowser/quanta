@@ -1924,7 +1924,7 @@ inline bool Builder::translate_fast(const Insn& in, bool& ended) {
         if (ep->shadow_epoch == cur_epoch && (ep->dict_desc() || ep->obj_shape() || ep->slot())) {
             form = ep->dict_desc() ? 2 : ep->obj_shape() ? 1 : 0;
             refresh = refresh && form != 0;
-        } else if (const BytecodeChunk::LookupCacheEntry* sh = F().chunk->uses_lookup_cache ? &F().chunk->lookup_cache.data()[nidx] : nullptr;
+        } else if (const BytecodeChunk::LookupCacheEntry* sh = F().chunk->uses_lookup_cache && !F().chunk->dynamic_scope ? &F().chunk->lookup_cache.data()[nidx] : nullptr;
                    root && sh && sh->shadow_epoch == cur_epoch && (sh->dict_desc() || sh->obj_shape())) {
             form = sh->dict_desc() ? 2 : 1;
         }
@@ -1934,7 +1934,7 @@ inline bool Builder::translate_fast(const Insn& in, bool& ended) {
         if (form == 1 && config().global_split && !(avoid_ && avoid_->no_global_split)) {
             const BytecodeChunk::LookupCacheEntry* src = nullptr;
             if (ep->shadow_epoch == cur_epoch && ep->obj_shape()) src = ep;
-            else if (root && F().chunk->uses_lookup_cache && F().chunk->lookup_cache.data()[nidx].shadow_epoch == cur_epoch && F().chunk->lookup_cache.data()[nidx].obj_shape()) src = &F().chunk->lookup_cache.data()[nidx];
+            else if (root && F().chunk->uses_lookup_cache && !F().chunk->dynamic_scope && F().chunk->lookup_cache.data()[nidx].shadow_epoch == cur_epoch && F().chunk->lookup_cache.data()[nidx].obj_shape()) src = &F().chunk->lookup_cache.data()[nidx];
             Object* bo = src && src->env ? src->env->get_binding_object() : nullptr;
             if (bo && bo->get_shape() == src->obj_shape() && src->descriptor_epoch == Object::descriptor_epoch() && bo->get_shape_slot_unchecked(src->obj_slot_index) &&
                 bo->get_type() != Object::ObjectType::Function) {
@@ -7217,7 +7217,7 @@ inline QUANTA_JIT_ABI uint64_t helper_lookup_refresh(VM::Frame* f, uint64_t byte
     const size_t idx = static_cast<size_t>(byte_off / JitLookupLayout::kSize);
     const BytecodeChunk& chunk = *f->chunk;
     if (idx >= chunk.lookup_cache.size()) return 0;
-    if (chunk.uses_lookup_cache) {
+    if (chunk.uses_lookup_cache && !chunk.dynamic_scope) {
         const auto& shared = chunk.lookup_cache.data()[idx];
         if (shared.shadow_epoch == Environment::binding_shadow_epoch() && (shared.dict_desc() || shared.obj_shape())) {
             f->lookup_cache_data[idx] = shared;
@@ -7385,7 +7385,11 @@ inline QUANTA_JIT_ABI uint64_t helper_plain_load(VM::Frame* f, uint64_t obj_ptr,
 inline QUANTA_JIT_ABI void helper_barrier_env(Environment* env, uint64_t bits) noexcept {
     Value v;
     std::memcpy(&v, &bits, 8);
+    // (As helper_barrier_value: an environment nothing has marked, with no major cycle open, has nothing to record.)
+    if (__builtin_expect(!Collector::major_in_progress() && !Heap::any_large_cell().load(std::memory_order_relaxed) && !HeapBlock::from_cell(env)->test_mark(env), 1)) return;
     Collector::write_barrier_env_for(env, v);
+    if (!Collector::major_in_progress() && Collector::majors_open_addr()->load(std::memory_order_relaxed) == 0 && !Heap::any_large_cell().load(std::memory_order_relaxed) &&
+        HeapBlock::from_cell(env)->test_remembered(env)) Collector::note_barrier_seen(env);
 }
 inline QUANTA_JIT_ABI double helper_fmod(double a, double b) noexcept { return std::fmod(a, b); }
 // A load from the current environment whose predicted slot was not there: the walk by name the
@@ -8394,6 +8398,8 @@ inline void Emitter::emit_env_barrier_check(int32_t val_node, Reg v) {
     a_.bind(back);
     cold_.push_back([this, v, &cold, &back]() {
         a_.bind(cold);
+        static const bool no_filter = std::getenv("QUANTA_OPT_NO_ENV_FILTER") != nullptr;
+        if (!no_filter) emit_barrier_filter(RAX, v, back);      // (the environment is a cell like an object: the same filter, inline)
         a_.push(RAX);          // the environment
         a_.push(v);
         int32_t bytes;
