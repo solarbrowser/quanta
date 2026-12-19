@@ -603,6 +603,7 @@ public:
     void initialize_prototype_of_new(Object* prototype) {
         proto_ = prototype;
         if (prototype) prototype->mark_used_as_prototype();
+        note_shape_facts();
     }
     bool has_prototype(Object* prototype) const;
     
@@ -830,8 +831,21 @@ public:
         }
         proto_.set_flag(kUsedAsPrototype);
         note_became_prototype();
+        note_shape_facts();
     }
     void note_became_prototype();
+    // Keeps what the object's shape says of every object of it (Shape::facts) true of this one: after the shape, the prototype or a flag changes.
+    [[gnu::always_inline]] void note_shape_facts() const {
+        const Shape* s = shape_.get();
+        if (!s) return;
+        const uint8_t f = s->facts();
+        const uint8_t need = (proto_.flag(kHasDescriptors) ? Shape::kFactDesc : 0) | (proto_.flag(kUsedAsPrototype) ? Shape::kFactProto : 0);
+        if (__builtin_expect((need & ~f) == 0 && ((f & Shape::kFactMixed) || ((f & Shape::kFactHinted) && s->proto_hint() == proto_.get())), 1)) return;
+        note_shape_facts_slow();
+    }
+    void note_shape_facts_slow() const;
+    // The same for objects the optimizing tier makes or moves to a shape itself (a transition it compiled), with this prototype and no flags.
+    static void note_shape_proto(const Shape* s, const Object* proto);
     // The sweep found a dead object that had been someone's prototype: caches keyed on its address must not answer for whatever takes that address next.
     static void note_prototype_died() { bump_proto_epoch(); }
 
@@ -1066,6 +1080,7 @@ public:
         if (new_count > shape_capacity()) return false;
         shape_ = to_shape;
         *shape_slot_ptr(new_count - 1) = value;
+        note_shape_facts();
         if (used_as_prototype()) note_prototype_changed();
         return true;
     }
@@ -1074,10 +1089,12 @@ public:
     // before the literal has stored them; a block reserved for them is not initialized by the reserve.
     void adopt_literal_shape(Shape* s, uint32_t n) {
         shape_ = s;
+        note_shape_facts();
         for (uint32_t i = 0; i < n; i++) *shape_slot_ptr(i) = Value();
     }
     [[gnu::always_inline]] void add_shape_property_cached(const std::string&, const Value& value, Shape* to_shape) {
         shape_ = to_shape;
+        note_shape_facts();
         const uint32_t new_count = to_shape->slot_count();
         if (new_count > shape_capacity()) ensure_shape_capacity(new_count);
         *shape_slot_ptr(new_count - 1) = value;

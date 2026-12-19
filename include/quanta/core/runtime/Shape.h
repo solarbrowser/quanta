@@ -65,6 +65,17 @@ public:
     // rather than grow the tree further.
     Shape* transition(const std::string& key);
 
+    // What every object that has had this shape has in common, for the optimizing tier (Object::note_shape_facts keeps it true): its prototype
+    // (kFactHinted: proto_hint() is the one they have had, until kFactMixed says they have had different ones), and which per-object flags
+    // none of them has had (kFactDesc: one had a descriptor map; kFactProto: one was somebody's prototype). A fact only ever turns on, and
+    // code compiled on one being off checks that with a patched no-op (the optimizing tier's CheckEpoch kind 5), so that a shape guard
+    // stands for the prototype and the flags as V8's map does.
+    static constexpr uint8_t kFactDesc = 1, kFactProto = 2, kFactMixed = 4, kFactHinted = 8;
+    uint8_t facts() const { return facts_; }
+    const void* proto_hint() const { return proto_hint_; }
+    const uint8_t* facts_addr() const { return &facts_; }
+    void set_facts(uint8_t f, const void* hint) const { facts_ = f; proto_hint_ = hint; }
+
     // Like transition(), but reserves TWO consecutive slots (getter, then
     // setter) for `key` instead of one, and marks the slot accessor-kind --
     // see Object::add_accessor_shape_property_cached. Memoized in a
@@ -222,6 +233,7 @@ private:
     bool has_any_accessor_ : 1 = false;
     // An object of this shape, or of one below it, had to grow its slots to take a property: see grew_after().
     mutable bool grew_after_ : 1 = false;
+    mutable uint8_t facts_ = 0;             // (facts(): in the padding after the bits)
 
     // Slot table (key -> flattened slot index), same inline+overflow idiom
     // as HybridDescriptorMap (Object.h). No migration/erase needed --
@@ -462,6 +474,7 @@ private:
     // Separate memoization tree for transition_accessor() -- see its own
     // doc comment for why this must not share transitions_.
     void* accessor_transitions_ = nullptr;
+    mutable const void* proto_hint_ = nullptr;     // (proto_hint(): the word left at the end of the 128 bytes)
 };
 
 }

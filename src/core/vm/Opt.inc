@@ -308,6 +308,17 @@ struct Graph {
     std::vector<std::unique_ptr<JitCode::OptUnit::NewDesc>> descs;
     std::vector<std::unique_ptr<JitCode::OptUnit::NativeDesc>> natives;
     std::vector<std::unique_ptr<JitCode::OptUnit::RtDesc>> rtdescs;
+    // The shapes a guard of this unit relies on the facts of (Shape::facts), by shape: the facts it needs off (as its CheckEpoch kind 5 has them) and the
+    // prototype they say every object of the shape has (when kFactMixed is among them). Read on the JS thread when the guard was built.
+    std::unordered_map<uint64_t, std::pair<uint8_t, uint64_t>> shape_facts;
+    // A patched epoch check (kinds 0, 1 and 5) that value numbering found another one dominating with nothing between that can move either: made by that
+    // one's site, as more of what it checks (by node: its aux and imm).
+    std::unordered_map<int32_t, std::vector<std::pair<uint32_t, uint64_t>>> epoch_extra;
+    std::vector<uint8_t> store_noproto;   // per node: a StoreSlot into an object whose guarded shape no prototype has had (cse)
+    uint8_t facts_of(uint64_t word) const {
+        auto it = shape_facts.find(word & ~uint64_t(31));
+        return it == shape_facts.end() ? 0 : it->second.first;
+    }
     std::vector<Object*> keep_objs;       // objects the code holds as constants (a global's or a constant object's property it was compiled as): kept alive with it
     std::vector<Function*> keep_fns;      // getters copied into the unit (their chunks' templates and feedback are read by its code): kept alive with it
     std::vector<std::unique_ptr<JitCallIC>> call_ics;
@@ -551,6 +562,11 @@ struct Config {
     bool fresh_env = true;            // QUANTA_OPT_FRESH_ENV=0: a variable of an environment the unit made is tested (key, flags) like any other
     bool arraylen_i32 = true;         // QUANTA_OPT_ARRAYLEN_I32=0: a dense array's length is read as a double
     bool share_bfly = true;           // QUANTA_OPT_SHARE_BFLY=0: each slot read tests where the slots are, and each write loads the butterfly pointer
+    bool hoist_epochs = true;         // QUANTA_OPT_HOIST_EPOCHS=0: a prototype, descriptor or shape-fact check stays in a loop that cannot move it
+    bool split_conds = true;          // QUANTA_OPT_SPLIT_CONDS=0: a branch on a comparison used elsewhere too tests the boolean it made
+    bool merge_epochs = true;         // QUANTA_OPT_MERGE_EPOCHS=0: a patched epoch check is a site of its own even with one before it that nothing between can move
+    bool merge_epoch_sites = true;    // QUANTA_OPT_MERGE_EPOCH_SITES=0: each patched epoch check is a no-op of its own, also right after another
+    bool shape_facts = true;          // QUANTA_OPT_SHAPE_FACTS=0: a shape guard does not stand for the prototype and the flags its shape's objects have all had (Shape::facts)
     bool epoch_patch = true;          // QUANTA_OPT_EPOCH_PATCH=0: a prototype or descriptor epoch check loads and compares, instead of a no-op patched into a jump when the epoch moves
     bool code_ways = true;            // QUANTA_OPT_CODE_WAYS=0: a call site's cache names its callees by identity only (no ways by code, JitCallIC::kCodeWays)
     bool fallback = true;             // QUANTA_OPT_FALLBACK=0: an inlined call whose callee is none of those inlined leaves the unit
@@ -671,6 +687,11 @@ inline void config_init() {
         if (const char* e = std::getenv("QUANTA_OPT_ARRAYLEN_I32")) c.arraylen_i32 = e[0] && e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_SHARE_BFLY")) c.share_bfly = e[0] && e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_EPOCH_PATCH")) c.epoch_patch = e[0] && e[0] != '0';
+        if (const char* e = std::getenv("QUANTA_OPT_HOIST_EPOCHS")) c.hoist_epochs = e[0] && e[0] != '0';
+        if (const char* e = std::getenv("QUANTA_OPT_SPLIT_CONDS")) c.split_conds = e[0] && e[0] != '0';
+        if (const char* e = std::getenv("QUANTA_OPT_MERGE_EPOCHS")) c.merge_epochs = e[0] && e[0] != '0';
+        if (const char* e = std::getenv("QUANTA_OPT_MERGE_EPOCH_SITES")) c.merge_epoch_sites = e[0] && e[0] != '0';
+        if (const char* e = std::getenv("QUANTA_OPT_SHAPE_FACTS")) c.shape_facts = e[0] && e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_CODE_WAYS")) c.code_ways = e[0] && e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_FALLBACK")) { c.fallback = e[0] && e[0] != '0'; c.fallback_every = e[0] == '2'; }
         if (const char* e = std::getenv("QUANTA_OPT_PROTOPOLY")) c.proto_poly = e[0] && e[0] != '0';
@@ -1008,7 +1029,23 @@ private:
         g_.n[id].state = snapshot();
         g_.n[id].ofn = cf_;
         g_.n[id].opc = cur_pc_;
+        if (op == K::CheckShape && aux == 0 && config().shape_facts) shape_facts_guard(imm);
         return id;
+    }
+    // A shape guard's companion: the facts of the shape (Shape::facts) that are off now, checked by a patched no-op that a change of them turns into a
+    // deoptimization. While it holds, the guard says what every object of the shape has (its prototype, no descriptor map, nobody's prototype) as well.
+    void shape_facts_guard(uint64_t word) {
+        const uint64_t sw = word & ~uint64_t(JitObjectLayout::kShapeTypeMask);
+        if (!sw) return;
+        auto it = g_.shape_facts.find(sw);
+        if (it == g_.shape_facts.end()) {
+            const Shape* sh = reinterpret_cast<const Shape*>(sw);
+            const uint8_t f = sh->facts();
+            uint8_t deps = static_cast<uint8_t>(~f & (Shape::kFactDesc | Shape::kFactProto));
+            if ((f & Shape::kFactHinted) && !(f & Shape::kFactMixed)) deps |= Shape::kFactMixed;
+            it = g_.shape_facts.emplace(sw, std::pair<uint8_t, uint64_t>{deps, reinterpret_cast<uint64_t>(sh->proto_hint())}).first;
+        }
+        if (it->second.first) epoch_guard(5, sw | it->second.first);
     }
 
     // A runtime call, which can throw: in a chunk with try regions it keeps the state to write back, so that the handler finds the registers.
@@ -1063,6 +1100,7 @@ private:
     void lower();
     void eliminate_dead();
     void thread_bool_phis();
+    void split_branch_conds();
     void resolve_env_chains();
     void fold();
     void cse();
@@ -2264,6 +2302,8 @@ inline bool Builder::translate_fast(const Insn& in, bool& ended) {
             pp.same_shape = config().proto_poly_shape;
             for (uint8_t k = 1; k < pp.n; k++) if (pp.word[k] != pp.word[0]) pp.same_shape = false;
             if (pp.same_shape) guarded(K::CheckShape, Rep::None, pobj, -1, 0, pp.word[0]);
+            // (Each receiver shape's facts, so that a case can stand for its prototype and the descriptor flag: Shape::facts.)
+            else if (config().shape_facts) for (uint8_t k = 0; k < pp.n; k++) shape_facts_guard(pp.word[k]);
             g_.proto_polys.push_back(pp);
             const int32_t pv = guarded(K::LoadProtoPoly, Rep::Tagged, pobj, -1, static_cast<uint32_t>(g_.proto_polys.size() - 1));
             set(acc(), pv);
@@ -2369,6 +2409,7 @@ inline bool Builder::translate_fast(const Insn& in, bool& ended) {
                     p.miss = d.get();
                     g_.rtdescs.push_back(std::move(d));
                 }
+                if (config().shape_facts) for (uint8_t k = 0; k < p.n; k++) shape_facts_guard(p.word[k]);      // (Shape::facts: the descriptor flag)
                 g_.polys.push_back(p);
                 v = guarded(K::LoadPoly, Rep::Tagged, obj, -1, static_cast<uint32_t>(g_.polys.size() - 1));
                 set(acc(), v);
@@ -2432,6 +2473,7 @@ inline bool Builder::translate_fast(const Insn& in, bool& ended) {
                     const int32_t tobj = guarded(K::CheckObj, Rep::Ptr, tagged(value(rcv)));
                     epoch_guard(0, te.proto_epoch);
                     guarded(K::CheckShape, Rep::None, tobj, -1, 0, (reinterpret_cast<uint64_t>(te.from_shape) & ~JitObjectLayout::kShapeTypeMask) | static_cast<uint64_t>(Object::ObjectType::Ordinary));
+                    Object::note_shape_proto(te.to_shape, pobj);      // (objects the code moves to the shape: Shape::facts)
                     guarded(K::StoreTrans, Rep::None, tobj, tagged(value(acc())), nc, reinterpret_cast<uint64_t>(te.to_shape) & ~JitObjectLayout::kShapeTypeMask);
                     return true;
                 }
@@ -2460,6 +2502,7 @@ inline bool Builder::translate_fast(const Insn& in, bool& ended) {
                 sp.kind[sp.n] = 1; sp.slot[sp.n] = nc;
                 sp.proto[sp.n] = reinterpret_cast<uint64_t>(te.prototype);
                 sp.to[sp.n] = reinterpret_cast<uint64_t>(te.to_shape) & ~JitObjectLayout::kShapeTypeMask;
+                Object::note_shape_proto(te.to_shape, te.prototype);      // (objects the code moves to the shape: Shape::facts)
                 sp.n++;
             }
             if (plain && sp.n >= 1) {
@@ -4708,6 +4751,7 @@ inline void Builder::finalize() {
     compute_ranges();
     eliminate_dead();
     if (config().thread_bools) thread_bool_phis();
+    if (config().split_conds) split_branch_conds();
     // A region that spends its time in steps is slower than the interpreter (every step writes the whole
     // register file back and reads it again), so it is not worth having.
     size_t steps = 0, insns = 0;
@@ -5102,11 +5146,20 @@ inline void Builder::hoist_invariants() {
         // slot, a store or a load through a name the unit resolves at run time) -- with none of that, a global the loop does not assign is the same every turn.
         std::vector<uint64_t> lookup_names;
         bool named_store = false;
+        // What can move the prototype or descriptor epoch, or a shape's facts (cse's breaks_epochs): with none of it, their checks hold on every turn.
+        bool epoch_break = false;
         for (int32_t b : L.body) {
-            if (g_.b[b].term.kind == T::StepBranch) opaque = stepping = true;
+            if (g_.b[b].term.kind == T::StepBranch) opaque = stepping = epoch_break = true;
             for (int32_t id : g_.b[b].nodes) {
                 const Node& nd = g_.n[id];
                 if (nd.dead) continue;
+                switch (effect_op(nd)) {
+                case K::Step: case K::StepExit: case K::FrameOp: case K::CallNative: case K::CallFn: case K::Rt: case K::LoadElemPlain: case K::StoreElemPlain:
+                case K::StorePoly: case K::StoreElem: case K::StoreTrans: case K::DefineElem: case K::StoreLookup: case K::StoreEnvName: case K::InitEnvName:
+                case K::NewObject: case K::NewLiteral: case K::NewArray: case K::NewArrayConst: case K::Trap: case K::IterElem: case K::LoadEnvName:
+                    epoch_break = true; break;
+                default: break;
+                }
                 switch (effect_op(nd)) {
                 case K::Step: case K::StepExit: case K::FrameOp: opaque = stepping = true; break;
                 case K::CallNative: case K::CallFn: case K::Rt: case K::LoadElemPlain: case K::StoreElemPlain: case K::NewLiteral: case K::NewObject: case K::NewArray: case K::NewArrayConst: opaque = true; break;
@@ -5255,6 +5308,12 @@ inline void Builder::hoist_invariants() {
                 case K::CheckObj: case K::CheckDense: case K::CheckDenseSt: case K::CheckShape: case K::CheckProto: case K::CheckNotNullish: case K::CheckBits: case K::CheckKey: case K::CheckFn:
                 case K::CheckTyped:
                     movable = true; guard = true; cls = 1; break;
+                case K::CheckEpoch: {
+                    // (the prototype and descriptor epochs, and a shape's facts; not the others, which other stores move)
+                    const uint32_t ek = nd.aux & 0xF;
+                    movable = config().hoist_epochs && !epoch_break && nd.aux < 0x10 && (ek == 0 || ek == 1 || ek == 5);
+                    guard = true; cls = 1; break;
+                }
                 case K::TypedData:
                     // Only with the check that vouches for the view leaving the loop with it (it comes first, in the same block, and its operand is the same).
                     movable = true;
@@ -5344,6 +5403,10 @@ inline void Builder::hoist_invariants() {
                     g_.n[cl].imm2 = nd.imm2;
                     g_.n[cl].state = guard ? edge_state[k] : -1;
                     clones[k] = cl;
+                    if (nd.op == K::CheckEpoch) {
+                        auto ex = g_.epoch_extra.find(id);
+                        if (ex != g_.epoch_extra.end()) { auto copy = ex->second; g_.epoch_extra[cl] = std::move(copy); }
+                    }
                 }
                 int32_t result = -1;
                 if (nd.rep != Rep::None) {
@@ -5828,6 +5891,48 @@ inline void Builder::lower() {
 // `if (a || b)` and its kin: a block that has nothing but a boolean phi and branches on it, where each way in already knows the phi's value (the
 // branch that came here when its own condition was true or false, a constant) or has the value to branch on itself (a jump that brought it): each
 // way in goes straight to the side its value picks, so the condition is never made into a boolean, and the block and its phi are gone.
+// A branch on a comparison that is not the last thing its block does, or that something else uses too (two inlined predicates testing one field, a value kept
+// for a later test): the comparison made again at the end of the branch's block, for the branch alone, so that the emitter makes it the branch's own compare
+// and jump (compute_fusion) instead of a boolean in a register that is then tested.
+inline void Builder::split_branch_conds() {
+    std::vector<int32_t> uses(g_.n.size(), 0);
+    auto use = [&](int32_t x) { if (x >= 0) uses[x]++; };
+    for (int32_t blk : g_.rpo) {
+        const Block& B = g_.b[blk];
+        use(B.term.cond);
+        for (int32_t id : B.nodes) {
+            const Node& nd = g_.n[id];
+            if (nd.dead) continue;
+            use(nd.a); use(nd.b); use(nd.c);
+            for (int32_t o : nd.ins) use(o);
+        }
+    }
+    for (const State& st : g_.states) for (auto& [v, d] : st.defs) use(d);
+    for (int32_t blk : g_.rpo) {
+        Block& B = g_.b[blk];
+        if (B.term.kind != T::Branch || B.term.cond < 0) continue;
+        const int32_t c = B.term.cond;
+        const Node cn = g_.n[c];
+        if (cn.dead || cn.rep != Rep::Bool) continue;
+#ifdef QUANTA_JIT_ARCH_A64
+        const bool fusable = cn.op == K::CmpI || cn.op == K::LtF || cn.op == K::GtF || cn.op == K::LeF || cn.op == K::GeF || cn.op == K::EqF || cn.op == K::NeF;
+#else
+        const bool fusable = cn.op == K::CmpI || cn.op == K::LtF || cn.op == K::GtF || cn.op == K::LeF || cn.op == K::GeF || cn.op == K::EqF || cn.op == K::NeF ||
+                             cn.op == K::IsNullish || cn.op == K::IsNum || cn.op == K::TruthyF;
+#endif
+        if (!fusable || cn.state >= 0) continue;
+        int32_t last = -1;
+        for (int32_t id : B.nodes) if (!g_.n[id].dead) last = id;
+        if (last == c && uses[c] == 1) continue;       // (the emitter fuses it as it is)
+        const int32_t cl = emit_in(blk, cn.op, cn.rep, cn.a, cn.b, cn.aux, cn.imm, cn.c);
+        g_.n[cl].imm2 = cn.imm2;
+        g_.n[cl].rlo = cn.rlo;
+        g_.n[cl].rhi = cn.rhi;
+        B.term.cond = cl;
+        if (--uses[c] == 0) g_.n[c].dead = true;
+    }
+}
+
 inline void Builder::thread_bool_phis() {
     std::vector<int32_t> uses(g_.n.size(), 0);
     auto use = [&](int32_t x) { if (x >= 0) uses[x]++; };
@@ -5842,6 +5947,23 @@ inline void Builder::thread_bool_phis() {
     }
     for (const State& st : g_.states) for (auto& [v, d] : st.defs) use(d);
     bool changed = false;
+    // A branch in a block of its own, that only the jump at the end of one block reaches (an inlined predicate's result, tested after its return): the branch is
+    // that block's, so that where the boolean is made and where it is tested are one block, which the threading below wants.
+    for (int32_t J : g_.rpo) {
+        Block& BJ = g_.b[J];
+        if (BJ.term.kind != T::Branch || !BJ.nodes.empty() || BJ.preds.size() != 1 || BJ.loop_header || BJ.poly_kind || BJ.synthetic) continue;
+        const int32_t X = BJ.preds[0];
+        Block& BX = g_.b[X];
+        if (X == J || BX.term.kind != T::Jump || BX.term.t != J || BX.succs.size() != 1 || BX.poly_kind || BX.synthetic) continue;
+        if (BJ.term.t == J || BJ.term.f == J) continue;
+        BX.term = BJ.term;
+        BX.succs = BJ.succs;
+        for (int32_t S : BJ.succs) for (int32_t& q : g_.b[S].preds) if (q == J) q = X;
+        BJ.preds.clear();
+        BJ.succs.clear();
+        BJ.term.kind = T::None;
+        changed = true;
+    }
     for (int32_t J : g_.rpo) {
         Block& BJ = g_.b[J];
         if (BJ.term.kind != T::Branch || BJ.loop_header || BJ.preds.size() < 2 || BJ.poly_kind || BJ.synthetic) continue;
@@ -6414,6 +6536,26 @@ inline void Builder::cse() {
                     if (pass) { nd.dead = true; continue; }
                 }
             }
+            // What the facts of a guarded shape say (Shape::facts, under its CheckEpoch kind 5 that nothing has broken since): its objects' prototype, so
+            // that a prototype guard of one is settled; that none of them is somebody's prototype, so that a store into one needs no test for that.
+            if ((nd.op == K::CheckProto || nd.op == K::StoreSlot) && config().shape_facts && !g_.shape_facts.empty()) {
+                auto ks = known_shape.find(nd.a);
+                if (ks != known_shape.end() && ks->second.second == gepoch && ks->second.first) {
+                    const uint64_t sw = ks->second.first & ~uint64_t(31);
+                    auto fi = g_.shape_facts.find(sw);
+                    if (fi != g_.shape_facts.end() && fi->second.first) {
+                        const uint8_t deps = fi->second.first;
+                        auto ek = table.find(Key{K::CheckEpoch, -1, -1, -1, 5, sw | deps, pepoch});
+                        if (ek != table.end() && !g_.n[ek->second].dead) {
+                            if (nd.op == K::CheckProto && (deps & Shape::kFactMixed) && fi->second.second == nd.imm) { nd.dead = true; continue; }
+                            if (nd.op == K::StoreSlot && (deps & Shape::kFactProto)) {
+                                if (g_.store_noproto.size() < g_.n.size()) g_.store_noproto.resize(g_.n.size(), 0);
+                                g_.store_noproto[id] = 1;
+                            }
+                        }
+                    }
+                }
+            }
             const int kind = kind_of(nd);
             if (kind) {
                 Key k{nd.op, nd.a, nd.b, nd.c, nd.aux, nd.imm, kind == 2 ? epoch : kind == 3 ? bepoch : kind == 4 ? gepoch : kind == 5 ? oepoch : kind == 6 ? pepoch : kind == 7 ? fepoch : kind == 8 ? yepoch : 0};
@@ -6429,6 +6571,21 @@ inline void Builder::cse() {
                     g_.repl[id] = it->second;
                     nd.dead = true;
                     continue;
+                }
+                if (it == table.end() && nd.op == K::CheckEpoch && kind == 6 && kPatchable && config().epoch_patch && config().merge_epochs && nd.aux < 0x10 &&
+                    ((nd.aux & 0xF) == 0 || (nd.aux & 0xF) == 1 || (nd.aux & 0xF) == 5) && nd.state >= 0) {
+                    // Another patched check of the same kind of state that nothing since can have moved: this one is made by its site.
+                    const Key mk{K::CheckEpoch, -2, -2, -2, 0xFFFFu, static_cast<uint64_t>(static_cast<int64_t>(g_.states[nd.state].edge_var)), pepoch};
+                    auto mi = table.find(mk);
+                    if (mi != table.end() && !g_.n[mi->second].dead) {
+                        g_.epoch_extra[mi->second].push_back({nd.aux, nd.imm});
+                        table.emplace(k, mi->second);
+                        fr.added.push_back(k);
+                        nd.dead = true;
+                        continue;
+                    }
+                    table.emplace(mk, id);
+                    fr.added.push_back(mk);
                 }
                 if (it == table.end()) {
                     table.emplace(k, id);
@@ -8201,6 +8358,10 @@ public:
     }
 private:
     std::vector<EpochSite> epoch_sites_;
+    size_t last_nop_end_ = SIZE_MAX;         // the last patched no-op's end, the binds then, its place and deoptimization (a next one right after shares it)
+    uint32_t last_nop_binds_ = 0, last_nop_off_ = 0;
+    Label* last_nop_label_ = nullptr;
+    int32_t last_nop_evar_ = 0;
     std::vector<std::pair<uint32_t, Label*>> fault_sites_;
     std::vector<uint8_t> fault_ok_;          // per node: a CheckObj whose next code is a CheckShape of its result (see compute_fault_pairs)
     std::vector<uint8_t> proto_by_shape_;    // per node: 1 a CheckShape that also tests the prototype flag, for the slot stores after it; 2 such a store
@@ -8212,6 +8373,7 @@ private:
     void mark(const char* kind) { code_map_.push_back({static_cast<uint32_t>(a_.size()), kind}); }
 public:
     const std::vector<std::pair<uint32_t, const char*>>& code_map() const { return code_map_; }
+    std::vector<std::pair<uint32_t, int32_t>> code_fmap_;     // (QUANTA_OPT_BIN: where each block starts, and the function it is of)
 private:
     const NativeInfo* native_ = nullptr;
     Label* native_restore_ = nullptr;   // (a native unit that returns a value leaves through here, in rax)
@@ -9168,6 +9330,7 @@ inline void Emitter::compute_proto_by_shape() {
                 break;
             case K::StoreSlot: {
                 if (fresh_store(id)) break;
+                if (id < static_cast<int32_t>(g_.store_noproto.size()) && g_.store_noproto[id]) break;
                 const int32_t r = root(nd.a);
                 for (auto& [obj, cs] : seen)
                     if (obj == r) { proto_by_shape_[cs] = 1; proto_by_shape_[id] = 2; break; }
@@ -11637,18 +11800,27 @@ inline void Emitter::emit_node(int32_t id) {
             return;
         }
         a_.mov_load(RCX, mem(o, static_cast<int32_t>(JitObjectLayout::shape())));
-        a_.test8_mem_imm(mem(o, static_cast<int32_t>(JitObjectLayout::proto())), static_cast<uint8_t>(JitObjectLayout::kHasDescriptors));
-        a_.jcc(CC_NE, dl);
+        // (What every case's shape's facts say, checked before it: no object of those shapes has had a descriptor map, and each has had the case's prototype.)
+        bool all_nodesc = true;
+        for (uint8_t k = 0; k < p.n; k++) if (!(g_.facts_of(p.word[k]) & Shape::kFactDesc)) all_nodesc = false;
+        if (!all_nodesc) {
+            a_.test8_mem_imm(mem(o, static_cast<int32_t>(JitObjectLayout::proto())), static_cast<uint8_t>(JitObjectLayout::kHasDescriptors));
+            a_.jcc(CC_NE, dl);
+        }
         for (uint8_t k = 0; k < p.n; k++) {
             Label& miss = new_label();
             cmp_word(RCX, p.word[k], RDX);
             a_.jcc(CC_NE, miss);
-            a_.mov_load(RDX, mem(o, static_cast<int32_t>(JitObjectLayout::proto())));
-            a_.shr_imm(RDX, 4);
-            a_.shl_imm(RDX, 4);
-            a_.mov_imm64(R11, p.proto[k]);
-            a_.cmp(RDX, R11);
-            a_.jcc(CC_NE, miss);
+            const auto fi = g_.shape_facts.find(p.word[k] & ~uint64_t(31));
+            const bool known_proto = fi != g_.shape_facts.end() && (fi->second.first & Shape::kFactMixed) && fi->second.second == p.proto[k];
+            if (!known_proto) {
+                a_.mov_load(RDX, mem(o, static_cast<int32_t>(JitObjectLayout::proto())));
+                a_.shr_imm(RDX, 4);
+                a_.shl_imm(RDX, 4);
+                a_.mov_imm64(R11, p.proto[k]);
+                a_.cmp(RDX, R11);
+                a_.jcc(CC_NE, miss);
+            }
             if (p.kind[k] == 0) {
                 a_.mov_imm64(RDX, p.holder[k]);
                 a_.mov_load(RDX, mem(RDX, static_cast<int32_t>(JitObjectLayout::butterfly())));
@@ -11674,9 +11846,13 @@ inline void Emitter::emit_node(int32_t id) {
         Label& done = new_label();
         if (fault_obj_ >= 0) { fault_sites_.push_back({static_cast<uint32_t>(a_.size()), fault_label_}); fault_obj_ = -1; }
         a_.mov_load(RCX, mem(o, static_cast<int32_t>(JitObjectLayout::shape())));
-        // An object with a descriptor map of its own may override the slot: not served here, as for CheckShape.
-        a_.test8_mem_imm(mem(o, static_cast<int32_t>(JitObjectLayout::proto())), static_cast<uint8_t>(JitObjectLayout::kHasDescriptors));
-        a_.jcc(CC_NE, dl);
+        // An object with a descriptor map of its own may override the slot: not served here, as for CheckShape. (None of the shapes' objects has had one: Shape::facts.)
+        bool all_nodesc = true;
+        for (uint8_t k = 0; k < p.n; k++) if (!(g_.facts_of(p.word[k]) & Shape::kFactDesc)) all_nodesc = false;
+        if (!all_nodesc) {
+            a_.test8_mem_imm(mem(o, static_cast<int32_t>(JitObjectLayout::proto())), static_cast<uint8_t>(JitObjectLayout::kHasDescriptors));
+            a_.jcc(CC_NE, dl);
+        }
         for (uint8_t k = 0; k < p.n; k++) {
             Label& miss = new_label();
             cmp_word(RCX, p.word[k], RDX);
@@ -12534,12 +12710,38 @@ inline void Emitter::emit_node(int32_t id) {
         }
 #if defined(__linux__) && defined(__x86_64__)
         if (config().epoch_patch) {
-            epoch_sites_.push_back({static_cast<uint32_t>(a_.size()), &dl, static_cast<uint8_t>(eaux), eaux == 3 ? (n.imm & 0xFFFFFFFFull) : n.imm});
+            const uint64_t expect = eaux == 3 ? (n.imm & 0xFFFFFFFFull) : n.imm;
+            // Right after another such no-op, with nothing done between and no other way in: one site for both, leaving at the first one's
+            // deoptimization (its state, which nothing since has changed) when either moves.
+            const int32_t evar = n.state >= 0 ? g_.states[n.state].edge_var : 0;
+            auto extras = [&](uint32_t off, Label* at) {      // (the checks value numbering gave this one to make: Graph::epoch_extra)
+                auto ex = g_.epoch_extra.find(id);
+                if (ex != g_.epoch_extra.end()) for (auto& [xa, xi] : ex->second) epoch_sites_.push_back({off, at, static_cast<uint8_t>(xa & 0xF), xi});
+            };
+            if (config().merge_epoch_sites && last_nop_end_ == a_.size() && last_nop_binds_ == a_.binds && last_nop_label_ && last_nop_evar_ == evar) {
+                epoch_sites_.push_back({last_nop_off_, last_nop_label_, static_cast<uint8_t>(eaux), expect});
+                extras(last_nop_off_, last_nop_label_);
+                return;
+            }
+            last_nop_off_ = static_cast<uint32_t>(a_.size());
+            last_nop_label_ = &dl;
+            last_nop_evar_ = evar;
+            epoch_sites_.push_back({last_nop_off_, &dl, static_cast<uint8_t>(eaux), expect});
+            extras(last_nop_off_, &dl);
             static const uint8_t kNop5[5] = {0x0F, 0x1F, 0x44, 0x00, 0x00};
             for (uint8_t b : kNop5) a_.byte(b);
+            last_nop_end_ = a_.size();
+            last_nop_binds_ = a_.binds;
             return;
         }
 #endif
+        if (eaux == 5) {
+            // A shape's facts (Shape::facts): those this unit needs off are off still.
+            a_.mov_imm64(RCX, reinterpret_cast<uint64_t>(reinterpret_cast<const Shape*>(n.imm & ~uint64_t(31))->facts_addr()));
+            a_.test8_mem_imm(mem(RCX, 0), static_cast<uint8_t>(n.imm & 7));
+            a_.jcc(CC_NE, dl);
+            return;
+        }
         a_.mov_imm64(RCX, reinterpret_cast<uint64_t>(eaux == 4 ? g_.tv.const_epoch : eaux ? g_.tv.desc_epoch : g_.tv.proto_epoch));
         a_.mov_load(RCX, mem(RCX));
         cmp_word(RCX, n.imm, RDX);
@@ -12633,6 +12835,8 @@ inline void Emitter::emit_node(int32_t id) {
         }
         a_.jcc(CC_NE, dl);
         if (n.aux & 1) return;       // (the global object's guard: its descriptors are the descriptor epoch's)
+        // (No object of the shape has had a descriptor map, nor any been a prototype that the stores after it write: the shape's facts, checked beside it.)
+        if ((g_.facts_of(n.imm) & Shape::kFactDesc) && (proto_by_shape_[id] != 1 || (g_.facts_of(n.imm) & Shape::kFactProto))) return;
         if (desc_by_proto_[id] == 1) return;     // (the CheckProto right after tests the flag: see compute_fault_pairs)
         if (proto_by_shape_[id] == 1) {
             // (and the prototype flag, for the stores after it: see compute_proto_by_shape)
@@ -12718,7 +12922,7 @@ inline void Emitter::emit_node(int32_t id) {
         // An object somebody inherits from takes the store out of line (helper_proto_slot_store): its methods are constants elsewhere.
         Label& proto_store = new_label();
         Label& stored = new_label();
-        if (proto_by_shape_[id] != 2) {
+        if (proto_by_shape_[id] != 2 && !(id < static_cast<int32_t>(g_.store_noproto.size()) && g_.store_noproto[id])) {
             a_.test8_mem_imm(mem(o, static_cast<int32_t>(JitObjectLayout::proto())), static_cast<uint8_t>(Object::kUsedAsPrototype));
             a_.jcc(CC_NE, proto_store);
         }
@@ -13358,6 +13562,7 @@ inline bool Emitter::emit(std::vector<uint8_t>& out, std::vector<std::pair<uint3
         a_.bind(*blk_label_[blk]);
         if (g_.b[blk].synthetic && g_.b[blk].osr_pc >= 0)
             entries.push_back({static_cast<uint32_t>(g_.b[blk].osr_pc), static_cast<uint32_t>(a_.size())});
+        if (!config().bin_dir.empty()) code_fmap_.push_back({static_cast<uint32_t>(a_.size()), g_.b[blk].func});
         for (int32_t id : g_.b[blk].nodes) {
             if (g_.n[id].dead) continue;
             if (id == fused_cmp_[blk] || id == fused_not_[blk]) continue;
@@ -13716,8 +13921,7 @@ inline bool compile_install(CompileJob& j, JitCode::OptUnit& unit) {
     const std::vector<FaultSiteOut> fsites = j.em->fault_sites();
     std::vector<EpochSiteOut> esites = j.em->epoch_sites();
     for (auto it = esites.begin(); it != esites.end();) {
-        const uint64_t now = epoch_now(it->kind);
-        if (now != it->expect) { epoch_site_jump(bytes.data() + it->off, it->off, it->target); it = esites.erase(it); }
+        if (!epoch_site_holds(it->kind, it->expect)) { epoch_site_jump(bytes.data() + it->off, it->off, it->target); it = esites.erase(it); }
         else ++it;
     }
     if (!alloc_exec(bytes, mem, size, start)) return false;
@@ -13789,6 +13993,16 @@ inline bool compile_install(CompileJob& j, JitCode::OptUnit& unit) {
             if (FILE* mf = std::fopen((config().bin_dir + "/unit_" + std::to_string(n) + ".map").c_str(), "wb")) {
                 for (auto& [off, kind] : j.em->code_map()) std::fprintf(mf, "%u %s\n", off, kind);
                 std::fclose(mf);
+            }
+            if (FILE* ff = std::fopen((config().bin_dir + "/unit_" + std::to_string(n) + ".fmap").c_str(), "wb")) {
+                for (auto& [off, f] : j.em->code_fmap_) {
+                    const Function* fp = f >= 0 && f < static_cast<int32_t>(g.funcs.size()) ? g.funcs[f].fnp : nullptr;
+                    const BytecodeChunk* fc = f >= 0 && f < static_cast<int32_t>(g.funcs.size()) ? g.funcs[f].chunk : nullptr;
+                    uint32_t line = 0, col = 0;
+                    if (fc) fc->position_at(0, line, col);
+                    std::fprintf(ff, "%u %d L%u:%s\n", off, f, line, fp ? fp->get_name().c_str() : "?");
+                }
+                std::fclose(ff);
             }
             if (FILE* idx = std::fopen((config().bin_dir + "/index.txt").c_str(), "ab")) {
                 std::fprintf(idx, "%u %s pc=%u bytecode=%u code=%zu inlined=%u base=%llx entries=", n, j.owner ? j.owner->get_name().c_str() : "?", pc,

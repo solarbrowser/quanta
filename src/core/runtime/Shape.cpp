@@ -122,7 +122,11 @@ Shape* Shape::create_root() {
     // thread-local storage doesn't reliably honor over-alignment (Shape is
     // alignas(32), Object.h's TaggedShapePtr tag bits), while `new` does
     // (C++17 over-aligned dynamic allocation).
-    if (!root_instance_) root_instance_ = new Shape();
+    if (!root_instance_) {
+        root_instance_ = new Shape();
+        // (Every object starts here, some before anything notes them: nothing is promised of the objects of the root.)
+        root_instance_->set_facts(kFactDesc | kFactProto | kFactMixed | kFactHinted, nullptr);
+    }
     return root_instance_;
 }
 

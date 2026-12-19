@@ -2809,7 +2809,9 @@ bool alloc_exec(const std::vector<uint8_t>& bytes, void*& mem, size_t& size, uin
     const size_t page = platform::page_size();
     const size_t lines = page / 64;
     const size_t offset = (static_cast<size_t>(counter++) * 7 % lines) * 64;
-    size = (offset + bytes.size() + page - 1) / page * page;
+    // (Sixteen bytes past the code are mapped as well: a decoder that reads a whole instruction's window ahead, as valgrind's does, then does not run off
+    // the mapping after a last instruction that ends on the page's end.)
+    size = (offset + bytes.size() + 16 + page - 1) / page * page;
     if (g_cfg.mapped_bytes + size > g_cfg.max_mapped_bytes) return false;
     void* p = platform::map_writable(size);
     if (!p) return false;
@@ -3139,6 +3141,11 @@ void epoch_moved() noexcept;
 inline uint64_t epoch_now(uint8_t kind) {
     return kind == 4 ? Object::const_epoch() : kind == 3 ? Environment::binding_shadow_epoch() : kind ? Object::descriptor_epoch() : Object::proto_epoch();
 }
+// Whether a site still holds: kind 5 is a shape's facts (the shape in the word, the facts it needs off in its low bits: Shape::facts), the others an epoch's value.
+inline bool epoch_site_holds(uint8_t kind, uint64_t expect) {
+    if (kind == 5) return (reinterpret_cast<const Shape*>(expect & ~uint64_t(31))->facts() & (expect & 7)) == 0;
+    return epoch_now(kind) == expect;
+}
 inline void fault_sites_forget(void* mem);
 inline void epoch_sites_forget(void* mem) {
     if (!g_epoch_sites.empty()) std::erase_if(g_epoch_sites, [mem](const EpochSiteReg& r) { return r.mem == mem; });
@@ -3164,7 +3171,7 @@ void epoch_moved() noexcept {
     const size_t page = platform::page_size();
     std::vector<uintptr_t> pages;
     for (const EpochSiteReg& r : g_epoch_sites) {
-        if (epoch_now(r.kind) == r.expect) continue;
+        if (epoch_site_holds(r.kind, r.expect)) continue;
         const uintptr_t p0 = reinterpret_cast<uintptr_t>(r.at) & ~(page - 1), p1 = (reinterpret_cast<uintptr_t>(r.at) + 4) & ~(page - 1);
         pages.push_back(p0);
         if (p1 != p0) pages.push_back(p1);
@@ -3174,7 +3181,7 @@ void epoch_moved() noexcept {
     pages.erase(std::unique(pages.begin(), pages.end()), pages.end());
     for (uintptr_t pg : pages) mprotect(reinterpret_cast<void*>(pg), page, PROT_READ | PROT_WRITE);
     std::erase_if(g_epoch_sites, [&](const EpochSiteReg& r) {
-        if (epoch_now(r.kind) == r.expect) return false;
+        if (epoch_site_holds(r.kind, r.expect)) return false;
         const int32_t rel = static_cast<int32_t>(r.target - (r.at + 5));
         r.at[0] = 0xE9;
         std::memcpy(r.at + 1, &rel, 4);

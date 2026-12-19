@@ -315,6 +315,29 @@ ButterflyExtras& Object::ensure_butterfly_extras() {
     return *butterfly_extras();
 }
 
+void Object::note_shape_facts_slow() const {
+    const Shape* s = shape_.get();
+    uint8_t f = s->facts();
+    const void* hint = s->proto_hint();
+    bool moved = false;
+    if (!(f & Shape::kFactHinted)) { f |= Shape::kFactHinted; hint = proto_.get(); }
+    else if (!(f & Shape::kFactMixed) && hint != proto_.get()) { f |= Shape::kFactMixed; moved = true; }
+    if (proto_.flag(kHasDescriptors) && !(f & Shape::kFactDesc)) { f |= Shape::kFactDesc; moved = true; }
+    if (proto_.flag(kUsedAsPrototype) && !(f & Shape::kFactProto)) { f |= Shape::kFactProto; moved = true; }
+    s->set_facts(f, hint);
+    if (moved && epoch_moved_hook_) epoch_moved_hook_();
+}
+
+void Object::note_shape_proto(const Shape* s, const Object* proto) {
+    if (!s) return;
+    uint8_t f = s->facts();
+    if (f & Shape::kFactMixed) return;
+    if (!(f & Shape::kFactHinted)) { s->set_facts(f | Shape::kFactHinted, proto); return; }
+    if (s->proto_hint() == proto) return;
+    s->set_facts(f | Shape::kFactMixed, s->proto_hint());
+    if (epoch_moved_hook_) epoch_moved_hook_();
+}
+
 void Object::note_became_prototype() {
     Heap::note_impure(this);
 }
@@ -366,6 +389,7 @@ HybridDescriptorMap& Object::ensure_descriptors() {
     // object's properties empties the map and clears this bit while leaving
     // the map itself in place, and the next descriptor has to turn it back on.
     proto_.set_flag(kHasDescriptors);
+    note_shape_facts();
     return *e.descriptors;
 }
 InternalSlots* Object::internals() const {
@@ -485,6 +509,7 @@ bool Object::try_read_own_data_slot(const std::string& key, Value& out) const {
 void Object::add_accessor_shape_property_cached(const std::string& key, const Value& getter,
                                                  const Value& setter, Shape* to_shape) {
     shape_ = to_shape;
+    note_shape_facts();
     uint32_t new_count = to_shape->slot_count();
     ensure_shape_capacity(new_count);
     *shape_slot_ptr(new_count - 2) = getter;
@@ -505,6 +530,7 @@ bool Object::set_shape_slot(const std::string& key, const Value& value) {
     Shape* next = shape_->transition(key);
     if (!next) return false;
     shape_ = next;
+    note_shape_facts();
     uint32_t new_count = next->slot_count();
     ensure_shape_capacity(new_count);
     *shape_slot_ptr(new_count - 1) = value;
@@ -985,6 +1011,7 @@ void Object::initialize_prototype(Object* prototype) {
     Collector::write_barrier(this);
     proto_ = prototype;
     if (prototype) prototype->mark_used_as_prototype();
+    note_shape_facts();
 }
 
 void Object::set_prototype(Object* prototype) {
@@ -2093,6 +2120,7 @@ bool Object::try_add_dictionary_data(const std::string& key, const Value& value)
     // (As store_in_overflow: only the spill moves an address a cache can hold.)
     if (!d->insert_keeps_addresses()) bump_descriptor_epoch();
     proto_.set_flag(kHasDescriptors);
+    note_shape_facts();
     (*d)[key] = PropertyDescriptor(value, PropertyAttributes::Default);
     push_extra_property_order(key);
     if (used_as_prototype()) note_prototype_changed();
@@ -3112,6 +3140,7 @@ bool Object::set_property_descriptor_default(const std::string& key, const Prope
         if (Shape* next = shape_->transition_hidden(key)) {
             Collector::write_barrier(this);
             shape_ = next;
+            note_shape_facts();
             const uint32_t count = next->slot_count();
             ensure_shape_capacity(count);
             *shape_slot_ptr(count - 1) = desc.get_value();
@@ -4429,6 +4458,7 @@ bool Object::store_in_overflow(const std::string& key, const Value& value) {
             auto* hit = existing->find(key);
             if ((hit && hit->value_cached()) || (!hit && !existing->insert_keeps_addresses())) bump_descriptor_epoch();
             proto_.set_flag(kHasDescriptors);
+            note_shape_facts();
         }
         auto* it = descs.find(key);
         if (it) {
