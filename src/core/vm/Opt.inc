@@ -9009,7 +9009,8 @@ inline void Emitter::compute_fault_pairs() {
                 const Node& m = g_.n[x];
                 if (m.dead || x == fused_cmp_[blk] || x == fused_not_[blk]) continue;
                 if (m.op == K::ConstTagged || m.op == K::ConstF64 || m.op == K::ConstBool || m.op == K::ConstI32) continue;
-                if ((m.op == K::CheckShape || m.op == K::CheckProto || m.op == K::LoadBfly) && m.a == ns[k]) fault_ok_[ns[k]] = 1;
+                if (m.op == K::CheckEpoch) continue;     // (it does not use the value: a patched no-op, or a load of an epoch)
+                if ((m.op == K::CheckShape || m.op == K::CheckProto || m.op == K::LoadBfly || m.op == K::CheckDense || m.op == K::CheckDenseSt || m.op == K::LoadPoly || m.op == K::LoadProtoPoly) && m.a == ns[k]) fault_ok_[ns[k]] = 1;
                 break;
             }
         }
@@ -9020,7 +9021,7 @@ inline void Emitter::compute_fault_pairs() {
 inline void Emitter::emit_node(int32_t id) {
     const Node& n = g_.n[id];
     // (A CheckObj left to the access of the CheckShape after it: anything else in between would use an unchecked pointer.)
-    if (fault_obj_ >= 0 && !((n.op == K::CheckShape || n.op == K::CheckProto || n.op == K::LoadBfly) && n.a == fault_obj_)) { why_ = "a type check left to an access that did not follow"; return; }
+    if (fault_obj_ >= 0 && n.op != K::CheckEpoch && !((n.op == K::CheckShape || n.op == K::CheckProto || n.op == K::LoadBfly || n.op == K::CheckDense || n.op == K::CheckDenseSt || n.op == K::LoadPoly || n.op == K::LoadProtoPoly) && n.a == fault_obj_)) { why_ = "a type check left to an access that did not follow"; return; }
     cur_kind_ = kname(n.op);
     cur_op_ = n.op;
     cur_origin_ = 0;
@@ -10716,6 +10717,7 @@ inline void Emitter::emit_node(int32_t id) {
         const Graph::ProtoPoly& p = g_.proto_polys[n.aux];
         Label& dl = deopt_label(n.state);
         Label& done = new_label();
+        if (fault_obj_ >= 0) { fault_sites_.push_back({static_cast<uint32_t>(a_.size()), fault_label_}); fault_obj_ = -1; }
         if (p.same_shape) {
             // (The CheckShape before it has vouched for the shape and the descriptors: the prototype alone decides.)
             a_.mov_load(RCX, mem(o, static_cast<int32_t>(JitObjectLayout::proto())));
@@ -10779,6 +10781,7 @@ inline void Emitter::emit_node(int32_t id) {
         const Graph::Poly& p = g_.polys[n.aux];
         Label& dl = deopt_label(n.state);
         Label& done = new_label();
+        if (fault_obj_ >= 0) { fault_sites_.push_back({static_cast<uint32_t>(a_.size()), fault_label_}); fault_obj_ = -1; }
         a_.mov_load(RCX, mem(o, static_cast<int32_t>(JitObjectLayout::shape())));
         // An object with a descriptor map of its own may override the slot: not served here, as for CheckShape.
         a_.test8_mem_imm(mem(o, static_cast<int32_t>(JitObjectLayout::proto())), static_cast<uint8_t>(JitObjectLayout::kHasDescriptors));
@@ -11878,6 +11881,7 @@ inline void Emitter::emit_node(int32_t id) {
     case K::CheckDense: case K::CheckDenseSt: {
         const Reg o = use_g(n.a, RAX);
         Label& dl = deopt_label(n.state);
+        if (fault_obj_ >= 0) { fault_sites_.push_back({static_cast<uint32_t>(a_.size()), fault_label_}); fault_obj_ = -1; }
         a_.mov_load(RCX, mem(o, static_cast<int32_t>(JitObjectLayout::shape())));
         a_.and32_imm(RCX, static_cast<int32_t>(JitObjectLayout::kShapeTypeMask));
         a_.cmp32_imm(RCX, static_cast<int32_t>(JitObjectLayout::kArrayType));
