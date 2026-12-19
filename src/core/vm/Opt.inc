@@ -518,6 +518,7 @@ struct Config {
     bool env_hops = true;             // QUANTA_OPT_ENV_HOPS=0: an outer scope's variable is reached by a walk made inside its read or write
     bool env_chains = true;           // QUANTA_OPT_ENV_CHAINS=0: an outer scope's variable is always found by walking the scope chain at run time
     bool fresh_env_ext = true;
+    bool proto_by_shape = true;       // QUANTA_OPT_PROTO_BY_SHAPE=0: every slot store tests the prototype flag itself
     bool env_layout = true;           // QUANTA_OPT_ENV_LAYOUT=0: an enclosing scope's entry is tested for its key at every read and write
     bool fn_env_nodes = true;         // QUANTA_OPT_FN_ENV_NODES=0: an inlined callee with no scope of its own finds its function's scope inside each read and write
     bool fresh_literal_barrier = true; // QUANTA_OPT_FRESH_LITERAL_BARRIER=0: the elements written into an array literal the unit just made filter through the barrier
@@ -713,6 +714,7 @@ inline void config_init() {
         if (const char* e = std::getenv("QUANTA_OPT_FRESH_ENV_EXT")) c.fresh_env_ext = e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_FN_ENV_NODES")) c.fn_env_nodes = e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_ENV_LAYOUT")) c.env_layout = e[0] != '0';
+        if (const char* e = std::getenv("QUANTA_OPT_PROTO_BY_SHAPE")) c.proto_by_shape = e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_DENSE_PREFIX")) c.dense_prefix = e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_INLINE_CLOSURE")) c.inline_closure = e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_FRESH_LITERAL_BARRIER")) c.fresh_literal_barrier = e[0] != '0';
@@ -937,7 +939,7 @@ private:
     // which value numbering shares between the reads of one scope and a loop takes out), and the access is told what the plan says of the entry (aux bits:
     // 18 the key is known, 19 initialized for good, 20 mutable). `sample`: that scope in the sample, or null.
     int32_t layout_tested(int32_t env, const Environment* sample, uint32_t slot, const std::string* key, uint32_t& aux) {
-        if (!config().env_layout || !sample || F().chunk->no_env_layout) return env;
+        if (!config().env_layout || !sample || (F().chunk->no_env_layout & 1)) return env;
         const uint32_t id = sample->layout_id();
         const Environment::LayoutRecord* rec = Environment::layout_record(id);
         if (!rec || slot >= rec->keys.size() || rec->keys[slot] != key) return env;
@@ -1066,6 +1068,7 @@ private:
     void cse();
     void optimize() { fold(); cse(); fold(); }
     void split_butterflies();
+    bool late_slots_ = false;
     std::vector<int32_t> compute_rpo();
 
     // Bytecode registers 0..nregs-1 plus the accumulator.
@@ -4698,6 +4701,8 @@ inline void Builder::finalize() {
     lower();
     split_butterflies();
     optimize();
+    // (Reads value numbering made of polymorphic ones, on a receiver whose shape it learned: their butterfly pointer shared too.)
+    if (late_slots_ && config().share_bfly) { split_butterflies(); cse(); }
     narrow_integers();
     hoist_invariants();
     compute_ranges();
@@ -6396,7 +6401,7 @@ inline void Builder::cse() {
                 if (it != known_shape.end() && it->second.second == gepoch && it->second.first) {
                     const Graph::Poly& p = g_.polys[nd.aux];
                     for (uint8_t k = 0; k < p.n; k++)
-                        if (p.word[k] == it->second.first) { nd.op = K::LoadSlot; nd.aux = p.slot[k]; nd.state = -1; nd.imm = 0; break; }
+                        if (p.word[k] == it->second.first) { nd.op = K::LoadSlot; nd.aux = p.slot[k]; nd.state = -1; nd.imm = 0; late_slots_ = true; break; }
                 }
             }
             // A function check of a constant the check passes for: nothing to check.
@@ -8198,6 +8203,8 @@ private:
     std::vector<EpochSite> epoch_sites_;
     std::vector<std::pair<uint32_t, Label*>> fault_sites_;
     std::vector<uint8_t> fault_ok_;          // per node: a CheckObj whose next code is a CheckShape of its result (see compute_fault_pairs)
+    std::vector<uint8_t> proto_by_shape_;    // per node: 1 a CheckShape that also tests the prototype flag, for the slot stores after it; 2 such a store
+    void compute_proto_by_shape();
     std::vector<uint8_t> desc_by_proto_;     // per node: 1 a CheckShape whose descriptor test the CheckProto right after it makes, 2 that CheckProto
     int32_t fault_obj_ = -1;                 // the CheckObj whose check the next CheckShape's access makes
     Label* fault_label_ = nullptr;
@@ -9136,6 +9143,50 @@ inline void Emitter::compute_fresh_stores() {
         }
         out[blk] = std::move(fresh);
         done[blk] = 1;
+    }
+}
+
+// A slot store into an object whose shape a guard earlier in the same block tested, with nothing between them that runs script (which is what can make an
+// object somebody's prototype): the guard tests the prototype flag beside the descriptor flag, one test for both, and the store none (V8's prototype maps
+// keep such objects on maps of their own). A guard that finds the flag sets bit 2 of the root chunk's no_env_layout before it leaves, and the unit is built again
+// with the test at each store.
+inline void Emitter::compute_proto_by_shape() {
+    proto_by_shape_.assign(g_.n.size(), 0);
+    if (!config().proto_by_shape || !g_.chunk || (g_.chunk->no_env_layout & 2)) return;
+    auto root = [&](int32_t x) {
+        while (x >= 0 && (g_.n[x].op == K::CheckObj || g_.n[x].op == K::ToTagged)) x = g_.n[x].a;
+        return x;
+    };
+    for (int32_t blk : order_) {
+        std::vector<std::pair<int32_t, int32_t>> seen;      // (object, its CheckShape)
+        for (int32_t id : g_.b[blk].nodes) {
+            const Node& nd = g_.n[id];
+            if (nd.dead) continue;
+            switch (nd.op) {
+            case K::CheckShape:
+                if (!(nd.aux & 1) && desc_by_proto_[id] != 1) seen.push_back({root(nd.a), id});
+                break;
+            case K::StoreSlot: {
+                if (fresh_store(id)) break;
+                const int32_t r = root(nd.a);
+                for (auto& [obj, cs] : seen)
+                    if (obj == r) { proto_by_shape_[cs] = 1; proto_by_shape_[id] = 2; break; }
+                break;
+            }
+            case K::ConstTagged: case K::ConstF64: case K::ConstBool: case K::ConstI32: case K::LoadReg: case K::LoadAcc: case K::Phi:
+            case K::CheckNum: case K::BoxF64: case K::BoxBool: case K::ToI32: case K::I32ToF64: case K::U32ToF64:
+            case K::AddF: case K::SubF: case K::MulF: case K::DivF: case K::NegF: case K::AndI: case K::OrI: case K::XorI: case K::ShlI: case K::SarI: case K::ShrI: case K::NotI:
+            case K::LtF: case K::GtF: case K::LeF: case K::GeF: case K::EqF: case K::NeF: case K::EqTag: case K::NeTag: case K::NotBool: case K::Truthy: case K::TruthyF:
+            case K::NotTdz: case K::StoreReg: case K::StoreAcc: case K::CheckObj: case K::LoadSlot: case K::ToIndex: case K::ArrayLen:
+            case K::LoadThis: case K::NonNegI32: case K::CheckFn: case K::CheckProto: case K::CheckEpoch: case K::LoadHolder: case K::LoadPoly: case K::CheckNotNullish:
+            case K::IsFn: case K::CheckBits: case K::IsNullish: case K::AddI: case K::SubI: case K::MulI: case K::CheckI32: case K::CmpI: case K::IsNum:
+            case K::RawF64: case K::TruncKey: case K::LoadBfly: case K::EnvHop: case K::FnEnv: case K::CheckEnvLayout: case K::LoadEnv:
+                break;                                          // nothing that runs script
+            default:
+                seen.clear();
+                break;
+            }
+        }
     }
 }
 
@@ -11476,7 +11527,9 @@ inline void Emitter::emit_node(int32_t id) {
         cold_.push_back([this, &cold, dl = &dl, flag = n.imm2]() {
             a_.bind(cold);
             a_.mov_imm64(R11, flag);
-            a_.mov_store8_imm(mem(R11, 0), 1);
+            a_.movzx8_load(RCX, mem(R11, 0));
+            a_.or32_imm(RCX, 1);
+            a_.mov_store8(mem(R11, 0), RCX);
             a_.jmp(*dl);
         });
         return;
@@ -12581,6 +12634,23 @@ inline void Emitter::emit_node(int32_t id) {
         a_.jcc(CC_NE, dl);
         if (n.aux & 1) return;       // (the global object's guard: its descriptors are the descriptor epoch's)
         if (desc_by_proto_[id] == 1) return;     // (the CheckProto right after tests the flag: see compute_fault_pairs)
+        if (proto_by_shape_[id] == 1) {
+            // (and the prototype flag, for the stores after it: see compute_proto_by_shape)
+            Label& cold = new_label();
+            a_.test8_mem_imm(mem(o, static_cast<int32_t>(JitObjectLayout::proto())), static_cast<uint8_t>(JitObjectLayout::kHasDescriptors | Object::kUsedAsPrototype));
+            a_.jcc(CC_NE, cold);
+            cold_.push_back([this, o, &cold, dl = &dl]() {
+                a_.bind(cold);
+                a_.test8_mem_imm(mem(o, static_cast<int32_t>(JitObjectLayout::proto())), static_cast<uint8_t>(Object::kUsedAsPrototype));
+                a_.jcc(CC_E, *dl);
+                a_.mov_imm64(R11, reinterpret_cast<uint64_t>(&g_.chunk->no_env_layout));
+                a_.movzx8_load(RCX, mem(R11, 0));
+                a_.or32_imm(RCX, 2);
+                a_.mov_store8(mem(R11, 0), RCX);
+                a_.jmp(*dl);
+            });
+            return;
+        }
         a_.test8_mem_imm(mem(o, static_cast<int32_t>(JitObjectLayout::proto())), static_cast<uint8_t>(JitObjectLayout::kHasDescriptors));
         a_.jcc(CC_NE, dl);
         return;
@@ -12648,8 +12718,10 @@ inline void Emitter::emit_node(int32_t id) {
         // An object somebody inherits from takes the store out of line (helper_proto_slot_store): its methods are constants elsewhere.
         Label& proto_store = new_label();
         Label& stored = new_label();
-        a_.test8_mem_imm(mem(o, static_cast<int32_t>(JitObjectLayout::proto())), static_cast<uint8_t>(Object::kUsedAsPrototype));
-        a_.jcc(CC_NE, proto_store);
+        if (proto_by_shape_[id] != 2) {
+            a_.test8_mem_imm(mem(o, static_cast<int32_t>(JitObjectLayout::proto())), static_cast<uint8_t>(Object::kUsedAsPrototype));
+            a_.jcc(CC_NE, proto_store);
+        }
         if (n.c >= 0) {
             const Reg bf = use_g(n.c, RCX);
             a_.mov_store(mem(bf, static_cast<int32_t>(n.aux * sizeof(Value))), v);
@@ -13280,6 +13352,7 @@ inline bool Emitter::emit(std::vector<uint8_t>& out, std::vector<std::pair<uint3
 
     compute_fresh_stores();
     compute_fault_pairs();
+    compute_proto_by_shape();      // (after compute_fault_pairs: a shape guard whose flag test the prototype check makes is left alone)
     for (size_t i = 0; i < order_.size() && !why_; i++) {
         const int32_t blk = order_[i];
         a_.bind(*blk_label_[blk]);

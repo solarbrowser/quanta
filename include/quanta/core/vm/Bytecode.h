@@ -1229,6 +1229,7 @@ struct BytecodeChunk {
     mutable uint8_t opt_entry = 0;
     // Set by optimized code when an enclosing scope a unit read through a layout test (K::CheckEnvLayout) was laid out some other way: the chunk's reads are
     // built with their per-read tests from then on. A byte of its own: generated code stores to it.
+    // Bit 2: set by optimized code when a shape guard that also stood for the slot stores after it met an object somebody inherits from (compute_proto_by_shape).
     mutable uint8_t no_env_layout = 0;
     mutable bool bl_compiled : 1 = false;
     // Whether each closure of the chunk keeps its own lookup cache (a name found in an enclosing call's scope is a different binding for each).
