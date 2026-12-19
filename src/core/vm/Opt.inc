@@ -415,6 +415,7 @@ struct Avoid {
     std::set<std::pair<const BytecodeChunk*, uint32_t>> generic_in;   // instructions of inlined callees (chunk, pc) whose speculation failed (in a native thunk): made through the interpreter's generic operation
     std::set<std::pair<const BytecodeChunk*, uint32_t>> no_generic;   // ... and those the unit could not be built with that way: nothing to learn there again
     std::set<std::pair<const BytecodeChunk*, uint32_t>> nonarrow_in;  // arithmetic of inlined callees (chunk, pc) whose int32 speculation failed: the call stays inlined
+    std::set<std::pair<const BytecodeChunk*, uint32_t>> loose_failed;   // `==` sites (chunk, pc) whose speculation on objects and nullish values failed: the generic operation
     std::set<uint32_t> nohoist;                                      // pcs of loop headers whose hoisted checks failed before entering the loop: nothing is hoisted out of those
     bool fallback_all = false;                                       // one did: every inlined call of this chunk's units is built that way (the profile was too short for this chunk's callees)
     uint32_t epoch_rebuilds = 0;                        // builds made again for a moved epoch
@@ -563,6 +564,8 @@ struct Config {
     bool arraylen_i32 = true;         // QUANTA_OPT_ARRAYLEN_I32=0: a dense array's length is read as a double
     bool share_bfly = true;           // QUANTA_OPT_SHARE_BFLY=0: each slot read tests where the slots are, and each write loads the butterfly pointer
     bool hoist_epochs = true;         // QUANTA_OPT_HOIST_EPOCHS=0: a prototype, descriptor or shape-fact check stays in a loop that cannot move it
+    bool loose_obj_eq = true;         // QUANTA_OPT_LOOSE_OBJ_EQ=0: `==` of values not known to be numbers goes to the runtime
+    bool split_ranges = false;        // QUANTA_OPT_SPLIT_RANGES=1: a value that only frame states keep alive after its last use gives its register up there (read from a slot); off: ~1% on DeltaBlue for 5% more compile time
     bool split_conds = true;          // QUANTA_OPT_SPLIT_CONDS=0: a branch on a comparison used elsewhere too tests the boolean it made
     bool merge_epochs = true;         // QUANTA_OPT_MERGE_EPOCHS=0: a patched epoch check is a site of its own even with one before it that nothing between can move
     bool merge_epoch_sites = true;    // QUANTA_OPT_MERGE_EPOCH_SITES=0: each patched epoch check is a no-op of its own, also right after another
@@ -688,6 +691,8 @@ inline void config_init() {
         if (const char* e = std::getenv("QUANTA_OPT_SHARE_BFLY")) c.share_bfly = e[0] && e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_EPOCH_PATCH")) c.epoch_patch = e[0] && e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_HOIST_EPOCHS")) c.hoist_epochs = e[0] && e[0] != '0';
+        if (const char* e = std::getenv("QUANTA_OPT_LOOSE_OBJ_EQ")) c.loose_obj_eq = e[0] && e[0] != '0';
+        if (const char* e = std::getenv("QUANTA_OPT_SPLIT_RANGES")) c.split_ranges = e[0] && e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_SPLIT_CONDS")) c.split_conds = e[0] && e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_MERGE_EPOCHS")) c.merge_epochs = e[0] && e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_MERGE_EPOCH_SITES")) c.merge_epoch_sites = e[0] && e[0] != '0';
@@ -1060,6 +1065,7 @@ private:
     // True when handled natively; false means the caller steps the instruction.
     bool translate(const Insn& in, bool& ended);
     bool translate_fast(const Insn& in, bool& ended);
+    bool loose_only_ = false;       // this `==` takes only the speculation on objects (its speculation on numbers failed): see TestEq
     bool generic_op(const Insn& in);
     bool avoided(uint32_t pc) const { return avoid_ && avoid_->pcs.count(pc); }
     bool soft() const { return avoid_ && avoid_->soft; }
@@ -1710,8 +1716,11 @@ inline bool Builder::translate_fast(const Insn& in, bool& ended) {
         const bool element_seen = kfb && (kfb->elem_kind || kfb->plain_elems || dense_array_receiver(pc + 3) || plain_keyed(pc + 3));
         if ((cf_ == 0 && avoided(pc)) || generic_here || (named_seen && !element_seen)) generic_keyed_set = true;
     }
-    if (cf_ == 0 && avoided(pc) && !plain_site && !generic_keyed_set) { if (config().log) std::fprintf(stderr, "[opt] pc %u avoided\n", pc); return false; }
-    if (generic_here && !plain_site && !generic_keyed_set) { if (config().log) std::fprintf(stderr, "[opt] callee pc %u made generic\n", pc); return false; }
+    // (A `==` whose speculation on numbers failed is speculated on objects next, unless that failed too: TestEq.)
+    loose_only_ = (op == Op::TestEq || op == Op::TestNe) && config().loose_obj_eq && ((cf_ == 0 && avoided(pc)) || generic_here) &&
+                  !(avoid_ && avoid_->loose_failed.count({F().chunk, pc}));
+    if (cf_ == 0 && avoided(pc) && !plain_site && !generic_keyed_set && !loose_only_) { if (config().log) std::fprintf(stderr, "[opt] pc %u avoided\n", pc); return false; }
+    if (generic_here && !plain_site && !generic_keyed_set && !loose_only_) { if (config().log) std::fprintf(stderr, "[opt] callee pc %u made generic\n", pc); return false; }
     auto reg = [&](uint32_t at) -> uint32_t { return F().var_base + code[at]; };
     auto ok_reg = [&](uint32_t r) { return r < F().acc_var; };
     // Looks at a node and lets go of it before anything is emitted (emitting can move g_.n).
@@ -1744,7 +1753,7 @@ inline bool Builder::translate_fast(const Insn& in, bool& ended) {
         default: break;
         }
     }
-    if (soft() && cf_ == 0 && avoided(pc) && !generic_keyed_set) return false;   // (also a site with a plain form, which speculates like the one that failed)
+    if (soft() && cf_ == 0 && avoided(pc) && !generic_keyed_set && !loose_only_) return false;   // (also a site with a plain form, which speculates like the one that failed)
     if (soft()) {
         auto known = [&](uint32_t var) { return g_.n[resolve(value(var))].rep == Rep::F64; };
         switch (op) {
@@ -1909,9 +1918,25 @@ inline bool Builder::translate_fast(const Insn& in, bool& ended) {
             return true;
         }
         int32_t a, b;
-        if (!number_operands(l, rr, a, b)) return false;
-        set(acc(), emit(op == Op::TestEq ? K::EqF : K::NeF, Rep::Bool, a, b));
-        return true;
+        // (Where the interpreter has met operands that are not numbers, numbers are not assumed.)
+        if (!loose_only_ && !(use_types && F().chunk->saw_odd_operand(pc) && config().loose_obj_eq) && number_operands(l, rr, a, b)) {
+            set(acc(), emit(op == Op::TestEq ? K::EqF : K::NeF, Rep::Bool, a, b));
+            return true;
+        }
+        // Objects (and functions) compared loosely with each other or with null or undefined, which is most of `==` that is not about numbers: the same bits
+        // are equal, null and undefined are, and an object is equal to nothing else. Anything else (a number, a string) leaves, and the site is made the generic
+        // way from then on.
+        auto string_const = [&](int32_t x) {
+            const Node& nd = g_.n[resolve(x)];
+            return nd.op == K::ConstTagged && std::bit_cast<Value>(nd.imm).is_string();
+        };
+        auto known_num = [&](int32_t x) { const Node& nd = g_.n[resolve(x)]; return nd.rep == Rep::F64 || nd.rep == Rep::I32; };
+        if (config().loose_obj_eq && !string_const(l) && !string_const(rr) && !known_num(l) && !known_num(rr) &&
+            !(avoid_ && avoid_->loose_failed.count({F().chunk, pc}))) {
+            set(acc(), guarded(op == Op::TestEq ? K::EqTag : K::NeTag, Rep::Bool, tagged(l), tagged(rr), 2));
+            return true;
+        }
+        return false;
     }
     case Op::TestStrictEq: case Op::TestStrictNe: {
         const uint32_t r = reg(pc + 1);
@@ -8874,6 +8899,9 @@ private:
     LiveSet cur_ls_;
     LiveSet live_across(int32_t id) const;
     std::vector<int32_t> ivl_start_, ivl_end_;
+    std::vector<int32_t> split_slot_;     // per value: a stack slot written when it is made, read past its register's end (frame states only), or -1
+    int32_t cur_pos_ = 0;                 // the position (pos_) of what is being emitted; past the end, in the cold code
+    bool split_read(int32_t id) const { return id < static_cast<int32_t>(split_slot_.size()) && split_slot_[id] >= 0 && cur_pos_ > ivl_end_[id]; }
     struct InReg { int32_t start, end, id; uint32_t gm, xm; };
     std::vector<InReg> in_regs_;      // the values that have a register, by where they start
     void save_live(int32_t& bytes, const LiveSet* ls = nullptr);
@@ -9010,6 +9038,53 @@ inline bool Emitter::allocate() {
         }
     }
 
+    // The same liveness without what frame states keep (a value only a deoptimization reads after its last use): where each value's own uses end. A value
+    // whose life goes on only for frame states can leave its register there and be read from a stack slot written when it is made (split_slot_).
+    std::vector<int32_t> rend(nn, -1);
+    if (config().split_ranges) {
+        auto for_real = [&](int32_t id, auto&& fn) {
+            const Node& n = g_.n[id];
+            if (n.op == K::Phi) return;
+            if (n.a >= 0 && needs_loc(n.a)) fn(n.a);
+            if (n.b >= 0 && needs_loc(n.b)) fn(n.b);
+            if (n.c >= 0 && needs_loc(n.c)) fn(n.c);
+            for (int32_t o : n.ins) if (o >= 0 && needs_loc(o)) fn(o);
+        };
+        std::vector<std::vector<uint64_t>> rin(g_.b.size(), std::vector<uint64_t>(words, 0)), rout(g_.b.size(), std::vector<uint64_t>(words, 0));
+        for (bool changed = true; changed;) {
+            changed = false;
+            for (auto it = order_.rbegin(); it != order_.rend(); ++it) {
+                const int32_t blk = *it;
+                std::vector<uint64_t> out(words, 0);
+                for (int32_t sc : g_.b[blk].succs) {
+                    for (size_t w = 0; w < words; w++) out[w] |= rin[sc][w];
+                    for (int32_t o : phi_operand(sc, blk)) setb(out, o);
+                }
+                std::vector<uint64_t> live = out;
+                const Term& t = g_.b[blk].term;
+                if ((t.kind == T::Branch || t.kind == T::Return || t.kind == T::StepBranch) && t.cond >= 0 && needs_loc(t.cond)) setb(live, t.cond);
+                const auto& nodes = g_.b[blk].nodes;
+                for (auto nit = nodes.rbegin(); nit != nodes.rend(); ++nit) {
+                    const int32_t id = *nit;
+                    if (needs_loc(id)) clrb(live, id);
+                    for_real(id, [&](int32_t u) { setb(live, u); });
+                }
+                if (live != rin[blk]) { rin[blk] = live; changed = true; }
+                if (out != rout[blk]) { rout[blk] = out; changed = true; }
+            }
+        }
+        for (int32_t blk : order_) {
+            for (int32_t id : g_.b[blk].nodes) if (needs_loc(id)) rend[id] = std::max(rend[id], pos_[id]);
+            for (size_t w = 0; w < words; w++) {
+                for (uint64_t bits = rin[blk][w]; bits; bits &= bits - 1) { const size_t id = w * 64 + static_cast<size_t>(__builtin_ctzll(bits)); rend[id] = std::max(rend[id], bstart_[blk]); }
+                for (uint64_t bits = rout[blk][w]; bits; bits &= bits - 1) { const size_t id = w * 64 + static_cast<size_t>(__builtin_ctzll(bits)); rend[id] = std::max(rend[id], bend_[blk]); }
+            }
+            for (int32_t id : g_.b[blk].nodes) for_real(id, [&](int32_t u) { rend[u] = std::max(rend[u], pos_[id]); });
+            const Term& t = g_.b[blk].term;
+            if ((t.kind == T::Branch || t.kind == T::Return || t.kind == T::StepBranch) && t.cond >= 0 && needs_loc(t.cond)) rend[t.cond] = std::max(rend[t.cond], bend_[blk]);
+        }
+    }
+
     // How much each value is used, a use in a loop counting 8 times a use outside it for every level of nesting (the natural loops of the back edges).
     std::vector<int32_t> depth(g_.b.size(), 0), rpo_index(g_.b.size(), -1);
     for (size_t i = 0; i < order_.size(); i++) rpo_index[order_[i]] = static_cast<int32_t>(i);
@@ -9045,10 +9120,19 @@ inline bool Emitter::allocate() {
         for (int32_t sc : g_.b[blk].succs) for (int32_t o : phi_operand(sc, blk)) weight[o] += w;
     }
 
-    ivl_start_ = start;
-    ivl_end_ = end;
-    loc_.assign(nn, Loc{});
     std::sort(ids.begin(), ids.end(), [&](int32_t x, int32_t y) { return start[x] != start[y] ? start[x] < start[y] : x < y; });
+    // Where each value's block is, for the weight of the store a split value's definition makes.
+    std::vector<double> def_w(nn, 1.0);
+    for (int32_t blk : order_) { const double w = level(blk); for (int32_t id : g_.b[blk].nodes) def_w[id] = w; }
+    // One allocation over the intervals [start, endv]; split: the values whose register ends at their own last use (rend). The cost: the weighted uses of the values
+    // that got no register, and the weighted stores of the split ones.
+    auto alloc_once = [&](const std::vector<int32_t>& endv, const std::vector<uint8_t>& split, std::vector<Loc>& locs, int32_t& slots, uint32_t& ugpr, uint32_t& uxmm) -> double {
+    const std::vector<int32_t>& end = endv;
+    std::vector<Loc>& loc_ = locs;
+    int32_t& nslots_ = slots;
+    uint32_t& used_gpr_ = ugpr;
+    uint32_t& used_xmm_ = uxmm;
+    loc_.assign(nn, Loc{});
     std::vector<int32_t> active_g, active_x;
     uint32_t free_g = 0, free_x = 0;
     for (size_t i = 0; i < sizeof(kGprPool) / sizeof(kGprPool[0]); i++) if (!(native_ && kGprPool[i] == R12)) free_g |= 1u << i;
@@ -9107,6 +9191,50 @@ inline bool Emitter::allocate() {
             active.push_back(id);
         }
     }
+    double cost = 0;
+    for (int32_t id : ids) {
+        if (loc_[id].kind == kStack && !crosses_step[id]) cost += weight[id];
+        else if (split[id] && loc_[id].kind != kStack) cost += def_w[id];
+    }
+    return cost;
+    };
+    std::vector<uint8_t> nosplit(nn, 0), split(nn, 0);
+    std::vector<int32_t> end2 = end;
+    bool any_split = false;
+    if (config().split_ranges) {
+        for (int32_t id : ids) {
+            const Node& nd = g_.n[id];
+            if (nd.op == K::Phi || crosses_step[id] || rend[id] < start[id] || end[id] - rend[id] < 8) continue;
+            split[id] = 1;
+            end2[id] = rend[id];
+            any_split = true;
+        }
+    }
+    std::vector<Loc> locA;
+    int32_t slotsA = nslots_;
+    uint32_t ugA = used_gpr_, uxA = used_xmm_;
+    const double costA = alloc_once(end, nosplit, locA, slotsA, ugA, uxA);
+    bool take_split = false;
+    std::vector<Loc> locB;
+    int32_t slotsB = nslots_;
+    uint32_t ugB = used_gpr_, uxB = used_xmm_;
+    if (any_split && costA > 0) {
+        const double costB = alloc_once(end2, split, locB, slotsB, ugB, uxB);
+        take_split = costB < costA;
+    }
+    split_slot_.assign(nn, -1);
+    if (take_split) {
+        loc_ = std::move(locB); nslots_ = slotsB; used_gpr_ = ugB; used_xmm_ = uxB;
+        ivl_start_ = start;
+        ivl_end_ = end2;
+        for (int32_t id : ids) if (split[id] && loc_[id].kind != kStack) split_slot_[id] = nslots_++;
+        else if (split[id]) ivl_end_[id] = end[id];       // (no register: the slot the whole way, as before)
+    } else {
+        loc_ = std::move(locA); nslots_ = slotsA; used_gpr_ = ugA; used_xmm_ = uxA;
+        ivl_start_ = start;
+        ivl_end_ = end;
+    }
+    auto gpr_index = [&](uint8_t reg) { for (size_t i = 0; i < sizeof(kGprPool) / sizeof(kGprPool[0]); i++) if (kGprPool[i] == reg) return static_cast<int>(i); return -1; };
     in_regs_.clear();
     for (int32_t id : ids) {   // (sorted by start)
         const Loc& l = loc_[id];
@@ -9143,6 +9271,7 @@ inline Reg Emitter::use_g(int32_t id, Reg scratch) {
         return scratch;
     default: break;
     }
+    if (split_read(id)) { a_.mov_load(scratch, mem(RSP, split_slot_[id] * 8)); return scratch; }
     const Loc& l = loc_[id];
     if (l.kind == kGpr) return static_cast<Reg>(l.reg);
     if (l.kind == kStack) {
@@ -9162,6 +9291,7 @@ inline Xmm Emitter::use_x(int32_t id, Xmm scratch) {
         a_.movq_to_xmm(scratch, RDX);
         return scratch;
     }
+    if (split_read(id)) { a_.movsd_load(scratch, mem(RSP, split_slot_[id] * 8)); return scratch; }
     const Loc& l = loc_[id];
     if (l.kind == kXmm) return static_cast<Xmm>(l.reg);
     if (l.kind == kStack) { a_.movsd_load(scratch, slot_mem(l)); return scratch; }
@@ -9691,6 +9821,9 @@ inline void Emitter::emit_deopt_stub(int32_t state) {
         if (constant) {
             index = t.constants.size();
             t.constants.push_back(nd.imm);
+        } else if (d < static_cast<int32_t>(split_slot_.size()) && split_slot_[d] >= 0) {
+            slot.where = DeoptTable::Stack;       // (a split value: its slot, written when it was made)
+            index = static_cast<size_t>(split_slot_[d]);
         } else if (const Loc& l = loc_[d]; l.kind == kGpr) {
             slot.where = DeoptTable::Gpr;
             while (index < kDeoptGprs && kGprPool[index] != l.reg) index++;
@@ -9734,6 +9867,7 @@ inline Emitter::LiveSet Emitter::live_across(int32_t id) const {
     const int32_t p = pos_[id];
     auto add = [&](int32_t v) {
         if (v < 0 || loc_[v].kind == kNone) return;
+        if (v < static_cast<int32_t>(split_slot_.size()) && split_slot_[v] >= 0) return;     // (read from its slot)
         const Loc& l = loc_[v];
         if (l.kind == kGpr) {
             for (size_t i = 0; i < sizeof(kGprPool) / sizeof(kGprPool[0]); i++)
@@ -10272,6 +10406,62 @@ inline void Emitter::emit_node(int32_t id) {
         const Reg a = use_g(n.a, RAX);
         const Reg b = use_g(n.b, RCX);
         const Reg d = def_g(id, RDX);
+        if (n.aux & 2) {
+            // `==` of objects, functions, null and undefined (see TestEq): the same bits, or null and undefined, are equal; an object and another object or a
+            // nullish value are not; anything else leaves.
+            const uint32_t want = n.op == K::EqTag ? 1u : 0u;
+            Label& dl = deopt_label(n.state);
+            Label& same = new_label();
+            Label& a_nullish = new_label();
+            Label& yes = new_label();
+            Label& no = new_label();
+            Label& done = new_label();
+            auto kind = [&](Reg v) { a_.mov(R11, v); a_.shr_imm(R11, 48); a_.sub32_imm(R11, 0x7FF0); };     // 0 undefined, 1 null, 7 object, 9 function
+            a_.cmp(a, b);
+            a_.jcc(CC_E, same);
+            kind(a);
+            a_.cmp32_imm(R11, 1);
+            a_.jcc(CC_BE, a_nullish);
+            a_.cmp32_imm(R11, 7);
+            Label& a_obj = new_label();
+            a_.jcc(CC_E, a_obj);
+            a_.cmp32_imm(R11, 9);
+            a_.jcc(CC_NE, dl);
+            a_.bind(a_obj);
+            kind(b);                                   // an object and: a nullish value, an object or a function is not equal; anything else leaves
+            a_.cmp32_imm(R11, 1);
+            a_.jcc(CC_BE, no);
+            a_.cmp32_imm(R11, 7);
+            a_.jcc(CC_E, no);
+            a_.cmp32_imm(R11, 9);
+            a_.jcc(CC_E, no);
+            a_.jmp(dl);
+            a_.bind(a_nullish);
+            kind(b);                                   // null and undefined: equal; a nullish value and an object: not
+            a_.cmp32_imm(R11, 1);
+            a_.jcc(CC_BE, yes);
+            a_.cmp32_imm(R11, 7);
+            a_.jcc(CC_E, no);
+            a_.cmp32_imm(R11, 9);
+            a_.jcc(CC_E, no);
+            a_.jmp(dl);
+            a_.bind(same);
+            kind(a);                                   // the same object or nullish value: equal; the same bits of another kind (a number: NaN) leave
+            a_.cmp32_imm(R11, 1);
+            a_.jcc(CC_BE, yes);
+            a_.cmp32_imm(R11, 7);
+            a_.jcc(CC_E, yes);
+            a_.cmp32_imm(R11, 9);
+            a_.jcc(CC_NE, dl);
+            a_.bind(yes);
+            a_.mov_imm32(d, want);
+            a_.jmp(done);
+            a_.bind(no);
+            a_.mov_imm32(d, 1u - want);
+            a_.bind(done);
+            commit_g(id, d);
+            return;
+        }
         if (n.aux & 1) {
             // `===` of two values of any kind: the same bits are equal (but NaN), +0 and -0 are, two strings (or BigInts) with other cells leave for the interpreter
             // (the speculation was that none come here), anything else is not.
@@ -13578,11 +13768,19 @@ inline bool Emitter::emit(std::vector<uint8_t>& out, std::vector<std::pair<uint3
                 break;
             }
             mark(kname(g_.n[id].op));
+            cur_pos_ = pos_[id];
             emit_node(id);
             if (why_) break;
+            if (id < static_cast<int32_t>(split_slot_.size()) && split_slot_[id] >= 0) {
+                // (A split value is kept in its slot as well, for the frame states that need it after its register is given to another.)
+                const Loc& sl = loc_[id];
+                if (sl.kind == kGpr) a_.mov_store(mem(RSP, split_slot_[id] * 8), static_cast<Reg>(sl.reg));
+                else if (sl.kind == kXmm) a_.movsd_store(mem(RSP, split_slot_[id] * 8), static_cast<Xmm>(sl.reg));
+            }
         }
         if (why_) break;
         mark("term/phi-moves");
+        cur_pos_ = bend_[blk];
         emit_term(blk, i);
     }
     if (why_) return false;
@@ -13611,6 +13809,7 @@ inline bool Emitter::emit(std::vector<uint8_t>& out, std::vector<std::pair<uint3
         a_.jmp(epilogue_);
     }
     mark("cold:slow paths+guard exits");
+    cur_pos_ = INT32_MAX;      // (a split value is read from its slot here)
     for (size_t i = 0; i < cold_.size(); i++) cold_[i]();   // may append more
     mark("cold:deopt stubs");
     for (size_t s = 0; s < state_label_.size(); s++) {

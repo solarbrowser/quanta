@@ -3768,6 +3768,9 @@ int opt_unit_exit(Frame& f, const BytecodeChunk& chunk, JitCode* jc, long ui, ui
             if (++av.global_split_fails >= opt::config().split_retries + 1) av.no_global_split = true;
         } else if (evar == -2) {
             learned = av.epoch_rebuilds++ < opt::config().max_epoch_rebuilds;      // a global epoch moved: the next build reads the new one
+        } else if ((!std::strcmp(kind, "EqTag") || !std::strcmp(kind, "NeTag")) && site_in_sc < sc->code.size() &&
+                   (static_cast<Op>(sc->code[site_in_sc]) == Op::TestEq || static_cast<Op>(sc->code[site_in_sc]) == Op::TestNe)) {
+            learned = av.loose_failed.insert({sc, site_in_sc}).second;      // (`==` of objects met something else: that site takes the generic operation)
         } else if (!std::strcmp(kind, "CheckPlainElems")) {
             // The site's own feedback is what chose that road: it is told there.
             const uint8_t* code = sc->code.data();
