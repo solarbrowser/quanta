@@ -227,8 +227,10 @@ public:
     void mulsd(Xmm d, Xmm s) { sse(0xF2, 0x59, d, s); }
     void divsd(Xmm d, Xmm s) { sse(0xF2, 0x5E, d, s); }
     void ucomisd(Xmm a, Xmm b) { sse(0x66, 0x2E, a, b); }
-    void cvtsi2sd32(Xmm d, Reg r) { byte(0xF2); rex(false, d >> 3, 0, r >> 3); byte(0x0F); byte(0x2A); modrm_rr(static_cast<Reg>(d), r); }
-    void cvtsi2sd64(Xmm d, Reg r) { byte(0xF2); rex(true, d >> 3, 0, r >> 3); byte(0x0F); byte(0x2A); modrm_rr(static_cast<Reg>(d), r); }
+    // (cvtsi2sd writes the low half of d and keeps the rest, so it waits for whatever wrote d last: a zeroing idiom first cuts that false dependency, which in a
+    // loop chains every conversion to the one before.)
+    void cvtsi2sd32(Xmm d, Reg r) { xorpd(d, d); byte(0xF2); rex(false, d >> 3, 0, r >> 3); byte(0x0F); byte(0x2A); modrm_rr(static_cast<Reg>(d), r); }
+    void cvtsi2sd64(Xmm d, Reg r) { xorpd(d, d); byte(0xF2); rex(true, d >> 3, 0, r >> 3); byte(0x0F); byte(0x2A); modrm_rr(static_cast<Reg>(d), r); }
     void cvttsd2si32(Reg d, Xmm s) { byte(0xF2); rex(false, d >> 3, 0, s >> 3); byte(0x0F); byte(0x2C); modrm_rr(d, static_cast<Reg>(s)); }
 
     // ---- additions for the WebAssembly JIT ----------------------------------

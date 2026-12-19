@@ -529,6 +529,7 @@ private:
     void emit_u8(uint8_t v);
     void emit_u16(uint16_t v);
     uint32_t add_constant(const Value& v);
+    static Value literal_string(const std::string& text);
     void emit_load_const(const Value& v);
     void emit_u32(uint32_t v);
     // Interns into names_/name_index_ with no ceiling of its own (besides

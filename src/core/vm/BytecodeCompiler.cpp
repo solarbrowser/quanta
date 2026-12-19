@@ -4,6 +4,7 @@
  * file, You can obtain one at http://mozilla.org/MPL/2.0/.
  */
 
+#include "quanta/core/runtime/AtomTable.h"
 #include "quanta/core/vm/ProfPhase.h"
 #include <cstdio>
 #include <cstdlib>
@@ -8698,6 +8699,15 @@ void BytecodeCompiler::emit_u16(uint16_t v) {
     code_.push_back(static_cast<uint8_t>(v >> 8));
 }
 
+// A string literal's constant: the atom of its text when it is short (two equal literals anywhere are one cell, and two atoms that are different cells are
+// different texts, which lets `===` between them answer without comparing bytes), a plain string otherwise. (One character is the shared cell already.)
+Value BytecodeCompiler::literal_string(const std::string& text) {
+    static const bool off = std::getenv("QUANTA_NO_LITERAL_ATOMS") != nullptr;
+    if (!off && text.size() >= 2 && text.size() <= 128)
+        if (String* atom = AtomTable::intern(text)) return Value(atom);
+    return Value(text);
+}
+
 uint32_t BytecodeCompiler::add_constant(const Value& v) {
     // A chunk that needs more than 4 billion constants is not one this
     // compiler could hold anyway; the narrow operand's limit is not the pool's.
@@ -12313,7 +12323,7 @@ bool BytecodeCompiler::compile_expression(const ASTNode* node, bool discard) {
             return !failed_;
         }
         case ASTNode::Type::STRING_LITERAL: {
-            emit_load_const(Value(static_cast<const StringLiteral*>(node)->get_value()));
+            emit_load_const(literal_string(static_cast<const StringLiteral*>(node)->get_value()));
             return !failed_;
         }
         case ASTNode::Type::META_PROPERTY: {
@@ -14421,7 +14431,7 @@ bool BytecodeCompiler::compile_expression(const ASTNode* node, bool discard) {
                     for (const auto& el : elems) {
                         switch (el->get_type()) {
                             case ASTNode::Type::NUMBER_LITERAL: add_constant(Value(static_cast<const NumberLiteral*>(el.get())->get_value())); break;
-                            case ASTNode::Type::STRING_LITERAL: add_constant(Value(static_cast<const StringLiteral*>(el.get())->get_value())); break;
+                            case ASTNode::Type::STRING_LITERAL: add_constant(literal_string(static_cast<const StringLiteral*>(el.get())->get_value())); break;
                             case ASTNode::Type::BOOLEAN_LITERAL: add_constant(Value(static_cast<const BooleanLiteral*>(el.get())->get_value())); break;
                             default: add_constant(Value::null()); break;
                         }

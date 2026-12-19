@@ -237,8 +237,11 @@ inline int strict_equal_quick(const Value& a, const Value& b) {
     // Different bits, neither a finite double: only a pair of the same content-compared
     // kind can still be equal. Different objects, a different tag, true against false,
     // Infinity against NaN -- all false.
-    if ((a.is_string() && b.is_string()) || (a.is_bigint() && b.is_bigint()) ||
-        (a.is_symbol() && b.is_symbol())) return 2;
+    if (a.is_string() && b.is_string()) {
+        // (Two atoms -- string literals among them -- are the same text only as the same cell, and these bits differ.)
+        return a.as_string()->interned() && b.as_string()->interned() && !Engine::multi_engine() ? 0 : 2;
+    }
+    if ((a.is_bigint() && b.is_bigint()) || (a.is_symbol() && b.is_symbol())) return 2;
     return 0;
 }
 

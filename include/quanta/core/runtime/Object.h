@@ -718,6 +718,9 @@ public:
     bool is_dense_with_trailing_holes() const;
 
     bool proto_chain_has_no_indices() const;
+    // Where this thread keeps proto_chain_has_no_indices()'s one-entry memo (the chain's head, the epoch it was asked at, the answer as a byte), for
+    // generated code that asks the same question without the call: the optimizing tier's inline Array.prototype.push.
+    static void chain_memo_addresses(const void*& head, const void*& epoch, const void*& answer);
 private:
     bool walk_proto_chain_for_indices() const;
 public:

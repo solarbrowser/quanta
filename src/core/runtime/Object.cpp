@@ -106,7 +106,9 @@ void Object::adopt_inline_array_butterfly(size_t object_bytes, uint32_t capacity
     // extras, core; the shape slots would follow and there are none.
     Value* butterfly = reinterpret_cast<Value*>(trailing) + capacity + kFullHeaderWidths;
     ButterflyCore* core = reinterpret_cast<ButterflyCore*>(butterfly) - 1;
-    core->shape_capacity = kInlineButterflyBit | kButterflyExtrasBit;
+    // (Dense from birth: no element, no hole, nothing sparse, a length of nothing, no descriptor. Everything that can change one of those clears the bit,
+    // as it must for one set by dense_check_slow; set here, a fresh array's first push or index is not sent the long way to learn it.)
+    core->shape_capacity = kInlineButterflyBit | kButterflyExtrasBit | kDenseVerifiedBit;
     core->elements_capacity = capacity;
     butterfly_ = butterfly;
     ::new (butterfly_extras()) ButterflyExtras();
@@ -2218,6 +2220,13 @@ namespace {
 constinit thread_local Object* g_chain_memo_head = nullptr;
 constinit thread_local uint64_t g_chain_memo_epoch = UINT64_MAX;
 constinit thread_local bool g_chain_memo_answer = false;
+}
+
+void Object::chain_memo_addresses(const void*& head, const void*& epoch, const void*& answer) {
+    static_assert(sizeof(bool) == 1, "the generated code reads the answer as a byte");
+    head = &g_chain_memo_head;
+    epoch = &g_chain_memo_epoch;
+    answer = &g_chain_memo_answer;
 }
 
 bool Object::proto_chain_has_no_indices() const {

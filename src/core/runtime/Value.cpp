@@ -14,6 +14,7 @@
 #include "quanta/core/gc/Collector.h"
 #include "quanta/core/runtime/BigInt.h"
 #include "quanta/core/runtime/Symbol.h"
+#include "quanta/core/engine/Engine.h"
 #include "quanta/core/runtime/Error.h"
 #include "quanta/parser/AST.h"
 #include <sstream>
@@ -528,7 +529,12 @@ bool Value::strict_equals(const Value& other) const {
         double b = other.as_number();
         return a == b;
     }
-    if (is_string() && other.is_string()) return as_string()->str() == other.as_string()->str();
+    if (is_string() && other.is_string()) {
+        const String* a = as_string();
+        const String* b = other.as_string();
+        // (Two atoms are the same text only as the same cell.)
+        return a == b || (!(a->interned() && b->interned() && !Engine::multi_engine()) && a->str() == b->str());
+    }
     if (is_bigint() && other.is_bigint()) return *as_bigint() == *other.as_bigint();
     if (is_symbol() && other.is_symbol()) return as_symbol()->equals(other.as_symbol());
     if (is_object() && other.is_object()) return as_object() == other.as_object();

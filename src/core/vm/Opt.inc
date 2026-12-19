@@ -298,7 +298,7 @@ struct Graph {
     struct Poly { uint8_t n = 0; uint64_t word[4] = {}; uint32_t slot[4] = {}; JitCode::OptUnit::RtDesc* miss = nullptr; };   // miss: the name, for a receiver of none of the shapes (helper_poly_miss)
     std::vector<Poly> polys;             // the shapes a polymorphic property read serves
     // A property read of several receiver shapes that find it on the prototype chain: for each, the receiver's shape word, the prototype it has, and where the value is
-    // (kind 0 a slot of a holder, 1 a value the site has cached, 2 absent: undefined).
+    // (kind 0 a slot of a holder, 1 a value the site has cached, 2 absent: undefined, 3 the function a holder's slot has now: a constant under the proto epoch).
     struct ProtoPoly { uint8_t n = 0; uint64_t word[4] = {}; uint64_t proto[4] = {}; uint8_t kind[4] = {}; uint64_t holder[4] = {}; uint32_t slot[4] = {}; uint64_t value[4] = {}; };
     std::vector<ProtoPoly> proto_polys;
     struct KeyBytes { uint32_t len; uint64_t q1, q2; };
@@ -324,6 +324,9 @@ struct Graph {
         const void* desc_epoch = nullptr;       // JitObjectLayout::descriptor_epoch_addr()
         const void* proto_epoch = nullptr;      // JitObjectLayout::proto_epoch_addr()
         const void* call_entry = nullptr;       // compiled_call_entry()
+        const void* chain_head = nullptr;       // Object::chain_memo_addresses: proto_chain_has_no_indices()'s memo
+        const void* chain_epoch = nullptr;
+        const void* chain_answer = nullptr;
         Heap::JitAlloc alloc;                   // the JS thread's allocation words (Heap::jit_alloc_base)
     } tv;
     uint32_t max_helper_calls = 0;              // config().max_helper_calls (a thunk's build changes it for its own compile)
@@ -470,6 +473,13 @@ struct Config {
     bool inline_apply = true;          // QUANTA_OPT_INLINE_APPLY=0: `f.apply(this, arguments)` in an inlined callee is not inlined
     bool strict_any = true;            // QUANTA_OPT_STRICT_ANY=0: `===` assumes numbers unless one side is undefined, null or a boolean
     bool inline_charcode = true;       // QUANTA_OPT_CHARCODE=0: s.charCodeAt(i) always calls the helper
+    bool inline_pushpop = true;        // QUANTA_OPT_PUSHPOP=0: a.push(x) and a.pop() always call the helper
+    bool isfn_consts = true;           // QUANTA_OPT_ISFN_CONSTS=0: the callee test of a method read by receiver shape always looks at the function
+    bool fuse_not = true;              // QUANTA_OPT_FUSENOT=0: a branch on the not of a comparison tests the not's value
+    bool direct_slots = true;          // QUANTA_OPT_DIRECTSLOT=0: a slot is always read through the butterfly pointer
+    bool bool_phis = true;             // QUANTA_OPT_BOOLPHIS=0: a phi of booleans stays tagged (boxed on the way in, tested generically after)
+    bool inline_new_plain = true;      // QUANTA_OPT_NEW_PLAIN=0: `new F` of a constructor of no plan always calls helper_new_object
+    bool native_effects = true;        // QUANTA_OPT_NATIVE_EFFECTS=0: every whitelisted native call breaks everything a pass keeps (as before)
     bool inline_getters = true;        // QUANTA_OPT_GETTERS=0: a getter found on the prototype is always called (no straight-line copy of a simple one)
     uint32_t tiny_insns = 16;          // QUANTA_OPT_TINY: a callee this small may still go in once the unit's budgets are spent, up to twice them (a call costs more than its body)
     uint32_t hoist_mask = 15;         // QUANTA_OPT_HOIST_MASK: which kinds are moved out of loops (1 object and array checks, 2 number checks and index conversions, 4 loads of variables, 8 arithmetic)
@@ -600,6 +610,13 @@ inline void config_init() {
         if (const char* e = std::getenv("QUANTA_OPT_THUNK_ENV")) c.thunk_env = e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_THUNK_INSNS")) c.thunk_insns = static_cast<uint32_t>(std::atoi(e));
         if (const char* e = std::getenv("QUANTA_OPT_CHARCODE")) c.inline_charcode = std::atoi(e) != 0;
+        if (const char* e = std::getenv("QUANTA_OPT_PUSHPOP")) c.inline_pushpop = std::atoi(e) != 0;
+        if (const char* e = std::getenv("QUANTA_OPT_ISFN_CONSTS")) c.isfn_consts = std::atoi(e) != 0;
+        if (const char* e = std::getenv("QUANTA_OPT_FUSENOT")) c.fuse_not = std::atoi(e) != 0;
+        if (const char* e = std::getenv("QUANTA_OPT_DIRECTSLOT")) c.direct_slots = std::atoi(e) != 0;
+        if (const char* e = std::getenv("QUANTA_OPT_BOOLPHIS")) c.bool_phis = std::atoi(e) != 0;
+        if (const char* e = std::getenv("QUANTA_OPT_NEW_PLAIN")) c.inline_new_plain = std::atoi(e) != 0;
+        if (const char* e = std::getenv("QUANTA_OPT_NATIVE_EFFECTS")) c.native_effects = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_GETTERS")) c.inline_getters = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_INSTANCEOF")) c.inline_instanceof = e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_FRESH_BARRIER")) c.fresh_barrier = e[0] != '0';
@@ -2014,6 +2031,10 @@ inline bool Builder::translate_fast(const Insn& in, bool& ended) {
                     if (pe.desc_epoch != Object::descriptor_epoch()) { proto_poly = false; break; }
                     pp.kind[k] = 1;
                     std::memcpy(&pp.value[k], &pe.cached_value, 8);
+                } else if (const Value* hv = pe.holder && config().const_method ? held_method(pe.holder, pe.slot_index) : nullptr) {
+                    // (A method the prototype holds now: the function itself, as for one receiver shape; the proto epoch moves if the slot is written.)
+                    pp.kind[k] = 3;
+                    std::memcpy(&pp.value[k], hv, 8);
                 } else if (pe.holder) { pp.kind[k] = 0; pp.holder[k] = reinterpret_cast<uint64_t>(pe.holder); pp.slot[k] = pe.slot_index; }
                 else { proto_poly = false; break; }
             }
@@ -2900,6 +2921,26 @@ constexpr struct { const char* name; uint8_t recv; bool any_arg; uint8_t max_arg
     {"hasOwnProperty", 4, false, 1}, {"push", 2, true, 1}, {"pop", 2, false, 0}, {"sin", 8, false, 1}, {"cos", 8, false, 1},
     {"tan", 8, false, 1}, {"atan", 8, false, 1}, {"atan2", 8, false, 2}, {"exp", 8, false, 1}, {"log", 8, false, 1},
     {"hasOwn", 8, true, 2}};
+
+// What a call of a whitelisted native (K::CallNative) can do besides answer, for the passes that ask what a node breaks: 0 nothing (s.charCodeAt(i) and
+// Array.isArray(x), which read and allocate at most: the helper's other cases run the native on a string receiver and primitive arguments, or on a proxy,
+// and neither runs script); 1 what a store to an element does (a.push(x) and a.pop() write their array's elements and length, and a push may move the
+// prototype epoch, but neither changes a shape, a density or a prototype, nor runs script: the helper deoptimizes whatever its dense case does not take);
+// 2 anything (the call runs the native, which may run script).
+inline int native_effect(const Node& nd) {
+    if (nd.op != K::CallNative) return 2;
+    const auto* d = reinterpret_cast<const JitCode::OptUnit::NativeDesc*>(nd.imm);
+    if (!d || !config().native_effects) return 2;
+    if (d->special == 1 || d->special == 5) return 0;
+    if (d->special == 2 || d->special == 6) return 1;
+    return 2;
+}
+// The node's op as the passes that ask what it breaks should see it.
+inline K effect_op(const Node& nd) {
+    if (nd.op != K::CallNative) return nd.op;
+    const int e = native_effect(nd);
+    return e == 0 ? K::ConstI32 : e == 1 ? K::StoreElem : K::CallNative;
+}
 
 inline bool Builder::generic_op(const Insn& in) {
     if (F().no_light) return false;
@@ -3917,6 +3958,12 @@ inline bool Builder::inline_define(const Insn& in, int32_t ci, int32_t fv_in, bo
     if (construct && C.gctor) {
         auto pd = std::make_unique<JitCode::OptUnit::NewDesc>();
         pd->plain = true;
+        if (C.fnp) {
+            // (the bare object new_construct_object makes: room for the hint rounded to even, in its cell, which is what the template the first `new` leaves is)
+            const uint32_t hint = C.fnp->get_construct_slot_hint();
+            const uint32_t room = (hint + 1) & ~1u;
+            if (hint <= 12 && room > 0) pd->guess_bytes = static_cast<uint32_t>(sizeof(Object) + sizeof(ButterflyCore) + room * sizeof(Value));
+        }
         JitCode::OptUnit::NewDesc* plain_desc = pd.get();
         g_.descs.push_back(std::move(pd));
         thisv = guarded(K::NewObject, Rep::Tagged, fv, -1, 0, reinterpret_cast<uint64_t>(plain_desc));
@@ -4524,6 +4571,95 @@ inline void Builder::select_representations() {
         }
     }
     for (int32_t p : phis) g_.n[p].rep = (cand[p] && !disq[p]) ? Rep::F64 : Rep::Tagged;
+    if (!config().bool_phis) return;
+    // A phi of booleans (the results of the callees inlined at a call site whose answer is a test, a condition's two arms) is a boolean: what comes in is a
+    // boolean that was boxed for the variable or a boolean constant, and what reads it only tests it, boxes it or merges it on. Kept as the raw bit, it needs no
+    // box on each way in and no generic test of the box after.
+    auto is_bool_const = [](const Node& on) {
+        return on.op == K::ConstBool || (on.op == K::ConstTagged && (on.imm == kTrueBits || on.imm == kFalseBits));
+    };
+    std::vector<uint8_t> bcand(g_.n.size(), 0), bdisq(g_.n.size(), 0);
+    std::vector<uint8_t> is_phi(g_.n.size(), 0);
+    for (int32_t p : phis) if (g_.n[p].rep == Rep::Tagged) { bcand[p] = 1; is_phi[p] = 1; }
+    for (int32_t p : phis) {
+        if (!bcand[p]) continue;
+        for (int32_t o : g_.n[p].ins) {
+            o = resolve(o);
+            const Node& on = g_.n[o];
+            if (on.op == K::Phi) { if (!bcand[o]) bdisq[p] = 1; continue; }
+            if (on.rep == Rep::Bool || is_bool_const(on) || (on.op == K::ToTagged && on.a >= 0 && g_.n[resolve(on.a)].rep == Rep::Bool)) continue;
+            bdisq[p] = 1;
+        }
+    }
+    // What reads each phi: only a test (ToBool), a box (ToTagged) or another phi. (A frame state takes a boolean as it is.)
+    for (int32_t blk : g_.rpo) {
+        const Block& B = g_.b[blk];
+        if (B.term.cond >= 0) { const int32_t c = resolve(B.term.cond); if (c < static_cast<int32_t>(bdisq.size()) && is_phi[c]) bdisq[c] = 1; }
+        for (int32_t id : B.nodes) {
+            const Node& nd = g_.n[id];
+            if (nd.dead) continue;
+            const bool ok_user = nd.op == K::ToBool || nd.op == K::ToTagged || nd.op == K::Phi;
+            auto see = [&](int32_t x) { if (x < 0) return; x = resolve(x); if (is_phi[x] && !ok_user) bdisq[x] = 1; };
+            see(nd.a); see(nd.b); see(nd.c);
+            for (int32_t o : nd.ins) see(o);
+        }
+    }
+    for (bool changed = true; changed;) {
+        changed = false;
+        for (int32_t p : phis) {
+            if (!bcand[p] || bdisq[p]) continue;
+            for (int32_t o : g_.n[p].ins) {
+                o = resolve(o);
+                if (g_.n[o].op == K::Phi && bdisq[o]) { bdisq[p] = 1; changed = true; break; }
+            }
+        }
+    }
+    for (int32_t p : phis) if (bcand[p] && !bdisq[p]) g_.n[p].rep = Rep::Bool;
+    // A phi that stays tagged (a callee that is none of those inlined is called, and its answer is whatever it returns) but is tested, and takes a boolean on
+    // some way in: the tests read a phi of the booleans next to it, the inlined callees' raw bits and the truth of whatever else comes in, so that the generic
+    // test of a box runs only on the way the box came by. (The tagged phi stays for whatever else reads it: a frame state, a store.)
+    std::vector<int32_t> shadow(g_.n.size(), -1);
+    for (int32_t p : phis) {
+        if (g_.n[p].rep != Rep::Tagged || g_.n[p].dead) continue;
+        const Block& PB = g_.b[g_.n[p].blk];
+        if (PB.loop_header || g_.n[p].ins.size() != PB.preds.size()) continue;
+        bool any_bool = false;
+        for (int32_t o : g_.n[p].ins) {
+            const Node& on = g_.n[resolve(o)];
+            if (on.rep == Rep::Bool || is_bool_const(on) || (on.op == K::ToTagged && on.a >= 0 && g_.n[resolve(on.a)].rep == Rep::Bool)) any_bool = true;
+        }
+        if (any_bool) shadow[p] = -2;
+    }
+    for (int32_t blk : g_.rpo) {
+        const std::vector<int32_t> ids = g_.b[blk].nodes;
+        for (int32_t id : ids) {
+            Node& nd = g_.n[id];
+            if (nd.dead || nd.op != K::ToBool || nd.a < 0) continue;
+            const int32_t p = resolve(nd.a);
+            if (p >= static_cast<int32_t>(shadow.size()) || shadow[p] == -1) continue;
+            if (shadow[p] == -2) {
+                const int32_t pb = g_.n[p].blk;
+                const int32_t q = add_node(pb, K::Phi, Rep::Bool);
+                g_.n[q].aux = 0xFFFFFFFFu;
+                std::vector<int32_t> ins;
+                for (size_t i = 0; i < g_.n[p].ins.size(); i++) {
+                    const int32_t o = resolve(g_.n[p].ins[i]);
+                    const Node& on = g_.n[o];
+                    const int32_t pr = g_.b[pb].preds[i];
+                    if (on.rep == Rep::Bool) ins.push_back(o);
+                    else if (on.op == K::ToTagged && on.a >= 0 && g_.n[resolve(on.a)].rep == Rep::Bool) ins.push_back(resolve(on.a));
+                    else if (is_bool_const(on)) ins.push_back(emit_in(pr, K::ConstBool, Rep::Bool, -1, -1, 0, on.op == K::ConstBool ? on.imm : on.imm == kTrueBits ? 1 : 0));
+                    else ins.push_back(emit_in(pr, K::ToBool, Rep::Bool, o));
+                }
+                g_.n[q].ins = std::move(ins);
+                auto& nodes = g_.b[pb].nodes;
+                nodes.insert(nodes.begin(), q);
+                shadow[p] = q;
+            }
+            g_.repl[id] = shadow[p];
+            g_.n[id].dead = true;
+        }
+    }
 }
 
 // Every reference goes through the replacement map (the way lower() ends).
@@ -4631,7 +4767,7 @@ inline void Builder::hoist_invariants() {
             for (int32_t id : g_.b[b].nodes) {
                 const Node& nd = g_.n[id];
                 if (nd.dead) continue;
-                switch (nd.op) {
+                switch (effect_op(nd)) {
                 case K::Step: case K::StepExit: case K::FrameOp: opaque = stepping = true; break;
                 case K::CallNative: case K::CallFn: case K::Rt: case K::LoadElemPlain: case K::StoreElemPlain: case K::NewLiteral: case K::NewObject: case K::NewArray: case K::NewArrayConst: opaque = true; break;
                 case K::StoreEnv: case K::NewBlockEnv: case K::AdvanceEnv: env_store = true; break;      // (a new block environment answers the next read with other bindings)
@@ -5209,6 +5345,12 @@ inline void Builder::lower() {
                 break;
             }
             case K::ToBool: {
+                // (The test of a box made a moment ago: the test of what was boxed. A callee's boolean answer, boxed for its return, tested by the caller.)
+                if ((g_.n[nd.a].op == K::BoxBool || g_.n[nd.a].op == K::ToTagged || g_.n[nd.a].op == K::BoxF64) && g_.n[nd.a].a >= 0 && config().bool_phis) {
+                    const int32_t inner = resolve(g_.n[nd.a].a);
+                    if (g_.n[inner].rep == Rep::Bool) { g_.repl[id] = inner; nd.dead = true; continue; }
+                    if (g_.n[inner].rep == Rep::F64) { nd.a = inner; nd.op = K::TruthyF; break; }
+                }
                 const Node& x = g_.n[nd.a];
                 if (x.rep == Rep::Bool) { g_.repl[id] = nd.a; nd.dead = true; continue; }
                 if (x.op == K::ConstF64 || x.op == K::ConstI32) {     // (`while (1)`: a branch that goes one way)
@@ -5242,6 +5384,11 @@ inline void Builder::lower() {
                     const uint32_t pc = g_.b[blk].start_pc;
                     if (want == Rep::F64 && g_.n[o].op == K::BoxF64) {
                         o = resolve(g_.n[o].a);      // (boxed a moment ago from a number: that number)
+                    } else if (want == Rep::Bool) {
+                        // (select_representations took only booleans for such a phi: a boxed one, or a constant)
+                        if ((g_.n[o].op == K::BoxBool || g_.n[o].op == K::ToTagged) && g_.n[resolve(g_.n[o].a)].rep == Rep::Bool) o = resolve(g_.n[o].a);
+                        else if (g_.n[o].op == K::ConstTagged && (g_.n[o].imm == kTrueBits || g_.n[o].imm == kFalseBits)) o = emit_in(p, K::ConstBool, Rep::Bool, -1, -1, 0, g_.n[o].imm == kTrueBits ? 1 : 0);
+                        else o = emit_in(p, K::Truthy, Rep::Bool, o);
                     } else if (want == Rep::F64) {
                         // The incoming value is a Tagged one: it has to be a number.
                         const int32_t st = snapshot_at(p, g_.b[blk].func, pc, static_cast<int32_t>(g_.n[id].aux));
@@ -5533,7 +5680,7 @@ inline void Builder::cse() {
     std::vector<uint8_t> breaks(nb, 0);
     for (int32_t blk : g_.rpo)
         for (int32_t id : g_.b[blk].nodes) {
-            const K op = g_.n[id].op;
+            const K op = effect_op(g_.n[id]);
             breaks[blk] |= (breaks_memory(op) ? 1 : 0) | (breaks_bindings(op) ? 2 : 0) | (breaks_guards(op) ? 4 : 0) | (breaks_globals(op) ? 8 : 0) | (breaks_epochs(op) ? 16 : 0);
         }
     std::vector<int32_t> seen_mark(nb, -1);
@@ -5626,11 +5773,12 @@ inline void Builder::cse() {
                 if (nd.op == K::CheckShape && nd.aux == 0) note_shape(nd.a, nd.imm, gepoch);
             }
             if (nd.op == K::StoreTrans) note_shape(nd.a, 0, 0);
-            if (breaks_memory(nd.op)) epoch = next_epoch++;
-            if (breaks_bindings(nd.op)) bepoch = next_epoch++;
-            if (breaks_guards(nd.op)) gepoch = next_epoch++;
-            if (breaks_globals(nd.op)) oepoch = next_epoch++;
-            if (breaks_epochs(nd.op)) pepoch = next_epoch++;
+            const K eop = effect_op(nd);
+            if (breaks_memory(eop)) epoch = next_epoch++;
+            if (breaks_bindings(eop)) bepoch = next_epoch++;
+            if (breaks_guards(eop)) gepoch = next_epoch++;
+            if (breaks_globals(eop)) oepoch = next_epoch++;
+            if (breaks_epochs(eop)) pepoch = next_epoch++;
         }
         end_epoch[blk] = epoch;
         end_oepoch[blk] = oepoch;
@@ -5866,8 +6014,9 @@ inline QUANTA_JIT_ABI uint64_t helper_call_native(VM::Frame* f, const JitCode::O
             if (out) return std::bit_cast<uint64_t>(Value(out));
         }
     }
-    // (A push that the dense case did not take is the interpreter's: its argument may be anything, and the call is not made twice.)
-    if (d->special == 2) return kNo;
+    // (A push or a pop that the dense case did not take is the interpreter's: its argument may be anything, a pop of an array with an accessor on an index runs
+    // script, and the call is not made twice. So neither of these calls ever runs script: see native_effect.)
+    if (d->special == 2 || d->special == 6) return kNo;
     Context& ctx = *f->ctx;
     const Value r = d->fn->call_register_args(ctx, std::span<const Value>(args, d->argc), th);
     if (ctx.has_exception()) { ctx.clear_exception(); return kNo; }
@@ -6286,7 +6435,8 @@ inline QUANTA_JIT_ABI uint64_t helper_rt_binary(VM::Frame* f, uint64_t l, uint64
 inline QUANTA_JIT_ABI uint64_t helper_str_equal(uint64_t l, uint64_t r, uint64_t want) noexcept {
     const String* a = std::bit_cast<Value>(l).as_string();
     const String* b = std::bit_cast<Value>(r).as_string();
-    const bool eq = a == b || a->str() == b->str();
+    // (Two atoms are the same text only as the same cell: string literals are atoms.)
+    const bool eq = a == b || (!(a->interned() && b->interned() && !Engine::multi_engine()) && a->str() == b->str());
     return std::bit_cast<uint64_t>(Value(eq == (want != 0)));
 }
 // Two strings joined, asked straight from the unit: 0 when the result would be too long (the generic path throws the RangeError).
@@ -7272,6 +7422,24 @@ private:
     void emit_native_entry();
     void emit_native_tail(Label& restore);
     std::vector<int32_t> fused_cmp_;       // per block: the integer comparison its branch is made of (emitted by the branch, not as a value), or -1
+    // An IsFn of a method read from a prototype by receiver shape, when every shape's method is a known function (LoadProtoPoly kinds 1 and 3, or absent): the
+    // boxed functions among them that pass the test. Comparing the read value against those words is the test (the read gives nothing else, or leaves).
+    bool isfn_consts(const Node& n, std::vector<uint64_t>& bits) const {
+        if (!config().isfn_consts || n.a < 0 || g_.n[n.a].op != K::LoadProtoPoly) return false;
+        const Graph::ProtoPoly& p = g_.proto_polys[g_.n[n.a].aux];
+        bits.clear();
+        for (uint8_t k = 0; k < p.n; k++) {
+            if (p.kind[k] == 2) continue;
+            if (p.kind[k] != 1 && p.kind[k] != 3) return false;
+            const Value v = std::bit_cast<Value>(p.value[k]);
+            if (!v.is_function()) continue;
+            const Function* f = v.as_function();
+            const bool pass = n.aux == 1 ? reinterpret_cast<uint64_t>(f) == n.imm : reinterpret_cast<uint64_t>(f->get_executable().get()) == n.imm;
+            if (pass && std::find(bits.begin(), bits.end(), p.value[k]) == bits.end()) bits.push_back(p.value[k]);
+        }
+        return true;
+    }
+    std::vector<int32_t> fused_not_;       // per block: the NotBool between that comparison and the branch (the branch goes the other way; emitted by nothing), or -1
     void compute_fusion();
 
     bool fail(const char* w) { if (!why_) why_ = w; return false; }
@@ -7460,7 +7628,7 @@ private:
         using ND = JitCode::OptUnit::NewDesc;
         static const bool off = std::getenv("QUANTA_NO_INLINE_ALLOC") != nullptr;
         const auto* d = reinterpret_cast<const ND*>(desc);
-        if (off || !config().inline_new || !d || d->plain) return false;
+        if (off || !config().inline_new || !d || (d->plain && !config().inline_new_plain)) return false;
         // (the template's size, or before the first `new` made it, the one the unit expects)
         const size_t size = d->tmpl_bytes ? d->tmpl_bytes : d->guess_bytes, words = size / 8;
         if (size == 0 || (size & 7) || size > sizeof(d->tmpl) || size < sizeof(Object) + sizeof(ButterflyCore)) return false;
@@ -7481,8 +7649,18 @@ private:
         a_.jcc(CC_NE, slow);
         a_.cmp32_mem_imm(mem(RDX, D(offsetof(ND, tmpl_bytes))), D(size));
         a_.jcc(CC_NE, slow);
-        a_.cmp8_mem_imm(mem(RDX, D(offsetof(ND, plain))), 0);
-        a_.jcc(CC_NE, slow);
+        if (d->plain) {
+            // A constructor of no plan: the template is the bare object made while the constructor's slot hint was the one the desc keeps (helper_new_object's test).
+            a_.mov_load(RCX, mem(R11, D(JitObjectLayout::function_executable())));
+            a_.test(RCX, RCX);
+            a_.jcc(CC_E, slow);
+            a_.mov_load32(RCX, mem(RCX, D(offsetof(FunctionExecutable, construct_slot_hint))));
+            a_.cmp32_load(RCX, mem(RDX, D(offsetof(ND, hint))));
+            a_.jcc(CC_NE, slow);
+        } else {
+            a_.cmp8_mem_imm(mem(RDX, D(offsetof(ND, plain))), 0);
+            a_.jcc(CC_NE, slow);
+        }
         a_.mov_imm64(RAX, reinterpret_cast<uint64_t>(g_.tv.live_engines));
         a_.cmp_mem_imm(mem(RAX, 0), 1);
         a_.jcc(CC_A, slow);
@@ -8812,6 +8990,21 @@ inline void Emitter::emit_node(int32_t id) {
         return;
     case K::IsFn: {
         const Reg s = use_g(n.a, RAX);
+        if (std::vector<uint64_t> bits; isfn_consts(n, bits)) {
+            // (s is RAX or an allocated register, never R11, RCX or RDX)
+            a_.mov_imm32(R11, 0);
+            for (uint64_t b : bits) {
+                a_.mov_imm32(RCX, 0);
+                a_.mov_imm64(RDX, b);
+                a_.cmp(s, RDX);
+                a_.setcc(CC_E, RCX);
+                a_.or_(R11, RCX);
+            }
+            const Reg d = def_g(id, RAX);
+            a_.mov32(d, R11);
+            commit_g(id, d);
+            return;
+        }
         Label& no = new_label();
         Label& done = new_label();
         a_.mov(RCX, s);
@@ -9008,6 +9201,97 @@ inline void Emitter::emit_node(int32_t id) {
             a_.jmp(*merge);
             a_.bind(no);
             a_.mov_imm64(RAX, kFalseBits);
+            a_.jmp(*merge);
+            a_.bind(*slow);
+        }
+        else if (((ndesc->special == 2 && ndesc->argc == 1 && n.b >= 0) || (ndesc->special == 6 && ndesc->argc == 0)) && n.a >= 0 && config().inline_pushpop) {
+            // a.push(x) and a.pop() on an array the helper's dense case would take, in place: an array whose elements are verified dense with their extras
+            // (no holes, nothing sparse, length the element count), and whose prototype word carries no flag (extensible, no prototype of anything, no
+            // descriptor at all, so neither an index descriptor nor one on length). A push also wants room in the storage and the chain the memo of
+            // proto_chain_has_no_indices() vouches for (the same head, the same epoch, the answer yes); a pop wants an element. The counters move as
+            // store_dense_element and set_array_length_coerced would move them for this case, and the dense flag stays as true as it was. Anything
+            // else, the memo's first question included, is the helper's, which answers it and fills the memo for the next time.
+            const bool push = ndesc->special == 2;
+            merge = &new_label();
+            slow = &new_label();
+            const Reg v = push ? use_g(n.b, RAX) : RAX;
+            const Reg r = use_g(n.a, RDX);
+            const int32_t len_off = static_cast<int32_t>(-JitObjectLayout::kExtrasBack + static_cast<int64_t>(JitObjectLayout::kElementsLengthOff));
+            const int32_t alen_off = static_cast<int32_t>(-JitObjectLayout::kExtrasBack + static_cast<int64_t>(offsetof(ButterflyExtras, array_length)));
+            const int32_t cap_off = -static_cast<int32_t>(sizeof(Value)) + static_cast<int32_t>(offsetof(ButterflyCore, elements_capacity));
+            const int32_t elem0 = -static_cast<int32_t>(JitObjectLayout::kElementBase * 8);
+            a_.mov(RCX, r);
+            a_.shr_imm(RCX, 48);
+            a_.cmp32_imm(RCX, kTopObject);
+            a_.jcc(CC_NE, *slow);
+            if (r != RDX) a_.mov(RDX, r);
+            a_.shl_imm(RDX, 16);
+            a_.shr_imm(RDX, 16);
+            a_.mov_load(RCX, mem(RDX, static_cast<int32_t>(JitObjectLayout::shape())));
+            a_.and32_imm(RCX, static_cast<int32_t>(JitObjectLayout::kShapeTypeMask));
+            a_.cmp32_imm(RCX, static_cast<int32_t>(JitObjectLayout::kArrayType));
+            a_.jcc(CC_NE, *slow);
+            a_.test8_mem_imm(mem(RDX, static_cast<int32_t>(JitObjectLayout::proto())), 0xF);
+            a_.jcc(CC_NE, *slow);
+            if (push) {
+                // (With no flag, the prototype word is the chain's head as the memo keeps it.)
+                a_.mov_imm64(RCX, reinterpret_cast<uint64_t>(g_.tv.chain_answer));
+                a_.cmp8_mem_imm(mem(RCX), 1);
+                a_.jcc(CC_NE, *slow);
+                a_.mov_imm64(RCX, reinterpret_cast<uint64_t>(g_.tv.chain_head));
+                a_.mov_load(RCX, mem(RCX));
+                a_.cmp_load(RCX, mem(RDX, static_cast<int32_t>(JitObjectLayout::proto())));
+                a_.jcc(CC_NE, *slow);
+                a_.mov_imm64(RCX, reinterpret_cast<uint64_t>(g_.tv.chain_epoch));
+                a_.mov_load(RCX, mem(RCX));
+                a_.mov_imm64(R11, reinterpret_cast<uint64_t>(g_.tv.proto_epoch));
+                a_.cmp_load(RCX, mem(R11));
+                a_.jcc(CC_NE, *slow);
+            }
+            a_.mov_load(R11, mem(RDX, static_cast<int32_t>(JitObjectLayout::butterfly())));
+            a_.test(R11, R11);
+            a_.jcc(CC_E, *slow);
+            a_.mov_load32(RCX, mem(R11, -static_cast<int32_t>(sizeof(Value))));
+            a_.and32_imm(RCX, static_cast<int32_t>(JitObjectLayout::kDenseVerifiedBit | JitObjectLayout::kExtrasBit));
+            a_.cmp32_imm(RCX, static_cast<int32_t>(JitObjectLayout::kDenseVerifiedBit | JitObjectLayout::kExtrasBit));
+            a_.jcc(CC_NE, *slow);
+            a_.mov_load32(RCX, mem(R11, len_off));
+            a_.cmp32_load(RCX, mem(R11, alen_off));
+            a_.jcc(CC_NE, *slow);
+            if (push) {
+                a_.cmp32_load(RCX, mem(R11, cap_off));
+                a_.jcc(CC_AE, *slow);
+                a_.neg64(RCX);
+                a_.shl_imm(RCX, 3);
+                a_.add(RCX, R11);
+                a_.mov_store(mem(RCX, elem0), v);
+                a_.mov_load32(RCX, mem(R11, len_off));
+                a_.add32_imm(RCX, 1);
+                a_.mov_store32(mem(R11, len_off), RCX);
+                a_.mov_store32(mem(R11, alen_off), RCX);
+                emit_barrier_check(n.b, RDX, v);
+                // (The barrier's call, when it makes one, leaves nothing in the scratch registers: the new length is read again.)
+                const Reg r2 = use_g(n.a, RDX);
+                if (r2 != RDX) a_.mov(RDX, r2);
+                a_.shl_imm(RDX, 16);
+                a_.shr_imm(RDX, 16);
+                a_.mov_load(R11, mem(RDX, static_cast<int32_t>(JitObjectLayout::butterfly())));
+                a_.mov_load32(RCX, mem(R11, len_off));
+                a_.cvtsi2sd32(XMM15, RCX);
+                a_.movq_from_xmm(RAX, XMM15);
+            } else {
+                a_.test32(RCX, RCX);
+                a_.jcc(CC_E, *slow);
+                a_.sub32_imm(RCX, 1);
+                a_.mov_store32(mem(R11, len_off), RCX);
+                a_.mov_store32(mem(R11, alen_off), RCX);
+                a_.neg64(RCX);
+                a_.shl_imm(RCX, 3);
+                a_.add(RCX, R11);
+                a_.mov_load(RAX, mem(RCX, elem0));
+                a_.mov_imm64(RDX, std::bit_cast<uint64_t>(Value()));     // (the slot past the end holds nothing alive)
+                a_.mov_store(mem(RCX, elem0), RDX);
+            }
             a_.jmp(*merge);
             a_.bind(*slow);
         }
@@ -9894,7 +10178,7 @@ inline void Emitter::emit_node(int32_t id) {
                 a_.mov_imm64(RDX, p.holder[k]);
                 a_.mov_load(RDX, mem(RDX, static_cast<int32_t>(JitObjectLayout::butterfly())));
                 a_.mov_load(d, mem(RDX, static_cast<int32_t>(p.slot[k] * sizeof(Value))));
-            } else if (p.kind[k] == 1) {
+            } else if (p.kind[k] == 1 || p.kind[k] == 3) {
                 a_.mov_imm64(d, p.value[k]);
             } else {
                 a_.mov_imm64(d, std::bit_cast<uint64_t>(Value()));
@@ -10809,6 +11093,28 @@ inline void Emitter::emit_node(int32_t id) {
     case K::LoadSlot: {
         const Reg o = use_g(n.a, RAX);
         const Reg d = def_g(id, RAX);
+        if (config().direct_slots && n.aux < 64) {
+            // An object whose slots are in its own cell (the butterfly right after the header and the core, as an object made with room for its properties has it):
+            // the slot is read from the object itself, so the read does not wait for the butterfly pointer to load; the compare that tells this case from the
+            // other runs beside it. Anything else (slots in a block of their own, a function's larger header) reads through the pointer, out of line.
+            const int32_t inl = static_cast<int32_t>(sizeof(Object) + sizeof(ButterflyCore));
+            Label& other = new_label();
+            Label& back = new_label();
+            a_.lea(RCX, mem(o, inl));
+            a_.cmp_load(RCX, mem(o, static_cast<int32_t>(JitObjectLayout::butterfly())));
+            a_.jcc(CC_NE, other);
+            a_.mov_load(d, mem(o, inl + static_cast<int32_t>(n.aux * sizeof(Value))));
+            a_.bind(back);
+            const uint32_t slot = n.aux;
+            cold_.push_back([this, o, d, slot, &other, &back]() {
+                a_.bind(other);
+                a_.mov_load(RCX, mem(o, static_cast<int32_t>(JitObjectLayout::butterfly())));
+                a_.mov_load(d, mem(RCX, static_cast<int32_t>(slot * sizeof(Value))));
+                a_.jmp(back);
+            });
+            commit_g(id, d);
+            return;
+        }
         a_.mov_load(RCX, mem(o, static_cast<int32_t>(JitObjectLayout::butterfly())));
         a_.mov_load(d, mem(RCX, static_cast<int32_t>(n.aux * sizeof(Value))));
         commit_g(id, d);
@@ -11041,6 +11347,7 @@ inline void Emitter::emit_node(int32_t id) {
 // A branch on an integer comparison that nothing else uses is a compare and a conditional jump, not a flag turned into a number and tested again.
 inline void Emitter::compute_fusion() {
     fused_cmp_.assign(g_.b.size(), -1);
+    fused_not_.assign(g_.b.size(), -1);
     std::vector<uint32_t> uses(g_.n.size(), 0);
     auto count = [&](int32_t x) { if (x >= 0) uses[x]++; };
     for (int32_t blk : order_) {
@@ -11057,21 +11364,36 @@ inline void Emitter::compute_fusion() {
     for (int32_t blk : order_) {
         const Term& t = g_.b[blk].term;
         if (t.kind != T::Branch || t.cond < 0 || uses[t.cond] != 1) continue;
-        const K ck = g_.n[t.cond].op;
+        int32_t cond = t.cond;
+        int32_t inv = -1;
+        if (g_.n[cond].op == K::NotBool && g_.n[cond].a >= 0 && uses[g_.n[cond].a] == 1 && config().fuse_not) {
+            // `if (!(x == null))`, `if (!(a < b))`: the comparison under the not, branching the other way.
+            inv = cond;
+            cond = g_.n[cond].a;
+        }
+        const K ck = g_.n[cond].op;
 #ifdef QUANTA_JIT_ARCH_A64
         const bool fusable = ck == K::CmpI || ck == K::LtF || ck == K::GtF || ck == K::LeF || ck == K::GeF || ck == K::EqF || ck == K::NeF;
 #else
-        const bool fusable = ck == K::CmpI || ck == K::LtF || ck == K::GtF || ck == K::LeF || ck == K::GeF || ck == K::EqF || ck == K::NeF || ck == K::IsNullish || ck == K::IsNum || ck == K::TruthyF;
+        std::vector<uint64_t> fn_bits;
+        const bool fusable = ck == K::CmpI || ck == K::LtF || ck == K::GtF || ck == K::LeF || ck == K::GeF || ck == K::EqF || ck == K::NeF || ck == K::IsNullish || ck == K::IsNum || ck == K::TruthyF ||
+                             (ck == K::IsFn && isfn_consts(g_.n[cond], fn_bits));
 #endif
         if (!fusable) continue;
-        int32_t last = -1;
-        for (int32_t id : g_.b[blk].nodes) if (!g_.n[id].dead) last = id;
-        if (last == t.cond && g_.n[t.cond].blk == blk) fused_cmp_[blk] = t.cond;
+        int32_t last = -1, before = -1;
+        for (int32_t id : g_.b[blk].nodes) if (!g_.n[id].dead) { before = last; last = id; }
+        if (inv < 0) {
+            if (last == cond && g_.n[cond].blk == blk) fused_cmp_[blk] = cond;
+        } else if (last == inv && before == cond && g_.n[cond].blk == blk && g_.n[inv].blk == blk) {
+            fused_cmp_[blk] = cond;
+            fused_not_[blk] = inv;
+        }
     }
 }
 
 inline void Emitter::emit_term(int32_t blk, size_t layout_index) {
-    const Term& t = g_.b[blk].term;
+    Term t = g_.b[blk].term;
+    if (fused_not_[blk] >= 0) std::swap(t.t, t.f);      // (the branch is on the comparison the not was taken of)
     const int32_t next_blk = layout_index + 1 < order_.size() ? order_[layout_index + 1] : -1;
     auto goto_blk = [&](int32_t target) { if (target != next_blk) a_.jmp(*blk_label_[target]); };
     switch (t.kind) {
@@ -11144,6 +11466,19 @@ inline void Emitter::emit_term(int32_t blk, size_t layout_index) {
                 a_.jcc(CC_BE, yes);
                 if (t.t == next_blk) { a_.jmp(*blk_label_[t.f]); a_.bind(yes); }
                 else goto_blk(t.f);
+                return;
+            }
+            if (cn.op == K::IsFn) {
+                // (isfn_consts: the method read is one of a few known words, and the ones that pass are these)
+                std::vector<uint64_t> bits;
+                isfn_consts(cn, bits);
+                const Reg a = use_g(cn.a, RAX);
+                for (uint64_t b : bits) {
+                    a_.mov_imm64(RCX, b);
+                    a_.cmp(a, RCX);
+                    a_.jcc(CC_E, *blk_label_[t.t]);
+                }
+                if (t.f != next_blk) a_.jmp(*blk_label_[t.f]);
                 return;
             }
             if (cn.op == K::IsNullish) {
@@ -11375,7 +11710,7 @@ inline bool Emitter::emit(std::vector<uint8_t>& out, std::vector<std::pair<uint3
             entries.push_back({static_cast<uint32_t>(g_.b[blk].osr_pc), static_cast<uint32_t>(a_.size())});
         for (int32_t id : g_.b[blk].nodes) {
             if (g_.n[id].dead) continue;
-            if (id == fused_cmp_[blk]) continue;
+            if (id == fused_cmp_[blk] || id == fused_not_[blk]) continue;
             switch (g_.n[id].op) {
             case K::FrameOp:
             case K::CallFn: case K::Rt: case K::CallNative: case K::NewLiteral: case K::NewArray: case K::NewArrayConst: case K::DefineElem: case K::NewObject: case K::NewEnv: case K::NewClosure: case K::NewBlockEnv: case K::AdvanceEnv: case K::IterElem: case K::CheckIterArray: case K::LoadEnvName: case K::InitEnvName: case K::StoreEnvName:
@@ -11606,6 +11941,7 @@ inline void Graph::capture_thread() {
     tv.desc_epoch = JitObjectLayout::descriptor_epoch_addr();
     tv.proto_epoch = JitObjectLayout::proto_epoch_addr();
     tv.call_entry = compiled_call_entry();
+    Object::chain_memo_addresses(tv.chain_head, tv.chain_epoch, tv.chain_answer);
     Heap::jit_alloc_base(tv.alloc);
     max_helper_calls = config().max_helper_calls;
     unit_callee = chunk && chunk->unit_callee;
