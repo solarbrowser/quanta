@@ -122,7 +122,32 @@ private:
 public:
     // Called after either epoch moves, when generated code has checks of them that were compiled away (the optimizing tier's patched epoch sites).
     static constinit thread_local void (*epoch_moved_hook_)();
+    // The optimizing tier's constant globals: a read of a slot of the global object (const_watch_) that nothing has changed since the watch began
+    // is compiled as the value the slot holds. The watched object carries kUsedAsPrototype, so that every store into one of its slots reaches
+    // note_slot_store (the tiers' own stores test that flag); const_epoch_ moves when a slot such a read was compiled from gets another value.
+    // A property removed or redefined goes through the descriptor epoch, which the same reads check.
+    static uint64_t const_epoch() { return const_epoch_; }
+    static const uint64_t* const_epoch_addr() { return &const_epoch_; }
+    // Whether slot `idx` of `obj` may be compiled as the value it holds now; when it may, the slot is watched from here on.
+    static bool fold_global_slot(Object* obj, uint32_t idx);
+    // The same for a slot of any other object (a constructor's static property), which is then treated as a prototype.
+    static bool fold_slot(Object* obj, uint32_t idx);
+    static void forget_const_watch(const Object* obj);
+    // The slots' states (see Object.cpp), kConstSlots bytes made the first time this is asked: a store the optimizing tier makes inline into a slot of the
+    // watched object goes to the runtime when its byte has kConstSlowStore.
+    static constexpr uint32_t kConstSlots = 1u << 16;
+    static constexpr uint8_t kConstSlowStore = 8;
+    static uint8_t* const_slot_table();
 private:
+    static constinit thread_local uint64_t const_epoch_;
+    static constinit thread_local Object* const_watch_;
+    static constinit thread_local bool const_watch_proto_;      // (the watched object is somebody's prototype as well)
+    static void bump_const_epoch() { ++const_epoch_; if (epoch_moved_hook_) epoch_moved_hook_(); }
+    // What moves proto_epoch_ for a change to an object flagged kUsedAsPrototype: the watched global carries the flag without being a prototype.
+    void note_prototype_changed() const { if (__builtin_expect(this != const_watch_ || const_watch_proto_, 1)) bump_proto_epoch(); }
+    void note_slot_store_slow(const Value* slot, const Value& v) const;
+    void note_proto_slot_store(const Value* slot) const;
+    static void note_const_watch_prototype();
 
     // Same idea as proto_epoch_ for a different question: has ANY object
     // anywhere gained a NEW descriptors_ entry (getter/setter install,
@@ -788,7 +813,10 @@ public:
     // the sweep moves the epoch when one dies, before its address can be handed out again. Moving it here retired every compiled prototype-chain read on
     // the page at each class's first `new`.
     void mark_used_as_prototype() {
-        if (used_as_prototype()) return;
+        if (used_as_prototype()) {
+            if (__builtin_expect(this == const_watch_ && !const_watch_proto_, 0)) { note_const_watch_prototype(); note_became_prototype(); }
+            return;
+        }
         proto_.set_flag(kUsedAsPrototype);
         note_became_prototype();
     }
@@ -904,8 +932,7 @@ public:
     // optimizing tier (held_method), which is guarded by proto_epoch() alone: a different value over a function there moves it.
     // Every path that writes a known slot past set_property calls this first; anything else is the same as before.
     [[gnu::always_inline]] void note_slot_store(const Value* slot, const Value& v) const {
-        if (__builtin_expect(proto_.flag(kUsedAsPrototype), 0) && slot->is_function() &&
-            std::bit_cast<uint64_t>(*slot) != std::bit_cast<uint64_t>(v)) bump_proto_epoch();
+        if (__builtin_expect(proto_.flag(kUsedAsPrototype), 0)) note_slot_store_slow(slot, v);
     }
     // Whether a for-in reaching this object would report anything of its own.
     // A prototype that would not contributes nothing to the objects below it,
@@ -1028,7 +1055,7 @@ public:
         if (new_count > shape_capacity()) return false;
         shape_ = to_shape;
         *shape_slot_ptr(new_count - 1) = value;
-        if (used_as_prototype()) bump_proto_epoch();
+        if (used_as_prototype()) note_prototype_changed();
         return true;
     }
     // A fresh object that takes a literal's final shape before any of its values exist (Op::CreateObjectT).
@@ -1044,7 +1071,7 @@ public:
         if (new_count > shape_capacity()) ensure_shape_capacity(new_count);
         *shape_slot_ptr(new_count - 1) = value;
         // This object may itself be used as another chain's prototype.
-        if (used_as_prototype()) bump_proto_epoch();
+        if (used_as_prototype()) note_prototype_changed();
     }
 
     // Accessor sibling of add_shape_property_cached: `to_shape` must come

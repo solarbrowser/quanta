@@ -12686,6 +12686,8 @@ void jit_trace(const JitCode* code, Visitor& v) {
             if (desc->owner) keep(static_cast<Object*>(desc->owner));
     for (const auto& unit : code->opt_units)
         for (Function* fn : unit.inl_keep) keep(reinterpret_cast<Object*>(fn));
+    for (const auto& unit : code->opt_units)
+        for (Object* o : unit.obj_keep) keep(o);
 }
 }
 

@@ -128,6 +128,9 @@ struct JitRt {
     uint64_t* inl_scratch = nullptr;
     double one = 1.0;                  // Inc/Dec add +-one from memory instead of building it in a register
     double minus_one = -1.0;
+    // The least tagged value as a signed integer (undefined, 0x7FF0...: a value at or above it is not a double; a negative double is below it), for the
+    // optimizing tier's number check: one compare with memory.
+    int64_t tag_floor = 0x7FF0000000000000ll;
     uint32_t last_origin = 0;          // 1 + the index in the unit's guard_origins of the instruction the failed guard checks for (0: not known)
 };
 static_assert(sizeof(JitIC) == 64, "generated code scales an IC index by 64");
@@ -247,6 +250,7 @@ struct JitCode {
         uint64_t seen_runs = 0;                 // runs (and native runs) when the reclaim pass last looked
         uint8_t idle = 0;                       // reclaim passes it has gone through without running
         std::vector<InlFrame> inl;
+        std::vector<Object*> obj_keep;          // objects the code holds as constants (Builder::const_kept): jit_trace keeps them alive
         std::vector<Function*> inl_keep;        // the functions inlined here (and the bodies of forwarding constructors): the unit's code was made for their chunks, jit_trace keeps them alive
         struct InlState { int32_t func = 0; uint32_t pc = 0; std::vector<uint32_t> vars; };   // vars: global variable numbers
         std::vector<InlState> inl_states;       // by deopt state id; func 0 for a state of the root

@@ -1419,7 +1419,7 @@ size_t run_sweep(bool minor) {
         switch (d.kind) {
             case CellKind::Object: {
                 Object* obj = static_cast<Object*>(d.cell);
-                prototype_died |= obj->used_as_prototype();
+                if (obj->used_as_prototype()) { prototype_died = true; Object::forget_const_watch(obj); }
                 // Explicit per-type dispatch instead of a virtual ~Object()
                 // call -- Object carries no vtable. Function/TypedArrayBase/
                 // CustomObjectBase keep their own small vtables, so casting

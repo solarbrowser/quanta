@@ -58,6 +58,102 @@ constinit thread_local uint64_t Object::proto_epoch_ = 0;
 constinit thread_local uint64_t Object::descriptor_epoch_ = 0;
 constinit thread_local void (*Object::epoch_moved_hook_)() = nullptr;
 constinit thread_local uint32_t Object::descriptor_epoch_holds_ = 0;
+constinit thread_local uint64_t Object::const_epoch_ = 0;
+constinit thread_local Object* Object::const_watch_ = nullptr;
+constinit thread_local bool Object::const_watch_proto_ = false;
+// Each watched slot's state, by index: kFolded (a read was compiled as its value), kChanged (it got another value since the watch began: never compiled
+// so again), kFilled (it went from undefined to a value once, which a `var` declaration's assignment does and which does not count as a change),
+// kSlowStore (a store the optimizing tier makes inline into this slot goes to the runtime instead: a folded slot, or every slot of a watched object
+// that is somebody's prototype as well). A table of its own per thread, never moved, which generated code reads (const_slot_table).
+namespace {
+constexpr uint8_t kFolded = 1, kChanged = 2, kFilled = 4, kSlowStore = 8;
+constinit thread_local uint8_t* t_const_slots = nullptr;
+// Any other object a unit read a constant from (a constructor's static property): its slots' states. Such an object is flagged as a prototype (it is
+// treated as one throughout, so that nothing about prototypes changes), which also has the sweep tell forget_const_watch when it dies.
+constinit thread_local std::unordered_map<const Object*, std::vector<uint8_t>>* t_watched = nullptr;
+constexpr size_t kMaxWatched = 4096;
+// A store of another value into watched slot `idx`, whose state is `st`.
+inline bool const_slot_changed(uint8_t& st, bool was_undefined, bool keep_slow) {
+    if (st & kFolded) { st = static_cast<uint8_t>((st & (kFilled | (keep_slow ? kSlowStore : 0))) | kChanged); return true; }
+    if (was_undefined && !(st & kFilled)) st |= kFilled;
+    else st |= kChanged;
+    return false;
+}
+}
+
+bool Object::fold_slot(Object* obj, uint32_t idx) {
+    if (!obj || idx >= kConstSlots) return false;
+    if (obj == const_watch_) return fold_global_slot(obj, idx);
+    if (!t_watched) t_watched = new std::unordered_map<const Object*, std::vector<uint8_t>>();
+    auto it = t_watched->find(obj);
+    if (it == t_watched->end()) {
+        // (a prototype already, whose slots nobody watches: left alone)
+        if (obj->used_as_prototype() || t_watched->size() >= kMaxWatched) return false;
+        it = t_watched->emplace(obj, std::vector<uint8_t>()).first;
+        obj->mark_used_as_prototype();
+    }
+    std::vector<uint8_t>& v = it->second;
+    if (v.size() <= idx) v.resize(static_cast<size_t>(idx) + 1, 0);
+    if (v[idx] & kChanged) return false;
+    v[idx] |= kFolded;
+    return true;
+}
+
+void Object::forget_const_watch(const Object* obj) {
+    if (obj == const_watch_) const_watch_ = nullptr;
+    if (t_watched && !t_watched->empty()) t_watched->erase(obj);
+}
+
+uint8_t* Object::const_slot_table() {
+    if (!t_const_slots) t_const_slots = static_cast<uint8_t*>(std::calloc(kConstSlots, 1));
+    return t_const_slots;
+}
+
+bool Object::fold_global_slot(Object* obj, uint32_t idx) {
+    if (!obj || idx >= kConstSlots) return false;
+    uint8_t* t = const_slot_table();
+    if (!t) return false;
+    if (!const_watch_) {
+        const_watch_ = obj;
+        const_watch_proto_ = obj->used_as_prototype();
+        obj->proto_.set_flag(kUsedAsPrototype);
+        if (!const_watch_proto_) obj->note_became_prototype();      // (the sweep tells forget_const_watch when it dies)
+        std::memset(t, const_watch_proto_ ? kSlowStore : 0, kConstSlots);
+    }
+    if (obj != const_watch_) return false;
+    if (t[idx] & kChanged) return false;
+    t[idx] |= kFolded | kSlowStore;
+    return true;
+}
+
+void Object::note_const_watch_prototype() {
+    const_watch_proto_ = true;
+    if (t_const_slots) for (uint32_t i = 0; i < kConstSlots; i++) t_const_slots[i] |= kSlowStore;
+}
+
+void Object::note_slot_store_slow(const Value* slot, const Value& v) const {
+    if (std::bit_cast<uint64_t>(*slot) == std::bit_cast<uint64_t>(v)) return;
+    if (this == const_watch_) {
+        if (shape_) {
+            const Value* base = shape_slot_ptr(0);
+            const size_t idx = static_cast<size_t>(slot - base);
+            if (slot >= base && idx < shape_->slot_count()) {
+                if (idx >= kConstSlots || !t_const_slots) return note_proto_slot_store(slot);
+                if (const_slot_changed(t_const_slots[idx], slot->is_undefined(), const_watch_proto_)) bump_const_epoch();
+            }
+        }
+    } else if (t_watched && !t_watched->empty() && shape_) {
+        auto it = t_watched->find(this);
+        const Value* base = shape_slot_ptr(0);
+        const size_t idx = static_cast<size_t>(slot - base);
+        if (it != t_watched->end() && slot >= base && idx < it->second.size() && const_slot_changed(it->second[idx], slot->is_undefined(), false)) bump_const_epoch();
+    }
+    note_proto_slot_store(slot);
+}
+
+void Object::note_proto_slot_store(const Value* slot) const {
+    if (slot->is_function() && (this != const_watch_ || const_watch_proto_)) bump_proto_epoch();
+}
 
 thread_local std::unordered_map<std::string, std::string> Object::interned_keys_;
 
@@ -394,7 +490,7 @@ void Object::add_accessor_shape_property_cached(const std::string& key, const Va
     *shape_slot_ptr(new_count - 2) = getter;
     *shape_slot_ptr(new_count - 1) = setter;
     // Mirrors add_shape_property_cached's own bump -- see its comment.
-    if (used_as_prototype()) bump_proto_epoch();
+    if (used_as_prototype()) note_prototype_changed();
 }
 
 bool Object::set_shape_slot(const std::string& key, const Value& value) {
@@ -896,7 +992,7 @@ void Object::set_prototype(Object* prototype) {
     initialize_prototype(prototype);
     // Only what a chain passes through can change what a read of it finds: an object that is nobody's prototype has no cache of a read through it, and the caches of
     // reads OF it compare its prototype itself (a different one is a miss). Every other place that moves the epoch asks the same of the object it changes.
-    if (used_as_prototype()) Object::bump_proto_epoch();
+    if (used_as_prototype()) note_prototype_changed();
 }
 
 bool Object::has_prototype(Object* prototype) const {
@@ -1998,7 +2094,7 @@ bool Object::try_add_dictionary_data(const std::string& key, const Value& value)
     proto_.set_flag(kHasDescriptors);
     (*d)[key] = PropertyDescriptor(value, PropertyAttributes::Default);
     push_extra_property_order(key);
-    if (used_as_prototype()) bump_proto_epoch();
+    if (used_as_prototype()) note_prototype_changed();
     return true;
 }
 
@@ -2103,7 +2199,7 @@ bool Object::ordinary_set(const std::string& key, const Value& value,
 void Object::remove_own_property(const std::string& key) {
     // See proto_epoch()'s doc comment; bumped up front like
     // set_property_descriptor, not at each return point below.
-    if (used_as_prototype()) bump_proto_epoch();
+    if (used_as_prototype()) note_prototype_changed();
     if (auto* d = descriptors()) { if (d->find(key)) bump_descriptor_epoch(); d->erase(key); }
 
     uint32_t index;
@@ -2155,7 +2251,7 @@ bool Object::delete_property_default(const std::string& key) {
 
     // Property genuinely exists and is configurable, so this call will
     // actually remove it -- see proto_epoch()'s doc comment.
-    if (used_as_prototype()) bump_proto_epoch();
+    if (used_as_prototype()) note_prototype_changed();
 
     uint32_t index;
     if (is_array_index(key, &index)) {
@@ -2470,7 +2566,7 @@ bool Object::set_element(uint32_t index, const Value& value) {
         // it decides whether a store to an array's own end may skip the
         // chain -- see proto_chain_has_no_indices, which caches that answer
         // against this epoch. store_in_overflow bumps for its own branch.
-        if (used_as_prototype()) bump_proto_epoch();
+        if (used_as_prototype()) note_prototype_changed();
     }
 
     (*element_ptr(index)) = value;
@@ -2502,7 +2598,7 @@ bool Object::store_dense_element(uint32_t index, const Value& value) {
         if (was_dense && header.array_length == index + 1) mark_dense_verified();
         // An index this object did not have before -- see set_element's own
         // bump for why a prototype's new index has to move the epoch.
-        if (__builtin_expect(used_as_prototype(), 0)) bump_proto_epoch();
+        if (__builtin_expect(used_as_prototype(), 0)) note_prototype_changed();
     }
     *element_ptr(index) = value;
     return true;
@@ -2933,7 +3029,7 @@ bool Object::add_default_data_property(const std::string& key, const Value& valu
     // A brand-new plain property introduces no descriptor override, so the
     // descriptor epoch has nothing to retire; a prototype's new name is another
     // matter, as in set_property_descriptor_default.
-    if (used_as_prototype()) bump_proto_epoch();
+    if (used_as_prototype()) note_prototype_changed();
     return store_in_overflow(key, value);
 }
 
@@ -2992,7 +3088,7 @@ bool Object::set_property_descriptor_default(const std::string& key, const Prope
     // points -- defineProperty can create/attach-accessor/change attributes,
     // any of which affects blocker status; a failed call bumping too is
     // safe, just an occasional over-invalidation.
-    if (used_as_prototype()) bump_proto_epoch();
+    if (used_as_prototype()) note_prototype_changed();
     // A brand-new plain data property carrying exactly the default attributes is what an assignment creates: it goes into the shape, and no descriptor of any
     // object changes, so no cache that holds one has anything to be told (JSON.parse, spread and the arrays that map and filter make define every member this way:
     // each used to retire every cached getter and method of the page).
@@ -4297,7 +4393,7 @@ bool Object::store_in_overflow(const std::string& key, const Value& value) {
         if (is_new_property) {
             push_extra_property_order(key);
         }
-        if (used_as_prototype()) bump_proto_epoch();
+        if (used_as_prototype()) note_prototype_changed();
         return true;
     }
 
@@ -4345,7 +4441,7 @@ bool Object::store_in_overflow(const std::string& key, const Value& value) {
     // A new own property (or an attribute-changing dictionary-mode overwrite
     // above) can change whether this object, if consulted as a prototype,
     // still blocks a [[Set]] -- see proto_epoch()'s doc comment.
-    if (used_as_prototype()) bump_proto_epoch();
+    if (used_as_prototype()) note_prototype_changed();
     return true;
 }
 

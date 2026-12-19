@@ -1150,7 +1150,8 @@ public:
     // already have resolved past. Only the lookup caches read it; see
     // BytecodeChunk::LookupCacheEntry::shadow_epoch.
     static uint32_t binding_shadow_epoch() { return s_binding_shadow_epoch; }
-    static void bump_binding_shadow_epoch() { ++s_binding_shadow_epoch; }
+    // (The optimizing tier's checks of it compiled to no-ops are patched by the hook: see Object::epoch_moved_hook_.)
+    static void bump_binding_shadow_epoch() { ++s_binding_shadow_epoch; if (Object::epoch_moved_hook_) Object::epoch_moved_hook_(); }
 
     Value* stable_binding_slot(const std::string& name, bool* writable = nullptr);
     static uint32_t s_binding_shadow_epoch;

@@ -3136,6 +3136,9 @@ inline void epoch_site_jump(uint8_t* at, uint32_t off, uint32_t target) {
     std::memcpy(at + 1, &rel, 4);
 }
 void epoch_moved() noexcept;
+inline uint64_t epoch_now(uint8_t kind) {
+    return kind == 4 ? Object::const_epoch() : kind == 3 ? Environment::binding_shadow_epoch() : kind ? Object::descriptor_epoch() : Object::proto_epoch();
+}
 inline void epoch_sites_forget(void* mem) {
     if (!g_epoch_sites.empty()) std::erase_if(g_epoch_sites, [mem](const EpochSiteReg& r) { return r.mem == mem; });
 }
@@ -3146,11 +3149,10 @@ inline void epoch_sites_add(void* mem, uint8_t* start, const std::vector<EpochSi
     if (!sites.empty()) Object::epoch_moved_hook_ = &epoch_moved;
 }
 void epoch_moved() noexcept {
-    const uint64_t pe = Object::proto_epoch(), de = Object::descriptor_epoch();
     const size_t page = platform::page_size();
     std::vector<uintptr_t> pages;
     for (const EpochSiteReg& r : g_epoch_sites) {
-        if ((r.kind ? de : pe) == r.expect) continue;
+        if (epoch_now(r.kind) == r.expect) continue;
         const uintptr_t p0 = reinterpret_cast<uintptr_t>(r.at) & ~(page - 1), p1 = (reinterpret_cast<uintptr_t>(r.at) + 4) & ~(page - 1);
         pages.push_back(p0);
         if (p1 != p0) pages.push_back(p1);
@@ -3160,7 +3162,7 @@ void epoch_moved() noexcept {
     pages.erase(std::unique(pages.begin(), pages.end()), pages.end());
     for (uintptr_t pg : pages) mprotect(reinterpret_cast<void*>(pg), page, PROT_READ | PROT_WRITE);
     std::erase_if(g_epoch_sites, [&](const EpochSiteReg& r) {
-        if ((r.kind ? de : pe) == r.expect) return false;
+        if (epoch_now(r.kind) == r.expect) return false;
         const int32_t rel = static_cast<int32_t>(r.target - (r.at + 5));
         r.at[0] = 0xE9;
         std::memcpy(r.at + 1, &rel, 4);
@@ -4553,6 +4555,7 @@ inline void native_thunk_take(NativeThunk& t, Function* fn, JitCode* jc, JitCode
     t.held.push_back(Value(fn));
     for (const auto& d : made.rtdescs) if (d->owner) t.held.push_back(Value(d->owner));
     for (Function* k : made.inl_keep) t.held.push_back(Value(k));
+    for (Object* o : made.obj_keep) t.held.push_back(Value(o));
     t.entry = reinterpret_cast<decltype(t.entry)>(made.base + made.native_off);
     t.slim = made.base + made.native_slim_off;
     jc->opt_units.push_back(std::move(made));
@@ -4632,6 +4635,7 @@ inline NativeThunk* native_thunk_make(Frame& caller, Function* fn, const Value& 
         t->held.push_back(Value(fn));
         for (const auto& d : made.rtdescs) if (d->owner) t->held.push_back(Value(d->owner));
         for (Function* k : made.inl_keep) t->held.push_back(Value(k));
+        for (Object* o : made.obj_keep) t->held.push_back(Value(o));
 
         t->entry = reinterpret_cast<decltype(t->entry)>(made.base + made.native_off);
         t->slim = made.base + made.native_slim_off;
