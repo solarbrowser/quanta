@@ -1453,6 +1453,10 @@ struct BytecodeChunk {
         // is sized from it once, so a declared binding gets an index instead
         // of a hash node.
         uint16_t env_slot_total = 0;
+        // The optimizing tier's image of a fresh call environment of this chunk, seeded (Environment::build_image): made once on the thread that runs
+        // the chunk, the first time a unit inlines a call to it, and never changed after; 1 when there is one, 2 when it cannot be made.
+        mutable uint8_t env_image_state = 0;
+        mutable std::vector<uint64_t> env_image;
     };
     std::unique_ptr<EnvBundle> env;
     EnvBundle& ensure_env() { if (!env) env = std::make_unique<EnvBundle>(); return *env; }

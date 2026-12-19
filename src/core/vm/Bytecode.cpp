@@ -4,6 +4,7 @@
  * file, You can obtain one at http://mozilla.org/MPL/2.0/.
  */
 
+#include "quanta/core/gc/Collector.h"
 #include "quanta/core/vm/Bytecode.h"
 #include "JitLayout.h"
 #include "quanta/parser/AST.h"
@@ -29,7 +30,12 @@ static_assert(sizeof(BytecodeChunk) <= 192);
 #endif
 
 BytecodeChunk::BytecodeChunk() = default;
-BytecodeChunk::~BytecodeChunk() = default;
+// A build of the optimizing tier running on its own thread reads the chunks of the code it compiles (their bytecode, feedback and environment plans): one that
+// is going away -- a script's top-level code once it has run, an executable the collector frees, everything at the end -- waits for it to end. (Nothing to
+// wait for in the common case: an atomic load. The collector's own entry waits the same way, so a chunk freed by a sweep never waits here.)
+BytecodeChunk::~BytecodeChunk() {
+    if (Collector::quiesce_hook_) Collector::quiesce_hook_();
+}
 
 std::vector<ClosureTemplate>& BytecodeChunk::ensure_closures() {
     if (!closures) closures = std::make_unique<std::vector<ClosureTemplate>>();

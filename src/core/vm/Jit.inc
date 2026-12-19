@@ -3786,6 +3786,9 @@ int opt_unit_exit(Frame& f, const BytecodeChunk& chunk, JitCode* jc, long ui, ui
         } else if (inlined && int_guard) learned = av.nonarrow_in.insert({sc, site_in_sc}).second;      // (the callee is no worse to inline for it)
         else if (inlined && (!std::strcmp(kind, "EqTag") || !std::strcmp(kind, "NeTag")) && !av.no_generic.count({sc, site_in_sc}))
             learned = av.generic_in.insert({sc, site_in_sc}).second;      // (two strings met by `===`: that comparison takes the generic operation, the callee stays inlined)
+        // A cold block of an inlined callee was entered (a branch the feedback never saw taken): the next build makes that block code, as for a thunk, and keeps
+        // the callee inlined (dropping it would turn every call there back into a call, for a branch taken once in a while).
+        else if (inlined && trap && opt::config().warm_inlined && av.warm_in.insert({sc, site_in_sc}).second) learned = true;
         else if (inlined) learned = av.no_inline.insert({&chunk, site_pc}).second;
         else if (int_guard) learned = av.nonarrow.insert(gpc).second;
         else if (evar >= 0) learned = av.phis.insert({gpc, static_cast<uint32_t>(evar)}).second;

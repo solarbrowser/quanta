@@ -148,7 +148,10 @@ constinit thread_local size_t g_bytes_since_gc = 0;
 // 8 MB: at 1 MB a program with a few MB live (a term rewriter, a parser's state sets) ran a minor every megabyte and a third of what it had just made was
 // still in use each time, so most of the collector's time went into marking cells that would have died a little later (EarleyBoyer: 1244 minors and
 // 0.64 s of them at 1 MB, 192 and 0.43 s at 8 MB). The young garbage it lets pile up is a few MB more at most; code_beautiful's peak is unchanged.
-constexpr size_t kGcBudgetFloor = 8 * 1024 * 1024;
+// 16 MB: a minor's cost is marking what is still young and alive, and that is about the same whether it runs after 8 MB or after 16, so
+// at 8 EarleyBoyer spent 246 ms of 282 minors marking and at 16 it spends 135 ms (its instructions -5 %); code_beautiful's peak goes
+// from 203 to 216 MB.
+constexpr size_t kGcBudgetFloor = 16 * 1024 * 1024;
 // 16 MB: with 8 a heap past 64 MB live ran a minor every 8 MB, and in a program that keeps most of what it allocates (a
 // growing tree) each of those marked and promoted nearly everything young anyway; at 16 the splay workload runs 12 % faster
 // for 8 % more peak RSS. Below 128 MB live the cap is not reached and nothing changes.
@@ -261,7 +264,7 @@ void* Heap::allocate_pure(size_t size, CellKind kind) {
 }
 
 bool Heap::jit_pure_alloc(size_t size, CellKind kind, JitAlloc& out) {
-    if (pure_cells_off() || size == 0 || kind == CellKind::Environment) return false;
+    if (pure_cells_off() || size == 0) return false;
     const size_t cls = size_class_index(size);
     if (cls == kNumSizeClasses) return false;
     out.active = &active_;
@@ -283,7 +286,7 @@ void Heap::jit_alloc_base(JitAlloc& out) {
 
 bool Heap::jit_pure_alloc(size_t size, CellKind kind, JitAlloc& out, const JitAlloc* base) {
     if (!base) return jit_pure_alloc(size, kind, out);
-    if (pure_cells_off() || size == 0 || kind == CellKind::Environment || !base->active) return false;
+    if (pure_cells_off() || size == 0 || !base->active) return false;
     const size_t cls = size_class_index(size);
     if (cls == kNumSizeClasses) return false;
     out = *base;

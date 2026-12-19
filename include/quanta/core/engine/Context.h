@@ -319,6 +319,9 @@ public:
         eval_param_names_ = std::make_unique<std::unordered_set<std::string>>(std::move(names));
     }
     bool is_in_class_field_init() const { return in_class_field_init_; }
+    // Where the optimizing tier reads the call state and the class-field flag (Opt.inc's inline call environment): the byte and the bit of that flag.
+    static size_t jit_call_offset();
+    static void jit_class_field_init_bit(size_t& byte, uint8_t& mask);
     void set_in_class_field_init(bool v) { in_class_field_init_ = v; }
     Value get_import_meta();
     void set_import_meta(const Value& v) { import_meta_ = v; }
@@ -1188,6 +1191,15 @@ public:
     void reserve_slots(size_t total) { slots_.reserve(total); }
     // Whether this is a declarative environment that has nothing bound yet and room for `n`
     // bindings in its entries, so that seed_binding can lay them down by index.
+    // The optimizing tier makes a call environment in place (Opt.inc, K::NewEnv): a copy of an image of a fresh one, seeded, with its outer patched in.
+    // build_image lays that image out the way create() and seed() would (outer null, the trailing entries' pointer as an offset from the cell); the
+    // offsets are the fields the copy then writes.
+    static bool build_image(size_t total_slots, size_t seeds, void (*seed)(Environment*, const void*), const void* arg, std::vector<uint64_t>& out);
+    static size_t jit_outer_offset();
+    static size_t jit_ext_offset();
+    static size_t jit_escaped_offset();
+    static size_t jit_referenced_offset();
+    static size_t jit_inner_count_offset();
     bool fresh_with_room(size_t n) const {
         return type_ != Type::Object && !slots_.overflow && !slots_.inline_entries[0].key &&
                n <= SlotMap::kInlineCapacity + slots_.ext_capacity;

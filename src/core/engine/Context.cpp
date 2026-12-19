@@ -182,6 +182,36 @@ Environment* Environment::create(Type type, Environment* outer, size_t total_slo
     return e;
 }
 
+bool Environment::build_image(size_t total_slots, size_t seeds, void (*seed)(Environment*, const void*), const void* arg, std::vector<uint64_t>& out) {
+    const size_t extra = total_slots > SlotMap::kInlineCapacity ? std::min(total_slots, SlotMap::kMaxReservedSlots) - SlotMap::kInlineCapacity : 0;
+    const size_t bytes = sizeof(Environment) + extra * sizeof(SlotMap::InlineEntry);
+    if (bytes % 8) return false;
+    std::vector<uint64_t> buf(bytes / 8, 0);
+    Environment* e = new (buf.data()) Environment(Type::Function, nullptr);
+    if (extra) e->slots_.adopt_trailing(reinterpret_cast<SlotMap::InlineEntry*>(e + 1), extra);
+    if (!e->fresh_with_room(seeds)) return false;
+    seed(e, arg);
+    // Nothing in a fresh, seeded environment owns memory (create() makes it a pure cell for that reason): checked here, as the copy is never destroyed.
+    if (e->slots_.overflow || e->slots_.ext_owned || e->lexical_names_ || e->binding_object_) return false;
+    if (extra) e->slots_.ext = nullptr;      // (the copy points it at its own trailing entries)
+    out = std::move(buf);
+    return true;
+}
+size_t Environment::jit_outer_offset() { return offsetof(Environment, outer_environment_); }
+size_t Environment::jit_ext_offset() { return offsetof(Environment, slots_) + offsetof(SlotMap, ext); }
+size_t Environment::jit_escaped_offset() { return offsetof(Environment, escaped_); }
+size_t Environment::jit_referenced_offset() { return offsetof(Environment, referenced_); }
+size_t Environment::jit_inner_count_offset() { return offsetof(Environment, inner_count_); }
+
+size_t Context::jit_call_offset() { return offsetof(Context, call_); }
+void Context::jit_class_field_init_bit(size_t& byte, uint8_t& mask) {
+    // A bit-field has no offset to take: the flag is set on a zeroed copy of the layout, and the byte that changed is it.
+    alignas(Context) unsigned char a[sizeof(Context)] = {}, b[sizeof(Context)] = {};
+    reinterpret_cast<Context*>(b)->in_class_field_init_ = true;
+    byte = 0; mask = 0;
+    for (size_t i = 0; i < sizeof(Context); i++) if (a[i] != b[i]) { byte = i; mask = static_cast<uint8_t>(a[i] ^ b[i]); break; }
+}
+
 Environment* Environment::create(Object* binding_object, Environment* outer, int site) {
     void* mem = Heap::active().allocate_pure(sizeof(Environment), CellKind::Environment);
     Environment* e = new (mem) Environment(binding_object, outer);

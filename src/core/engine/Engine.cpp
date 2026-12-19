@@ -170,6 +170,8 @@ Engine::Engine(Isolate& isolate, const Config& config)
 }
 
 Engine::~Engine() {
+    // A build of the optimizing tier still running on its thread reads this engine's chunks and functions: it ends first.
+    if (Collector::quiesce_hook_) Collector::quiesce_hook_();
     auto& reg = engine_registry();
     for (size_t i = 0; i < reg.size(); i++) {
         if (reg[i] == this) { reg[i] = reg.back(); reg.pop_back(); live_engines_--; break; }

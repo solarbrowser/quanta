@@ -313,7 +313,7 @@ struct Graph {
     std::vector<Poly> polys;             // the shapes a polymorphic property read serves
     // A property read of several receiver shapes that find it on the prototype chain: for each, the receiver's shape word, the prototype it has, and where the value is
     // (kind 0 a slot of a holder, 1 a value the site has cached, 2 absent: undefined, 3 the function a holder's slot has now: a constant under the proto epoch).
-    struct ProtoPoly { uint8_t n = 0; uint64_t word[4] = {}; uint64_t proto[4] = {}; uint8_t kind[4] = {}; uint64_t holder[4] = {}; uint32_t slot[4] = {}; uint64_t value[4] = {}; bool same_shape = false; };   // same_shape: a CheckShape before it vouches for word[0], which every case shares (the cases differ by prototype only)
+    struct ProtoPoly { uint8_t n = 0; uint64_t word[4] = {}; uint64_t proto[4] = {}; uint8_t kind[4] = {}; uint64_t holder[4] = {}; uint32_t slot[4] = {}; uint64_t value[4] = {}; uint64_t exe[4] = {}; bool same_shape = false; };   // exe: kinds 1 and 3, the executable of the function value[k] is (read on the thread that builds)   // same_shape: a CheckShape before it vouches for word[0], which every case shares (the cases differ by prototype only)
     std::vector<ProtoPoly> proto_polys;
     // A named store of a few receiver shapes (K::StorePoly): for each, the shape word, and either the own slot (kind 0) or the transition (kind 1: the
     // prototype the object must have, the shape it goes to and its slot count, the new property's slot being the last).
@@ -508,6 +508,10 @@ struct Config {
     bool fuse_not = true;              // QUANTA_OPT_FUSENOT=0: a branch on the not of a comparison tests the not's value
     bool direct_slots = true;          // QUANTA_OPT_DIRECTSLOT=0: a slot is always read through the butterfly pointer
     bool bool_phis = true;             // QUANTA_OPT_BOOLPHIS=0: a phi of booleans stays tagged (boxed on the way in, tested generically after)
+    bool poly_fallback = false;       // QUANTA_OPT_POLY_FALLBACK=1: a polymorphic call is built with the call through the runtime from the start
+    bool poly_facts = true;           // QUANTA_OPT_POLY_FACTS=0: the inlined body of a polymorphic call checks its receiver's shape again
+    bool warm_inlined = true;         // QUANTA_OPT_WARM_INLINED=0: an inlined callee's cold block that was entered stops the call being inlined (as before)
+    bool inline_env = true;            // QUANTA_OPT_INLINE_ENV=0: an inlined call's environment always comes from helper_new_call_env
     bool inline_new_plain = true;      // QUANTA_OPT_NEW_PLAIN=0: `new F` of a constructor of no plan always calls helper_new_object
     bool native_effects = true;        // QUANTA_OPT_NATIVE_EFFECTS=0: every whitelisted native call breaks everything a pass keeps (as before)
     bool inline_getters = true;        // QUANTA_OPT_GETTERS=0: a getter found on the prototype is always called (no straight-line copy of a simple one)
@@ -540,8 +544,11 @@ struct Config {
     bool gctor = true;                // QUANTA_OPT_GCTOR=0: a constructor of no plan is not inlined
     bool mixed_strict = true;         // QUANTA_OPT_MIXSTRICT=0: a callee of the other strictness (a class method called from sloppy code) is not inlined
     uint32_t deopt_ratio = 16;        // QUANTA_OPT_DEOPT_RATIO=n: a unit is given up on once it has left more than max_deopts times AND more than one run in n
-    uint32_t poly_insns = 100;        // QUANTA_OPT_POLYINSNS=n: all the callees of one polymorphic site together (a monomorphic one is not held to it)
-    uint32_t inline_depth = 4;
+    uint32_t poly_insns = 300;        // QUANTA_OPT_POLYINSNS=n: all the callees of one polymorphic site together (a monomorphic one is not held to it)
+    // QUANTA_OPT_POLYDEEP=n: the largest callee of a polymorphic site below the root (deep_insns for a monomorphic one). A call that can go to several functions is
+    // the one whose cost is the call itself (Richards' task.run, four handlers of about sixty instructions each called two million times): inlined, it is a few checks.
+    uint32_t poly_deep_insns = 100;
+    uint32_t inline_depth = 6;         // QUANTA_OPT_DEPTH (6: Richards' handlers call the scheduler's small methods two levels below the call that picks the handler)
     // Below the first level of inlining only small callees go in: large bodies nested inside large bodies cost more in code and in guards that fail than the calls they save.
     uint32_t deep_from = 1, deep_insns = 40;       // QUANTA_OPT_DEEPFROM / QUANTA_OPT_DEEPINSNS
     uint32_t inline_recursion = 99;   // QUANTA_OPT_RECUR: how many times a function may stand inside itself in the chain of inlined calls (the root counts)
@@ -657,6 +664,7 @@ inline void config_init() {
         if (const char* e = std::getenv("QUANTA_OPT_DEOPT_RATIO")) c.deopt_ratio = static_cast<uint32_t>(std::atoi(e));
         if (const char* e = std::getenv("QUANTA_OPT_GCTOR")) c.gctor = e[0] && e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_POLYINSNS")) c.poly_insns = static_cast<uint32_t>(std::atoi(e));
+        if (const char* e = std::getenv("QUANTA_OPT_POLYDEEP")) c.poly_deep_insns = static_cast<uint32_t>(std::atoi(e));
         if (const char* e = std::getenv("QUANTA_OPT_INSNS")) c.inline_insns = static_cast<uint32_t>(std::atoi(e));
         if (const char* e = std::getenv("QUANTA_OPT_TOTAL")) c.inline_total = static_cast<uint32_t>(std::atoi(e));
         if (const char* e = std::getenv("QUANTA_OPT_THUNK_WARM")) c.thunk_warm = e[0] != '0';
@@ -678,6 +686,10 @@ inline void config_init() {
         if (const char* e = std::getenv("QUANTA_OPT_INLINE_APPLY")) c.inline_apply = e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_STRICT_ANY")) c.strict_any = e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_INLINE_NEW")) c.inline_new = e[0] != '0';
+        if (const char* e = std::getenv("QUANTA_OPT_INLINE_ENV")) c.inline_env = e[0] != '0';
+        if (const char* e = std::getenv("QUANTA_OPT_WARM_INLINED")) c.warm_inlined = e[0] != '0';
+        if (const char* e = std::getenv("QUANTA_OPT_POLY_FACTS")) c.poly_facts = e[0] != '0';
+        if (const char* e = std::getenv("QUANTA_OPT_POLY_FALLBACK")) c.poly_fallback = e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_TINY")) c.tiny_insns = static_cast<uint32_t>(std::atoi(e));
         if (const char* e = std::getenv("QUANTA_OPT_VARS")) c.inline_vars = static_cast<uint32_t>(std::atoi(e));
     }
@@ -702,6 +714,9 @@ inline QUANTA_JIT_ABI uint64_t helper_held_property(HeldPropertyGuard* guard) no
     guard->epoch = Object::descriptor_epoch();
     return 1;
 }
+
+// (Defined with the helpers below.)
+inline void seed_call_env(Environment* e, const void* plan_p);
 
 class Builder {
 public:
@@ -2136,10 +2151,12 @@ inline bool Builder::translate_fast(const Insn& in, bool& ended) {
                     if (pe.desc_epoch != Object::descriptor_epoch()) { proto_poly = false; break; }
                     pp.kind[k] = 1;
                     std::memcpy(&pp.value[k], &pe.cached_value, 8);
+                    if (pe.cached_value.is_function()) pp.exe[k] = reinterpret_cast<uint64_t>(pe.cached_value.as_function()->get_executable().get());
                 } else if (const Value* hv = pe.holder && config().const_method ? held_method(pe.holder, pe.slot_index) : nullptr) {
                     // (A method the prototype holds now: the function itself, as for one receiver shape; the proto epoch moves if the slot is written.)
                     pp.kind[k] = 3;
                     std::memcpy(&pp.value[k], hv, 8);
+                    if (hv->is_function()) pp.exe[k] = reinterpret_cast<uint64_t>(hv->as_function()->get_executable().get());
                 } else if (pe.holder) { pp.kind[k] = 0; pp.holder[k] = reinterpret_cast<uint64_t>(pe.holder); pp.slot[k] = pe.slot_index; }
                 else { proto_poly = false; break; }
             }
@@ -3043,7 +3060,7 @@ inline bool Builder::inline_targets(int32_t fi, const Insn& in, std::vector<Func
             if (static_cast<Op>(in.op) == Op::CallViaFunctionCall && !via_call_pristine_in(*P.chunk, in.pc, Value(fn))) return no(14);
             uint32_t n = 0;
             if (!inline_scan(fn, c, n)) return no(11);
-            if (thunk_root ? n > config().thunk_insns : (n > config().inline_insns || (depth >= config().deep_from && n > config().deep_insns))) { if (config().log) std::fprintf(stderr, "[scan] too-big %u\n", n); return no(11); }
+            if (thunk_root ? n > config().thunk_insns : (n > config().inline_insns || (depth >= config().deep_from && n > (cs.n > 1 ? std::max(config().deep_insns, config().poly_deep_insns) : config().deep_insns)))) { if (config().log) std::fprintf(stderr, "[scan] too-big %u\n", n); return no(11); }
             if (thunk_root && n > config().inline_insns) g_.thunk_big = true;
             poly_total += n;
             out.push_back(fn);
@@ -4010,8 +4027,10 @@ inline bool Builder::expand_inline(int32_t blk, std::vector<int32_t>& added) {
     // knew too few callees of would leave the unit (and be built again, again and again as more turned up).
     const bool failed_before = avoid_ && avoid_->fallback.count({g_.funcs[fi].chunk, call.pc});
     if (failed_before && !call_fn_ok(fi, call)) return false;      // (it cannot be called through the runtime either: not inlined)
-    // A site the profile saw several callees at is the likelier to meet another; one callee only is inlined with a plain check until it is seen to fail.
-    const bool fallback = static_cast<Op>(call.op) != Op::SuperCall && config().fallback && (failed_before || config().fallback_every || targets.size() >= 2 || (avoid_ && avoid_->fallback_all)) && call_fn_ok(fi, call);
+    // A site is inlined with a plain check on its last callee (a miss leaves the unit) until a miss is seen, and then built with the call through the runtime
+    // for what matches none. (A call in the loop, even one never made, is what runs script as far as the loop is concerned: nothing in it is moved out, every
+    // guard of the loop's objects is made again on every turn, as DeltaBlue's plan loop did around its four constraint kinds.)
+    const bool fallback = static_cast<Op>(call.op) != Op::SuperCall && config().fallback && (failed_before || config().fallback_every || (targets.size() >= 2 && config().poly_fallback) || (avoid_ && avoid_->fallback_all)) && call_fn_ok(fi, call);
     if (targets.size() == 1 && !fallback) {
         const int32_t ci = make_instance(fi, call, targets[0], added);
         if (ci < 0) return false;
@@ -4186,7 +4205,12 @@ inline bool Builder::inline_define(const Insn& in, int32_t ci, int32_t fv_in, bo
     if (C.env_var >= 0) {
         // The environment the call makes, with the arguments stored in it (a call that sees one fewer than the chunk has parameters leaves the rest undefined, as seeded).
         const BytecodeChunk::EnvBundle& eb = *C.chunk->env;
-        const int32_t e = guarded(K::NewEnv, Rep::Tagged, fv, -1, 0, reinterpret_cast<uint64_t>(C.chunk));      // (imm: the chunk whose seed plan lays it out)
+        if (eb.env_image_state == 0 && eb.env_seed_ok && eb.env_keys_ready)
+            eb.env_image_state = Environment::build_image(eb.env_slot_total, eb.env_seed_plan.size(), &seed_call_env, &eb.env_seed_plan, eb.env_image) ? 1 : 2;
+        // (aux, imm2: the words and the address of the chunk's image of the environment, taken here: the emitter may run on the compile thread, and reads nothing of the chunk)
+        const bool img = eb.env_image_state == 1 && eb.env_image.size() <= 128;
+        const int32_t e = guarded(K::NewEnv, Rep::Tagged, fv, -1, img ? static_cast<uint32_t>(eb.env_image.size()) : 0, reinterpret_cast<uint64_t>(C.chunk));      // (imm: the chunk whose seed plan lays it out)
+        if (img) g_.n[e].imm2 = reinterpret_cast<uint64_t>(eb.env_image.data());
         set(static_cast<uint32_t>(C.env_var), e);
         set(static_cast<uint32_t>(C.cur_env_var), e);
         for (size_t k = 0; k < eb.env_seed_plan.size(); k++) {
@@ -4984,6 +5008,16 @@ inline void Builder::hoist_invariants() {
         }
         // A loop that can run script keeps everything that reads memory; what only looks at a value's own bits (its type, its range) is the same on every turn
         // whatever runs, and so is the running function's `this` when no step of the interpreter (a super() among them) is in the loop.
+        if (config().log && opaque) {
+            for (int32_t b : L.body) for (int32_t id : g_.b[b].nodes) {
+                const Node& nd = g_.n[id];
+                if (nd.dead) continue;
+                const K eo = effect_op(nd);
+                if (eo == K::Step || eo == K::StepExit || eo == K::FrameOp || eo == K::CallNative || eo == K::CallFn || eo == K::Rt || eo == K::LoadElemPlain || eo == K::StoreElemPlain ||
+                    eo == K::NewLiteral || eo == K::NewObject || eo == K::NewArray || eo == K::NewArrayConst || eo == K::StorePoly)
+                    std::fprintf(stderr, "[hoist] loop at pc %u opaque: node %d op %d in block %d (cold %d)\n", g_.b[H].start_pc, id, static_cast<int>(eo), b, g_.b[b].cold ? 1 : 0);
+            }
+        }
         if (opaque && !config().hoist_pure) continue;
         // The ways into the loop, and the edge blocks that will hold what is moved.
         std::vector<size_t> fwd;                       // indices into the header's preds
@@ -6012,6 +6046,8 @@ inline void Builder::cse() {
     };
     // The shape a CheckShape has established for an object, and under which guard epoch: a polymorphic read of that object is then a plain slot read.
     std::unordered_map<int32_t, std::pair<uint64_t, uint64_t>> known_shape;
+    // The guard epoch each prototype-polymorphic read was made under (what its shape test still says, while that epoch holds).
+    std::unordered_map<int32_t, uint64_t> proto_poly_epoch;
     struct Frame2 { int32_t blk; size_t kid; std::vector<Key> added; std::vector<std::pair<int32_t, std::pair<uint64_t, uint64_t>>> shapes; };
     std::vector<Frame2> stack;
     auto enter = [&](int32_t blk) {
@@ -6046,6 +6082,41 @@ inline void Builder::cse() {
             fr.shapes.push_back({obj, it == known_shape.end() ? std::pair<uint64_t, uint64_t>{0, 0} : it->second});
             known_shape[obj] = {word, ep};
         };
+        // The callee a polymorphic call was told to be, when the function came from a prototype-polymorphic read and only one receiver shape gives it: on that
+        // side of the test the receiver has that shape and that prototype (what LoadProtoPoly matched), so the inlined body's own guards on it are known to pass.
+        if (config().poly_facts && B.preds.size() == 1 && idom[blk] == B.preds[0]) {
+            const Block& P = g_.b[B.preds[0]];
+            const int32_t c = P.term.kind == T::Branch && P.term.t == blk && P.term.f != blk ? resolve(P.term.cond) : -1;
+            const int32_t fv = c >= 0 && g_.n[c].op == K::IsFn && !g_.n[c].dead ? resolve(g_.n[c].a) : -1;
+            auto le = fv >= 0 ? proto_poly_epoch.find(fv) : proto_poly_epoch.end();
+            if (le != proto_poly_epoch.end() && le->second == gepoch && g_.n[fv].op == K::LoadProtoPoly && !g_.n[fv].dead) {
+                const Graph::ProtoPoly& pp = g_.proto_polys[g_.n[fv].aux];
+                // (The test is of the function itself, or of its executable: every closure of one literal.)
+                const bool by_identity = g_.n[c].aux == 1;
+                const uint64_t want = g_.n[c].imm;
+                // (Nothing here reads the functions themselves: this can run on the compile thread, beside a program that is ending.)
+                auto gives = [&](uint8_t k) {
+                    if ((pp.value[k] >> 48) != kTopFunction) return false;
+                    return by_identity ? (pp.value[k] & 0x0000FFFFFFFFFFFFull) == want : pp.exe[k] != 0 && pp.exe[k] == want;
+                };
+                int hit = -1, hits = 0;
+                for (uint8_t k = 0; k < pp.n; k++) {
+                    if ((pp.kind[k] == 1 || pp.kind[k] == 3) && !gives(k)) continue;
+                    if (pp.kind[k] == 2) continue;
+                    hit = k;
+                    hits++;      // (a slot read at run time may hold the function too: then the case is not alone)
+                }
+                if (hits == 1 && (pp.kind[hit] == 1 || pp.kind[hit] == 3)) {
+                    const int32_t obj = g_.n[fv].a;
+                    auto know = [&](const Key& k) { if (!table.count(k)) { table.emplace(k, fv); fr.added.push_back(k); } };
+                    if (!pp.same_shape) {
+                        know(Key{K::CheckShape, obj, -1, -1, 0, pp.word[hit], gepoch});
+                        note_shape(obj, pp.word[hit], gepoch);
+                    }
+                    know(Key{K::CheckProto, obj, -1, -1, 0, pp.proto[hit], gepoch});
+                }
+            }
+        }
         for (int32_t id : g_.b[blk].nodes) {
             Node& nd = g_.n[id];
             if (nd.dead) continue;
@@ -6092,6 +6163,7 @@ inline void Builder::cse() {
                 }
                 if (nd.op == K::CheckShape && nd.aux == 0) note_shape(nd.a, nd.imm, gepoch);
             }
+            if (nd.op == K::LoadProtoPoly && !nd.dead) proto_poly_epoch[id] = gepoch;
             if (nd.op == K::StoreTrans || nd.op == K::StorePoly) note_shape(nd.a, 0, 0);
             if (slot_alias && (nd.op == K::StoreSlot || nd.op == K::StoreTrans)) {
                 // The reads of this index are forgotten (of any object: two may be the same one); the other indexes are not touched. (A key a dominating block
@@ -7286,6 +7358,20 @@ inline const void* const kRtHelpers[] = {reinterpret_cast<const void*>(&helper_r
     std::memcpy(&bits, &r, 8);
     return bits;
 }
+// The bindings a chunk's seed plan lays down in a fresh call environment (`plan`: its env_seed_plan).
+inline void seed_call_env(Environment* e, const void* plan_p) {
+    const auto& plan = *static_cast<const std::vector<BytecodeChunk::EnvBundle::SeedEntry>*>(plan_p);
+    size_t at = 0;
+    for (const auto& se : plan) {
+        Environment::BindingSlot slot{Value(), true, true, false};
+        if (se.param_index < 0) {
+            slot.mutable_flag = (se.flags & 2) == 0;
+            slot.initialized = (se.flags & 1) == 0;
+            if (se.flags & 2) slot.const_binding = true;
+        }
+        e->seed_binding(at++, se.key, slot);
+    }
+}
 // The call environment of an inlined environment-mode callee, made the way a call makes it: the scope its function captured is the outer one, the chunk's seed plan lays down the
 // bindings (the parameters undefined: the unit stores the arguments after). 0 when anything is not as the compile found it, and the unit leaves for the interpreter.
 inline QUANTA_JIT_ABI uint64_t helper_new_call_env(uint64_t fn_bits, VM::Frame* f) noexcept {
@@ -7305,16 +7391,7 @@ inline QUANTA_JIT_ABI uint64_t helper_new_call_env(uint64_t fn_bits, VM::Frame* 
     const auto& plan = chunk.env->env_seed_plan;
     Environment* e = Environment::create(Environment::Type::Function, outer, chunk.env->env_slot_total, 4);
     if (!e->fresh_with_room(plan.size())) return 0;
-    size_t at = 0;
-    for (const auto& se : plan) {
-        Environment::BindingSlot slot{Value(), true, true, false};
-        if (se.param_index < 0) {
-            slot.mutable_flag = (se.flags & 2) == 0;
-            slot.initialized = (se.flags & 1) == 0;
-            if (se.flags & 2) slot.const_binding = true;
-        }
-        e->seed_binding(at++, se.key, slot);
-    }
+    seed_call_env(e, &plan);
     return reinterpret_cast<uint64_t>(e);
 }
 // The closure an inlined callee's CreateClosure makes: instantiate_closure reads the environment and the `this` off the context, so they are put there for the call.
@@ -7894,12 +7971,13 @@ private:
     void stress_guard(int32_t state);
     // A cell of `size` bytes from the lane's active block, the way HeapBlock::try_allocate picks one, and the bytes accounted the way allocate_in_lane does: RAX holds it.
     // Anything that says no (a collection is due, no active block, the block is full) goes to `slow` before anything is written. Uses RCX, RDX and R11.
-    void emit_alloc_cell(size_t size, const Heap::JitAlloc& ja, Label& slow) {
+    // `acct`: what the cell is charged toward the collector's budget, when not its size (an environment is charged a quarter, as allocate_in_lane does).
+    void emit_alloc_cell(size_t size, const Heap::JitAlloc& ja, Label& slow, size_t acct = 0) {
         auto D = [](size_t v) { return static_cast<int32_t>(v); };
         // A collection is due: the helper asks for it.
         a_.mov_imm64(RAX, reinterpret_cast<uint64_t>(ja.bytes_since_gc));
         a_.mov_load(RAX, mem(RAX, 0));
-        a_.add_imm(RAX, D(size));
+        a_.add_imm(RAX, D(acct ? acct : size));
         a_.mov_imm64(RCX, reinterpret_cast<uint64_t>(ja.gc_budget));
         a_.cmp_load(RAX, mem(RCX, 0));
         a_.jcc(CC_AE, slow);
@@ -7971,7 +8049,7 @@ private:
         // what was folded in when this one was last reset and what it holds now (Heap::bytes_since_major).
         a_.mov_imm64(RCX, reinterpret_cast<uint64_t>(ja.bytes_since_gc));
         a_.mov_load(R11, mem(RCX, 0));
-        a_.add_imm(R11, D(size));
+        a_.add_imm(R11, D(acct ? acct : size));
         a_.mov_store(mem(RCX, 0), R11);
     }
     // `words` words from the address in R11 to the cell in RAX. Uses RCX and RDX (XMM15 on x86-64).
@@ -8079,6 +8157,77 @@ private:
         a_.mov_store(mem(RAX, D(JitObjectLayout::butterfly())), RCX);
         a_.mov_imm64(RCX, static_cast<uint64_t>(kTopObject) << 48);
         a_.or_(RAX, RCX);
+        return true;
+    }
+    // The call environment of an inlined callee made in place (helper_new_call_env's work): its tests, then a cell from the environment lane, the chunk's
+    // image of a fresh seeded one copied in, the outer one patched in and told it has another inner one. The function is at [RSP+kPushBytes] (pushed first), [RSP] is a slot
+    // of the caller's to use; every test that can fail comes before anything is written and goes to `slow` (the helper). RAX holds the environment.
+    bool emit_inline_env(uint64_t chunk_bits, uint64_t image, size_t words, Label& slow) {
+        static const bool off = std::getenv("QUANTA_NO_INLINE_ALLOC") != nullptr;
+        const size_t size = words * 8;
+        if (off || !config().inline_env || !chunk_bits || !image || words == 0 || words > 128) return false;
+        Heap::JitAlloc ja;
+        if (!Heap::jit_pure_alloc(size, CellKind::Environment, ja, &g_.tv.alloc)) return false;
+        static const auto cfi = [] { size_t b; uint8_t m; Context::jit_class_field_init_bit(b, m); return std::pair<size_t, uint8_t>(b, m); }();
+        if (cfi.second == 0) return false;
+        auto D = [](size_t v) { return static_cast<int32_t>(v); };
+        Label checked;
+        // The function, and that it still runs this chunk.
+        a_.mov_load(R11, mem(RSP, static_cast<int32_t>(kPushBytes)));
+        a_.mov(RAX, R11);
+        a_.shr_imm(RAX, 48);
+        a_.cmp32_imm(RAX, static_cast<int32_t>(kTopFunction));
+        a_.jcc(CC_NE, slow);
+        a_.mov_imm64(RCX, 0x0000FFFFFFFFFFFFull);
+        a_.and_(R11, RCX);
+        a_.mov_load(RDX, mem(R11, D(JitObjectLayout::function_executable())));
+        a_.test(RDX, RDX);
+        a_.jcc(CC_E, slow);
+        a_.mov_load(RAX, mem(RDX, D(offsetof(FunctionExecutable, bytecode_chunk))));
+        a_.mov_imm64(RCX, chunk_bits);
+        a_.cmp(RAX, RCX);
+        a_.jcc(CC_NE, slow);
+        // The scope it captured is the outer one.
+        a_.mov_load(R11, mem(R11, D(JitObjectLayout::function_closure_environment())));
+        a_.test(R11, R11);
+        a_.jcc(CC_E, slow);
+        // A function with closures in it: no new.target, no class-field initializer on the context, and the outer scope already marked escaped (mark_escaped).
+        a_.cmp8_mem_imm(mem(RDX, D(offsetof(FunctionExecutable, fast_no_closures))), 0);
+        a_.jcc(CC_NE, checked);
+        a_.mov_load(RAX, mem(RBX, D(offsetof(VM::Frame, ctx))));
+        a_.test8_mem_imm(mem(RAX, D(cfi.first)), cfi.second);
+        a_.jcc(CC_NE, slow);
+        a_.mov_load(RAX, mem(RAX, D(Context::jit_call_offset())));
+        a_.mov_load(RAX, mem(RAX, D(offsetof(CallState, new_target))));
+        a_.mov_imm64(RCX, std::bit_cast<uint64_t>(Value()));
+        a_.cmp(RAX, RCX);
+        a_.jcc(CC_NE, slow);
+        a_.cmp8_mem_imm(mem(R11, D(Environment::jit_escaped_offset())), 0);
+        a_.jcc(CC_E, slow);
+        a_.cmp8_mem_imm(mem(R11, D(Environment::jit_referenced_offset())), 0);
+        a_.jcc(CC_E, slow);
+        a_.bind(checked);
+        a_.mov_store(mem(RSP, 0), R11);
+        a_.mov_imm64(RAX, reinterpret_cast<uint64_t>(g_.tv.live_engines));
+        a_.cmp_mem_imm(mem(RAX, 0), 1);
+        a_.jcc(CC_A, slow);
+        emit_alloc_cell(size, ja, slow, (size + 3) / 4);
+        a_.mov_imm64(R11, image);
+        emit_copy_words(words);
+        a_.mov_load(R11, mem(RSP, 0));
+        a_.mov_store(mem(RAX, D(Environment::jit_outer_offset())), R11);
+        if (size > sizeof(Environment)) {
+            a_.lea(RCX, mem(RAX, D(sizeof(Environment))));
+            a_.mov_store(mem(RAX, D(Environment::jit_ext_offset())), RCX);
+        }
+        // outer->add_inner(): a count that stops at 255.
+        Label sat;
+        a_.movzx8_load(RCX, mem(R11, D(Environment::jit_inner_count_offset())));
+        a_.cmp32_imm(RCX, 255);
+        a_.jcc(CC_E, sat);
+        a_.add32_imm(RCX, 1);
+        a_.mov_store8(mem(R11, D(Environment::jit_inner_count_offset())), RCX);
+        a_.bind(sat);
         return true;
     }
     // An object literal made in place (V8's inline allocation): the template's checks helper_new_literal makes, then a slot from the lane's active block the way
@@ -10528,6 +10677,14 @@ inline void Emitter::emit_node(int32_t id) {
         const Reg fr = use_g(n.a, RAX);
         a_.push(fr);
         a_.push(RCX);
+        Label slow, made;
+        const bool inline_env = emit_inline_env(n.imm, n.imm2, n.aux, slow);
+        if (inline_env) {
+            a_.pop(RCX);
+            a_.pop(RCX);
+            a_.jmp(made);
+            a_.bind(slow);
+        }
         int32_t bytes;
         save_live(bytes, &cur_ls_);
         a_.mov_load(abi::A0, mem(RSP, bytes + kPushBytes));
@@ -10538,6 +10695,7 @@ inline void Emitter::emit_node(int32_t id) {
         a_.pop(RCX);
         a_.test(RAX, RAX);
         a_.jcc(CC_E, dl);
+        if (inline_env) a_.bind(made);
         const Reg d = def_g(id, RAX);
         if (d != RAX) a_.mov(d, RAX);
         commit_g(id, d);
@@ -12893,6 +13051,7 @@ struct CompileQueue {
     std::condition_variable work, done;
     std::deque<CompileJob*> q;
     bool started = false;
+    int running = 0;        // a job the thread has taken and not finished
 };
 inline CompileQueue& compile_queue() { static CompileQueue* q = new CompileQueue; return *q; }      // (never destroyed: the thread waits on it until the process ends)
 inline thread_local std::atomic<int> t_compiles_inflight{0};       // this JS thread's jobs queued or running
@@ -12913,6 +13072,7 @@ inline void* compile_thread_main(void*) {
             Q.work.wait(lk, [&] { return !Q.q.empty(); });
             j = Q.q.front();
             Q.q.pop_front();
+            Q.running = 1;
             j->state.store(1, std::memory_order_relaxed);
         }
         compile_back(*j);
@@ -12922,6 +13082,7 @@ inline void* compile_thread_main(void*) {
             std::atomic<int>* inflight = j->inflight;
             j->state.store(2, std::memory_order_release);      // (the job is the JS thread's from here)
             inflight->fetch_sub(1, std::memory_order_release);
+            Q.running = 0;
         }
         Q.done.notify_all();
     }
@@ -12938,7 +13099,8 @@ inline void compile_quiesce() {
 inline void compile_wait_all_at_exit() {
     CompileQueue& Q = compile_queue();
     std::unique_lock<std::mutex> lk(Q.m);
-    Q.done.wait_for(lk, std::chrono::seconds(5), [&] { return Q.q.empty(); });
+    // (The job the thread is running as well as the queued ones: the build reads the program's chunks and functions, which the exit then takes down.)
+    Q.done.wait_for(lk, std::chrono::seconds(5), [&] { return Q.q.empty() && Q.running == 0; });
 }
 
 inline bool compile_thread_start() {
