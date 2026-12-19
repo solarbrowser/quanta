@@ -773,6 +773,7 @@ void Function::set_super_constructor(Function* super_ctor) {
 
 void Function::set_private_brands(Object* brands) {
     Collector::write_barrier(this);
+    if (brands) any_private_brands_ = true;
     mutable_class_slots().private_brands = brands;
 }
 

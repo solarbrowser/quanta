@@ -1926,6 +1926,7 @@ private:
         std::unique_ptr<ClassSlots> class_slots;
     };
     mutable void* instance_data_ = nullptr;
+    static inline bool any_private_brands_ = false;
     // Every one of these four checks is_native_ itself (not just
     // instance_data_'s null-ness) before casting -- the whole point of a
     // tagged union is that a wrong cast is silent type-confusion, not a
@@ -1993,6 +1994,20 @@ public:
              bool create_prototype = true,
              bool capture_free = false,
              bool context_free = false);
+
+    // The closure most code makes: a plain function expression or declaration with no name of its own to bind, no direct eval
+    // and no private names around it. What instantiate_closure makes of it, from the environment it closes over and the
+    // context's strictness, with no trip through the context's lexical environment. Null when the template is of another
+    // kind (or its name disagrees with the declaration site's), and the caller takes the general path.
+    static Function* make_plain_closure(class Context& ctx, const struct ClosureTemplate& tpl, class Environment* env,
+                                        bool ctx_is_borrowed);
+    // Whether any function has been given private names: until one has, no closure can inherit them from its maker.
+    static bool any_private_brands() { return any_private_brands_; }
+private:
+    struct PlainClosureTag {};
+    Function(PlainClosureTag, ExecutableRef<const FunctionExecutable> executable, class Context* closure_context,
+             class Environment* closure_environment, bool create_prototype);
+public:
 
     Function(const std::string& name,
              std::function<Value(Context&, std::span<const Value>, Value)> native_fn,

@@ -512,6 +512,7 @@ struct Config {
     bool inline_typeof = true;        // QUANTA_OPT_INLINE_TYPEOF=0: typeof in the unit always calls helper_rt_typeof
     bool inline_atom_eq = true;       // QUANTA_OPT_ATOM_EQ=0: string equality in the unit always saves the registers and asks the helper first
     bool spill_cache = true;          // QUANTA_OPT_SPILL_CACHE=0: a spilled value is always read back from its slot
+    bool fresh_env_ext = true;        // QUANTA_OPT_FRESH_ENV_EXT=0: a binding past the inline ones of an environment the unit made is tested like any other
     bool hoist_fields = true;         // QUANTA_OPT_HOIST_FIELDS=0: a named slot read stays in its loop
     bool poly_facts = true;           // QUANTA_OPT_POLY_FACTS=0: the inlined body of a polymorphic call checks its receiver's shape again
     bool warm_inlined = true;         // QUANTA_OPT_WARM_INLINED=0: an inlined callee's cold block that was entered stops the call being inlined (as before)
@@ -697,6 +698,7 @@ inline void config_init() {
         if (const char* e = std::getenv("QUANTA_OPT_SPILL_CACHE")) c.spill_cache = e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_ATOM_EQ")) c.inline_atom_eq = e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_INLINE_TYPEOF")) c.inline_typeof = e[0] != '0';
+        if (const char* e = std::getenv("QUANTA_OPT_FRESH_ENV_EXT")) c.fresh_env_ext = e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_POLY_FALLBACK")) c.poly_fallback = e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_TINY")) c.tiny_insns = static_cast<uint32_t>(std::atoi(e));
         if (const char* e = std::getenv("QUANTA_OPT_VARS")) c.inline_vars = static_cast<uint32_t>(std::atoi(e));
@@ -7012,6 +7014,17 @@ inline QUANTA_JIT_ABI uint64_t helper_rt_getnamed(VM::Frame* f, uint64_t recv, u
     // What the interpreter's read handler answers from the site's cache before it asks the general path.
     const Value rv = std::bit_cast<Value>(recv);
     if (d->is_length && rv.is_string()) return std::bit_cast<uint64_t>(Value(static_cast<double>(rv.as_string()->utf16_length())));
+    // An array's length (what get_named answers first, and what the site learns there: a unit built before it had learned it reads it here).
+    if (d->is_length && rv.is_object()) {
+        Object* o = rv.as_object();
+        if (o->get_type() == Object::ObjectType::Array && o->has_only_dense_elements()) {
+            if (const FeedbackBody* fb = d->slot->peek(); !fb || !fb->array_length) d->slot->ensure().array_length = true;
+            return std::bit_cast<uint64_t>(Value(static_cast<double>(o->element_count())));
+        }
+        // Any other array (one with holes, `new Array(n)`): the length in its header, unless defineProperty gave it a descriptor (Object::get_length).
+        if (o->get_type() == Object::ObjectType::Array && !o->has_any_descriptor_override())
+            return std::bit_cast<uint64_t>(Value(static_cast<double>(o->get_length())));
+    }
     // A method read from String.prototype, from what the site has learned (the interpreter's read handler asks this first too).
     if (rv.is_string()) {
         if (const FeedbackBody* fb = d->slot->peek(); fb && fb->prim_valid() && !fb->prim_is_getter() && fb->prim_desc_epoch() == Object::descriptor_epoch() &&
@@ -7460,6 +7473,7 @@ inline QUANTA_JIT_ABI uint64_t helper_new_call_env(uint64_t fn_bits, VM::Frame* 
 inline QUANTA_JIT_ABI uint64_t helper_new_closure(VM::Frame* f, uint64_t env_bits, uint64_t this_bits, const ClosureTemplate* tpl) noexcept {
     Context& ctx = *f->ctx;
     Environment* env = reinterpret_cast<Environment*>(env_bits);
+    if (Function* fn = Function::make_plain_closure(ctx, *tpl, env, true)) return std::bit_cast<uint64_t>(Value(fn));
     Environment* saved_lex = ctx.get_lexical_environment();
     Environment* saved_var = ctx.get_variable_environment();
     const Value saved_this = ctx.get_this_value();
@@ -7505,6 +7519,11 @@ inline QUANTA_JIT_ABI uint64_t helper_frame_op(VM::Frame* f, uint64_t op_bits, u
             } else env->create_binding_interned(keys[i], Value(), true);
         }
         return 1;
+    }
+    if (op == Op::CreateClosure) {
+        Environment* env = f->call_info ? frame_lexical_env(*f) : ctx.get_lexical_environment();
+        if (Function* fn = Function::make_plain_closure(ctx, (*chunk.closures)[idx], env, f->call_info != nullptr))
+            return std::bit_cast<uint64_t>(Value(fn));
     }
     Value r;
     try {
@@ -8044,88 +8063,25 @@ private:
     }
     Label& deopt_label(int32_t state);
     void stress_guard(int32_t state);
-    // A cell of `size` bytes from the lane's active block, the way HeapBlock::try_allocate picks one, and the bytes accounted the way allocate_in_lane does: RAX holds it.
-    // Anything that says no (a collection is due, no active block, the block is full) goes to `slow` before anything is written. Uses RCX, RDX and R11.
-    // `acct`: what the cell is charged toward the collector's budget, when not its size (an environment is charged a quarter, as allocate_in_lane does).
+    // A cell of the lane `ja` names, taken from its allocation buffer (Heap::Lab): the buffer's top moved past it, when that stays within its limit. The block and the
+    // budget learn of it when the buffer is closed. Anything else (the buffer used up, or none open) goes to `slow`. RAX: the cell. Uses RCX and RDX.
     void emit_alloc_cell(size_t size, const Heap::JitAlloc& ja, Label& slow, size_t acct = 0) {
+        (void)size;
+        (void)acct;
         auto D = [](size_t v) { return static_cast<int32_t>(v); };
-        // A collection is due: the helper asks for it.
-        a_.mov_imm64(RAX, reinterpret_cast<uint64_t>(ja.bytes_since_gc));
-        a_.mov_load(RAX, mem(RAX, 0));
-        a_.add_imm(RAX, D(acct ? acct : size));
-        a_.mov_imm64(RCX, reinterpret_cast<uint64_t>(ja.gc_budget));
-        a_.cmp_load(RAX, mem(RCX, 0));
-        a_.jcc(CC_AE, slow);
-        // The lane's active block.
         a_.mov_imm64(RDX, reinterpret_cast<uint64_t>(ja.active));
         a_.mov_load(RDX, mem(RDX, 0));
         a_.test(RDX, RDX);
         a_.jcc(CC_E, slow);
-        a_.mov_load(RDX, mem(RDX, D(ja.active_block_offset)));
-        a_.test(RDX, RDX);
-        a_.jcc(CC_E, slow);
-        const int32_t alloc_w = D(HeapBlock::jit_alloc_word_offset());
-        static_assert(HeapBlock::jit_bits_stride() == 16, "a bitmap word pair is 16 bytes");
-        Label bump, scan, found, take;
-        a_.cmp32_mem_imm(mem(RDX, D(HeapBlock::jit_free_count_offset())), 0);
-        a_.jcc(CC_E, bump);
-        a_.cmp8_mem_imm(mem(RDX, D(HeapBlock::jit_no_reuse_offset())), 0);
-        a_.jcc(CC_NE, bump);
-        // A freed slot: the first word from scan_word with a clear bit (free_count says there is one below the bump cursor).
-        a_.mov_load32(RAX, mem(RDX, D(HeapBlock::jit_scan_word_offset())));
-        a_.bind(scan);
-        a_.mov(RCX, RAX);
-        a_.shl_imm(RCX, 4);
-        a_.mov_load(R11, mem_idx(RDX, RCX, 1, alloc_w));
-        a_.cmp_imm(R11, -1);
-        a_.jcc(CC_NE, found);
-        a_.add32_imm(RAX, 1);
-        a_.jmp(scan);
-        a_.bind(found);
-        a_.mov_store32(mem(RDX, D(HeapBlock::jit_scan_word_offset())), RAX);
-        a_.sub32_mem_imm(mem(RDX, D(HeapBlock::jit_free_count_offset())), 1);
-        a_.not64(R11);
-        a_.bsf(R11, R11);
-        a_.shl32_imm(RAX, 6);
-        a_.add32(RAX, R11);
-        a_.jmp(take);
-        // A slot at the bump cursor.
-        a_.bind(bump);
-        a_.mov_load32(RAX, mem(RDX, D(HeapBlock::jit_bump_cursor_offset())));
-        a_.cmp32_load(RAX, mem(RDX, D(HeapBlock::jit_capacity_offset())));
-        a_.jcc(CC_AE, slow);
-        a_.lea(RCX, mem(RAX, 1));
-        a_.mov_store32(mem(RDX, D(HeapBlock::jit_bump_cursor_offset())), RCX);
-        a_.mov(RCX, RAX);
-        a_.shr_imm(RCX, 6);
-        a_.shl_imm(RCX, 4);
-        a_.mov(R11, RAX);
-        a_.and_imm(R11, 63);
-        // RAX: the slot, RCX: its bitmap word pair's offset, R11: its bit there.
-        a_.bind(take);
-#ifdef QUANTA_JIT_ARCH_A64
-        a_.bts_store(mem_idx(RDX, RCX, 1, alloc_w), R11);
-#else
-        // bts with a memory operand and a register bit index is microcoded (it may address past the word): the word is set in a register instead.
-        a_.push(RAX);
-        a_.mov_load(RAX, mem_idx(RDX, RCX, 1, alloc_w));
-        a_.bts_rr(RAX, R11);
-        a_.mov_store(mem_idx(RDX, RCX, 1, alloc_w), RAX);
-        a_.pop(RAX);
-#endif
-        a_.mov_load32(RCX, mem(RDX, D(HeapBlock::jit_cell_size_offset())));
-        a_.imul32(RAX, RCX);
-        a_.lea(RAX, mem_idx(RDX, RAX, 1, D(HeapBlock::kHeaderSize)));
+        a_.mov_load(RAX, mem(RDX, D(ja.lab_offset + Heap::jit_lab_top_offset())));
+        a_.lea(RCX, mem(RAX, D(ja.cell_size)));
+        a_.cmp_load(RCX, mem(RDX, D(ja.lab_offset + Heap::jit_lab_limit_offset())));
+        a_.jcc(CC_A, slow);
+        a_.mov_store(mem(RDX, D(ja.lab_offset + Heap::jit_lab_top_offset())), RCX);
 #ifndef QUANTA_JIT_ARCH_A64
         // The cells after this one are the next ones handed out: their lines are asked for now, so the stores that fill them do not wait on memory.
         if (config().alloc_prefetch) a_.prefetcht0(mem(RAX, 256));
 #endif
-        // Accounted as allocate_in_lane does (the budget test above said no collection is due). One counter: the bytes since the last major are
-        // what was folded in when this one was last reset and what it holds now (Heap::bytes_since_major).
-        a_.mov_imm64(RCX, reinterpret_cast<uint64_t>(ja.bytes_since_gc));
-        a_.mov_load(R11, mem(RCX, 0));
-        a_.add_imm(R11, D(acct ? acct : size));
-        a_.mov_store(mem(RCX, 0), R11);
     }
     // `words` words from the address in R11 to the cell in RAX. Uses RCX and RDX (XMM15 on x86-64).
     void emit_copy_words(size_t words) {
@@ -11398,7 +11354,10 @@ inline void Emitter::emit_node(int32_t id) {
         // An environment this unit made (K::NewEnv, seeded by its chunk's plan) holds the plan's binding in this entry for good: seeded bindings are never deleted
         // and entries never move, and a parameter's or a var's binding is initialized and mutable from the start. Its key, and those flags, need no test.
         bool known_key = false, known_init = false, known_mut = false;
-        if (from_fn && env_operand && config().fresh_env && ((n.aux >> 8) & 0xFF) == 0 && slot_index < JitEnvLayout::kInlineSlots) {
+        // (The same holds of an entry in the array behind the inline ones: an environment made from the plan has that array sized to the plan, and when it grows
+        // later the entries keep their places in the new one. Its pointer is read as ever; its capacity, the key and the flags need no test.)
+        if (from_fn && env_operand && config().fresh_env && ((n.aux >> 8) & 0xFF) == 0 &&
+            (slot_index < JitEnvLayout::kInlineSlots || config().fresh_env_ext)) {
             const int32_t en = store ? n.b : n.a;
             const Node& E = g_.n[en];
             if (E.op == K::NewEnv && E.imm) {
@@ -11418,10 +11377,12 @@ inline void Emitter::emit_node(int32_t id) {
             disp = static_cast<int32_t>(JitEnvLayout::entry(slot_index));
         } else {
             const uint32_t e = slot_index - JitEnvLayout::kInlineSlots;
-            a_.mov_load32(RCX, mem(RAX, static_cast<int32_t>(JitEnvLayout::ext_capacity())));
-            a_.and32_imm(RCX, 0xFFFF);
-            a_.cmp32_imm(RCX, static_cast<int32_t>(e));
-            a_.jcc(CC_BE, slow);
+            if (!known_key) {
+                a_.mov_load32(RCX, mem(RAX, static_cast<int32_t>(JitEnvLayout::ext_capacity())));
+                a_.and32_imm(RCX, 0xFFFF);
+                a_.cmp32_imm(RCX, static_cast<int32_t>(e));
+                a_.jcc(CC_BE, slow);
+            }
             a_.mov_load(RCX, mem(RAX, static_cast<int32_t>(JitEnvLayout::ext())));
             base = RCX;
             disp = static_cast<int32_t>(e * JitEnvLayout::kEntrySize);

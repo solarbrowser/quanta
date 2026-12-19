@@ -64,7 +64,24 @@ public:
         const size_t* gc_budget = nullptr;
         size_t* bytes_since_major = nullptr;
         size_t active_block_offset = 0;     // of the lane's active block pointer, in a Heap
+        size_t lab_offset = 0;              // of the lane's allocation buffer (Lab), in a Heap
+        uint32_t cell_size = 0;             // what the buffer's top moves by for each cell
     };
+    // A lane's allocation buffer: a run of free slots of one block, carved out by refill_lab and handed out by moving `top` up to `limit` (V8's linear
+    // allocation area). The block learns of the cells taken from it when the buffer is closed (close_lab): every collection closes them all first, and so does
+    // anything else that reads a block's allocation state. Empty (all null) when closed, so that the test top + size <= limit fails.
+    struct Lab {
+        char* top = nullptr;
+        char* limit = nullptr;
+        char* start = nullptr;
+        HeapBlock* block = nullptr;
+    };
+    static constexpr size_t jit_lab_top_offset() { return offsetof(Lab, top); }
+    static constexpr size_t jit_lab_limit_offset() { return offsetof(Lab, limit); }
+    // Every buffer of every heap of this thread closed: what a collection does before it looks at a block.
+    static void close_all_labs();
+    // The buffer open on `block`, if one is, closed.
+    void close_lab_of(HeapBlock* block);
     static bool jit_pure_alloc(size_t size, CellKind kind, JitAlloc& out);
     // The same for code made on another thread than the one it allocates on: `base` holds the allocating thread's words (jit_alloc_base, taken on that thread).
     static void jit_alloc_base(JitAlloc& out);
@@ -322,7 +339,9 @@ private:
 
     static size_t size_class_index(size_t size);
     HeapBlock* fresh_block(CellKind kind, HeapSegment segment, size_t cls, bool pure);
-    void* allocate_in_lane_slow(CellKind kind, HeapSegment segment, size_t cls, size_t lane, bool pure);
+    void* refill_lab(CellKind kind, HeapSegment segment, size_t cls, size_t lane, bool pure);
+    void close_lab(Lab& l, CellKind kind);
+    void close_labs();
     void* allocate_large(size_t size, CellKind kind);
     static void free_large(void* p);
 
@@ -341,6 +360,7 @@ private:
     // Two lanes of classes: [0, kNumSizeClasses) for ordinary cells, [kNumSizeClasses, kLanes) for the blocks of pure cells.
     static constexpr size_t kLanes = kNumSizeClasses * 2;
     HeapBlock* active_block_[kNumCellKinds][kLanes] = {};
+    Lab labs_[kNumCellKinds][kLanes] = {};
     HeapBlock* all_blocks_[kNumCellKinds][kLanes] = {};
     // See collect_dead_cells: the blocks a minor sweep has any reason to look at.
     std::vector<HeapBlock*> dirty_blocks_;

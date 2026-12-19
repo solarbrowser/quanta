@@ -6,6 +6,7 @@
  */
 
 #include "quanta/core/gc/HeapBlock.h"
+#include "quanta/core/gc/Heap.h"
 #include <cassert>
 #include <cstring>
 
@@ -36,6 +37,7 @@ HeapBlock* HeapBlock::init(void* region, Heap* heap, CellKind kind,
     h.no_reuse = false;
     h.pure_origin = false;
     h.impure = false;
+    h.lab_open = false;
     std::memset(h.bm, 0, sizeof(h.bm));
     std::memset(h.remembered_bitmap, 0, sizeof(h.remembered_bitmap));
     std::memset(h.impure_bitmap, 0, sizeof(h.impure_bitmap));
@@ -76,6 +78,48 @@ void* HeapBlock::try_allocate() {
     // The cells after this one are the next ones handed out: their lines are asked for now, so the stores that fill them do not wait on memory.
     __builtin_prefetch(p + 256, 1, 3);
     return p;
+}
+
+void HeapBlock::close_open_lab() {
+    if (h_.lab_open) h_.heap->close_lab_of(this);
+}
+
+bool HeapBlock::carve_run(uint32_t max, uint32_t& s, uint32_t& e) {
+    if (max == 0) max = 1;
+    if (h_.free_count && !h_.no_reuse) {
+        uint32_t w = h_.scan_word;
+        uint64_t free_bits;
+        while (!(free_bits = ~h_.bm[w].alloc)) w++;
+        h_.scan_word = w;
+        s = w * 64 + static_cast<uint32_t>(__builtin_ctzll(free_bits));
+        // The run goes on while the slots are free: below the bump cursor by their bits, and from it, to the end of the block.
+        uint32_t end = s + 1;
+        const uint32_t cap = s + max < h_.capacity ? s + max : h_.capacity;
+        while (end < cap && end < h_.bump_cursor && !((h_.bm[end / 64].alloc >> (end % 64)) & 1)) end++;
+        if (end == h_.bump_cursor) end = cap;
+        e = end;
+        return true;
+    }
+    if (h_.bump_cursor < h_.capacity) {
+        s = h_.bump_cursor;
+        e = s + max < h_.capacity ? s + max : h_.capacity;
+        return true;
+    }
+    return false;
+}
+
+void HeapBlock::commit_run(uint32_t s, uint32_t e) {
+    if (s >= e) return;
+    for (uint32_t i = s; i < e;) {
+        const uint32_t w = i / 64, b = i % 64;
+        const uint32_t n = (e - i) < (64 - b) ? (e - i) : (64 - b);
+        const uint64_t bits = (n == 64 ? ~0ULL : ((1ULL << n) - 1)) << b;
+        h_.bm[w].alloc |= bits;
+        i += n;
+    }
+    const uint32_t old_bump = h_.bump_cursor;
+    if (s < old_bump) h_.free_count -= (e < old_bump ? e : old_bump) - s;
+    if (e > old_bump) h_.bump_cursor = e;
 }
 
 void HeapBlock::free_cell(void* p) {
@@ -129,6 +173,7 @@ bool HeapBlock::is_allocated(const void* p) const {
 }
 
 void* HeapBlock::cell_containing(const void* p) {
+    if (__builtin_expect(h_.lab_open, 0)) close_open_lab();
     size_t idx = slot_index(p);
     if (idx == SIZE_MAX) return nullptr;
     if (!((h_.bm[idx / 64].alloc >> (idx % 64)) & 1)) return nullptr;

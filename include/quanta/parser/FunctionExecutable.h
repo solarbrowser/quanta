@@ -740,6 +740,8 @@ struct ClosureTemplate {
     // that Context, and a function with no file of its own reads the file it was
     // running from it (CallStackFrame::file).
     bool needs_own_context() const;
+    // Function::make_plain_closure's own answer to whether this is its kind: 0 not yet asked, 1 it is, 2 it is not.
+    mutable uint8_t plain_closure_state = 0;
 };
 
 }

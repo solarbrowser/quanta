@@ -1126,12 +1126,16 @@ public:
     [[gnu::always_inline]] GcEntryScope() {
         if (g_gc_entry.depth++ != 0) return;
         if (Collector::quiesce_hook_) Collector::quiesce_hook_();
+        // A collection reads the blocks' bitmaps: the cells the allocation buffers handed out are written there first.
+        Heap::close_all_labs();
         g_gc_entry.sp = reinterpret_cast<const char*>(this);
         g_gc_entry.deepest = g_gc_entry.sp;
         capture_entry_registers(g_gc_entry);
     }
     [[gnu::always_inline]] ~GcEntryScope() {
         if (--g_gc_entry.depth != 0) return;
+        // (A buffer opened by what the collection itself allocated is not left over a block it has just rearranged.)
+        Heap::close_all_labs();
         const char* entry = g_gc_entry.sp;
         const bool scanned = g_gc_entry.deepest != entry;
         g_gc_entry.sp = g_gc_entry.deepest = nullptr;

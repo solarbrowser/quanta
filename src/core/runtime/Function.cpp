@@ -274,6 +274,59 @@ Function::Function(const std::string& name,
     }
 }
 
+Function* Function::make_plain_closure(Context& ctx, const ClosureTemplate& tpl, Environment* env,
+                                       bool ctx_is_borrowed) {
+    if (tpl.plain_closure_state != 1) {
+        if (tpl.plain_closure_state == 2) return nullptr;
+        // QUANTA_PLAIN_CLOSURE=0: every closure is made by instantiate_closure.
+        static const bool enabled = [] { const char* e = std::getenv("QUANTA_PLAIN_CLOSURE"); return !e || e[0] != '0'; }();
+        if (!enabled) { tpl.plain_closure_state = 2; return nullptr; }
+        const bool plain = tpl.executable && !tpl.is_async && !tpl.is_generator && !tpl.is_arrow &&
+                           !tpl.needs_self_binding && !tpl.has_direct_eval && !tpl.is_class_element &&
+                           (tpl.form == ClosureTemplate::Form::FunctionExpr ||
+                            tpl.form == ClosureTemplate::Form::Declaration);
+        tpl.plain_closure_state = plain ? 1 : 2;
+        if (!plain) return nullptr;
+    }
+    // (What instantiate_closure leaves to the general path: the private names a closure takes from its maker, and the
+    // flag a function expression in a parameter default carries.)
+    if (any_private_brands_ || !env) return nullptr;
+    if (tpl.form == ClosureTemplate::Form::FunctionExpr && ctx.is_in_param_eval()) return nullptr;
+    FunctionExecutable* exe = tpl.executable.get();
+    // The name: assign_decl_site_name's two cases that keep no per-instance override.
+    bool name_empty = tpl.name.empty();
+    if (!name_empty) {
+        if (exe->name.empty()) exe->name = tpl.name;
+        else if (exe->name != tpl.name) return nullptr;
+    }
+    if (exe->outer_scope_chain != tpl.outer_scope_chain) exe->outer_scope_chain = tpl.outer_scope_chain;
+    exe->needs_self_binding = false;
+    exe->declared_length = tpl.declared_length;
+    const bool context_free = tpl.capture_free || (ctx_is_borrowed && !tpl.needs_own_context());
+    Context* cc = capture_closure_context(&ctx, context_free);
+    Environment* ce = env;
+    if (tpl.capture_free) {
+        while (ce->get_outer()) ce = ce->get_outer();
+    }
+    ce->mark_referenced();
+    Function* fn = new Function(PlainClosureTag{}, ExecutableRef<const FunctionExecutable>(tpl.executable), cc, ce,
+                                !tpl.is_method_shorthand);
+    fn->name_is_empty_ = name_empty;
+    if (tpl.needs_outer_env) ce->mark_escaped();
+    if (ctx.is_strict_mode() || tpl.body_is_strict) fn->is_strict_ = true;
+    return fn;
+}
+
+Function::Function(PlainClosureTag, ExecutableRef<const FunctionExecutable> executable, Context* closure_context,
+                   Environment* closure_environment, bool create_prototype)
+    : Object(ObjectType::Function), executable_(std::move(executable)), closure_context_(closure_context),
+      closure_environment_(closure_environment), prototype_(nullptr), is_native_(false),
+      is_constructor_(create_prototype), is_arrow_(false), is_class_constructor_(false), is_strict_(false),
+      is_param_default_(false) {
+    prototype_pending_ = create_prototype;
+    if (Object* func_proto = ObjectFactory::get_function_prototype()) initialize_prototype_of_new(func_proto);
+}
+
 Function::Function(const std::string& name,
                    std::function<Value(Context&, std::span<const Value>, Value)> native_fn,
                    bool create_prototype)

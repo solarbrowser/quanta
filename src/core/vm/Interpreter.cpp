@@ -6973,6 +6973,12 @@ QUANTA_HANDLER Value h_gen_CreateClosure(HANDLER_PARAMS) {
                 {
                 uint16_t idx = read_u16(code, pc);
                 pc += 2;
+                if (Function* fn = Function::make_plain_closure(
+                        ctx, (*chunk.closures)[idx], f.call_info ? frame_lexical_env(f) : ctx.get_lexical_environment(),
+                        f.call_info != nullptr)) {
+                    acc = Value(fn);
+                    break;
+                }
                 // instantiate_closure (language.cpp) reads ctx.get_lexical_
                 // environment() ambiently -- both directly (needs_self_binding)
                 // and indirectly (Function's own constructor captures
@@ -7058,7 +7064,11 @@ QUANTA_HANDLER Value h_CreateClosureWide(HANDLER_PARAMS) {
     instr_pc = pc;
     uint32_t idx = read_u32(code, pc + 1);
     pc += 5;
-    if (f.call_info) {
+    if (Function* fn = Function::make_plain_closure(
+            ctx, (*chunk.closures)[idx], f.call_info ? frame_lexical_env(f) : ctx.get_lexical_environment(),
+            f.call_info != nullptr)) {
+        acc = Value(fn);
+    } else if (f.call_info) {
         Environment* saved_lex = ctx.get_lexical_environment();
         Environment* saved_var = ctx.get_variable_environment();
         // See h_gen_CreateClosure's identical rationale.
