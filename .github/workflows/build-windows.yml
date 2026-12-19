@@ -33,6 +33,13 @@ jobs:
         shell: cmd
         run: build-windows.bat
 
+      - name: Show the build's error log
+        if: failure()
+        shell: pwsh
+        run: |
+          if (Test-Path build\_lasterr.log) { Get-Content build\_lasterr.log -Tail 200 }
+          if (Test-Path build\errors.log) { Get-Content build\errors.log -Tail 200 }
+
       - name: Smoke test
         shell: cmd
         run: |
