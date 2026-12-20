@@ -501,6 +501,7 @@ struct Config {
     bool inline_truthy_str = true;     // QUANTA_OPT_TRUTHY_STR=0: a string's truth is the helper's
     bool native_specials = true;       // QUANTA_OPT_NATIVE_SPECIALS=0: fromCharCode, String indexOf and isNaN always call the native
     bool unwrap_bound_call = true;     // QUANTA_OPT_UNWRAP_BOUND_CALL=0: a bound Function.prototype.call is called as the native
+    bool keyed_more = true;            // QUANTA_OPT_KEYED_MORE=0: a keyed read of a string's length or method, a typed array's length or a function's own property is the slow path's
     bool inline_pushpop = true;        // QUANTA_OPT_PUSHPOP=0: a.push(x) and a.pop() always call the helper
     bool inline_array_const = true;    // QUANTA_OPT_ARRAY_CONST=0: an array literal of constants always calls helper_new_array_const
     bool isfn_consts = true;           // QUANTA_OPT_ISFN_CONSTS=0: the callee test of a method read by receiver shape always looks at the function
@@ -704,6 +705,7 @@ inline void config_init() {
         if (const char* e = std::getenv("QUANTA_OPT_TRUTHY_STR")) c.inline_truthy_str = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_NATIVE_SPECIALS")) c.native_specials = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_UNWRAP_BOUND_CALL")) c.unwrap_bound_call = std::atoi(e) != 0;
+        if (const char* e = std::getenv("QUANTA_OPT_KEYED_MORE")) c.keyed_more = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_PUSHPOP")) c.inline_pushpop = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_ARRAY_CONST")) c.inline_array_const = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_ISFN_CONSTS")) c.isfn_consts = std::atoi(e) != 0;
@@ -7689,6 +7691,27 @@ inline QUANTA_JIT_ABI uint64_t helper_rt_getkeyed(VM::Frame* f, uint64_t recv_bi
         Object* obj = recv.is_function() ? static_cast<Object*>(recv.as_function()) : recv.as_object();
         const String* ks = key.as_string();
         const std::string& name = ks->str();
+        // A typed array's `length` while the prototype's getter is the original (get_named's own case), and a function's own data property that the
+        // site's GetNamed cache for the key has learned (`String["fromCharCode"]`): what get_keyed would answer, without the runtime wrapper.
+        if (config().keyed_more) {
+            if (obj->get_type() == Object::ObjectType::TypedArray && name.size() == 6 && name == "length" && typed_length_ok(obj))
+                return std::bit_cast<uint64_t>(Value(static_cast<double>(static_cast<TypedArrayBase*>(obj)->length())));
+            if (obj->get_type() == Object::ObjectType::Function && !obj->has_any_descriptor_override() && obj->get_shape() && d->kf &&
+                !d->kf->named_reads.empty() && d->owner && (d->owner != f->owner || f->feedback_rooted) && function_proto_read_cacheable(name)) {
+                for (const auto& r : d->kf->named_reads) {
+                    if (r->key != name) continue;
+                    const FeedbackBody* nb = r->slot.peek();
+                    if (!nb || nb->mega) break;
+                    for (uint8_t i = 0; i < nb->count; i++) {
+                        if (nb->entries[i].shape() != obj->get_shape()) continue;
+                        if (!nb->entries[i].is_accessor)
+                            if (const Value* slot = obj->get_shape_slot_unchecked(nb->entries[i].slot_index)) return std::bit_cast<uint64_t>(*slot);
+                        break;
+                    }
+                    break;
+                }
+            }
+        }
         if (d->kf && !d->kf->mega && shape_fast_path_ok(obj->get_type()) && !obj->has_descriptor_override(name))
             if (KeyedFeedback::Entry* e = find_keyed_entry_hashed(d->kf, obj->get_shape(), name, ks->hash()))
                 if (const Value* slot = obj->get_shape_slot_unchecked(e->slot_index)) {
@@ -7727,6 +7750,20 @@ inline QUANTA_JIT_ABI uint64_t helper_rt_getkeyed(VM::Frame* f, uint64_t recv_bi
                     if (const Value* slot = pe.holder->get_shape_slot_unchecked(pe.slot_index)) return std::bit_cast<uint64_t>(*slot);
                     break;
                 }
+                break;
+            }
+        }
+    } else if (key.is_string() && recv.is_string() && config().keyed_more) {
+        // A string's `length`, and a method of String.prototype the site's GetNamed cache for the key holds (get_primitive_named's own cache).
+        const std::string& name = key.as_string()->str();
+        if (name.size() == 6 && name == "length") return std::bit_cast<uint64_t>(Value(static_cast<double>(recv.as_string()->utf16_length())));
+        if (d->kf && !d->kf->named_reads.empty() && d->owner && (d->owner != f->owner || f->feedback_rooted)) {
+            for (const auto& r : d->kf->named_reads) {
+                if (r->key != name) continue;
+                const FeedbackBody* nb = r->slot.peek();
+                if (nb && nb->prim_valid() && !nb->prim_is_getter() && nb->prim_proto() == Context::primitive_prototype(Context::PrimitiveKind::String) &&
+                    nb->prim_desc_epoch() == Object::descriptor_epoch())
+                    return std::bit_cast<uint64_t>(nb->prim_value());
                 break;
             }
         }

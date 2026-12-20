@@ -4832,6 +4832,13 @@ namespace jit { void forget_code_ways(const BytecodeChunk* chunk) noexcept; }
 #ifdef QUANTA_JIT_PLATFORM_OK
     if (!chunk.uses_lookup_cache) jit::forget_code_ways(&chunk);
 #endif
+    // The call stub took the chunk's own cache from what it read when it was filled: it reads the closure's from now on, or every captured name a
+    // closure's unit reads would be refused here, and looked up again, at every read.
+    if (!chunk.uses_lookup_cache && chunk.direct) {
+        auto& d = const_cast<BytecodeChunk::DirectCall&>(*chunk.direct);
+        d.uses_lookup = true;
+        d.uses_caches = true;
+    }
     chunk.uses_lookup_cache = true;
     return true;
 }
@@ -5553,7 +5560,14 @@ bool refill_binding_entry(Frame& f, uint32_t idx) {
         Value* slot = env->stable_binding_slot_interned(key, bound, writable);
         if (!bound) continue;
         if (!slot || !beyond_frame || (env == f.entry_env && !entry_env_cacheable(f)) || env->is_per_call_scope()) return false;
-        if (shared_slot_refused(chunk, f.lookup_cache_data)) return false;
+        if (shared_slot_refused(chunk, f.lookup_cache_data)) {
+            // A frame that was given the chunk's own cache before the chunk turned to a cache per closure (a call that was set up from what it read
+            // earlier): it takes its closure's from here on, or this lookup is refused and made again at every read.
+            if (!f.owner || f.owner->get_executable().get() == nullptr || f.owner->get_executable()->bytecode_chunk.get() != &chunk) return false;
+            PrivateFeedback* unused_private = nullptr;
+            inline_instance_caches(chunk, f.owner, f.lookup_cache_data, unused_private);
+            if (f.lookup_cache_data == chunk.lookup_cache.data()) return false;
+        }
         env->mark_referenced();
         f.lookup_cache_data[idx] = BytecodeChunk::LookupCacheEntry::make_slot(env, slot, writable, Environment::binding_shadow_epoch());
         return true;
