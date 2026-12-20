@@ -534,6 +534,7 @@ struct Config {
     bool env_layout = true;           // QUANTA_OPT_ENV_LAYOUT=0: an enclosing scope's entry is tested for its key at every read and write
     bool fn_env_nodes = true;         // QUANTA_OPT_FN_ENV_NODES=0: an inlined callee with no scope of its own finds its function's scope inside each read and write
     bool fresh_literal_barrier = true; // QUANTA_OPT_FRESH_LITERAL_BARRIER=0: the elements written into an array literal the unit just made filter through the barrier
+    bool env_seen = true;             // QUANTA_OPT_ENV_SEEN=0: a scope made in place is not put in the barrier filter's table (the filter finds it unmarked at its first store)
     bool inline_closure = true;       // QUANTA_OPT_INLINE_CLOSURE=0: every closure an inlined callee makes comes from helper_new_closure
     bool dense_prefix = true;         // QUANTA_OPT_DENSE_PREFIX=0: an array with a tail of holes goes through the runtime for each store into it (as before)
     uint32_t new_array_room = 4096;   // QUANTA_OPT_NEW_ARRAY_ROOM: `new Array(n)` up to this n gets its room at once
@@ -743,6 +744,7 @@ inline void config_init() {
         if (const char* e = std::getenv("QUANTA_OPT_PROTO_BY_SHAPE")) c.proto_by_shape = e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_DENSE_PREFIX")) c.dense_prefix = e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_INLINE_CLOSURE")) c.inline_closure = e[0] != '0';
+        if (const char* e = std::getenv("QUANTA_OPT_ENV_SEEN")) c.env_seen = e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_FRESH_LITERAL_BARRIER")) c.fresh_literal_barrier = e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_NEW_ARRAY_ROOM")) c.new_array_room = static_cast<uint32_t>(std::atoi(e));
         if (const char* e = std::getenv("QUANTA_OPT_ENV_CHAINS")) c.env_chains = e[0] != '0';
@@ -8712,6 +8714,21 @@ private:
         a_.add32_imm(RCX, 1);
         a_.mov_store8(mem(R11, D(Environment::jit_inner_count_offset())), RCX);
         a_.bind(sat);
+        // The new scope is young: the barrier filter's table is told so now (what the filter itself would put there at the first store into it, after
+        // working out from the mark bits that the scope is unmarked), so the stores made into it from other units find it at the filter's first test.
+        // Not while a major cycle is open: nothing goes into the table then. A minor collection empties the table, and a survivor is marked.
+        if (config().env_seen) {
+            Label& open = new_label();
+            a_.mov_imm64(R11, reinterpret_cast<uint64_t>(Collector::majors_open_addr()));
+            a_.cmp32_mem_imm(mem(R11), 0);
+            a_.jcc(CC_NE, open);
+            a_.mov(RCX, RAX);
+            a_.shr_imm(RCX, 4);
+            a_.and_imm(RCX, static_cast<int32_t>(Collector::kBarrierSeen - 1));
+            a_.mov_imm64(R11, reinterpret_cast<uint64_t>(Collector::barrier_seen_addr()));
+            a_.mov_store(mem_idx(R11, RCX, 8, 0), RAX);
+            a_.bind(open);
+        }
         return true;
     }
     // A closure made in place (V8's inline FastNewClosure): what Function::make_plain_closure makes, copied from the template's image of the first one it made
@@ -11474,16 +11491,14 @@ inline void Emitter::emit_node(int32_t id) {
                 a_.cmp32_mem_imm(mem(RAX, static_cast<int32_t>(offsetof(JitCallIC, any))), 0);
                 a_.jcc(CC_E, generic);
                 Label* hit[JitCallIC::kWays];
-                for (int w = 1; w < JitCallIC::kWays; w++) {
-                    hit[w] = &new_label();
-                    a_.cmp_load(abi::A1, mem(RAX, static_cast<int32_t>(offsetof(JitCallIC, fn_bits) + 8 * w)));
-                    a_.jcc(CC_E, *hit[w]);
-                }
-                // The code ways: a function (the tag), its executable against each.
+                // The code ways first: a site that misses its first way is mostly one that is handed a new closure of the same code at each call (a
+                // Scheme-style loop made and called in place), which none of the function ways can hold; a function a function way holds is found by its code
+                // way as well when it has one (the same entry for every closure of the code).
                 Label* chit[JitCallIC::kCodeWays];
+                Label& fn_ways = new_label();
                 if (config().code_ways) {
                     a_.cmp32_mem_imm(mem(RAX, static_cast<int32_t>(offsetof(JitCallIC, code_any))), 0);
-                    a_.jcc(CC_E, generic);
+                    a_.jcc(CC_E, fn_ways);
                     a_.mov(R11, abi::A1);
                     a_.shr_imm(R11, 48);
                     a_.cmp32_imm(R11, 0x7FF9);
@@ -11497,6 +11512,12 @@ inline void Emitter::emit_node(int32_t id) {
                         a_.cmp_load(R11, mem(RAX, static_cast<int32_t>(offsetof(JitCallIC, fn_bits) + 8 * (JitCallIC::kWays + w))));
                         a_.jcc(CC_E, *chit[w]);
                     }
+                }
+                a_.bind(fn_ways);
+                for (int w = 1; w < JitCallIC::kWays; w++) {
+                    hit[w] = &new_label();
+                    a_.cmp_load(abi::A1, mem(RAX, static_cast<int32_t>(offsetof(JitCallIC, fn_bits) + 8 * w)));
+                    a_.jcc(CC_E, *hit[w]);
                 }
                 a_.jmp(generic);
                 for (int w = 1; w < JitCallIC::kWays; w++) {
