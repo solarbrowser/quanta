@@ -3409,6 +3409,8 @@ Frame* opt_materialize(Frame& root, const JitCode::OptUnit& u, const JitRt* rt, 
             Context& ctx = *cf->ctx;
             const Value self = at(fr.var_base + fr.nregs + 1);
             InlineConstructState& st = reinterpret_cast<InlineSlot*>(cf)->construct;
+            st.derived = false;
+            st.super_parent = false;
             st.saved_new_target = ctx.get_new_target();
             st.proto = self.is_object() ? self.as_object()->get_prototype() : nullptr;
             st.super_called = ctx.was_super_called();
