@@ -320,6 +320,7 @@ struct Graph {
         return it == shape_facts.end() ? 0 : it->second.first;
     }
     std::vector<Object*> keep_objs;       // objects the code holds as constants (a global's or a constant object's property it was compiled as): kept alive with it
+    std::unordered_map<int32_t, const void*> env_exe;   // NewEnv (aux bit 16): the executable its function is known to run
     std::vector<Function*> keep_fns;      // getters copied into the unit (their chunks' templates and feedback are read by its code): kept alive with it
     std::vector<std::unique_ptr<JitCallIC>> call_ics;
     struct Poly { uint8_t n = 0; uint64_t word[4] = {}; uint32_t slot[4] = {}; JitCode::OptUnit::RtDesc* miss = nullptr; };   // miss: the name, for a receiver of none of the shapes (helper_poly_miss)
@@ -534,6 +535,7 @@ struct Config {
     bool env_layout = true;           // QUANTA_OPT_ENV_LAYOUT=0: an enclosing scope's entry is tested for its key at every read and write
     bool fn_env_nodes = true;         // QUANTA_OPT_FN_ENV_NODES=0: an inlined callee with no scope of its own finds its function's scope inside each read and write
     bool fresh_literal_barrier = true; // QUANTA_OPT_FRESH_LITERAL_BARRIER=0: the elements written into an array literal the unit just made filter through the barrier
+    bool env_fn_known = true;         // QUANTA_OPT_ENV_FN_KNOWN=0: a scope made in place tests its function's code even where a guard has
     bool env_seen = true;             // QUANTA_OPT_ENV_SEEN=0: a scope made in place is not put in the barrier filter's table (the filter finds it unmarked at its first store)
     bool inline_closure = true;       // QUANTA_OPT_INLINE_CLOSURE=0: every closure an inlined callee makes comes from helper_new_closure
     bool dense_prefix = true;         // QUANTA_OPT_DENSE_PREFIX=0: an array with a tail of holes goes through the runtime for each store into it (as before)
@@ -745,6 +747,7 @@ inline void config_init() {
         if (const char* e = std::getenv("QUANTA_OPT_DENSE_PREFIX")) c.dense_prefix = e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_INLINE_CLOSURE")) c.inline_closure = e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_ENV_SEEN")) c.env_seen = e[0] != '0';
+        if (const char* e = std::getenv("QUANTA_OPT_ENV_FN_KNOWN")) c.env_fn_known = e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_FRESH_LITERAL_BARRIER")) c.fresh_literal_barrier = e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_NEW_ARRAY_ROOM")) c.new_array_room = static_cast<uint32_t>(std::atoi(e));
         if (const char* e = std::getenv("QUANTA_OPT_ENV_CHAINS")) c.env_chains = e[0] != '0';
@@ -4388,8 +4391,12 @@ inline bool Builder::inline_define(const Insn& in, int32_t ci, int32_t fv_in, bo
             eb.env_image_state = Environment::build_image(eb.env_slot_total, eb.env_seed_plan.size(), &seed_call_env, &eb, eb.env_image) ? 1 : 2;
         // (aux, imm2: the words and the address of the chunk's image of the environment, taken here: the emitter may run on the compile thread, and reads nothing of the chunk)
         const bool img = eb.env_image_state == 1 && eb.env_image.size() <= 128;
-        const int32_t e = guarded(K::NewEnv, Rep::Tagged, fv, -1, img ? static_cast<uint32_t>(eb.env_image.size()) : 0, reinterpret_cast<uint64_t>(C.chunk));      // (imm: the chunk whose seed plan lays it out)
+        // (aux bit 16: the callee's code is known here, a CheckFn on it or the thunk's own key having held, so the environment's tests of it can be left out)
+        const bool fn_known = config().env_fn_known && !is_super && ((guard && !(g_.native_thunk && cf_ == 0)) || (g_.native_thunk && cf_ == 0)) && C.exe &&
+                              static_cast<const FunctionExecutable*>(C.exe)->bytecode_chunk.get() == C.chunk;
+        const int32_t e = guarded(K::NewEnv, Rep::Tagged, fv, -1, (img ? static_cast<uint32_t>(eb.env_image.size()) : 0) | (fn_known ? 0x10000u : 0u), reinterpret_cast<uint64_t>(C.chunk));      // (imm: the chunk whose seed plan lays it out)
         if (img) g_.n[e].imm2 = reinterpret_cast<uint64_t>(eb.env_image.data());
+        if (fn_known) g_.env_exe[e] = C.exe;
         set(static_cast<uint32_t>(C.env_var), e);
         set(static_cast<uint32_t>(C.cur_env_var), e);
         for (size_t k = 0; k < eb.env_seed_plan.size(); k++) {
@@ -8648,7 +8655,7 @@ private:
     // The call environment of an inlined callee made in place (helper_new_call_env's work): its tests, then a cell from the environment lane, the chunk's
     // image of a fresh seeded one copied in, the outer one patched in and told it has another inner one. The function is at [RSP+kPushBytes] (pushed first), [RSP] is a slot
     // of the caller's to use; every test that can fail comes before anything is written and goes to `slow` (the helper). RAX holds the environment.
-    bool emit_inline_env(uint64_t chunk_bits, uint64_t image, size_t words, Label& slow) {
+    bool emit_inline_env(uint64_t chunk_bits, uint64_t image, size_t words, Label& slow, const void* known_exe = nullptr) {
         static const bool off = std::getenv("QUANTA_NO_INLINE_ALLOC") != nullptr;
         const size_t size = words * 8;
         if (off || !config().inline_env || !chunk_bits || !image || words == 0 || words > 128) return false;
@@ -8658,21 +8665,27 @@ private:
         if (cfi.second == 0) return false;
         auto D = [](size_t v) { return static_cast<int32_t>(v); };
         Label checked;
-        // The function, and that it still runs this chunk.
+        // The function, and that it still runs this chunk (known where a guard on its code dominates: the executable's chunk is set once).
         a_.mov_load(R11, mem(RSP, static_cast<int32_t>(kPushBytes)));
-        a_.mov(RAX, R11);
-        a_.shr_imm(RAX, 48);
-        a_.cmp32_imm(RAX, static_cast<int32_t>(kTopFunction));
-        a_.jcc(CC_NE, slow);
-        a_.mov_imm64(RCX, 0x0000FFFFFFFFFFFFull);
-        a_.and_(R11, RCX);
-        a_.mov_load(RDX, mem(R11, D(JitObjectLayout::function_executable())));
-        a_.test(RDX, RDX);
-        a_.jcc(CC_E, slow);
-        a_.mov_load(RAX, mem(RDX, D(offsetof(FunctionExecutable, bytecode_chunk))));
-        a_.mov_imm64(RCX, chunk_bits);
-        a_.cmp(RAX, RCX);
-        a_.jcc(CC_NE, slow);
+        if (known_exe) {
+            a_.shl_imm(R11, 16);
+            a_.shr_imm(R11, 16);
+            a_.mov_imm64(RDX, reinterpret_cast<uint64_t>(known_exe));
+        } else {
+            a_.mov(RAX, R11);
+            a_.shr_imm(RAX, 48);
+            a_.cmp32_imm(RAX, static_cast<int32_t>(kTopFunction));
+            a_.jcc(CC_NE, slow);
+            a_.mov_imm64(RCX, 0x0000FFFFFFFFFFFFull);
+            a_.and_(R11, RCX);
+            a_.mov_load(RDX, mem(R11, D(JitObjectLayout::function_executable())));
+            a_.test(RDX, RDX);
+            a_.jcc(CC_E, slow);
+            a_.mov_load(RAX, mem(RDX, D(offsetof(FunctionExecutable, bytecode_chunk))));
+            a_.mov_imm64(RCX, chunk_bits);
+            a_.cmp(RAX, RCX);
+            a_.jcc(CC_NE, slow);
+        }
         // The scope it captured is the outer one.
         a_.mov_load(R11, mem(R11, D(JitObjectLayout::function_closure_environment())));
         a_.test(R11, R11);
@@ -11753,7 +11766,9 @@ inline void Emitter::emit_node(int32_t id) {
         a_.push(fr);
         a_.push(RCX);
         Label slow, made;
-        const bool inline_env = emit_inline_env(n.imm, n.imm2, n.aux, slow);
+        const void* known_exe = nullptr;
+        if (n.aux & 0x10000u) { auto it = g_.env_exe.find(id); if (it != g_.env_exe.end()) known_exe = it->second; }
+        const bool inline_env = emit_inline_env(n.imm, n.imm2, n.aux & 0xFFFFu, slow, known_exe);
         if (inline_env) {
             a_.pop(RCX);
             a_.pop(RCX);
