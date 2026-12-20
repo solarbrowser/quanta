@@ -1031,6 +1031,8 @@ public:
         in_tdz = !slot->initialized;
         return true;
     }
+    // The value an import stands for: the slot of an import holds an alias (an ImportBindingObject), which a read resolves.
+    static Value resolve_indirect_slot(const BindingSlot& slot);
     // stable_binding_slot() of a declarative environment by the interned key, in one lookup: `bound` says whether the name is this environment's at all.
     Value* stable_binding_slot_interned(const std::string* key, bool& bound, bool& writable) {
         BindingSlot* slot = slots_.find_interned(key);
@@ -1053,7 +1055,7 @@ public:
             const BindingSlot* s = slots_.find(name);
             if (!s) return kNotBound;
             if (!s->initialized) return kTdz;
-            out = s->value;
+            out = s->indirect ? resolve_indirect_slot(*s) : s->value;
             return kValue;
         }
         if (!has_own_binding(name)) return kNotBound;
@@ -1074,7 +1076,7 @@ public:
             const BindingSlot* s = e->slots_.find_interned(key);
             if (!s) continue;
             if (!s->initialized) return false;
-            out = s->value;
+            out = s->indirect ? resolve_indirect_slot(*s) : s->value;
             return true;
         }
         return false;
@@ -1088,7 +1090,7 @@ public:
             const BindingSlot* s = slots_.find_interned(key);
             if (!s) return kNotBound;
             if (!s->initialized) return kTdz;
-            out = s->value;
+            out = s->indirect ? resolve_indirect_slot(*s) : s->value;
             return kValue;
         }
         if (!has_own_binding(*key)) return kNotBound;

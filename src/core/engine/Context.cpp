@@ -1204,6 +1204,8 @@ static inline Value resolve_binding_slot(const Environment::BindingSlot& slot) {
     return Value();
 }
 
+Value Environment::resolve_indirect_slot(const BindingSlot& slot) { return resolve_binding_slot(slot); }
+
 Value Environment::get_binding(const std::string& name) const {
     return get_binding_with_depth(name, 0);
 }
