@@ -5,26 +5,6 @@
  * file, You can obtain one at http://mozilla.org/MPL/2.0/.
  */
 
-// Optimizing tier (optimizing-tier-plan.md). Included by Jit.inc inside namespace jit: like the
-// baseline JIT it is built on the interpreter's own Frame and handlers, so it cannot live in a
-// separate translation unit.
-//
-// Model, in one paragraph. A chunk is turned into SSA over the bytecode registers (plus the
-// accumulator as one more variable), speculating that arithmetic operands are numbers. The Frame's
-// register bank is *memory the optimized code does not keep current*: values live in machine
-// registers, and a variable is written back to the bank only when something outside the optimized
-// code could look at it -- a step into the interpreter (any opcode the tier does not translate), a
-// guard that fails (deoptimization), the end of the function. The bookkeeping that makes this cheap
-// is the MEM sentinel: a variable whose definition is MEM equals the bank's contents, so there is
-// nothing to write back for it, and a later read just loads it. A step is therefore a full barrier:
-// flush the dirty variables, run the interpreter's own handler on the same Frame, and forget
-// everything (every variable becomes MEM again). That is what lets the tier cover every opcode on
-// day one without a second implementation of any of them.
-//
-// Deoptimization is "write the dirty variables back, set Frame::pc to the instruction that was
-// about to run, return status 2": the interpreter resumes at that pc, re-executing the whole
-// instruction. So every guard sits before its instruction's side effects.
-
 // Defined in Jit.inc: a call to a function that has a unit of its own, made without the interpreter's dispatch.
 [[gnu::always_inline]] inline bool unit_call_direct(VM::Frame& caller, Function* fn, const Value& this_value, const Value* argv, uint32_t argc, Value& out);
 void note_unit_callee(const BytecodeChunk& chunk);
@@ -11520,6 +11500,8 @@ inline void Emitter::emit_node(int32_t id) {
                     a_.shl_imm(R11, 16);
                     a_.shr_imm(R11, 16);
                     a_.mov_load(R11, mem(R11, static_cast<int32_t>(JitObjectLayout::function_executable())));
+                    a_.test(R11, R11);                          // a native function has no executable, and an unbound code way holds 0: that would be a hit with no entry
+                    a_.jcc(CC_E, fn_ways);
                     for (int w = 0; w < JitCallIC::kCodeWays; w++) {
                         chit[w] = &new_label();
                         a_.cmp_load(R11, mem(RAX, static_cast<int32_t>(offsetof(JitCallIC, fn_bits) + 8 * (JitCallIC::kWays + w))));
@@ -13235,6 +13217,8 @@ inline void Emitter::emit_node(int32_t id) {
                 a_.cmp_load(R11, mem(o, static_cast<int32_t>(JitObjectLayout::proto())));
                 a_.jcc(CC_NE, dl);
                 a_.mov_load(RCX, mem(o, static_cast<int32_t>(JitObjectLayout::butterfly())));
+                a_.test(RCX, RCX);                                // an object with no slots yet has no butterfly: the runtime gives it one
+                a_.jcc(CC_E, dl);
                 a_.mov_load32(R11, mem(RCX, -static_cast<int32_t>(sizeof(Value))));
                 a_.and32_imm(R11, 0x1FFFFFFF);
                 a_.cmp32_imm(R11, static_cast<int32_t>(sp.slot[k]));

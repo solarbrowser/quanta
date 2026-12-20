@@ -3194,7 +3194,7 @@ inline void epoch_sites_add(void*, uint8_t*, const std::vector<EpochSiteOut>&) {
 void epoch_moved() noexcept {}
 #endif
 #if defined(__linux__) && defined(__x86_64__)
-inline struct sigaction g_old_segv{};
+inline struct sigaction g_old_segv{}, g_old_bus{};
 inline void fault_handler(int sig, siginfo_t* info, void* ucv) {
     auto* uc = static_cast<ucontext_t*>(ucv);
     const uintptr_t pc = static_cast<uintptr_t>(uc->uc_mcontext.gregs[REG_RIP]);
@@ -3210,8 +3210,9 @@ inline void fault_handler(int sig, siginfo_t* info, void* ucv) {
         }
     }
     // Not one of ours: what was there before.
-    if ((g_old_segv.sa_flags & SA_SIGINFO) && g_old_segv.sa_sigaction) { g_old_segv.sa_sigaction(sig, info, ucv); return; }
-    if (!(g_old_segv.sa_flags & SA_SIGINFO) && g_old_segv.sa_handler != SIG_DFL && g_old_segv.sa_handler != SIG_IGN) { g_old_segv.sa_handler(sig); return; }
+    const struct sigaction& old = sig == SIGBUS ? g_old_bus : g_old_segv;
+    if ((old.sa_flags & SA_SIGINFO) && old.sa_sigaction) { old.sa_sigaction(sig, info, ucv); return; }
+    if (!(old.sa_flags & SA_SIGINFO) && old.sa_handler != SIG_DFL && old.sa_handler != SIG_IGN) { old.sa_handler(sig); return; }
     struct sigaction dfl{};
     dfl.sa_handler = SIG_DFL;
     sigemptyset(&dfl.sa_mask);
@@ -3226,6 +3227,7 @@ inline void fault_sites_add(void* mem, uint8_t* start, const std::vector<FaultSi
         sa.sa_flags = SA_SIGINFO | SA_NODEFER;
         sigemptyset(&sa.sa_mask);
         sigaction(SIGSEGV, &sa, &g_old_segv);
+        sigaction(SIGBUS, &sa, &g_old_bus);      // (an address the hardware refuses through rbp or rsp is a stack-segment fault: SIGBUS, not SIGSEGV)
     });
     if (!g_fault_sites) g_fault_sites = new std::vector<FaultSiteReg>();
     for (const auto& e : sites) {
