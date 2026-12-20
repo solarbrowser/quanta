@@ -168,9 +168,18 @@ void Context::operator delete(void* ptr) {
 
 void Environment::SlotMap::note_owner_impure(const void* map) { Heap::note_impure(map); }
 
+void Environment::SlotMap::index_build() {
+    size_t size = 64;
+    while (size < 2u * ext_capacity) size <<= 1;
+    ensure_overflow();      // (the index lives in the overflow map's allocation, which tells the sweep to destroy the cell)
+    overflow->index.reset(new uint16_t[size]());
+    overflow->index_mask = size - 1;
+    for (uint16_t i = 0; i < ext_capacity; i++) if (ext[i].key) index_insert(&ext[i]);
+}
+
 void Environment::SlotMap::ensure_overflow() {
     if (!overflow) {
-        overflow = std::make_unique<OverflowMap>();
+        overflow = std::make_unique<OverflowHolder>();
         note_owner_impure(this);
     }
 }
