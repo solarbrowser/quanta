@@ -109,6 +109,8 @@ constinit thread_local size_t g_par_rounds = 0, g_par_left = 0, g_par_deferred =
 constinit thread_local size_t g_par_marked[8] = {};
 constinit thread_local size_t g_par_deferred_type[48] = {};
 constinit thread_local uint64_t g_env_ns = 0, g_ctx_ns = 0, g_env_n = 0, g_ctx_n = 0;
+// The cells the heap held after the last minor collection since the last major (0: none yet): the old generation, which only a major reclaims.
+thread_local size_t g_occupied_after_minor = 0;
 const bool g_trace_all_envs = std::getenv("QUANTA_GC_TRACE_ALL_ENVS") != nullptr;
 const bool g_prof_cost = std::getenv("QUANTA_GC_PROFILE_COST") != nullptr;
 const bool g_par_always = std::getenv("QUANTA_GC_PAR_ALWAYS") != nullptr;
@@ -1756,6 +1758,7 @@ void run_minor_collection() {
         // The blocks the minor touched, not every block of the heap: what this cost grew with the live set (1.8 ms a minor for a million and a half objects,
         // for a minor that marked and swept the same few as with a small heap).
         const size_t live_after = Heap::update_allocation_candidates_after_minor();
+        g_occupied_after_minor = live_after;
         Heap::reset_dirty_blocks();
         Heap::retune_budget(live_after, g_scanned_words * sizeof(uint64_t));
         v.release_excess_capacity();
@@ -1943,6 +1946,7 @@ void finish_major_cycle(MarkVisitor& v) {
         const auto fa = std::chrono::steady_clock::now();
         Heap::retune_budget(live_after, g_scanned_words * sizeof(uint64_t));
         Heap::note_major_done(live_after);
+        g_occupied_after_minor = 0;
         note_major_yield(g_last_cycle.marked_cells, g_last_cycle.swept_cells);
         g_expect_major = v.marked_cells;
         const auto fb = std::chrono::steady_clock::now();
@@ -2341,7 +2345,18 @@ void Collector::safepoint_slow() {
         static const size_t min_growth = [] { const char* e = std::getenv("QUANTA_GC_MIN_GROWTH_KB"); return (e ? static_cast<size_t>(std::atoi(e)) : size_t(65536)) * 1024; }();
         const size_t backoff = major_interval() / kMajorIntervalFloor;
         const size_t growth_needed = std::max(live / 100 * growth_percent * backoff, min_growth * std::min<size_t>(backoff, 2));
-        if (!barriers_disabled() && Heap::bytes_since_major() < growth_needed) {
+        // Minors keep up with a program whose garbage dies young: what they leave behind (the heap's cells after the last minor) is what a major would
+        // reclaim from, and while that has grown by less than the live set (and 32 MB) since the last major, the major waits, up to four times the
+        // allocation that would otherwise have asked for it. (A page of a browser that allocates gigabytes over a live set of a few megabytes
+        // ran a major every 64 MB, each marking the same live set.)
+        static const bool old_trigger = [] { const char* e = std::getenv("QUANTA_GC_OLD_TRIGGER"); return !e || e[0] != '0'; }();
+        const size_t since = Heap::bytes_since_major();
+        bool minor_enough = since < growth_needed;
+        if (!minor_enough && old_trigger && g_occupied_after_minor && since < growth_needed * 4) {
+            const size_t old_growth = g_occupied_after_minor > live ? g_occupied_after_minor - live : 0;
+            if (old_growth < std::max(live, size_t(32) << 20)) minor_enough = true;
+        }
+        if (!barriers_disabled() && minor_enough) {
             run_minor_collection();
         } else {
             static const bool why = env_flag("QUANTA_GC_PROFILE");
