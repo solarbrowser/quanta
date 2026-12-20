@@ -56,7 +56,104 @@ constinit thread_local Context* Object::current_context_ = nullptr;
 
 constinit thread_local uint64_t Object::proto_epoch_ = 0;
 constinit thread_local uint64_t Object::descriptor_epoch_ = 0;
+constinit thread_local void (*Object::epoch_moved_hook_)() = nullptr;
 constinit thread_local uint32_t Object::descriptor_epoch_holds_ = 0;
+constinit thread_local uint64_t Object::const_epoch_ = 0;
+constinit thread_local Object* Object::const_watch_ = nullptr;
+constinit thread_local bool Object::const_watch_proto_ = false;
+// Each watched slot's state, by index: kFolded (a read was compiled as its value), kChanged (it got another value since the watch began: never compiled
+// so again), kFilled (it went from undefined to a value once, which a `var` declaration's assignment does and which does not count as a change),
+// kSlowStore (a store the optimizing tier makes inline into this slot goes to the runtime instead: a folded slot, or every slot of a watched object
+// that is somebody's prototype as well). A table of its own per thread, never moved, which generated code reads (const_slot_table).
+namespace {
+constexpr uint8_t kFolded = 1, kChanged = 2, kFilled = 4, kSlowStore = 8;
+constinit thread_local uint8_t* t_const_slots = nullptr;
+// Any other object a unit read a constant from (a constructor's static property): its slots' states. Such an object is flagged as a prototype (it is
+// treated as one throughout, so that nothing about prototypes changes), which also has the sweep tell forget_const_watch when it dies.
+constinit thread_local std::unordered_map<const Object*, std::vector<uint8_t>>* t_watched = nullptr;
+constexpr size_t kMaxWatched = 4096;
+// A store of another value into watched slot `idx`, whose state is `st`.
+inline bool const_slot_changed(uint8_t& st, bool was_undefined, bool keep_slow) {
+    if (st & kFolded) { st = static_cast<uint8_t>((st & (kFilled | (keep_slow ? kSlowStore : 0))) | kChanged); return true; }
+    if (was_undefined && !(st & kFilled)) st |= kFilled;
+    else st |= kChanged;
+    return false;
+}
+}
+
+bool Object::fold_slot(Object* obj, uint32_t idx) {
+    if (!obj || idx >= kConstSlots) return false;
+    if (obj == const_watch_) return fold_global_slot(obj, idx);
+    if (!t_watched) t_watched = new std::unordered_map<const Object*, std::vector<uint8_t>>();
+    auto it = t_watched->find(obj);
+    if (it == t_watched->end()) {
+        // (a prototype already, whose slots nobody watches: left alone)
+        if (obj->used_as_prototype() || t_watched->size() >= kMaxWatched) return false;
+        it = t_watched->emplace(obj, std::vector<uint8_t>()).first;
+        obj->mark_used_as_prototype();
+    }
+    std::vector<uint8_t>& v = it->second;
+    if (v.size() <= idx) v.resize(static_cast<size_t>(idx) + 1, 0);
+    if (v[idx] & kChanged) return false;
+    v[idx] |= kFolded;
+    return true;
+}
+
+void Object::forget_const_watch(const Object* obj) {
+    if (obj == const_watch_) const_watch_ = nullptr;
+    if (t_watched && !t_watched->empty()) t_watched->erase(obj);
+}
+
+uint8_t* Object::const_slot_table() {
+    if (!t_const_slots) t_const_slots = static_cast<uint8_t*>(std::calloc(kConstSlots, 1));
+    return t_const_slots;
+}
+
+bool Object::fold_global_slot(Object* obj, uint32_t idx) {
+    if (!obj || idx >= kConstSlots) return false;
+    uint8_t* t = const_slot_table();
+    if (!t) return false;
+    if (!const_watch_) {
+        const_watch_ = obj;
+        const_watch_proto_ = obj->used_as_prototype();
+        obj->proto_.set_flag(kUsedAsPrototype);
+        if (!const_watch_proto_) obj->note_became_prototype();      // (the sweep tells forget_const_watch when it dies)
+        std::memset(t, const_watch_proto_ ? kSlowStore : 0, kConstSlots);
+    }
+    if (obj != const_watch_) return false;
+    if (t[idx] & kChanged) return false;
+    t[idx] |= kFolded | kSlowStore;
+    return true;
+}
+
+void Object::note_const_watch_prototype() {
+    const_watch_proto_ = true;
+    if (t_const_slots) for (uint32_t i = 0; i < kConstSlots; i++) t_const_slots[i] |= kSlowStore;
+}
+
+void Object::note_slot_store_slow(const Value* slot, const Value& v) const {
+    if (std::bit_cast<uint64_t>(*slot) == std::bit_cast<uint64_t>(v)) return;
+    if (this == const_watch_) {
+        if (shape_) {
+            const Value* base = shape_slot_ptr(0);
+            const size_t idx = static_cast<size_t>(slot - base);
+            if (slot >= base && idx < shape_->slot_count()) {
+                if (idx >= kConstSlots || !t_const_slots) return note_proto_slot_store(slot);
+                if (const_slot_changed(t_const_slots[idx], slot->is_undefined(), const_watch_proto_)) bump_const_epoch();
+            }
+        }
+    } else if (t_watched && !t_watched->empty() && shape_) {
+        auto it = t_watched->find(this);
+        const Value* base = shape_slot_ptr(0);
+        const size_t idx = static_cast<size_t>(slot - base);
+        if (it != t_watched->end() && slot >= base && idx < it->second.size() && const_slot_changed(it->second[idx], slot->is_undefined(), false)) bump_const_epoch();
+    }
+    note_proto_slot_store(slot);
+}
+
+void Object::note_proto_slot_store(const Value* slot) const {
+    if (slot->is_function() && (this != const_watch_ || const_watch_proto_)) bump_proto_epoch();
+}
 
 thread_local std::unordered_map<std::string, std::string> Object::interned_keys_;
 
@@ -106,7 +203,9 @@ void Object::adopt_inline_array_butterfly(size_t object_bytes, uint32_t capacity
     // extras, core; the shape slots would follow and there are none.
     Value* butterfly = reinterpret_cast<Value*>(trailing) + capacity + kFullHeaderWidths;
     ButterflyCore* core = reinterpret_cast<ButterflyCore*>(butterfly) - 1;
-    core->shape_capacity = kInlineButterflyBit | kButterflyExtrasBit;
+    // (Dense from birth: no element, no hole, nothing sparse, a length of nothing, no descriptor. Everything that can change one of those clears the bit,
+    // as it must for one set by dense_check_slow; set here, a fresh array's first push or index is not sent the long way to learn it.)
+    core->shape_capacity = kInlineButterflyBit | kButterflyExtrasBit | kDenseVerifiedBit;
     core->elements_capacity = capacity;
     butterfly_ = butterfly;
     ::new (butterfly_extras()) ButterflyExtras();
@@ -216,6 +315,29 @@ ButterflyExtras& Object::ensure_butterfly_extras() {
     return *butterfly_extras();
 }
 
+void Object::note_shape_facts_slow() const {
+    const Shape* s = shape_.get();
+    uint8_t f = s->facts();
+    const void* hint = s->proto_hint();
+    bool moved = false;
+    if (!(f & Shape::kFactHinted)) { f |= Shape::kFactHinted; hint = proto_.get(); }
+    else if (!(f & Shape::kFactMixed) && hint != proto_.get()) { f |= Shape::kFactMixed; moved = true; }
+    if (proto_.flag(kHasDescriptors) && !(f & Shape::kFactDesc)) { f |= Shape::kFactDesc; moved = true; }
+    if (proto_.flag(kUsedAsPrototype) && !(f & Shape::kFactProto)) { f |= Shape::kFactProto; moved = true; }
+    s->set_facts(f, hint);
+    if (moved && epoch_moved_hook_) epoch_moved_hook_();
+}
+
+void Object::note_shape_proto(const Shape* s, const Object* proto) {
+    if (!s) return;
+    uint8_t f = s->facts();
+    if (f & Shape::kFactMixed) return;
+    if (!(f & Shape::kFactHinted)) { s->set_facts(f | Shape::kFactHinted, proto); return; }
+    if (s->proto_hint() == proto) return;
+    s->set_facts(f | Shape::kFactMixed, s->proto_hint());
+    if (epoch_moved_hook_) epoch_moved_hook_();
+}
+
 void Object::note_became_prototype() {
     Heap::note_impure(this);
 }
@@ -267,6 +389,7 @@ HybridDescriptorMap& Object::ensure_descriptors() {
     // object's properties empties the map and clears this bit while leaving
     // the map itself in place, and the next descriptor has to turn it back on.
     proto_.set_flag(kHasDescriptors);
+    note_shape_facts();
     return *e.descriptors;
 }
 InternalSlots* Object::internals() const {
@@ -386,12 +509,13 @@ bool Object::try_read_own_data_slot(const std::string& key, Value& out) const {
 void Object::add_accessor_shape_property_cached(const std::string& key, const Value& getter,
                                                  const Value& setter, Shape* to_shape) {
     shape_ = to_shape;
+    note_shape_facts();
     uint32_t new_count = to_shape->slot_count();
     ensure_shape_capacity(new_count);
     *shape_slot_ptr(new_count - 2) = getter;
     *shape_slot_ptr(new_count - 1) = setter;
     // Mirrors add_shape_property_cached's own bump -- see its comment.
-    if (used_as_prototype()) bump_proto_epoch();
+    if (used_as_prototype()) note_prototype_changed();
 }
 
 bool Object::set_shape_slot(const std::string& key, const Value& value) {
@@ -402,10 +526,11 @@ bool Object::set_shape_slot(const std::string& key, const Value& value) {
     // replaces the property properly. The test leads with a flag the shape
     // keeps, so a shape with no accessor at all pays one bool.
     if (shape_->is_accessor_slot(key)) return false;
-    if (Value* existing = find_shape_slot(key)) { *existing = value; return true; }
+    if (Value* existing = find_shape_slot(key)) { note_slot_store(existing, value); *existing = value; return true; }
     Shape* next = shape_->transition(key);
     if (!next) return false;
     shape_ = next;
+    note_shape_facts();
     uint32_t new_count = next->slot_count();
     ensure_shape_capacity(new_count);
     *shape_slot_ptr(new_count - 1) = value;
@@ -422,6 +547,13 @@ Object* as_object_like(const Value& v) {
 
 void Object::migrate_to_dictionary_mode() {
     if (!shape_) return;
+    if (shape_->slot_count() == 0) {
+        // Nothing in the shape to carry over: the map is made, the order clock starts at zero, and that is all.
+        ensure_descriptors();
+        ensure_extras().next_order_snapshot = 0;
+        shape_ = nullptr;
+        return;
+    }
     bump_descriptor_epoch();
     HybridDescriptorMap& descs = ensure_descriptors();
     for (const auto& prop : shape_->properties_in_order()) {
@@ -587,6 +719,8 @@ void Object::release_butterfly_block() {
 void Object::ensure_shape_capacity(uint32_t needed) {
     uint32_t cur = shape_capacity();
     if (needed <= cur) return;
+    // (The object's shape is already the one it grows into: the one it had, and those above it, learn that their objects grow.)
+    if (cur && shape_ && shape_->parent_shape()) shape_->parent_shape()->note_growth();
     uint32_t new_cap = cur == 0 ? 4 : cur;
     while (new_cap < needed) new_cap *= 2;
     realloc_butterfly(elements_capacity(), new_cap);
@@ -665,6 +799,7 @@ void Function::set_super_constructor(Function* super_ctor) {
 
 void Function::set_private_brands(Object* brands) {
     Collector::write_barrier(this);
+    if (brands) any_private_brands_ = true;
     mutable_class_slots().private_brands = brands;
 }
 
@@ -876,6 +1011,7 @@ void Object::initialize_prototype(Object* prototype) {
     Collector::write_barrier(this);
     proto_ = prototype;
     if (prototype) prototype->mark_used_as_prototype();
+    note_shape_facts();
 }
 
 void Object::set_prototype(Object* prototype) {
@@ -884,7 +1020,7 @@ void Object::set_prototype(Object* prototype) {
     initialize_prototype(prototype);
     // Only what a chain passes through can change what a read of it finds: an object that is nobody's prototype has no cache of a read through it, and the caches of
     // reads OF it compare its prototype itself (a different one is a miss). Every other place that moves the epoch asks the same of the object it changes.
-    if (used_as_prototype()) Object::bump_proto_epoch();
+    if (used_as_prototype()) note_prototype_changed();
 }
 
 bool Object::has_prototype(Object* prototype) const {
@@ -1462,6 +1598,8 @@ namespace {
 // watched one, so another realm's objects simply take the slow path.
 constinit thread_local bool g_array_iterator_intact = true;
 constinit thread_local bool g_has_instance_intact = true;
+std::atomic<bool> g_has_instance_broken_anywhere{false};
+constinit thread_local uint32_t g_protector_init_depth = 0;   // (inside a realm's setup, which defines Function.prototype[Symbol.hasInstance] itself)
 // Nothing named "return" was written to a realm's return_watch objects since they were found without one.
 constinit thread_local bool g_iter_return_intact = true;
 
@@ -1528,6 +1666,7 @@ inline void note_protector_write(const Object* target, const std::string& key) {
     if (g_has_instance_intact && key.size() == Symbol::HAS_INSTANCE.size() &&
         key == Symbol::HAS_INSTANCE) {
         g_has_instance_intact = false;
+        if (g_protector_init_depth == 0) g_has_instance_broken_anywhere.store(true, std::memory_order_relaxed);
     }
     if (maybe_watched(target)) note_watched_write(target, key);
 }
@@ -1561,11 +1700,13 @@ bool Function::init_const_fields_fast(Object* instance) const {
 }
 
 Object::ProtectorInitScope::ProtectorInitScope()
-    : array_iterator_intact_(g_array_iterator_intact), has_instance_intact_(g_has_instance_intact) {}
+    : array_iterator_intact_(g_array_iterator_intact), has_instance_intact_(g_has_instance_intact) { g_protector_init_depth++; }
 
 Object::ProtectorInitScope::~ProtectorInitScope() {
     g_array_iterator_intact = array_iterator_intact_;
     g_has_instance_intact = has_instance_intact_;
+    g_protector_init_depth--;
+    if (!g_has_instance_intact) g_has_instance_broken_anywhere.store(true, std::memory_order_relaxed);
 }
 
 bool Object::array_iterator_protector_intact() { return g_array_iterator_intact; }
@@ -1625,6 +1766,10 @@ void Object::watch_array_iterator_prototype(Object* proto) {
 }
 
 bool Object::has_instance_protector_intact() { return g_has_instance_intact; }
+const bool* Object::has_instance_broken_anywhere_addr() {
+    static_assert(sizeof(std::atomic<bool>) == 1 && std::atomic<bool>::is_always_lock_free);
+    return reinterpret_cast<const bool*>(&g_has_instance_broken_anywhere);
+}
 
 bool Object::promise_species_protector_intact() { return current_realm().promise_species_intact; }
 Object* Object::watched_promise_prototype() { return current_realm().watched_promise_proto; }
@@ -1975,9 +2120,10 @@ bool Object::try_add_dictionary_data(const std::string& key, const Value& value)
     // (As store_in_overflow: only the spill moves an address a cache can hold.)
     if (!d->insert_keeps_addresses()) bump_descriptor_epoch();
     proto_.set_flag(kHasDescriptors);
+    note_shape_facts();
     (*d)[key] = PropertyDescriptor(value, PropertyAttributes::Default);
     push_extra_property_order(key);
-    if (used_as_prototype()) bump_proto_epoch();
+    if (used_as_prototype()) note_prototype_changed();
     return true;
 }
 
@@ -2082,7 +2228,7 @@ bool Object::ordinary_set(const std::string& key, const Value& value,
 void Object::remove_own_property(const std::string& key) {
     // See proto_epoch()'s doc comment; bumped up front like
     // set_property_descriptor, not at each return point below.
-    if (used_as_prototype()) bump_proto_epoch();
+    if (used_as_prototype()) note_prototype_changed();
     if (auto* d = descriptors()) { if (d->find(key)) bump_descriptor_epoch(); d->erase(key); }
 
     uint32_t index;
@@ -2134,7 +2280,7 @@ bool Object::delete_property_default(const std::string& key) {
 
     // Property genuinely exists and is configurable, so this call will
     // actually remove it -- see proto_epoch()'s doc comment.
-    if (used_as_prototype()) bump_proto_epoch();
+    if (used_as_prototype()) note_prototype_changed();
 
     uint32_t index;
     if (is_array_index(key, &index)) {
@@ -2202,6 +2348,13 @@ namespace {
 constinit thread_local Object* g_chain_memo_head = nullptr;
 constinit thread_local uint64_t g_chain_memo_epoch = UINT64_MAX;
 constinit thread_local bool g_chain_memo_answer = false;
+}
+
+void Object::chain_memo_addresses(const void*& head, const void*& epoch, const void*& answer) {
+    static_assert(sizeof(bool) == 1, "the generated code reads the answer as a byte");
+    head = &g_chain_memo_head;
+    epoch = &g_chain_memo_epoch;
+    answer = &g_chain_memo_answer;
 }
 
 bool Object::proto_chain_has_no_indices() const {
@@ -2442,7 +2595,7 @@ bool Object::set_element(uint32_t index, const Value& value) {
         // it decides whether a store to an array's own end may skip the
         // chain -- see proto_chain_has_no_indices, which caches that answer
         // against this epoch. store_in_overflow bumps for its own branch.
-        if (used_as_prototype()) bump_proto_epoch();
+        if (used_as_prototype()) note_prototype_changed();
     }
 
     (*element_ptr(index)) = value;
@@ -2460,6 +2613,8 @@ bool Object::store_dense_element(uint32_t index, const Value& value) {
         // store. Elements exist only alongside the extras that hold them.
         const bool in_capacity = index < elements_capacity();
         const bool was_dense = dense_verified();
+        // (Dense up to its element count with holes after it: the append keeps it so, and makes it dense when it fills the last hole.)
+        const bool was_prefix = butterfly_ && (butterfly_core()->shape_capacity & kDensePrefixBit);
         if (!in_capacity) resize_elements(index + 1);
         ButterflyExtras& header = in_capacity ? *butterfly_extras() : ensure_butterfly_extras();
         if (in_capacity) header.elements_length = index + 1;
@@ -2471,10 +2626,11 @@ bool Object::store_dense_element(uint32_t index, const Value& value) {
         // one and filling it cannot. That holds only for an array already known
         // dense: a literal still building has not been asked, and an earlier
         // hole in it would go unseen.
-        if (was_dense && header.array_length == index + 1) mark_dense_verified();
+        if ((was_dense || was_prefix) && header.array_length == index + 1) mark_dense_verified();
+        else if (was_dense || was_prefix) mark_dense_prefix();
         // An index this object did not have before -- see set_element's own
         // bump for why a prototype's new index has to move the epoch.
-        if (__builtin_expect(used_as_prototype(), 0)) bump_proto_epoch();
+        if (__builtin_expect(used_as_prototype(), 0)) note_prototype_changed();
     }
     *element_ptr(index) = value;
     return true;
@@ -2905,7 +3061,7 @@ bool Object::add_default_data_property(const std::string& key, const Value& valu
     // A brand-new plain property introduces no descriptor override, so the
     // descriptor epoch has nothing to retire; a prototype's new name is another
     // matter, as in set_property_descriptor_default.
-    if (used_as_prototype()) bump_proto_epoch();
+    if (used_as_prototype()) note_prototype_changed();
     return store_in_overflow(key, value);
 }
 
@@ -2964,7 +3120,7 @@ bool Object::set_property_descriptor_default(const std::string& key, const Prope
     // points -- defineProperty can create/attach-accessor/change attributes,
     // any of which affects blocker status; a failed call bumping too is
     // safe, just an occasional over-invalidation.
-    if (used_as_prototype()) bump_proto_epoch();
+    if (used_as_prototype()) note_prototype_changed();
     // A brand-new plain data property carrying exactly the default attributes is what an assignment creates: it goes into the shape, and no descriptor of any
     // object changes, so no cache that holds one has anything to be told (JSON.parse, spread and the arrays that map and filter make define every member this way:
     // each used to retire every cached getter and method of the page).
@@ -2984,6 +3140,7 @@ bool Object::set_property_descriptor_default(const std::string& key, const Prope
         if (Shape* next = shape_->transition_hidden(key)) {
             Collector::write_barrier(this);
             shape_ = next;
+            note_shape_facts();
             const uint32_t count = next->slot_count();
             ensure_shape_capacity(count);
             *shape_slot_ptr(count - 1) = desc.get_value();
@@ -3631,6 +3788,12 @@ void Object::set_length(uint32_t length) {
         if (length < elements_length()) resize_elements(length);
         ensure_butterfly_extras().array_length = length;
         invalidate_dense();
+        // An array with no hole, nothing sparse and no index descriptor is dense up to its element count whatever its length (kDensePrefixBit).
+        if (!has_index_descriptor()) {
+            auto* holes = deleted_elements();
+            auto* sparse = sparse_overflow();
+            if ((!holes || holes->empty()) && (!sparse || sparse->empty())) mark_dense_prefix();
+        }
         return;
     }
     PropertyDescriptor length_desc(Value(static_cast<double>(length)),
@@ -4241,6 +4404,20 @@ void Object::copy_fresh_properties(const Object& from) {
     e.next_order_snapshot = from.peek_extras()->next_order_snapshot;
 }
 
+void Object::fill_fresh_elements(const Value* values, uint32_t count) {
+    if (count == 0) return;
+    Collector::write_barrier(this);
+    resize_elements(count);
+    for (uint32_t i = 0; i < count; i++) *element_ptr(i) = values[i];
+    if (get_type() == ObjectType::Array) bump_array_length(static_cast<double>(count));
+}
+
+bool Object::has_own_descriptors_or_order() const {
+    if (descriptors()) return true;
+    RareExtras* e = peek_extras();
+    return e && !e->extra_property_order.empty();
+}
+
 void Object::set_fresh_value(size_t at, const Value& value) {
     Collector::write_barrier(this);
     peek_extras()->descriptors->inline_at(at).set_value(value);
@@ -4255,7 +4432,7 @@ bool Object::store_in_overflow(const std::string& key, const Value& value) {
         if (is_new_property) {
             push_extra_property_order(key);
         }
-        if (used_as_prototype()) bump_proto_epoch();
+        if (used_as_prototype()) note_prototype_changed();
         return true;
     }
 
@@ -4281,6 +4458,7 @@ bool Object::store_in_overflow(const std::string& key, const Value& value) {
             auto* hit = existing->find(key);
             if ((hit && hit->value_cached()) || (!hit && !existing->insert_keeps_addresses())) bump_descriptor_epoch();
             proto_.set_flag(kHasDescriptors);
+            note_shape_facts();
         }
         auto* it = descs.find(key);
         if (it) {
@@ -4303,7 +4481,7 @@ bool Object::store_in_overflow(const std::string& key, const Value& value) {
     // A new own property (or an attribute-changing dictionary-mode overwrite
     // above) can change whether this object, if consulted as a prototype,
     // still blocks a [[Set]] -- see proto_epoch()'s doc comment.
-    if (used_as_prototype()) bump_proto_epoch();
+    if (used_as_prototype()) note_prototype_changed();
     return true;
 }
 
@@ -4561,6 +4739,39 @@ std::unique_ptr<Object> create_array_with_room(uint32_t capacity) {
     return std::unique_ptr<Object>(array);
 }
 
+ArrayLiteralImage g_array_literal_images[kInlineArrayMax + 1];
+
+Object* new_array_literal(uint32_t n) {
+    if (n <= kInlineArrayMax) {
+        ArrayLiteralImage& im = g_array_literal_images[n];
+        const uint32_t cap = n ? n : 4;
+        const size_t bytes = sizeof(Object) + Object::inline_array_bytes(cap);
+        if (im.words * 8 == bytes && !Engine::multi_engine() && im.proto == get_array_prototype()) {
+            void* cell = Object::operator new(sizeof(Object), bytes - sizeof(Object), Object::PureTag{});
+            std::memcpy(cell, im.image, bytes);
+            Object* copy = static_cast<Object*>(cell);
+            copy->adopt_copied_inline_array_butterfly(sizeof(Object), cap);
+            return copy;
+        }
+        Object* arr = create_array_with_room(n).release();
+        if (n) {
+            arr->set_length(n);
+            arr->reserve_elements(n);
+        }
+        if (bytes % 8 == 0 && bytes / 8 <= kArrayLiteralImageWords && !Engine::multi_engine() && arr->butterfly_is_inline() &&
+            arr->get_prototype() == get_array_prototype() && arr->get_prototype()) {
+            std::memcpy(im.image, arr, bytes);
+            im.proto = arr->get_prototype();
+            im.words = bytes / 8;
+        }
+        return arr;
+    }
+    Object* arr = create_array_with_room(n).release();
+    arr->set_length(n);
+    arr->reserve_elements(n);
+    return arr;
+}
+
 // An object or an array made bare is given no room in its cell: a program can make millions that stay empty or hold one thing (measured on a 3 MB script, room for four
 // properties or four elements was 35 and 48 MB of resident memory), and the places that are known to fill what they make ask for the room themselves (an iterator result).
 
@@ -4696,6 +4907,12 @@ std::unique_ptr<Object> create_function() {
 
 std::unique_ptr<Object> create_string(const std::string& value) {
     auto str_obj = std::make_unique<Object>(Object::ObjectType::String);
+    // A wrapper still being built is reachable from no cache, and it has no
+    // prototype yet, so nothing it defines can run script: its descriptors do
+    // not move the epoch. A sloppy method called on a string boxes its `this`
+    // on every call, and each box used to invalidate every global read the
+    // optimizing tier had folded, for the life of the program.
+    Object::DescriptorEpochHold hold;
     // Indices and length are counted in UTF-16 code units, not in the bytes
     // the storage happens to use. Walking bytes gave a wrapper whose length
     // was the byte count and whose properties each held one byte of a

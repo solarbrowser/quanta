@@ -68,6 +68,17 @@ public:
     // How many threads have a major cycle open: what the optimizing tier's inline barrier filter reads, since it cannot reach a thread-local flag. More than the
     // running thread's own state (another thread's cycle counts too), so it only sends a store to the full barrier, which asks the thread-local flag again.
     static inline std::atomic<uint32_t> majors_open_{0};
+    // Containers a store into needs no barrier for until the next cycle opens or closes: one not marked (a minor trace reaches it from the roots), or one already
+    // in the remembered set (the next minor traces it whole). Direct-mapped by address, filled by the optimizing tier's filter and helper, emptied by every cycle;
+    // read only while no major cycle is open on any thread. (An entry is a fact about a cell of whichever heap holds it, so the table is shared.)
+    static constexpr uint32_t kBarrierSeen = 256;
+    static inline uint64_t barrier_seen_[kBarrierSeen] = {};
+    static uint64_t* barrier_seen_addr() { return barrier_seen_; }
+    static void clear_barrier_seen() { for (auto& e : barrier_seen_) __atomic_store_n(&e, 0, __ATOMIC_RELAXED); }
+    static void note_barrier_seen(const void* cell) {
+        const uint64_t a = reinterpret_cast<uint64_t>(cell);
+        __atomic_store_n(&barrier_seen_[(a >> 4) & (kBarrierSeen - 1)], a, __ATOMIC_RELAXED);
+    }
 
     // Counts the points at which cells may be freed: the start of every minor
     // collection, of every major's sweep, and of a heap's teardown. A cache that
@@ -138,6 +149,9 @@ public:
     static uint32_t atomic_trace_serial() { return atomic_trace_serial_; }
     static constinit thread_local uint32_t atomic_trace_serial_;
     static const std::atomic<uint32_t>* majors_open_addr() { return &majors_open_; }
+    // Called at every entry into the collector from outside it (before anything is marked or freed): the optimizing tier waits there for the compiles it has
+    // handed to its compile thread, which read the heap (see CompileJob in Opt.inc). Null when nothing needs it.
+    static inline void (*quiesce_hook_)() = nullptr;
 
     // The collector's own major-generation counter (bumped, skipping 0, each
     // time a new major cycle opens). 0 is permanently reserved and never

@@ -34,12 +34,29 @@ constexpr uint32_t kBoundCallMax = 32;
 bool compiled_construct(VM::Frame& caller, Function* fn, const Value* argv, uint32_t argc, Value& out);
 
 namespace opt {
+// Whether the last unit built was a native thunk of a callee larger than an inline (Graph::thunk_big): such a thunk costs a lot to build, and is rebuilt only while it pays.
+inline thread_local bool g_last_thunk_big = false;
 
 constexpr int32_t kMem = -1;      // a variable whose value is the register bank's content
 constexpr int32_t kUnset = -2;    // builder-internal: not looked up yet in this block
 constexpr int32_t kNoRepl = -3;   // a node that has not been replaced by another
 
 enum class Rep : uint8_t { None, Tagged, F64, I32, Bool, Ptr };
+
+// The function a prototype's slot holds now, when it is one (a method): the unit takes it as a constant, under the prototype epoch the inherited read
+// is guarded by already. A store that replaces a function in a prototype's slot moves that epoch (Object::note_slot_store), so the guard is all it needs.
+// Whether the epoch checks can be compiled to no-ops that are patched when an epoch moves (Jit.inc: epoch_moved).
+#if defined(__linux__) && defined(__x86_64__)
+constexpr bool kPatchable = true;
+#else
+constexpr bool kPatchable = false;
+#endif
+
+inline const Value* held_method(const Object* holder, uint32_t slot) {
+    if (!holder) return nullptr;
+    const Value* p = holder->get_shape_slot_unchecked(slot);
+    return p && p->is_function() ? p : nullptr;
+}
 
 enum class K : uint8_t {
     ConstTagged, ConstF64, ConstBool, ConstI32,
@@ -83,7 +100,7 @@ enum class K : uint8_t {
     NonNegI32,            // I32 a -> a, deopt when negative
     CheckFn,              // Tagged a: deopt unless it is a function whose executable is imm (aux 1: unless it is the function imm)
     CheckProto,           // Ptr a: deopt unless its prototype is imm
-    CheckEpoch,           // deopt unless the global prototype epoch (aux 0) or descriptor epoch (aux 1) is imm
+    CheckEpoch,           // deopt unless the global prototype epoch (aux 0), descriptor epoch (aux 1) or constant epoch (aux 4) is imm
     LoadHolder,           // Tagged, shape slot aux of the object at imm (a prototype that holds a method)
     LoadPoly,             // Tagged, a Ptr: the slot of the entry in polys[aux] whose shape word the object has (deopt if none)
     CheckNotNullish,      // Tagged a -> a, deopt when it is undefined or null
@@ -129,6 +146,19 @@ enum class K : uint8_t {
     CheckIterArray,       // Ptr a: deopt unless it is a dense array that for-of walks by index (the array iteration protector is intact)
     FnEnv,                // Tagged a (a function) -> Tagged: the bits of the environment it captured; deopt when it captured none
     FrameOp,              // aux: the opcode, imm: its operand; a scope or closure instruction of the root, done on the frame itself (nothing in registers is touched)
+    CheckKey,             // Tagged a: deopt unless it is a flat string whose bytes are those of g_.keys[aux] (1 to 16 of them)
+    CheckTyped,           // Ptr a: deopt unless it is a plain typed array view of element type aux (TypedArrayBase::ArrayType) on a buffer that is neither resizable nor detached
+    TypedData,            // Ptr a (a view CheckTyped vouched for) -> Ptr: where its elements start; the same for as long as nothing runs script
+    RawF64,               // Tagged a -> F64: its 64 bits as a double, unchecked. A number's own double, except that a boxed NaN or infinity and every value that is
+                          // not a number read as a NaN or +Infinity (all ones in the exponent): equal to no whole number
+    TruncKey,             // F64 a -> I32: truncated, unchecked (whatever the machine answers for a fraction, a NaN or out of range: only a compare against a
+                          // whole number may use it, through I32ToF64)
+    StorePoly,            // Ptr a, Tagged b: the store of b to the property store_polys[aux] names, by a's shape: into an own slot, or adding it along a transition
+                          // (deopt for any other shape, an object with descriptors, a prototype, one not extensible, or one whose cell has no room)
+    LoadBfly,             // Ptr a -> Ptr: the object's butterfly pointer (where its slots are), shared by the slot reads and writes value numbering finds it for; a memory
+                          // load, so a store or a call takes it again (an append can move an array's storage)
+    EnvHop,               // Tagged a (an environment's bits) -> the environment it hangs from (never reassigned once made), deopt when there is none
+    CheckEnvLayout,       // Tagged a (an environment's bits) -> a, after the test that a seed plan laid it out (imm: the layout id; imm2: the chunk's no_env_layout byte, set on a failure)
 };
 
 struct Node {
@@ -139,6 +169,8 @@ struct Node {
     uint64_t imm = 0;
     uint64_t imm2 = 0;       // CheckFn by executable: the function the site was built with (tested first, as a whole word)
     int32_t state = -1;      // deopt snapshot, for nodes that can deoptimize
+    int32_t ofn = -1;        // a guard: the function and pc of the instruction it was emitted for (its state can be an earlier one's)
+    uint32_t opc = 0;
     int32_t blk = -1;
     std::vector<int32_t> ins; // Phi operands (one per predecessor of the block, in order)
     int32_t rlo = INT32_MIN, rhi = INT32_MAX;     // an I32 node's value lies in [rlo, rhi] (compute_ranges); what a check of it need not ask
@@ -219,6 +251,9 @@ struct Func {
     int32_t entry_state = -1;            // that state
     uint32_t params = 0;
     uint32_t argc = 0;                   // how many arguments the call passes (what `arguments.length` is here)
+    int32_t args_var = -1;               // a body that passes its own arguments on (`f.apply(this, arguments)`): the first of argc variables holding them
+    bool needs_argarr = false;           // a body that reads `arguments[i]` (Op::LdaArgAt): its arguments are also put in an array at the call (argarr)
+    int32_t argarr = -1;                 // ... that array's node
     std::vector<std::pair<uint32_t, Function*>> cand;   // call pc -> what the feedback says it calls (and the tier may inline)
     std::vector<std::pair<uint32_t, int32_t>> sites;          // call pc -> the inlined instance
     struct PolySite {                                         // a call with several callees, told apart by identity checks
@@ -273,13 +308,33 @@ struct Graph {
     std::vector<std::unique_ptr<JitCode::OptUnit::NewDesc>> descs;
     std::vector<std::unique_ptr<JitCode::OptUnit::NativeDesc>> natives;
     std::vector<std::unique_ptr<JitCode::OptUnit::RtDesc>> rtdescs;
+    // The shapes a guard of this unit relies on the facts of (Shape::facts), by shape: the facts it needs off (as its CheckEpoch kind 5 has them) and the
+    // prototype they say every object of the shape has (when kFactMixed is among them). Read on the JS thread when the guard was built.
+    std::unordered_map<uint64_t, std::pair<uint8_t, uint64_t>> shape_facts;
+    // A patched epoch check (kinds 0, 1 and 5) that value numbering found another one dominating with nothing between that can move either: made by that
+    // one's site, as more of what it checks (by node: its aux and imm).
+    std::unordered_map<int32_t, std::vector<std::pair<uint32_t, uint64_t>>> epoch_extra;
+    std::vector<uint8_t> store_noproto;   // per node: a StoreSlot into an object whose guarded shape no prototype has had (cse)
+    uint8_t facts_of(uint64_t word) const {
+        auto it = shape_facts.find(word & ~uint64_t(31));
+        return it == shape_facts.end() ? 0 : it->second.first;
+    }
+    std::vector<Object*> keep_objs;       // objects the code holds as constants (a global's or a constant object's property it was compiled as): kept alive with it
+    std::unordered_map<int32_t, const void*> env_exe;   // NewEnv (aux bit 16): the executable its function is known to run
+    std::vector<Function*> keep_fns;      // getters copied into the unit (their chunks' templates and feedback are read by its code): kept alive with it
     std::vector<std::unique_ptr<JitCallIC>> call_ics;
-    struct Poly { uint8_t n = 0; uint64_t word[4] = {}; uint32_t slot[4] = {}; };
+    struct Poly { uint8_t n = 0; uint64_t word[4] = {}; uint32_t slot[4] = {}; JitCode::OptUnit::RtDesc* miss = nullptr; };   // miss: the name, for a receiver of none of the shapes (helper_poly_miss)
     std::vector<Poly> polys;             // the shapes a polymorphic property read serves
     // A property read of several receiver shapes that find it on the prototype chain: for each, the receiver's shape word, the prototype it has, and where the value is
-    // (kind 0 a slot of a holder, 1 a value the site has cached, 2 absent: undefined).
-    struct ProtoPoly { uint8_t n = 0; uint64_t word[4] = {}; uint64_t proto[4] = {}; uint8_t kind[4] = {}; uint64_t holder[4] = {}; uint32_t slot[4] = {}; uint64_t value[4] = {}; };
+    // (kind 0 a slot of a holder, 1 a value the site has cached, 2 absent: undefined, 3 the function a holder's slot has now: a constant under the proto epoch).
+    struct ProtoPoly { uint8_t n = 0; uint64_t word[4] = {}; uint64_t proto[4] = {}; uint8_t kind[4] = {}; uint64_t holder[4] = {}; uint32_t slot[4] = {}; uint64_t value[4] = {}; uint64_t exe[4] = {}; bool same_shape = false; };   // exe: kinds 1 and 3, the executable of the function value[k] is (read on the thread that builds)   // same_shape: a CheckShape before it vouches for word[0], which every case shares (the cases differ by prototype only)
     std::vector<ProtoPoly> proto_polys;
+    // A named store of a few receiver shapes (K::StorePoly): for each, the shape word, and either the own slot (kind 0) or the transition (kind 1: the
+    // prototype the object must have, the shape it goes to and its slot count, the new property's slot being the last).
+    struct StorePolyDesc { uint8_t n = 0; uint64_t word[4] = {}; uint8_t kind[4] = {}; uint32_t slot[4] = {}; uint64_t proto[4] = {}; uint64_t to[4] = {}; };
+    std::vector<StorePolyDesc> store_polys;
+    struct KeyBytes { uint32_t len; uint64_t q1, q2; };
+    std::vector<KeyBytes> keys;          // the keys CheckKey compares with
     std::vector<State> states;
     std::vector<int32_t> entries;        // synthetic entry blocks
     std::vector<int32_t> rpo;
@@ -288,15 +343,35 @@ struct Graph {
     // Inlining: the arena words and frames the deepest chain of inlined callees needs once a deoptimization
     // rebuilds them, the strictness they were checked against, and the call site whose callee needed a step.
     bool fn_entry = false;                // the unit is for the whole function, entered at its first instruction
+    bool thunk_big = false;               // the thunk's callee is larger than a callee is inlined at (thunk_insns): its body's calls are sized as its own unit's
     bool native_thunk = false;            // the unit is a native thunk: its one call is of the callee the entry was found for (the call site's cache and the helper's lookup say so)
     uint32_t inl_words = 0, inl_depth = 0, inl_count = 0;
     bool inl_strict = false;
     std::pair<const BytecodeChunk*, uint32_t> failed_site{nullptr, 0};
+    // What the back half of a compile (finalize and the emitter) would otherwise read of the JS thread or of what it goes on changing: captured on that thread when the graph is
+    // made, so that the back half can run on the compile thread (see CompileJob).
+    struct ThreadView {
+        const void* realm = nullptr;            // &g_current_realm
+        const void* live_engines = nullptr;     // &Engine::live_engines_
+        const void* desc_epoch = nullptr;       // JitObjectLayout::descriptor_epoch_addr()
+        const void* proto_epoch = nullptr;      // JitObjectLayout::proto_epoch_addr()
+        const void* const_epoch = nullptr;      // Object::const_epoch_addr()
+        const uint8_t* const_slots = nullptr;   // Object::const_slot_table()
+        const void* call_entry = nullptr;       // compiled_call_entry()
+        const void* chain_head = nullptr;       // Object::chain_memo_addresses: proto_chain_has_no_indices()'s memo
+        const void* chain_epoch = nullptr;
+        const void* chain_answer = nullptr;
+        Heap::JitAlloc alloc;                   // the JS thread's allocation words (Heap::jit_alloc_base)
+    } tv;
+    uint32_t max_helper_calls = 0;              // config().max_helper_calls (a thunk's build changes it for its own compile)
+    bool unit_callee = false;                   // chunk->unit_callee
+    bool too_small = false;                     // finalize found the function too small to enter: chunk->entry_too_small is set when the result is taken
+    void capture_thread();
 };
 
 inline const char* kname(K k) {
     static const char* names[] = {
-        "ConstTagged", "ConstF64", "ConstBool", "ConstI32", "LoadReg", "LoadAcc", "Phi", "ToNum", "ToTagged", "ToBool", "CheckNum", "BoxF64", "BoxBool", "ToI32", "I32ToF64", "U32ToF64", "AddF", "SubF", "MulF", "DivF", "NegF", "AndI", "OrI", "XorI", "ShlI", "SarI", "ShrI", "NotI", "LtF", "GtF", "LeF", "GeF", "EqF", "NeF", "EqTag", "NeTag", "NotBool", "Truthy", "TruthyF", "NotTdz", "StoreReg", "StoreAcc", "Step", "StepExit", "Poll", "CheckObj", "CheckShape", "LoadSlot", "StoreSlot", "CheckDense", "ToIndex", "LoadElem", "StoreElem", "ArrayLen", "ModF", "LoadThis", "LoadEnv", "StoreEnv", "NonNegI32", "CheckFn", "CheckProto", "CheckEpoch", "LoadHolder", "LoadPoly", "CheckNotNullish", "IsFn", "Trap", "CheckBits", "MathF", "CallNative", "NewLiteral", "NewObject", "IsNullish", "LoadLookup", "LoadTyped", "StoreTyped", "Rt", "CallFn", "AddI", "SubI", "MulI", "CheckI32", "CmpI", "NewArray", "LoadProtoPoly", "CheckDenseSt", "NewArrayConst", "DefineElem", "CheckLookupRes", "StoreLookup", "CheckPlainElems", "LoadElemPlain", "StoreElemPlain", "StoreTrans", "NewEnv", "NewClosure", "NewBlockEnv", "AdvanceEnv", "EnvOuter", "IterElem", "IsIterDone", "LoadEnvName", "InitEnvName", "StoreEnvName", "IsNum", "CheckIterArray", "FnEnv", "FrameOp"};
+        "ConstTagged", "ConstF64", "ConstBool", "ConstI32", "LoadReg", "LoadAcc", "Phi", "ToNum", "ToTagged", "ToBool", "CheckNum", "BoxF64", "BoxBool", "ToI32", "I32ToF64", "U32ToF64", "AddF", "SubF", "MulF", "DivF", "NegF", "AndI", "OrI", "XorI", "ShlI", "SarI", "ShrI", "NotI", "LtF", "GtF", "LeF", "GeF", "EqF", "NeF", "EqTag", "NeTag", "NotBool", "Truthy", "TruthyF", "NotTdz", "StoreReg", "StoreAcc", "Step", "StepExit", "Poll", "CheckObj", "CheckShape", "LoadSlot", "StoreSlot", "CheckDense", "ToIndex", "LoadElem", "StoreElem", "ArrayLen", "ModF", "LoadThis", "LoadEnv", "StoreEnv", "NonNegI32", "CheckFn", "CheckProto", "CheckEpoch", "LoadHolder", "LoadPoly", "CheckNotNullish", "IsFn", "Trap", "CheckBits", "MathF", "CallNative", "NewLiteral", "NewObject", "IsNullish", "LoadLookup", "LoadTyped", "StoreTyped", "Rt", "CallFn", "AddI", "SubI", "MulI", "CheckI32", "CmpI", "NewArray", "LoadProtoPoly", "CheckDenseSt", "NewArrayConst", "DefineElem", "CheckLookupRes", "StoreLookup", "CheckPlainElems", "LoadElemPlain", "StoreElemPlain", "StoreTrans", "NewEnv", "NewClosure", "NewBlockEnv", "AdvanceEnv", "EnvOuter", "IterElem", "IsIterDone", "LoadEnvName", "InitEnvName", "StoreEnvName", "IsNum", "CheckIterArray", "FnEnv", "FrameOp", "CheckKey", "CheckTyped", "TypedData", "RawF64", "TruncKey", "StorePoly", "LoadBfly", "EnvHop", "CheckEnvLayout"};
     return names[static_cast<int>(k)];
 }
 inline const char* rname(Rep r) {
@@ -308,9 +383,10 @@ inline bool is_pure_removable(K k) {
     case K::StoreReg: case K::StoreAcc: case K::Step: case K::StepExit: case K::Poll:
     case K::CheckNum: case K::ToI32: case K::NotTdz:      // guards stay even when their value is unused
     case K::StoreSlot: case K::StoreElem: case K::CheckObj: case K::CheckShape: case K::CheckDense:
+    case K::CheckEnvLayout:
     case K::ToIndex: case K::LoadElem: case K::LoadThis: case K::LoadEnv: case K::StoreEnv: case K::NonNegI32: case K::CheckFn: case K::CheckProto: case K::CheckEpoch: case K::Trap: case K::CheckNotNullish:
-    case K::CallNative: case K::CheckBits: case K::CallFn: case K::Rt: case K::LoadTyped: case K::StoreTyped: case K::CheckI32: case K::DefineElem: case K::CheckDenseSt:
-    case K::CheckLookupRes: case K::StoreLookup: case K::CheckPlainElems: case K::LoadElemPlain: case K::StoreElemPlain: case K::StoreTrans: case K::IterElem: case K::CheckIterArray: case K::LoadEnvName: case K::InitEnvName: case K::StoreEnvName: case K::FrameOp:
+    case K::CallNative: case K::CheckBits: case K::CheckKey: case K::CallFn: case K::Rt: case K::LoadTyped: case K::StoreTyped: case K::CheckI32: case K::DefineElem: case K::CheckDenseSt: case K::CheckTyped:
+    case K::CheckLookupRes: case K::StoreLookup: case K::CheckPlainElems: case K::LoadElemPlain: case K::StoreElemPlain: case K::StoreTrans: case K::StorePoly: case K::IterElem: case K::CheckIterArray: case K::LoadEnvName: case K::InitEnvName: case K::StoreEnvName: case K::FrameOp:
         return false;
     default: return true;
     }
@@ -333,15 +409,22 @@ struct Avoid {
     uint32_t soft_fails = 0;
     std::set<uint32_t> nonarrow;                      // pcs of arithmetic (and loop headers) whose int32 speculation failed: kept as doubles
     std::set<std::pair<uint32_t, uint32_t>> phis;     // (loop header pc, variable)
+    std::set<std::pair<const BytecodeChunk*, uint32_t>> phis_in;     // (inlined callee, loop header pc): a loop of a callee whose number phi failed its edge check keeps its phis tagged
     std::set<std::pair<const BytecodeChunk*, uint32_t>> no_inline;   // call sites (chunk, pc) that are not worth inlining
     std::set<std::pair<const BytecodeChunk*, uint32_t>> fallback;    // inlined call sites whose callee check failed: what matches none of the callees is called through the runtime
     std::set<std::pair<const BytecodeChunk*, uint32_t>> warm_in;      // blocks of inlined callees (chunk, first pc) that a unit left through its cold-block trap (in a native thunk): built as code the next time
     std::set<std::pair<const BytecodeChunk*, uint32_t>> generic_in;   // instructions of inlined callees (chunk, pc) whose speculation failed (in a native thunk): made through the interpreter's generic operation
     std::set<std::pair<const BytecodeChunk*, uint32_t>> no_generic;   // ... and those the unit could not be built with that way: nothing to learn there again
     std::set<std::pair<const BytecodeChunk*, uint32_t>> nonarrow_in;  // arithmetic of inlined callees (chunk, pc) whose int32 speculation failed: the call stays inlined
+    std::set<std::pair<const BytecodeChunk*, uint32_t>> loose_failed;   // `==` sites (chunk, pc) whose speculation on objects and nullish values failed: the generic operation
     std::set<uint32_t> nohoist;                                      // pcs of loop headers whose hoisted checks failed before entering the loop: nothing is hoisted out of those
     bool fallback_all = false;                                       // one did: every inlined call of this chunk's units is built that way (the profile was too short for this chunk's callees)
     uint32_t epoch_rebuilds = 0;                        // builds made again for a moved epoch
+    // Polymorphic loads (chunk, pc) that met a receiver shape their unit did not know: the interpreter has added it to the site's feedback, so the next build
+    // speculates on the larger set. Counted, so that a site that keeps meeting new shapes is given up on (made generic) after a few.
+    std::map<std::pair<const BytecodeChunk*, uint32_t>, uint8_t> poly_retry;
+    bool no_global_split = false;
+    uint32_t global_split_fails = 0;     // how many times a guard of a split global read failed (see no_global_split)        // a unit's guard on the global object's shape failed: its globals are read through their cache entries again
     // A chunk that has had units die waits a little longer for each before the next is made: `wait` offers are turned away (the interpreter goes on
     // and meets more of what the next build will guess at).
     uint32_t deaths = 0, wait = 0;
@@ -353,7 +436,27 @@ inline Avoid& deopt_feedback(const BytecodeChunk& chunk) {
 }
 
 // What an optimized unit's entry function returns.
-constexpr uint32_t kRtBinary = 0, kRtTypeof = 1, kRtGetNamed = 2, kRtSetNamed = 3, kRtGetSuper = 4, kRtGetKeyed = 5, kRtRegExp = 6, kRtNewObject = 7, kRtArgLength = 8, kRtIterClose = 9;
+// The two words a key of 1 to 16 bytes is compared by, which between them hold every byte: 8 to 16 bytes, the first eight and the last eight; 4 to 7, the first
+// four and the last four; 1 to 3, the first byte, and the last byte with the middle one above it. The generated code computes the same from the key's cell.
+inline void keyed_key_words(const char* d, size_t n, uint64_t& q1, uint64_t& q2) noexcept {
+    if (n >= 8) { std::memcpy(&q1, d, 8); std::memcpy(&q2, d + n - 8, 8); return; }
+    if (n >= 4) { uint32_t a, b; std::memcpy(&a, d, 4); std::memcpy(&b, d + n - 4, 4); q1 = a; q2 = b; return; }
+    q1 = static_cast<uint8_t>(d[0]);
+    q2 = static_cast<uint64_t>(static_cast<uint8_t>(d[n - 1])) | static_cast<uint64_t>(static_cast<uint8_t>(d[n >> 1])) << 8;
+}
+// Where a flat string's bytes are, for the generated code (String::jit_flat_layout); off when the layout is not the one it reads.
+struct KeyIcLayout { bool on = false; uint32_t flags_offset = 0; uint8_t cons_bit = 0; };
+inline const KeyIcLayout& keyic_layout() noexcept {
+    static const KeyIcLayout l = [] {
+        KeyIcLayout r;
+        const char* env = std::getenv("QUANTA_OPT_KEYIC");
+        if (env && env[0] == '0') return r;
+        r.on = String::jit_flat_layout(r.flags_offset, r.cons_bit);
+        return r;
+    }();
+    return l;
+}
+constexpr uint32_t kRtBinary = 0, kRtTypeof = 1, kRtGetNamed = 2, kRtSetNamed = 3, kRtGetSuper = 4, kRtGetKeyed = 5, kRtRegExp = 6, kRtNewObject = 7, kRtArgLength = 8, kRtIterClose = 9, kRtSetKeyed = 10, kRtUnary = 11, kRtDefineOwn = 12, kRtSetFnName = 13;
 constexpr uint64_t kStatusFinished = 0, kStatusRethrow = 1, kStatusResume = 2, kStatusDeopt = 3;
 constexpr uint64_t kStatusThrew = 4;      // (a native unit) it finished with an exception pending in the context
 
@@ -366,8 +469,22 @@ struct Config {
     uint32_t max_insns = 65536;
     uint32_t stress = 0;              // QUANTA_OPT_DEOPT_STRESS=N: every Nth guard evaluation deoptimizes (testing)
     uint32_t skip = 0, limit = 0xFFFFFFFFu, seen = 0;   // QUANTA_OPT_SKIP / QUANTA_OPT_LIMIT: bisect which compiles are allowed
+    bool shadow_patch = true;         // QUANTA_OPT_SHADOW_PATCH=0: the binding shadow epoch is loaded and compared at each check, not patched (see epoch_patch)
+    bool slot_alias = true;           // QUANTA_OPT_SLOT_ALIAS=0: a store to a named slot forgets every read of memory, not only the reads of its own index (and the butterfly loads)
+    bool store_forward = true;        // QUANTA_OPT_STORE_FORWARD=0: a read of a slot just stored is made again instead of being the value stored
+    bool thread_bools = true;         // QUANTA_OPT_THREAD_BOOLS=0: `if (a || b)` makes the boolean and branches on it, instead of each way going straight to its side
+    bool implicit_obj = true;         // QUANTA_OPT_IMPLICIT_OBJ=0: an object check before a shape check compares the tag itself, instead of leaving it to the shape check's load (Linux x86-64)
+    bool const_instanceof = true;     // QUANTA_OPT_CONST_INSTANCEOF=0: `x instanceof F` of a known F saves the live registers and marshals its operands like any other
+    bool desc_by_proto = true;        // QUANTA_OPT_DESC_BY_PROTO=0: a shape check tests the descriptor flag itself even when a prototype check of the same object follows
+    bool global_const = true;         // QUANTA_OPT_GLOBAL_CONST=0: a global on the object that nothing has changed is read from its slot instead of being the value it holds (Object::fold_global_slot)
+    bool const_props = true;          // QUANTA_OPT_CONST_PROPS=0: an own property of an object the unit knows (a global function's static) is read from its slot instead of being the value it holds
+    bool global_split = true;         // QUANTA_OPT_GLOBAL_SPLIT=0: a global on the object read through its cache entry, instead of guards a region shares and a slot read
+    bool cse_merge = true;            // QUANTA_OPT_CSE_MERGE=0: blocks where paths meet start with nothing known, and polymorphic reads stay so after a shape guard
+    uint32_t poly_retries = 2;        // QUANTA_OPT_POLY_RETRIES: builds made again for a polymorphic load that met a new receiver shape before the site is made generic
+    bool soft_env_store = true;       // QUANTA_OPT_SOFT_ENV_STORE=0: a store into the running scope that misses its slot leaves the unit instead of storing by name
     uint32_t soft_after = 2, soft_bytes = 1000;   // QUANTA_OPT_SOFT_AFTER, _BYTES: rebuilds of a chunk of this size before its units are made cautious
     uint32_t max_epoch_rebuilds = 48;  // QUANTA_OPT_EPOCH_REBUILDS: a chunk's units built again because a global epoch moved
+    uint32_t split_retries = 1;        // QUANTA_OPT_SPLIT_RETRIES: split global reads made again after their guard failed, before the chunk gives them up
     uint32_t max_deopts = 40;         // guard failures before a loop is given up on
     bool entry = true;                // QUANTA_OPT_ENTRY=0 turns the function-entry units off
     bool cold = false;                // QUANTA_OPT_COLD=1 prunes never-executed blocks (they deopt when reached: measured worse on RayTrace -18% and Splay -9%)
@@ -381,6 +498,7 @@ struct Config {
     bool small_callee = true;          // a short function a unit calls is given a unit of its own, so that the call goes unit to unit (QUANTA_OPT_SMALLCALLEE=0 turns it off)
     bool callee_env = true;           // QUANTA_OPT_CALLENV=0: an inlined callee's reads of enclosing variables are steps
     bool callee_envmode = true;       // QUANTA_OPT_ENVCALLEE=0: a callee that runs in an environment of its own is not inlined
+    bool alloc_prefetch = true;       // QUANTA_OPT_PREFETCH=0: an inline allocation does not ask for the lines of the cells after it
     bool rt = true;                   // QUANTA_OPT_RT=0: what the tier cannot compile is stepped
     uint32_t rt_mask = 127;            // QUANTA_OPT_RTMASK: which generic operations: 1 binary, 2 typeof, 4 get named, 8 set named, 16 get keyed
     bool fast_enter = true;           // QUANTA_OPT_FASTENTER=0: the frame of a unit's callee is made by the general entry
@@ -391,23 +509,86 @@ struct Config {
     uint32_t entry_min_insns = 24;    // smallest loop-free body a function-entry unit is built for
     uint32_t inline_insns = 250;      // largest callee (decoded instructions)
     uint32_t inline_total = 1500;      // all the callees of one unit together
+    bool thunk_env = true;              // a native thunk inlines environment-mode callees too (QUANTA_OPT_THUNK_ENV)
+    bool thunk_warm = true;             // a native thunk compiles its callee's cold blocks too (QUANTA_OPT_THUNK_WARM)
+    uint32_t thunk_insns = 3000;       // a native thunk's own callee (the whole of the unit: no larger than the callee's own unit would be)
+    bool inline_new = true;            // QUANTA_OPT_INLINE_NEW=0: `new F` always calls helper_new_object
+    bool inline_instanceof = true;     // QUANTA_OPT_INSTANCEOF=0: `instanceof` always calls the runtime
+    bool instanceof_bool = true;       // QUANTA_OPT_INSTANCEOF_BOOL=0: the result of `instanceof` is kept as a tagged value
+    bool inline_apply = true;          // QUANTA_OPT_INLINE_APPLY=0: `f.apply(this, arguments)` in an inlined callee is not inlined
+    bool strict_any = true;            // QUANTA_OPT_STRICT_ANY=0: `===` assumes numbers unless one side is undefined, null or a boolean
     bool inline_charcode = true;       // QUANTA_OPT_CHARCODE=0: s.charCodeAt(i) always calls the helper
+    bool inline_pushpop = true;        // QUANTA_OPT_PUSHPOP=0: a.push(x) and a.pop() always call the helper
+    bool inline_array_const = true;    // QUANTA_OPT_ARRAY_CONST=0: an array literal of constants always calls helper_new_array_const
+    bool isfn_consts = true;           // QUANTA_OPT_ISFN_CONSTS=0: the callee test of a method read by receiver shape always looks at the function
+    bool fuse_not = true;              // QUANTA_OPT_FUSENOT=0: a branch on the not of a comparison tests the not's value
+    bool direct_slots = true;          // QUANTA_OPT_DIRECTSLOT=0: a slot is always read through the butterfly pointer
+    bool bool_phis = true;             // QUANTA_OPT_BOOLPHIS=0: a phi of booleans stays tagged (boxed on the way in, tested generically after)
+    bool poly_fallback = false;       // QUANTA_OPT_POLY_FALLBACK=1: a polymorphic call is built with the call through the runtime from the start
+    bool inline_typeof = true;        // QUANTA_OPT_INLINE_TYPEOF=0: typeof in the unit always calls helper_rt_typeof
+    bool inline_atom_eq = true;       // QUANTA_OPT_ATOM_EQ=0: string equality in the unit always saves the registers and asks the helper first
+    bool spill_cache = true;          // QUANTA_OPT_SPILL_CACHE=0: a spilled value is always read back from its slot
+    bool env_hops = true;             // QUANTA_OPT_ENV_HOPS=0: an outer scope's variable is reached by a walk made inside its read or write
+    bool env_chains = true;           // QUANTA_OPT_ENV_CHAINS=0: an outer scope's variable is always found by walking the scope chain at run time
+    bool fresh_env_ext = true;
+    bool proto_by_shape = true;       // QUANTA_OPT_PROTO_BY_SHAPE=0: every slot store tests the prototype flag itself
+    bool env_layout = true;           // QUANTA_OPT_ENV_LAYOUT=0: an enclosing scope's entry is tested for its key at every read and write
+    bool fn_env_nodes = true;         // QUANTA_OPT_FN_ENV_NODES=0: an inlined callee with no scope of its own finds its function's scope inside each read and write
+    bool fresh_literal_barrier = true; // QUANTA_OPT_FRESH_LITERAL_BARRIER=0: the elements written into an array literal the unit just made filter through the barrier
+    bool env_fn_known = true;         // QUANTA_OPT_ENV_FN_KNOWN=0: a scope made in place tests its function's code even where a guard has
+    bool env_seen = true;             // QUANTA_OPT_ENV_SEEN=0: a scope made in place is not put in the barrier filter's table (the filter finds it unmarked at its first store)
+    bool inline_closure = true;       // QUANTA_OPT_INLINE_CLOSURE=0: every closure an inlined callee makes comes from helper_new_closure
+    bool dense_prefix = true;         // QUANTA_OPT_DENSE_PREFIX=0: an array with a tail of holes goes through the runtime for each store into it (as before)
+    uint32_t new_array_room = 4096;   // QUANTA_OPT_NEW_ARRAY_ROOM: `new Array(n)` up to this n gets its room at once
+    bool fresh_env_barrier = true;    // QUANTA_OPT_FRESH_ENV_BARRIER=0: a store into an environment the unit has just made filters through the barrier like any other        // QUANTA_OPT_FRESH_ENV_EXT=0: a binding past the inline ones of an environment the unit made is tested like any other
+    bool hoist_fields = true;         // QUANTA_OPT_HOIST_FIELDS=0: a named slot read stays in its loop
+    bool poly_facts = true;           // QUANTA_OPT_POLY_FACTS=0: the inlined body of a polymorphic call checks its receiver's shape again
+    bool warm_inlined = true;         // QUANTA_OPT_WARM_INLINED=0: an inlined callee's cold block that was entered stops the call being inlined (as before)
+    bool inline_env = true;            // QUANTA_OPT_INLINE_ENV=0: an inlined call's environment always comes from helper_new_call_env
+    bool inline_new_plain = true;      // QUANTA_OPT_NEW_PLAIN=0: `new F` of a constructor of no plan always calls helper_new_object
+    bool native_effects = true;        // QUANTA_OPT_NATIVE_EFFECTS=0: every whitelisted native call breaks everything a pass keeps (as before)
+    bool inline_getters = true;        // QUANTA_OPT_GETTERS=0: a getter found on the prototype is always called (no straight-line copy of a simple one)
     uint32_t tiny_insns = 16;          // QUANTA_OPT_TINY: a callee this small may still go in once the unit's budgets are spent, up to twice them (a call costs more than its body)
     uint32_t hoist_mask = 15;         // QUANTA_OPT_HOIST_MASK: which kinds are moved out of loops (1 object and array checks, 2 number checks and index conversions, 4 loads of variables, 8 arithmetic)
     bool hoist_every = false;         // QUANTA_OPT_HOIST=2: from every loop, not only a hot one or one inside another (a test mode)
+    bool hoist_pure = true;           // QUANTA_OPT_HOIST_PURE=0: a loop that can run script keeps everything (as before)
+    bool poly_miss = true;
+    bool fresh_barrier = true;         // QUANTA_OPT_FRESH_BARRIER=0: a store into an object the unit just made takes the whole barrier            // QUANTA_OPT_POLY_MISS=0: a polymorphic read that meets a receiver of none of its shapes leaves the unit at once (as before)
+    uint32_t poly_miss_max = 1024;    // QUANTA_OPT_POLY_MISS_MAX: how many such receivers one read serves through helper_poly_miss before the unit is left and built again
+    bool const_method = true;         // QUANTA_OPT_CONST_METHOD=0: a method found on a prototype is loaded and checked each time instead of being the function the prototype holds now (Object::note_slot_store keeps that honest)
+    bool epoch_gvn = true;            // QUANTA_OPT_EPOCH_GVN=0: an epoch check is repeated after every store (as before)
+    bool entry_only = true;           // QUANTA_OPT_ENTRY_ONLY=0: a function's entry unit also has a way into each of its loops (as before)
     bool native_calls = true;         // QUANTA_OPT_NATIVECALLS=0: a call that a native entry could take is made through the helper
     bool loop_phis = true;            // QUANTA_OPT_LOOPPHIS=0: a loop variable that is a number on every turn is a double from its entry, whatever the entry holds (checked on its edge)
     bool hoist = true;                // QUANTA_OPT_HOIST=0: what a loop checks and loads again and again that cannot change in it is not moved before it
     bool fallback_every = false;      // QUANTA_OPT_FALLBACK=2: every inlined call is built so (a test mode)
+    bool proto_poly_shape = true;     // QUANTA_OPT_PROTOPOLY_SHAPE=0: a prototype-polymorphic read of one receiver shape checks the shape in every case, not once before
+    bool fresh_env = true;            // QUANTA_OPT_FRESH_ENV=0: a variable of an environment the unit made is tested (key, flags) like any other
+    bool arraylen_i32 = true;         // QUANTA_OPT_ARRAYLEN_I32=0: a dense array's length is read as a double
+    bool share_bfly = true;           // QUANTA_OPT_SHARE_BFLY=0: each slot read tests where the slots are, and each write loads the butterfly pointer
+    bool hoist_epochs = true;         // QUANTA_OPT_HOIST_EPOCHS=0: a prototype, descriptor or shape-fact check stays in a loop that cannot move it
+    bool loose_obj_eq = true;         // QUANTA_OPT_LOOSE_OBJ_EQ=0: `==` of values not known to be numbers goes to the runtime
+    bool split_ranges = false;        // QUANTA_OPT_SPLIT_RANGES=1: a value that only frame states keep alive after its last use gives its register up there (read from a slot); off: ~1% on DeltaBlue for 5% more compile time
+    bool split_conds = true;          // QUANTA_OPT_SPLIT_CONDS=0: a branch on a comparison used elsewhere too tests the boolean it made
+    bool merge_epochs = true;         // QUANTA_OPT_MERGE_EPOCHS=0: a patched epoch check is a site of its own even with one before it that nothing between can move
+    bool merge_epoch_sites = true;    // QUANTA_OPT_MERGE_EPOCH_SITES=0: each patched epoch check is a no-op of its own, also right after another
+    bool shape_facts = true;          // QUANTA_OPT_SHAPE_FACTS=0: a shape guard does not stand for the prototype and the flags its shape's objects have all had (Shape::facts)
+    bool epoch_patch = true;          // QUANTA_OPT_EPOCH_PATCH=0: a prototype or descriptor epoch check loads and compares, instead of a no-op patched into a jump when the epoch moves
+    bool code_ways = true;            // QUANTA_OPT_CODE_WAYS=0: a call site's cache names its callees by identity only (no ways by code, JitCallIC::kCodeWays)
     bool fallback = true;             // QUANTA_OPT_FALLBACK=0: an inlined call whose callee is none of those inlined leaves the unit
     bool proto_poly = true;           // QUANTA_OPT_PROTOPOLY=0: a method read of several receiver shapes goes through the runtime
+    bool unwrap_call = true;          // QUANTA_OPT_UNWRAPCALL=0: a call of Function.prototype.call known to the unit is made to call itself
     bool set_transition_rt = true;    // QUANTA_OPT_SETRT=0: a store site that adds and overwrites is compiled on its first entry
+    bool store_poly = true;           // QUANTA_OPT_STOREPOLY=0: a store site of several shapes, or one that adds the property, goes through the runtime
     bool leaf = true;                 // QUANTA_OPT_LEAF=0: a unit that only reads is entered like any other
     bool gctor = true;                // QUANTA_OPT_GCTOR=0: a constructor of no plan is not inlined
     bool mixed_strict = true;         // QUANTA_OPT_MIXSTRICT=0: a callee of the other strictness (a class method called from sloppy code) is not inlined
     uint32_t deopt_ratio = 16;        // QUANTA_OPT_DEOPT_RATIO=n: a unit is given up on once it has left more than max_deopts times AND more than one run in n
-    uint32_t poly_insns = 100;        // QUANTA_OPT_POLYINSNS=n: all the callees of one polymorphic site together (a monomorphic one is not held to it)
-    uint32_t inline_depth = 4;
+    uint32_t poly_insns = 300;        // QUANTA_OPT_POLYINSNS=n: all the callees of one polymorphic site together (a monomorphic one is not held to it)
+    // QUANTA_OPT_POLYDEEP=n: the largest callee of a polymorphic site below the root (deep_insns for a monomorphic one). A call that can go to several functions is
+    // the one whose cost is the call itself (Richards' task.run, four handlers of about sixty instructions each called two million times): inlined, it is a few checks.
+    uint32_t poly_deep_insns = 100;
+    uint32_t inline_depth = 6;         // QUANTA_OPT_DEPTH (6: Richards' handlers call the scheduler's small methods two levels below the call that picks the handler)
     // Below the first level of inlining only small callees go in: large bodies nested inside large bodies cost more in code and in guards that fail than the calls they save.
     uint32_t deep_from = 1, deep_insns = 40;       // QUANTA_OPT_DEEPFROM / QUANTA_OPT_DEEPINSNS
     uint32_t inline_recursion = 99;   // QUANTA_OPT_RECUR: how many times a function may stand inside itself in the chain of inlined calls (the root counts)
@@ -463,13 +644,28 @@ inline void config_init() {
         if (const char* e = std::getenv("QUANTA_OPT_BUDGET_MB")) c.code_budget = static_cast<size_t>(std::atoi(e)) << 20;
         if (const char* e = std::getenv("QUANTA_OPT_MAXHELPERCALLS")) c.max_helper_calls = static_cast<uint32_t>(std::atoi(e));
         if (const char* e = std::getenv("QUANTA_OPT_MAXSTEPS")) c.max_step_percent = static_cast<uint32_t>(std::atoi(e));
+        if (const char* e = std::getenv("QUANTA_OPT_SOFT_ENV_STORE")) c.soft_env_store = e[0] != '0';
+        if (const char* e = std::getenv("QUANTA_OPT_GLOBAL_SPLIT")) c.global_split = e[0] != '0';
+        if (const char* e = std::getenv("QUANTA_OPT_GLOBAL_CONST")) c.global_const = e[0] != '0';
+        if (const char* e = std::getenv("QUANTA_OPT_SHADOW_PATCH")) c.shadow_patch = e[0] != '0';
+        if (const char* e = std::getenv("QUANTA_OPT_SLOT_ALIAS")) c.slot_alias = e[0] != '0';
+        if (const char* e = std::getenv("QUANTA_OPT_DESC_BY_PROTO")) c.desc_by_proto = e[0] != '0';
+        if (const char* e = std::getenv("QUANTA_OPT_CONST_INSTANCEOF")) c.const_instanceof = e[0] != '0';
+        if (const char* e = std::getenv("QUANTA_OPT_IMPLICIT_OBJ")) c.implicit_obj = e[0] != '0';
+        if (const char* e = std::getenv("QUANTA_OPT_THREAD_BOOLS")) c.thread_bools = e[0] != '0';
+        if (const char* e = std::getenv("QUANTA_OPT_STORE_FORWARD")) c.store_forward = e[0] != '0';
+        if (const char* e = std::getenv("QUANTA_OPT_CONST_PROPS")) c.const_props = e[0] != '0';
+        if (const char* e = std::getenv("QUANTA_OPT_CSE_MERGE")) c.cse_merge = e[0] != '0';
+        if (const char* e = std::getenv("QUANTA_OPT_POLY_RETRIES")) c.poly_retries = static_cast<uint32_t>(std::atoi(e));
         if (const char* e = std::getenv("QUANTA_OPT_SOFT_AFTER")) c.soft_after = static_cast<uint32_t>(std::atoi(e));
         if (const char* e = std::getenv("QUANTA_OPT_SOFT_BYTES")) c.soft_bytes = static_cast<uint32_t>(std::atoi(e));
         if (const char* e = std::getenv("QUANTA_OPT_EPOCH_REBUILDS")) c.max_epoch_rebuilds = static_cast<uint32_t>(std::atoi(e));
+        if (const char* e = std::getenv("QUANTA_OPT_SPLIT_RETRIES")) c.split_retries = static_cast<uint32_t>(std::atoi(e));
         if (const char* e = std::getenv("QUANTA_OPT_TYPED")) c.typed = e[0] && e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_SMALLCALLEE")) c.small_callee = e[0] && e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_CALLENV")) c.callee_env = e[0] && e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_ENVCALLEE")) c.callee_envmode = e[0] && e[0] != '0';
+        if (const char* e = std::getenv("QUANTA_OPT_PREFETCH")) c.alloc_prefetch = e[0] && e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_RT")) c.rt = e[0] && e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_RTMASK")) c.rt_mask = static_cast<uint32_t>(std::atoi(e));
         if (const char* e = std::getenv("QUANTA_OPT_FASTENTER")) c.fast_enter = e[0] && e[0] != '0';
@@ -483,20 +679,81 @@ inline void config_init() {
         if (const char* e = std::getenv("QUANTA_OPT_DEPTH")) c.inline_depth = static_cast<uint32_t>(std::atoi(e));
         if (const char* e = std::getenv("QUANTA_OPT_RECUR")) c.inline_recursion = static_cast<uint32_t>(std::atoi(e));
         if (const char* e = std::getenv("QUANTA_OPT_HOIST")) { c.hoist = e[0] && e[0] != '0'; c.hoist_every = e[0] == '2'; }
+        if (const char* e = std::getenv("QUANTA_OPT_ENTRY_ONLY")) c.entry_only = e[0] && e[0] != '0';
+        if (const char* e = std::getenv("QUANTA_OPT_HOIST_PURE")) c.hoist_pure = e[0] && e[0] != '0';
+        if (const char* e = std::getenv("QUANTA_OPT_EPOCH_GVN")) c.epoch_gvn = e[0] && e[0] != '0';
+        if (const char* e = std::getenv("QUANTA_OPT_POLY_MISS")) c.poly_miss = e[0] && e[0] != '0';
+        if (const char* e = std::getenv("QUANTA_OPT_POLY_MISS_MAX")) c.poly_miss_max = static_cast<uint32_t>(std::atoi(e));
+        if (const char* e = std::getenv("QUANTA_OPT_CONST_METHOD")) c.const_method = e[0] && e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_NATIVECALLS")) c.native_calls = e[0] && e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_LOOPPHIS")) c.loop_phis = e[0] && e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_HOIST_MASK")) c.hoist_mask = static_cast<uint32_t>(std::atoi(e));
+        if (const char* e = std::getenv("QUANTA_OPT_PROTOPOLY_SHAPE")) c.proto_poly_shape = e[0] && e[0] != '0';
+        if (const char* e = std::getenv("QUANTA_OPT_FRESH_ENV")) c.fresh_env = e[0] && e[0] != '0';
+        if (const char* e = std::getenv("QUANTA_OPT_ARRAYLEN_I32")) c.arraylen_i32 = e[0] && e[0] != '0';
+        if (const char* e = std::getenv("QUANTA_OPT_SHARE_BFLY")) c.share_bfly = e[0] && e[0] != '0';
+        if (const char* e = std::getenv("QUANTA_OPT_EPOCH_PATCH")) c.epoch_patch = e[0] && e[0] != '0';
+        if (const char* e = std::getenv("QUANTA_OPT_HOIST_EPOCHS")) c.hoist_epochs = e[0] && e[0] != '0';
+        if (const char* e = std::getenv("QUANTA_OPT_LOOSE_OBJ_EQ")) c.loose_obj_eq = e[0] && e[0] != '0';
+        if (const char* e = std::getenv("QUANTA_OPT_SPLIT_RANGES")) c.split_ranges = e[0] && e[0] != '0';
+        if (const char* e = std::getenv("QUANTA_OPT_SPLIT_CONDS")) c.split_conds = e[0] && e[0] != '0';
+        if (const char* e = std::getenv("QUANTA_OPT_MERGE_EPOCHS")) c.merge_epochs = e[0] && e[0] != '0';
+        if (const char* e = std::getenv("QUANTA_OPT_MERGE_EPOCH_SITES")) c.merge_epoch_sites = e[0] && e[0] != '0';
+        if (const char* e = std::getenv("QUANTA_OPT_SHAPE_FACTS")) c.shape_facts = e[0] && e[0] != '0';
+        if (const char* e = std::getenv("QUANTA_OPT_CODE_WAYS")) c.code_ways = e[0] && e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_FALLBACK")) { c.fallback = e[0] && e[0] != '0'; c.fallback_every = e[0] == '2'; }
         if (const char* e = std::getenv("QUANTA_OPT_PROTOPOLY")) c.proto_poly = e[0] && e[0] != '0';
+        if (const char* e = std::getenv("QUANTA_OPT_UNWRAPCALL")) c.unwrap_call = e[0] && e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_SETRT")) c.set_transition_rt = e[0] && e[0] != '0';
+        if (const char* e = std::getenv("QUANTA_OPT_STOREPOLY")) c.store_poly = e[0] && e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_MIXSTRICT")) c.mixed_strict = e[0] && e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_LEAF")) c.leaf = e[0] && e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_DEOPT_RATIO")) c.deopt_ratio = static_cast<uint32_t>(std::atoi(e));
         if (const char* e = std::getenv("QUANTA_OPT_GCTOR")) c.gctor = e[0] && e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_POLYINSNS")) c.poly_insns = static_cast<uint32_t>(std::atoi(e));
+        if (const char* e = std::getenv("QUANTA_OPT_POLYDEEP")) c.poly_deep_insns = static_cast<uint32_t>(std::atoi(e));
         if (const char* e = std::getenv("QUANTA_OPT_INSNS")) c.inline_insns = static_cast<uint32_t>(std::atoi(e));
         if (const char* e = std::getenv("QUANTA_OPT_TOTAL")) c.inline_total = static_cast<uint32_t>(std::atoi(e));
+        if (const char* e = std::getenv("QUANTA_OPT_THUNK_WARM")) c.thunk_warm = e[0] != '0';
+        if (const char* e = std::getenv("QUANTA_OPT_THUNK_ENV")) c.thunk_env = e[0] != '0';
+        if (const char* e = std::getenv("QUANTA_OPT_THUNK_INSNS")) c.thunk_insns = static_cast<uint32_t>(std::atoi(e));
         if (const char* e = std::getenv("QUANTA_OPT_CHARCODE")) c.inline_charcode = std::atoi(e) != 0;
+        if (const char* e = std::getenv("QUANTA_OPT_PUSHPOP")) c.inline_pushpop = std::atoi(e) != 0;
+        if (const char* e = std::getenv("QUANTA_OPT_ARRAY_CONST")) c.inline_array_const = std::atoi(e) != 0;
+        if (const char* e = std::getenv("QUANTA_OPT_ISFN_CONSTS")) c.isfn_consts = std::atoi(e) != 0;
+        if (const char* e = std::getenv("QUANTA_OPT_FUSENOT")) c.fuse_not = std::atoi(e) != 0;
+        if (const char* e = std::getenv("QUANTA_OPT_DIRECTSLOT")) c.direct_slots = std::atoi(e) != 0;
+        if (const char* e = std::getenv("QUANTA_OPT_BOOLPHIS")) c.bool_phis = std::atoi(e) != 0;
+        if (const char* e = std::getenv("QUANTA_OPT_NEW_PLAIN")) c.inline_new_plain = std::atoi(e) != 0;
+        if (const char* e = std::getenv("QUANTA_OPT_NATIVE_EFFECTS")) c.native_effects = std::atoi(e) != 0;
+        if (const char* e = std::getenv("QUANTA_OPT_GETTERS")) c.inline_getters = std::atoi(e) != 0;
+        if (const char* e = std::getenv("QUANTA_OPT_INSTANCEOF")) c.inline_instanceof = e[0] != '0';
+        if (const char* e = std::getenv("QUANTA_OPT_FRESH_BARRIER")) c.fresh_barrier = e[0] != '0';
+        if (const char* e = std::getenv("QUANTA_OPT_INSTANCEOF_BOOL")) c.instanceof_bool = e[0] != '0';
+        if (const char* e = std::getenv("QUANTA_OPT_INLINE_APPLY")) c.inline_apply = e[0] != '0';
+        if (const char* e = std::getenv("QUANTA_OPT_STRICT_ANY")) c.strict_any = e[0] != '0';
+        if (const char* e = std::getenv("QUANTA_OPT_INLINE_NEW")) c.inline_new = e[0] != '0';
+        if (const char* e = std::getenv("QUANTA_OPT_INLINE_ENV")) c.inline_env = e[0] != '0';
+        if (const char* e = std::getenv("QUANTA_OPT_WARM_INLINED")) c.warm_inlined = e[0] != '0';
+        if (const char* e = std::getenv("QUANTA_OPT_POLY_FACTS")) c.poly_facts = e[0] != '0';
+        if (const char* e = std::getenv("QUANTA_OPT_HOIST_FIELDS")) c.hoist_fields = e[0] != '0';
+        if (const char* e = std::getenv("QUANTA_OPT_SPILL_CACHE")) c.spill_cache = e[0] != '0';
+        if (const char* e = std::getenv("QUANTA_OPT_ATOM_EQ")) c.inline_atom_eq = e[0] != '0';
+        if (const char* e = std::getenv("QUANTA_OPT_INLINE_TYPEOF")) c.inline_typeof = e[0] != '0';
+        if (const char* e = std::getenv("QUANTA_OPT_FRESH_ENV_EXT")) c.fresh_env_ext = e[0] != '0';
+        if (const char* e = std::getenv("QUANTA_OPT_FN_ENV_NODES")) c.fn_env_nodes = e[0] != '0';
+        if (const char* e = std::getenv("QUANTA_OPT_ENV_LAYOUT")) c.env_layout = e[0] != '0';
+        if (const char* e = std::getenv("QUANTA_OPT_PROTO_BY_SHAPE")) c.proto_by_shape = e[0] != '0';
+        if (const char* e = std::getenv("QUANTA_OPT_DENSE_PREFIX")) c.dense_prefix = e[0] != '0';
+        if (const char* e = std::getenv("QUANTA_OPT_INLINE_CLOSURE")) c.inline_closure = e[0] != '0';
+        if (const char* e = std::getenv("QUANTA_OPT_ENV_SEEN")) c.env_seen = e[0] != '0';
+        if (const char* e = std::getenv("QUANTA_OPT_ENV_FN_KNOWN")) c.env_fn_known = e[0] != '0';
+        if (const char* e = std::getenv("QUANTA_OPT_FRESH_LITERAL_BARRIER")) c.fresh_literal_barrier = e[0] != '0';
+        if (const char* e = std::getenv("QUANTA_OPT_NEW_ARRAY_ROOM")) c.new_array_room = static_cast<uint32_t>(std::atoi(e));
+        if (const char* e = std::getenv("QUANTA_OPT_ENV_CHAINS")) c.env_chains = e[0] != '0';
+        if (const char* e = std::getenv("QUANTA_OPT_ENV_HOPS")) c.env_hops = e[0] != '0';
+        if (const char* e = std::getenv("QUANTA_OPT_FRESH_ENV_BARRIER")) c.fresh_env_barrier = e[0] != '0';
+        if (const char* e = std::getenv("QUANTA_OPT_POLY_FALLBACK")) c.poly_fallback = e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_TINY")) c.tiny_insns = static_cast<uint32_t>(std::atoi(e));
         if (const char* e = std::getenv("QUANTA_OPT_VARS")) c.inline_vars = static_cast<uint32_t>(std::atoi(e));
     }
@@ -522,6 +779,9 @@ inline QUANTA_JIT_ABI uint64_t helper_held_property(HeldPropertyGuard* guard) no
     return 1;
 }
 
+// (Defined with the helpers below.)
+inline void seed_call_env(Environment* e, const void* plan_p);
+
 class Builder {
 public:
     using Site = std::pair<const BytecodeChunk*, uint32_t>;
@@ -533,6 +793,10 @@ public:
     // Decodes, builds the CFG for the region reachable from `entry_pcs`, constructs SSA, picks
     // representations. False (with g.why set) when the chunk is not something the tier takes.
     bool build(const std::vector<uint32_t>& entry_pcs, size_t max_insns);
+    // The back half on its own: build() stops before finalize() when asked to, and finish() runs it (on the compile thread, with the Avoid it was given a copy of).
+    void defer_finalize() { defer_finalize_ = true; }
+    void set_avoid(const Avoid* a) { avoid_ = a; }
+    bool finish() { finalize(); return g_.why == nullptr; }
 
 private:
     Graph& g_;
@@ -638,6 +902,7 @@ private:
             out.push_back(static_cast<uint32_t>(fn.fn_var));
             if (fn.env_var >= 0) out.push_back(static_cast<uint32_t>(fn.env_var));
             if (fn.cur_env_var >= 0) out.push_back(static_cast<uint32_t>(fn.cur_env_var));
+            if (fn.args_var >= 0) for (uint32_t a = 0; a < fn.argc; a++) out.push_back(static_cast<uint32_t>(fn.args_var) + a);
             pc = fn.call_pc + fn.call_len;
             fi = fn.parent;
         }
@@ -654,6 +919,11 @@ private:
     void map_scopes(Func& fx);
     int scope_slot(Func& fx, uint32_t pc, const std::string* key);
     int typed_kind(uint32_t fb_pc) const;
+    static bool typed_int32_kind(int kind) {
+        using AT = TypedArrayBase::ArrayType;
+        const auto t = static_cast<AT>(kind);
+        return t == AT::INT8 || t == AT::UINT8 || t == AT::INT16 || t == AT::UINT16 || t == AT::INT32;
+    }
     bool plain_keyed(uint32_t fb_pc) const;
     bool call_fn(const Insn& in);
     bool call_via(const Insn& in);
@@ -667,6 +937,7 @@ private:
     bool resolve_forwarder(Function* fn, Object* proto, Graph::CtorPlan& plan);
     bool poly_dispatch(int32_t site, int32_t t, bool& ended);
     int32_t make_instance(int32_t fi, const Insn& call, Function* target, std::vector<int32_t>& added);
+    int32_t inline_plain_getter(Function* getter, uint64_t receiver_word, int32_t obj, int32_t thisv);
     int32_t poly_of(int32_t fi, uint32_t pc) const {
         const auto& ps = g_.funcs[fi].polys;
         for (size_t k = 0; k < ps.size(); k++) if (ps[k].pc == pc) return static_cast<int32_t>(k);
@@ -676,12 +947,44 @@ private:
         for (auto& [p, c] : g_.funcs[fi].sites) if (p == pc) return c;
         return -1;
     }
+    // Whether `in` (a CallViaFunctionApply of function `fi`) is `f.apply(t, arguments)` with the frame's own arguments (the marker stored just before it), in an
+    // inlined callee whose arguments the unit holds: then it is a call of f with those arguments.
+    bool frame_apply(int32_t fi, const Insn& in) const {
+        const Func& fn = g_.funcs[fi];
+        if (fi == 0 || fn.args_var < 0 || !config().inline_apply) return false;
+        const int32_t i = fn.insn_at[in.pc];
+        if (i < 2) return false;
+        const uint8_t* code = fn.chunk->code.data();
+        const Insn& st = fn.insns[i - 1];
+        const Insn& mk = fn.insns[i - 2];
+        return static_cast<Op>(st.op) == Op::Star && static_cast<Op>(mk.op) == Op::LdaFrameArgsMarker && code[st.pc + 1] == static_cast<uint8_t>(code[in.pc + 2] + 1);
+    }
     uint32_t inline_insns_ = 0, inline_vars_ = 0;
     struct IterPending { int32_t arr, idx; uint32_t pc, next_r; };
     std::unordered_map<int32_t, IterPending> iter_pending_;      // block -> what a for-of step before it leaves to be read when the loop goes on
     // The scope chain an inlined callee reads starts at its function's captured environment. A body that keeps no scope of
     // its own reads it directly; one that runs in an environment of its own with nothing bound in it has that empty scope
     // as the first hop, which is not there to count.
+    // The read or write of entry `slot` (key `key`) of an enclosing scope of an inlined callee, `env` being that scope's node: when the scope the sample
+    // function's chain has there was laid out by a seed plan that holds `key` in that entry, the node is wrapped in a test of that layout (K::CheckEnvLayout,
+    // which value numbering shares between the reads of one scope and a loop takes out), and the access is told what the plan says of the entry (aux bits:
+    // 18 the key is known, 19 initialized for good, 20 mutable). `sample`: that scope in the sample, or null.
+    int32_t layout_tested(int32_t env, const Environment* sample, uint32_t slot, const std::string* key, uint32_t& aux) {
+        if (!config().env_layout || !sample || (F().chunk->no_env_layout & 1)) return env;
+        const uint32_t id = sample->layout_id();
+        const Environment::LayoutRecord* rec = Environment::layout_record(id);
+        if (!rec || slot >= rec->keys.size() || rec->keys[slot] != key) return env;
+        const int32_t g = guarded(K::CheckEnvLayout, Rep::Tagged, env, -1, 0, id);
+        g_.n[g].imm2 = reinterpret_cast<uint64_t>(&F().chunk->no_env_layout);
+        aux |= 0x40000u | ((rec->flags[slot] & 1) ? 0x80000u : 0u) | ((rec->flags[slot] & 2) ? 0x100000u : 0u);
+        return g;
+    }
+    // The scope `hops` steps out from the one the sample function closed over (F().fnp), or null.
+    const Environment* sample_scope(uint32_t hops) const {
+        const Environment* e = F().fnp ? F().fnp->get_closure_environment() : nullptr;
+        for (; e && hops > 0; hops--) e = e->get_outer();
+        return e;
+    }
     bool callee_env_hops(uint32_t& hops, bool deeper) const {
         if (!config().callee_env) return false;
         const BytecodeChunk& c = *F().chunk;
@@ -703,10 +1006,11 @@ private:
     // A check of one of the global epochs. Its state is a copy marked edge_var -2: failing it only means the world
     // changed since the unit was built, so the unit is rebuilt (the epoch it checks is read again) instead of the
     // site being given up on.
-    void epoch_guard(uint32_t which, uint64_t value) {
+    // (edge_var -4 instead: a guard of a global read split into guards and a slot read, see LdaLookup -- its failure turns the split off for the unit)
+    void epoch_guard(uint32_t which, uint64_t value, int32_t evar = -2) {
         const int32_t id = emit(K::CheckEpoch, Rep::None, -1, -1, which, value);
         State s = g_.states[snapshot()];
-        s.edge_var = -2;
+        s.edge_var = evar;
         g_.states.push_back(std::move(s));
         g_.n[id].state = static_cast<int32_t>(g_.states.size() - 1);
     }
@@ -715,12 +1019,43 @@ private:
     // The value as an F64, or -1 when it can never be one (a boolean, a non-number constant).
     int32_t num(int32_t x);
     int32_t tagged(int32_t x);
+    int32_t to_i32(int32_t x);
     int32_t boolean(int32_t x);
     int32_t const_of(const Value& v);
+    // A value the unit may be compiled as (Object::fold_slot): a primitive with no cell, a function or an object (kept alive with the unit).
+    static bool foldable(const Value& v) { return v.is_number() || v.is_boolean() || v.is_undefined() || v.is_null() || v.is_function() || v.is_object(); }
+    int32_t const_kept(const Value& v) {
+        if (v.is_function() || v.is_object()) {
+            Object* o = v.is_function() ? static_cast<Object*>(v.as_function()) : v.as_object();
+            if (std::find(g_.keep_objs.begin(), g_.keep_objs.end(), o) == g_.keep_objs.end()) g_.keep_objs.push_back(o);
+        }
+        return const_of(v);
+    }
+    // An own data property of an object the unit holds as a constant (a global function's static, `Strength.REQUIRED`): the value it holds now, under
+    // the constant epoch (a store of another value into the slot moves it) and the descriptor epoch (the property removed or redefined); -1 otherwise.
+    int32_t const_own(int32_t rcv, const FeedbackBody::Entry& e, const std::string* key);
     int32_t guarded(K op, Rep rep, int32_t a, int32_t b = -1, uint32_t aux = 0, uint64_t imm = 0, int32_t c = -1) {
         const int32_t id = emit(op, rep, a, b, aux, imm, c);
         g_.n[id].state = snapshot();
+        g_.n[id].ofn = cf_;
+        g_.n[id].opc = cur_pc_;
+        if (op == K::CheckShape && aux == 0 && config().shape_facts) shape_facts_guard(imm);
         return id;
+    }
+    // A shape guard's companion: the facts of the shape (Shape::facts) that are off now, checked by a patched no-op that a change of them turns into a
+    // deoptimization. While it holds, the guard says what every object of the shape has (its prototype, no descriptor map, nobody's prototype) as well.
+    void shape_facts_guard(uint64_t word) {
+        const uint64_t sw = word & ~uint64_t(JitObjectLayout::kShapeTypeMask);
+        if (!sw) return;
+        auto it = g_.shape_facts.find(sw);
+        if (it == g_.shape_facts.end()) {
+            const Shape* sh = reinterpret_cast<const Shape*>(sw);
+            const uint8_t f = sh->facts();
+            uint8_t deps = static_cast<uint8_t>(~f & (Shape::kFactDesc | Shape::kFactProto));
+            if ((f & Shape::kFactHinted) && !(f & Shape::kFactMixed)) deps |= Shape::kFactMixed;
+            it = g_.shape_facts.emplace(sw, std::pair<uint8_t, uint64_t>{deps, reinterpret_cast<uint64_t>(sh->proto_hint())}).first;
+        }
+        if (it->second.first) epoch_guard(5, sw | it->second.first);
     }
 
     // A runtime call, which can throw: in a chunk with try regions it keeps the state to write back, so that the handler finds the registers.
@@ -735,6 +1070,7 @@ private:
     // True when handled natively; false means the caller steps the instruction.
     bool translate(const Insn& in, bool& ended);
     bool translate_fast(const Insn& in, bool& ended);
+    bool loose_only_ = false;       // this `==` takes only the speculation on objects (its speculation on numbers failed): see TestEq
     bool generic_op(const Insn& in);
     bool avoided(uint32_t pc) const { return avoid_ && avoid_->pcs.count(pc); }
     bool soft() const { return avoid_ && avoid_->soft; }
@@ -744,6 +1080,7 @@ private:
         return cf_ == 0 ? avoid_->nonarrow.count(pc) != 0 : !avoid_->nonarrow_in.empty() && avoid_->nonarrow_in.count({g_.funcs[cf_].chunk, pc});
     }
     const Avoid* avoid_ = nullptr;
+    bool defer_finalize_ = false;
     void step(const Insn& in, bool& ended);
     // What the unit does not do itself and an inlined callee can still have, as a call of the generic operation: a keyed read, a regular expression literal.
     // No registers to write back and read again.
@@ -773,9 +1110,14 @@ private:
     void apply_replacements();
     void lower();
     void eliminate_dead();
+    void thread_bool_phis();
+    void split_branch_conds();
+    void resolve_env_chains();
     void fold();
     void cse();
     void optimize() { fold(); cse(); fold(); }
+    void split_butterflies();
+    bool late_slots_ = false;
     std::vector<int32_t> compute_rpo();
 
     // Bytecode registers 0..nregs-1 plus the accumulator.
@@ -828,7 +1170,7 @@ inline Effects op_effects(Op op, const uint8_t* code, uint32_t pc, uint32_t acc,
         e.rd(acc); e.wr(acc); break;
     case Op::Jump: break;
     case Op::JumpIfTrue: case Op::JumpIfFalse: case Op::Return: case Op::JumpIfNullish: case Op::JumpIfNotNullish:
-    case Op::JumpIfNotUndefined: case Op::JumpIfNotNumber: e.rd(acc); break;
+    case Op::JumpIfNotUndefined: case Op::JumpIfNotNumber: case Op::JumpIfNotInt32: e.rd(acc); break;
     case Op::GetNamed: R(pc + 1); e.wr(acc); break;
     case Op::GetNamedStar: R(pc + 1); e.wr(acc); W(pc + 6); break;
     case Op::SetNamed: R(pc + 1); e.rd(acc); break;
@@ -841,7 +1183,7 @@ inline Effects op_effects(Op op, const uint8_t* code, uint32_t pc, uint32_t acc,
         e.wr(acc); break;
     case Op::LdaEnvStar: e.wr(acc); W(pc + 3); break;
     case Op::LdaTdzStar: e.wr(acc); W(pc + 1); break;
-    case Op::TypeOf: case Op::ToPropertyKey: e.rd(acc); e.wr(acc); break;
+    case Op::TypeOf: case Op::ToPropertyKey: case Op::ToTemplateString: e.rd(acc); e.wr(acc); break;
     case Op::EnterLoopEnv: case Op::AdvanceLoopEnv: case Op::ExitLoopEnv: break;
     case Op::GetIterator: W(pc + 1); e.rd(acc); break;
     case Op::IteratorNextOrJump: R(pc + 1); R(pc + 2); W(pc + 2); e.wr(acc); break;      // (the accumulator is set only when the loop goes on; the translation refuses a loop whose exit reads it)
@@ -1058,6 +1400,23 @@ inline int32_t Builder::snapshot_at(int32_t blk, int32_t fi, uint32_t pc, int32_
 // Typing helpers
 // ===========================================================================
 
+inline int32_t Builder::const_own(int32_t rcv, const FeedbackBody::Entry& e, const std::string* key) {
+    if (!config().const_props || e.is_accessor || (e.word & FeedbackBody::Entry::kSlow)) return -1;
+    const Node& rn = g_.n[resolve(rcv)];
+    if (rn.op != K::ConstTagged) return -1;
+    Value rv;
+    std::memcpy(&rv, &rn.imm, 8);
+    Object* ro = rv.is_function() ? static_cast<Object*>(rv.as_function()) : rv.is_object() ? rv.as_object() : nullptr;
+    if (!ro || ro->raw_shape_word() != e.word || !ro->get_shape()) return -1;
+    const Value* sp = ro->get_shape_slot_unchecked(e.slot_index);
+    if (!sp || !foldable(*sp) || (ro->has_any_descriptor_override() && (!key || ro->has_descriptor_override(*key)))) return -1;
+    const Value sv = *sp;
+    if (!Object::fold_slot(ro, e.slot_index)) return -1;
+    epoch_guard(1, Object::descriptor_epoch());
+    epoch_guard(4, Object::const_epoch());
+    return const_kept(sv);
+}
+
 inline int32_t Builder::const_of(const Value& v) {
     if (v.is_number()) {
         const double d = v.as_number();
@@ -1078,6 +1437,13 @@ inline int32_t Builder::num(int32_t x) {
     if (nd.rep == Rep::Bool || nd.rep == Rep::I32) return -1;
     if (nd.op == K::ConstTagged) return -1;   // undefined, null, a string...: not a number
     return guarded(K::ToNum, Rep::F64, x);
+}
+
+// ToInt32 of a double that was made from an int32 (or a uint32: the same 32 bits) is that integer: no conversion back and no check.
+inline int32_t Builder::to_i32(int32_t x) {
+    const int32_t r = resolve(x);
+    if (r >= 0 && (g_.n[r].op == K::I32ToF64 || g_.n[r].op == K::U32ToF64) && g_.n[resolve(g_.n[r].a)].rep == Rep::I32) return resolve(g_.n[r].a);
+    return guarded(K::ToI32, Rep::I32, x);
 }
 
 inline int32_t Builder::tagged(int32_t x) {
@@ -1230,6 +1596,54 @@ inline bool Builder::runtime_op(const Insn& in) {
     const uint32_t kfi = read_u16(code, pc + 2);
     if (rcv >= F().acc_var || !F().chunk->ic_feedback || kfi >= F().chunk->ic_feedback->keyed_feedback.size()) return false;
     BytecodeChunk::IcFeedback& ic = *F().chunk->ic_feedback;
+    // `obj[key]` where the site has only ever read one key, found on the receiver's prototype chain (`F[name]` of a method, `fn[CALL]`): the key is checked by
+    // its bytes and the property read as GetNamed reads an inherited one, under the receiver's shape and prototype and the epochs.
+    if (const KeyedFeedback* kf = ic.keyed(kfi); kf && kf->count == 0 && !kf->mega && !kf->named_reads_mega && kf->named_reads.size() == 1 && keyic_layout().on &&
+        !(cf_ == 0 ? avoided(pc) : (avoid_ && avoid_->generic_in.count({F().chunk, pc}))) && [&] { const Node& nd = g_.n[resolve(value(rcv))]; if (nd.rep != Rep::Tagged) return false; if (nd.op != K::ConstTagged) return true; const Value cv = std::bit_cast<Value>(nd.imm);
+            // (a known object whose own properties have descriptors fails the shape guard every time: its read stays the runtime's)
+            return (cv.is_object() || cv.is_function()) && !cv.as_object()->has_any_descriptor_override(); }()) {
+        const auto& nr = *kf->named_reads[0];
+        const FeedbackBody* nb = nr.slot.peek();
+        const FeedbackBody::ProtoEntry* inh = nullptr;
+        if (nb && !nr.key.empty() && nr.key.size() <= 16 && nb->count == 0 && !nb->mega && !nb->proto_mega && nb->proto_count == 1) {
+            const FeedbackBody::ProtoEntry& pe = nb->proto_entries[0];
+            if (!pe.is_getter && !pe.absent && !pe.is_setter && pe.receiver_word && pe.prototype && pe.proto_epoch == Object::proto_epoch() &&
+                (pe.from_descriptor ? pe.desc_epoch == Object::descriptor_epoch() : pe.holder != nullptr))
+                inh = &pe;
+        }
+        if (inh) {
+            const Node& rn = g_.n[resolve(value(rcv))];
+            if (rn.op == K::ConstTagged && std::bit_cast<Value>(rn.imm).as_object()->raw_shape_word() != inh->receiver_word) inh = nullptr;     // (a known receiver of another shape)
+        }
+        if (inh && config().log) {
+            const Node& rn = g_.n[resolve(value(rcv))];
+            std::fprintf(stderr, "[opt] keyed inherited \"%s\" pc %u kfi %u recv word %llx const %d", nr.key.c_str(), pc, kfi, (unsigned long long)inh->receiver_word, rn.op == K::ConstTagged);
+            if (rn.op == K::ConstTagged) std::fprintf(stderr, " const word %llx", (unsigned long long)std::bit_cast<Value>(rn.imm).as_object()->raw_shape_word());
+            std::fprintf(stderr, "\n");
+        }
+        if (inh) {
+            Graph::KeyBytes kb{static_cast<uint32_t>(nr.key.size()), 0, 0};
+            keyed_key_words(nr.key.data(), nr.key.size(), kb.q1, kb.q2);
+            g_.keys.push_back(kb);
+            guarded(K::CheckKey, Rep::None, tagged(value(F().acc_var)), -1, static_cast<uint32_t>(g_.keys.size() - 1));
+            const bool fnrecv = (inh->receiver_word & FeedbackBody::Entry::kTypeBits) == static_cast<uint64_t>(Object::ObjectType::Function);
+            const int32_t obj = guarded(K::CheckObj, Rep::Ptr, tagged(value(rcv)), -1, fnrecv ? 3 : 0);
+            guarded(K::CheckShape, Rep::None, obj, -1, 0, inh->receiver_word);
+            guarded(K::CheckProto, Rep::None, obj, -1, 0, reinterpret_cast<uint64_t>(inh->prototype));
+            epoch_guard(0, inh->proto_epoch);
+            int32_t v;
+            if (inh->from_descriptor) {
+                epoch_guard(1, inh->desc_epoch);
+                v = const_of(inh->cached_value);
+            } else if (const Value* hv = config().const_method ? held_method(inh->holder, inh->slot_index) : nullptr) {
+                v = const_of(*hv);
+            } else {
+                v = emit(K::LoadHolder, Rep::Tagged, -1, -1, inh->slot_index, reinterpret_cast<uint64_t>(inh->holder));
+            }
+            set(F().acc_var, v);
+            return true;
+        }
+    }
     auto d = std::make_unique<JitCode::OptUnit::RtDesc>();
     d->owner = F().gbody ? F().gbody : (F().fnp ? F().fnp : (g_.frame ? g_.frame->owner : nullptr));
     d->kf = ic.keyed(kfi);
@@ -1298,13 +1712,33 @@ inline bool Builder::translate_fast(const Insn& in, bool& ended) {
             return true;
         }
     }
-    if (cf_ == 0 && avoided(pc) && !plain_site) { if (config().log) std::fprintf(stderr, "[opt] pc %u avoided\n", pc); return false; }
-    if (generic_here && !plain_site) { if (config().log) std::fprintf(stderr, "[opt] callee pc %u made generic\n", pc); return false; }
+    // `obj[k] = v` with no element store to speculate on (a string key seen, or the speculation failed) goes through the runtime store, which assumes nothing.
+    const bool can_generic_set = op == Op::SetKeyed && (config().rt_mask & 8) && !F().ctor && !F().mixed_strict && F().chunk->ic_feedback && u16(pc + 3) < F().chunk->ic_feedback->keyed_feedback.size();
+    bool generic_keyed_set = false;
+    if (can_generic_set) {
+        const KeyedFeedback* kfb = F().chunk->ic_feedback->keyed(u16(pc + 3));
+        const bool named_seen = kfb && (kfb->count || kfb->transition_count || kfb->mega || kfb->transition_mega);
+        const bool element_seen = kfb && (kfb->elem_kind || kfb->plain_elems || dense_array_receiver(pc + 3) || plain_keyed(pc + 3));
+        if ((cf_ == 0 && avoided(pc)) || generic_here || (named_seen && !element_seen)) generic_keyed_set = true;
+    }
+    // (A `==` whose speculation on numbers failed is speculated on objects next, unless that failed too: TestEq.)
+    loose_only_ = (op == Op::TestEq || op == Op::TestNe) && config().loose_obj_eq && ((cf_ == 0 && avoided(pc)) || generic_here) &&
+                  !(avoid_ && avoid_->loose_failed.count({F().chunk, pc}));
+    if (cf_ == 0 && avoided(pc) && !plain_site && !generic_keyed_set && !loose_only_) { if (config().log) std::fprintf(stderr, "[opt] pc %u avoided\n", pc); return false; }
+    if (generic_here && !plain_site && !generic_keyed_set && !loose_only_) { if (config().log) std::fprintf(stderr, "[opt] callee pc %u made generic\n", pc); return false; }
     auto reg = [&](uint32_t at) -> uint32_t { return F().var_base + code[at]; };
     auto ok_reg = [&](uint32_t r) { return r < F().acc_var; };
     // Looks at a node and lets go of it before anything is emitted (emitting can move g_.n).
     auto numeric_value = [&](int32_t x) { const Node& nd = g_.n[resolve(x)]; return nd.rep != Rep::Bool && nd.rep != Rep::I32 && nd.op != K::ConstTagged; };
-    auto object_value = [&](int32_t x) { const Node& nd = g_.n[resolve(x)]; return nd.rep == Rep::Tagged && nd.op != K::ConstTagged; };
+    // (A constant is one when it is an object or a function: a global or a property the unit was compiled as, see Object::fold_slot.)
+    auto object_value = [&](int32_t x) {
+        const Node& nd = g_.n[resolve(x)];
+        if (nd.rep != Rep::Tagged) return false;
+        if (nd.op != K::ConstTagged) return true;
+        Value c;
+        std::memcpy(&c, &nd.imm, 8);
+        return c.is_object() || c.is_function();
+    };
     // Both operands numbers, or the instruction is not ours.
     auto number_operands = [&](int32_t l, int32_t r, int32_t& a, int32_t& b) {
         auto numeric = [&](int32_t x) { const Node& nd = g_.n[resolve(x)]; return nd.rep != Rep::Bool && nd.rep != Rep::I32 && nd.op != K::ConstTagged; };
@@ -1316,19 +1750,20 @@ inline bool Builder::translate_fast(const Insn& in, bool& ended) {
 
     // Where the interpreter has met something that is not a number, a number is not assumed: the instruction is made through the generic operation from the start.
     static const bool use_types = !std::getenv("QUANTA_OPT_TYPES") || std::getenv("QUANTA_OPT_TYPES")[0] != '0';
-    if (use_types && F().chunk->saw_odd_operand(pc)) {
+    if (can_generic_set && use_types && F().chunk->saw_odd_operand(pc)) generic_keyed_set = true;
+    if (use_types && !generic_keyed_set && F().chunk->saw_odd_operand(pc)) {
         switch (op) {
         case Op::Add: case Op::Sub: case Op::Mul: case Op::Div: case Op::Mod: case Op::BitAnd: case Op::BitOr: case Op::BitXor: case Op::Shl: case Op::Sar: case Op::Shr:
         case Op::TestLt: case Op::TestGt: case Op::TestLe: case Op::TestGe: case Op::TestStrictEq: case Op::TestStrictNe: case Op::Inc: case Op::Dec: case Op::GetKeyed: case Op::SetKeyed: case Op::GetIterator: case Op::IteratorNextOrJump: return false;
         default: break;
         }
     }
-    if (soft() && cf_ == 0 && avoided(pc)) return false;   // (also a site with a plain form, which speculates like the one that failed)
+    if (soft() && cf_ == 0 && avoided(pc) && !generic_keyed_set && !loose_only_) return false;   // (also a site with a plain form, which speculates like the one that failed)
     if (soft()) {
         auto known = [&](uint32_t var) { return g_.n[resolve(value(var))].rep == Rep::F64; };
         switch (op) {
         case Op::GetKeyed: if (!known(F().acc_var)) return false; break;
-        case Op::SetKeyed: if (!ok_reg(reg(pc + 2)) || !known(reg(pc + 2))) return false; break;
+        case Op::SetKeyed: if (!generic_keyed_set && (!ok_reg(reg(pc + 2)) || !known(reg(pc + 2)))) return false; break;
         default: break;
         }
     }
@@ -1444,8 +1879,8 @@ inline bool Builder::translate_fast(const Insn& in, bool& ended) {
         if (!ok_reg(r)) return false;
         int32_t a, b;
         if (!number_operands(value(r), value(acc()), a, b)) return false;
-        const int32_t ia = guarded(K::ToI32, Rep::I32, a);
-        const int32_t ib = guarded(K::ToI32, Rep::I32, b);
+        const int32_t ia = to_i32(a);
+        const int32_t ib = to_i32(b);
         K k = K::AndI;
         switch (op) {
         case Op::BitOr: k = K::OrI; break;
@@ -1488,9 +1923,25 @@ inline bool Builder::translate_fast(const Insn& in, bool& ended) {
             return true;
         }
         int32_t a, b;
-        if (!number_operands(l, rr, a, b)) return false;
-        set(acc(), emit(op == Op::TestEq ? K::EqF : K::NeF, Rep::Bool, a, b));
-        return true;
+        // (Where the interpreter has met operands that are not numbers, numbers are not assumed.)
+        if (!loose_only_ && !(use_types && F().chunk->saw_odd_operand(pc) && config().loose_obj_eq) && number_operands(l, rr, a, b)) {
+            set(acc(), emit(op == Op::TestEq ? K::EqF : K::NeF, Rep::Bool, a, b));
+            return true;
+        }
+        // Objects (and functions) compared loosely with each other or with null or undefined, which is most of `==` that is not about numbers: the same bits
+        // are equal, null and undefined are, and an object is equal to nothing else. Anything else (a number, a string) leaves, and the site is made the generic
+        // way from then on.
+        auto string_const = [&](int32_t x) {
+            const Node& nd = g_.n[resolve(x)];
+            return nd.op == K::ConstTagged && std::bit_cast<Value>(nd.imm).is_string();
+        };
+        auto known_num = [&](int32_t x) { const Node& nd = g_.n[resolve(x)]; return nd.rep == Rep::F64 || nd.rep == Rep::I32; };
+        if (config().loose_obj_eq && !string_const(l) && !string_const(rr) && !known_num(l) && !known_num(rr) &&
+            !(avoid_ && avoid_->loose_failed.count({F().chunk, pc}))) {
+            set(acc(), guarded(op == Op::TestEq ? K::EqTag : K::NeTag, Rep::Bool, tagged(l), tagged(rr), 2));
+            return true;
+        }
+        return false;
     }
     case Op::TestStrictEq: case Op::TestStrictNe: {
         const uint32_t r = reg(pc + 1);
@@ -1506,12 +1957,24 @@ inline bool Builder::translate_fast(const Insn& in, bool& ended) {
             return v.is_undefined() || v.is_null();
         };
         int32_t a, b;
-        if (number_operands(l, rr, a, b)) {
-            set(acc(), emit(eq ? K::EqF : K::NeF, Rep::Bool, a, b));
-            return true;
-        }
         if (is_id_const(l) || is_id_const(rr)) {
             set(acc(), emit(eq ? K::EqTag : K::NeTag, Rep::Bool, tagged(l), tagged(rr)));
+            return true;
+        }
+        // Numbers are assumed only where one side is one already: the interpreter does not say what it compared (its quick path takes anything but two strings),
+        // and an object or `undefined` met where a number was assumed would cost the unit. Otherwise the comparison takes any two values, and leaves only for two strings.
+        auto known_num = [&](int32_t x) { const Node& nd = g_.n[resolve(x)]; return nd.rep == Rep::F64 || nd.rep == Rep::I32; };
+        if (config().strict_any && !known_num(l) && !known_num(rr)) {
+            set(acc(), guarded(eq ? K::EqTag : K::NeTag, Rep::Bool, tagged(l), tagged(rr), 1));
+            return true;
+        }
+        if (config().strict_any && (!known_num(l) || !known_num(rr))) {
+            // One side a number: the other is compared as it is (an undefined, an object or a string is simply not equal to it).
+            set(acc(), guarded(eq ? K::EqTag : K::NeTag, Rep::Bool, tagged(l), tagged(rr), 1));
+            return true;
+        }
+        if (number_operands(l, rr, a, b)) {
+            set(acc(), emit(eq ? K::EqF : K::NeF, Rep::Bool, a, b));
             return true;
         }
         return false;
@@ -1534,7 +1997,7 @@ inline bool Builder::translate_fast(const Insn& in, bool& ended) {
     }
     case Op::BitNot: {
         if (!numeric_value(value(acc()))) return false;
-        const int32_t ia = guarded(K::ToI32, Rep::I32, num(value(acc())));
+        const int32_t ia = to_i32(num(value(acc())));
         set(acc(), emit(K::I32ToF64, Rep::F64, emit(K::NotI, Rep::I32, ia)));
         return true;
     }
@@ -1566,7 +2029,16 @@ inline bool Builder::translate_fast(const Insn& in, bool& ended) {
         const uint32_t slot = code[pc + 1], nidx = u16(pc + 2);
         const uint32_t dst = fused ? reg(pc + 4) : 0;
         if ((fused && !ok_reg(dst)) || nidx >= F().chunk->names.size() || slot >= JitEnvLayout::kMaxSlots) return false;
-        const int32_t v = guarded(K::LoadEnv, Rep::Tagged, cf_ != 0 ? tagged(value(static_cast<uint32_t>(eo ? F().cur_env_var : F().fn_var))) : -1, -1, slot | (eo ? 0x10000u : 0u), reinterpret_cast<uint64_t>(F().chunk->names[nidx]));
+        int32_t env0 = cf_ != 0 ? tagged(value(static_cast<uint32_t>(eo ? F().cur_env_var : F().fn_var))) : -1;
+        bool as_env = eo;
+        // (A callee with no environment of its own: the scope its function closed over, as a node of its own that value numbering shares and a loop takes out.)
+        uint32_t laux = 0;
+        if (cf_ != 0 && !eo && config().fn_env_nodes) {
+            env0 = guarded(K::FnEnv, Rep::Tagged, env0, -1, 0, 0);
+            as_env = true;
+            env0 = layout_tested(env0, sample_scope(0), slot, F().chunk->names[nidx], laux);
+        }
+        const int32_t v = guarded(K::LoadEnv, Rep::Tagged, env0, -1, slot | laux | (as_env ? 0x10000u : 0u), reinterpret_cast<uint64_t>(F().chunk->names[nidx]));
         set(acc(), v);
         if (fused) set(dst, v);
         return true;
@@ -1577,7 +2049,21 @@ inline bool Builder::translate_fast(const Insn& in, bool& ended) {
         if (cf_ != 0 && !eo && !callee_env_hops(hops, true)) return false;
         const uint32_t slot = code[pc + 2], nidx = u16(pc + 3);
         if (nidx >= F().chunk->names.size() || slot >= JitEnvLayout::kMaxSlots || hops > 16) return false;
-        set(acc(), guarded(K::LoadEnv, Rep::Tagged, cf_ != 0 ? tagged(value(static_cast<uint32_t>(eo ? F().cur_env_var : F().fn_var))) : -1, -1, slot | (hops << 8) | (eo ? 0x10000u : 0u), reinterpret_cast<uint64_t>(F().chunk->names[nidx])));
+        int32_t env = cf_ != 0 ? tagged(value(static_cast<uint32_t>(eo ? F().cur_env_var : F().fn_var))) : -1;
+        bool as_env = eo;
+        const bool fn_scope = cf_ != 0 && !eo && config().fn_env_nodes && config().env_hops;
+        // (The sample's scope there: from the function's own scope for a callee with none, from the scope the callee's call made for one that has one and
+        // reads from where it was made.)
+        const bool from_made = eo && F().env_var >= 0 && F().cur_env_var >= 0 && value(static_cast<uint32_t>(F().cur_env_var)) == value(static_cast<uint32_t>(F().env_var)) && hops >= 1;
+        const Environment* sample = fn_scope ? sample_scope(hops) : from_made ? sample_scope(hops - 1) : nullptr;
+        if (fn_scope) { env = guarded(K::FnEnv, Rep::Tagged, env, -1, 0, 0); as_env = true; }
+        uint32_t laux = 0;
+        if (as_env && config().env_hops) {
+            // The scopes outward as nodes of their own: value numbering shares them between the reads of one scope, and a loop takes them out with it.
+            for (; hops > 0; hops--) env = guarded(K::EnvHop, Rep::Tagged, env, -1, 0, 0);
+            env = layout_tested(env, sample, slot, F().chunk->names[nidx], laux);
+        }
+        set(acc(), guarded(K::LoadEnv, Rep::Tagged, env, -1, slot | laux | (hops << 8) | (as_env ? 0x10000u : 0u), reinterpret_cast<uint64_t>(F().chunk->names[nidx])));
         return true;
     }
     case Op::StaEnvSlotAt: {
@@ -1588,7 +2074,18 @@ inline bool Builder::translate_fast(const Insn& in, bool& ended) {
         const uint32_t slot = code[pc + 2], nidx = u16(pc + 3);
         if (nidx >= F().chunk->names.size() || slot >= JitEnvLayout::kMaxSlots || hops > 16) return false;
         const int32_t val = tagged(value(acc()));
-        guarded(K::StoreEnv, Rep::None, val, cf_ != 0 ? tagged(value(static_cast<uint32_t>(eo ? F().cur_env_var : F().fn_var))) : -1, slot | (hops << 8) | (eo ? 0x10000u : 0u), reinterpret_cast<uint64_t>(F().chunk->names[nidx]));
+        int32_t env = cf_ != 0 ? tagged(value(static_cast<uint32_t>(eo ? F().cur_env_var : F().fn_var))) : -1;
+        bool as_env = eo;
+        const bool fn_scope = cf_ != 0 && !eo && config().fn_env_nodes && config().env_hops;
+        const bool from_made = eo && F().env_var >= 0 && F().cur_env_var >= 0 && value(static_cast<uint32_t>(F().cur_env_var)) == value(static_cast<uint32_t>(F().env_var)) && hops >= 1;
+        const Environment* sample = fn_scope ? sample_scope(hops) : from_made ? sample_scope(hops - 1) : nullptr;
+        if (fn_scope) { env = guarded(K::FnEnv, Rep::Tagged, env, -1, 0, 0); as_env = true; }
+        uint32_t laux = 0;
+        if (as_env && config().env_hops) {
+            for (; hops > 0; hops--) env = guarded(K::EnvHop, Rep::Tagged, env, -1, 0, 0);
+            env = layout_tested(env, sample, slot, F().chunk->names[nidx], laux);
+        }
+        guarded(K::StoreEnv, Rep::None, val, env, slot | laux | (hops << 8) | (as_env ? 0x10000u : 0u), reinterpret_cast<uint64_t>(F().chunk->names[nidx]));
         return true;
     }
     case Op::LdaEnv: case Op::LdaEnvStar: {
@@ -1680,9 +2177,51 @@ inline bool Builder::translate_fast(const Insn& in, bool& ended) {
         if (ep->shadow_epoch == cur_epoch && (ep->dict_desc() || ep->obj_shape() || ep->slot())) {
             form = ep->dict_desc() ? 2 : ep->obj_shape() ? 1 : 0;
             refresh = refresh && form != 0;
-        } else if (const BytecodeChunk::LookupCacheEntry* sh = F().chunk->uses_lookup_cache ? &F().chunk->lookup_cache.data()[nidx] : nullptr;
+        } else if (const BytecodeChunk::LookupCacheEntry* sh = F().chunk->uses_lookup_cache && !F().chunk->dynamic_scope ? &F().chunk->lookup_cache.data()[nidx] : nullptr;
                    root && sh && sh->shadow_epoch == cur_epoch && (sh->dict_desc() || sh->obj_shape())) {
             form = sh->dict_desc() ? 2 : 1;
+        }
+        // A global that lives in a slot of the global object (the entry, the frame's or the chunk's, says so now): the facts the entry is checked against at run
+        // time become guards of their own -- no binding has come to shadow it (the shadow epoch), no descriptor has been defined (the descriptor epoch), the object
+        // has the shape it has now -- which every global the region reads shares, and the value is that slot of that object.
+        if (form == 1 && config().global_split && !(avoid_ && avoid_->no_global_split)) {
+            const BytecodeChunk::LookupCacheEntry* src = nullptr;
+            if (ep->shadow_epoch == cur_epoch && ep->obj_shape()) src = ep;
+            else if (root && F().chunk->uses_lookup_cache && !F().chunk->dynamic_scope && F().chunk->lookup_cache.data()[nidx].shadow_epoch == cur_epoch && F().chunk->lookup_cache.data()[nidx].obj_shape()) src = &F().chunk->lookup_cache.data()[nidx];
+            Object* bo = src && src->env ? src->env->get_binding_object() : nullptr;
+            if (bo && bo->get_shape() == src->obj_shape() && src->descriptor_epoch == Object::descriptor_epoch() && bo->get_shape_slot_unchecked(src->obj_slot_index) &&
+                bo->get_type() != Object::ObjectType::Function) {
+                // A slot that has held the same primitive since the watch began: the value itself, kept honest by the constant epoch (moved by a store of
+                // another value into a slot a unit was compiled from) and by the descriptor epoch (a property removed, redefined, or the object made a dictionary).
+                const Value sv = *bo->get_shape_slot_unchecked(src->obj_slot_index);
+                if (config().global_const && foldable(sv) && Object::fold_global_slot(bo, src->obj_slot_index)) {
+                    epoch_guard(3 | 0x10, cur_epoch, -4);
+                    epoch_guard(1 | 0x10, Object::descriptor_epoch(), -4);
+                    epoch_guard(4, Object::const_epoch());
+                    const int32_t v = const_kept(sv);
+                    set(acc(), v);
+                    if (fused) set(dst, v);
+                    return true;
+                }
+                uint64_t word;
+                std::memcpy(&word, reinterpret_cast<const uint8_t*>(bo) + JitObjectLayout::shape(), 8);
+                // (aux 0x10 marks them: they are not merged with the unit's other epoch guards, whose failures are learned from another way)
+                epoch_guard(3 | 0x10, cur_epoch, -4);
+                epoch_guard(1 | 0x10, Object::descriptor_epoch(), -4);
+                const int32_t po = guarded(K::CheckObj, Rep::Ptr, const_of(Value(bo)), -1, 0);
+                const int32_t sg = emit(K::CheckShape, Rep::None, po, -1, 1, word);
+                State st = g_.states[snapshot()];
+                st.edge_var = -4;
+                g_.states.push_back(std::move(st));
+                g_.n[sg].state = static_cast<int32_t>(g_.states.size() - 1);
+                const int32_t v = emit(K::LoadSlot, Rep::Tagged, po, -1, src->obj_slot_index);
+                // (marked: what writes or reshapes a property of the global object -- a store by name at run time included -- is what moves them, see cse)
+                g_.n[sg].imm2 = 1;
+                g_.n[v].imm2 = 1;
+                set(acc(), v);
+                if (fused) set(dst, v);
+                return true;
+            }
         }
         const BytecodeChunk::LookupCacheEntry& e = *ep;
         const int32_t v = guarded(K::LoadLookup, Rep::Tagged, -1, -1, form | (root ? 0x100u : 0u) | (refresh ? 0x200u : 0u),
@@ -1769,6 +2308,12 @@ inline bool Builder::translate_fast(const Insn& in, bool& ended) {
                     if (pe.desc_epoch != Object::descriptor_epoch()) { proto_poly = false; break; }
                     pp.kind[k] = 1;
                     std::memcpy(&pp.value[k], &pe.cached_value, 8);
+                    if (pe.cached_value.is_function()) pp.exe[k] = reinterpret_cast<uint64_t>(pe.cached_value.as_function()->get_executable().get());
+                } else if (const Value* hv = pe.holder && config().const_method ? held_method(pe.holder, pe.slot_index) : nullptr) {
+                    // (A method the prototype holds now: the function itself, as for one receiver shape; the proto epoch moves if the slot is written.)
+                    pp.kind[k] = 3;
+                    std::memcpy(&pp.value[k], hv, 8);
+                    if (hv->is_function()) pp.exe[k] = reinterpret_cast<uint64_t>(hv->as_function()->get_executable().get());
                 } else if (pe.holder) { pp.kind[k] = 0; pp.holder[k] = reinterpret_cast<uint64_t>(pe.holder); pp.slot[k] = pe.slot_index; }
                 else { proto_poly = false; break; }
             }
@@ -1782,6 +2327,13 @@ inline bool Builder::translate_fast(const Insn& in, bool& ended) {
             bool any_desc = false;
             for (uint8_t k = 0; k < pp.n; k++) any_desc |= pp.kind[k] == 1;
             if (any_desc) epoch_guard(1, Object::descriptor_epoch());
+            // Receivers of one shape whose prototypes differ (instances of a class hierarchy built alike): the shape is checked once, as a guard of its own that the
+            // callees' reads of the receiver share, and the cases tell the prototypes apart.
+            pp.same_shape = config().proto_poly_shape;
+            for (uint8_t k = 1; k < pp.n; k++) if (pp.word[k] != pp.word[0]) pp.same_shape = false;
+            if (pp.same_shape) guarded(K::CheckShape, Rep::None, pobj, -1, 0, pp.word[0]);
+            // (Each receiver shape's facts, so that a case can stand for its prototype and the descriptor flag: Shape::facts.)
+            else if (config().shape_facts) for (uint8_t k = 0; k < pp.n; k++) shape_facts_guard(pp.word[k]);
             g_.proto_polys.push_back(pp);
             const int32_t pv = guarded(K::LoadProtoPoly, Rep::Tagged, pobj, -1, static_cast<uint32_t>(g_.proto_polys.size() - 1));
             set(acc(), pv);
@@ -1843,6 +2395,17 @@ inline bool Builder::translate_fast(const Insn& in, bool& ended) {
                 guarded(K::CheckProto, Rep::None, gobj, -1, 0, reinterpret_cast<uint64_t>(ge.prototype));
                 epoch_guard(0, ge.proto_epoch);
                 epoch_guard(1, ge.desc_epoch);
+                // A getter that only reads own data properties of `this` and builds a literal of them (`get loc() { return {line: this.line, ...}; }`, `get x() { return this._x; }`)
+                // is copied in straight: nothing in it runs script, throws or can be seen before it returns, so every check it needs is made here, before the read, and one that
+                // fails leaves at this read -- which the interpreter then makes as the call of the getter it is.
+                if (config().inline_getters) {
+                    const int32_t got = inline_plain_getter(ge.cached_value.as_function(), ge.receiver_word, gobj, tagged(value(rcv)));
+                    if (got >= 0) {
+                        set(acc(), got);
+                        if (fused) set(dst, got);
+                        return true;
+                    }
+                }
                 uint32_t root_pc = pc;
                 for (int32_t k = cf_; k > 0; k = g_.funcs[k].parent) root_pc = g_.funcs[k].call_pc;
                 const int32_t calleev = const_of(ge.cached_value);
@@ -1870,6 +2433,13 @@ inline bool Builder::translate_fast(const Insn& in, bool& ended) {
             }
             p.n = fb.count;
             if (plain) {
+                if (config().poly_miss) {
+                    auto d = std::make_unique<JitCode::OptUnit::RtDesc>();
+                    d->name = F().chunk->names[u16(pc + 2)];
+                    p.miss = d.get();
+                    g_.rtdescs.push_back(std::move(d));
+                }
+                if (config().shape_facts) for (uint8_t k = 0; k < p.n; k++) shape_facts_guard(p.word[k]);      // (Shape::facts: the descriptor flag)
                 g_.polys.push_back(p);
                 v = guarded(K::LoadPoly, Rep::Tagged, obj, -1, static_cast<uint32_t>(g_.polys.size() - 1));
                 set(acc(), v);
@@ -1884,15 +2454,19 @@ inline bool Builder::translate_fast(const Insn& in, bool& ended) {
             if (inh->from_descriptor) {
                 epoch_guard(1, inh->desc_epoch);
                 v = const_of(inh->cached_value);
+            } else if (const Value* hv = config().const_method ? held_method(inh->holder, inh->slot_index) : nullptr) {
+                v = const_of(*hv);
             } else {
                 v = emit(K::LoadHolder, Rep::Tagged, -1, -1, inh->slot_index, reinterpret_cast<uint64_t>(inh->holder));
             }
+        } else if (own && (v = const_own(value(rcv), fb.entries[0], F().chunk->names[u16(pc + 2)])) >= 0) {
         } else if (own) {
             guarded(K::CheckShape, Rep::None, obj, -1, 0, fb.entries[0].word);
             v = emit(K::LoadSlot, Rep::Tagged, obj, -1, fb.entries[0].slot_index);
         } else {
             guarded(K::CheckDense, Rep::None, obj);
-            v = emit(K::ArrayLen, Rep::F64, obj);
+            // (An int32: a dense array's elements are all in its storage, which no memory holds 2^31 of. A loop's `i < a.length` then compares integers.)
+            v = config().arraylen_i32 ? emit(K::I32ToF64, Rep::F64, emit(K::ArrayLen, Rep::I32, obj, -1, 1)) : emit(K::ArrayLen, Rep::F64, obj);      // (aux 1: the int32 one, which value numbering keeps apart; widened, it compares as an integer)
         }
         set(acc(), v);
         if (fused) set(dst, v);
@@ -1929,12 +2503,46 @@ inline bool Builder::translate_fast(const Insn& in, bool& ended) {
                     const int32_t tobj = guarded(K::CheckObj, Rep::Ptr, tagged(value(rcv)));
                     epoch_guard(0, te.proto_epoch);
                     guarded(K::CheckShape, Rep::None, tobj, -1, 0, (reinterpret_cast<uint64_t>(te.from_shape) & ~JitObjectLayout::kShapeTypeMask) | static_cast<uint64_t>(Object::ObjectType::Ordinary));
+                    Object::note_shape_proto(te.to_shape, pobj);      // (objects the code moves to the shape: Shape::facts)
                     guarded(K::StoreTrans, Rep::None, tobj, tagged(value(acc())), nc, reinterpret_cast<uint64_t>(te.to_shape) & ~JitObjectLayout::kShapeTypeMask);
                     return true;
                 }
             }
         }
         const FeedbackBody& fb = F().chunk->feedback[fbi].read();
+        if (config().store_poly && !fb.mega && !fb.transition_mega && (fb.transition_count > 0 || fb.count >= 2) && fb.count + fb.transition_count <= 4 &&
+            object_value(value(rcv))) {
+            // A store of a few receiver shapes (an object that has the property, or one it is added to along a learned transition), each by its own shape word
+            // (K::StorePoly). Only ordinary objects: a function's or an array's header is other.
+            Graph::StorePolyDesc sp;
+            bool plain = true;
+            const uint64_t ord = static_cast<uint64_t>(Object::ObjectType::Ordinary);
+            for (uint8_t k = 0; k < fb.count && plain; k++) {
+                const auto& e = fb.entries[k];
+                if (e.is_accessor || (e.word & FeedbackBody::Entry::kSlow) || (e.word & FeedbackBody::Entry::kTypeBits) != ord) { plain = false; break; }
+                sp.word[sp.n] = e.word; sp.kind[sp.n] = 0; sp.slot[sp.n] = e.slot_index; sp.n++;
+            }
+            uint64_t epoch = 0;
+            for (uint8_t k = 0; k < fb.transition_count && plain; k++) {
+                const auto& te = fb.transitions[k];
+                const uint32_t nc = te.to_shape ? te.to_shape->slot_count() : 0;
+                if (!te.from_shape || !te.to_shape || !te.prototype || nc < 1 || nc > 64 || te.proto_epoch != Object::proto_epoch()) { plain = false; break; }
+                epoch = te.proto_epoch;
+                sp.word[sp.n] = (reinterpret_cast<uint64_t>(te.from_shape) & ~JitObjectLayout::kShapeTypeMask) | ord;
+                sp.kind[sp.n] = 1; sp.slot[sp.n] = nc;
+                sp.proto[sp.n] = reinterpret_cast<uint64_t>(te.prototype);
+                sp.to[sp.n] = reinterpret_cast<uint64_t>(te.to_shape) & ~JitObjectLayout::kShapeTypeMask;
+                Object::note_shape_proto(te.to_shape, te.prototype);      // (objects the code moves to the shape: Shape::facts)
+                sp.n++;
+            }
+            if (plain && sp.n >= 1) {
+                const int32_t obj = guarded(K::CheckObj, Rep::Ptr, tagged(value(rcv)));
+                if (fb.transition_count) epoch_guard(0, epoch);
+                g_.store_polys.push_back(sp);
+                guarded(K::StorePoly, Rep::None, obj, tagged(value(acc())), static_cast<uint32_t>(g_.store_polys.size() - 1));
+                return true;
+            }
+        }
         if (fb.count < 1 || fb.mega || fb.entries[0].is_accessor || (fb.entries[0].word & FeedbackBody::Entry::kSlow)) return false;
         // A site that also adds the property (a constructor's `this.x = ...` sees both: an object that has it, and a new one) would leave the unit for every object
         // of the other kind; the runtime's store does both.
@@ -1954,7 +2562,12 @@ inline bool Builder::translate_fast(const Insn& in, bool& ended) {
             if (!object_value(value(rcv)) || !numeric_value(value(acc()))) return false;
             const int32_t idx = guarded(K::ToIndex, Rep::I32, num(value(acc())));
             const int32_t obj = guarded(K::CheckObj, Rep::Ptr, tagged(value(rcv)));
-            set(acc(), guarded(K::LoadTyped, Rep::F64, obj, idx, static_cast<uint32_t>(kind)));
+            // The view's checks and where its elements start are values of their own: the same view read twice checks once, and a loop over a view
+            // that does not change checks it before the loop. An element that is an int32 whatever it holds comes out as one.
+            guarded(K::CheckTyped, Rep::None, obj, -1, static_cast<uint32_t>(kind));
+            const int32_t data = emit(K::TypedData, Rep::Ptr, obj);
+            if (typed_int32_kind(kind)) set(acc(), emit(K::I32ToF64, Rep::F64, guarded(K::LoadTyped, Rep::I32, obj, idx, static_cast<uint32_t>(kind), 0, data)));
+            else set(acc(), guarded(K::LoadTyped, Rep::F64, obj, idx, static_cast<uint32_t>(kind), 0, data));
             return true;
         }
         if (!dense_array_receiver(pc + 2) || (plain_site && (cf_ == 0 ? avoided(pc) : generic_here))) {
@@ -1962,7 +2575,7 @@ inline bool Builder::translate_fast(const Insn& in, bool& ended) {
             if (plain_keyed(pc + 2) && object_value(value(rcv)) && numeric_value(value(acc()))) {
                 const int32_t idx = guarded(K::ToIndex, Rep::I32, num(value(acc())));
                 const int32_t obj = guarded(K::CheckObj, Rep::Ptr, tagged(value(rcv)));
-                guarded(K::CheckPlainElems, Rep::None, obj);
+                guarded(K::CheckPlainElems, Rep::None, obj, -1, 1);      // (a read: an arguments object's elements too, as plain_element_slot reads them)
                 JitCode::OptUnit::RtDesc* pdesc = nullptr;
                 {
                     auto pd = std::make_unique<JitCode::OptUnit::RtDesc>();
@@ -1988,12 +2601,37 @@ inline bool Builder::translate_fast(const Insn& in, bool& ended) {
         if (F().ctor) return false;
         const uint32_t rcv = reg(pc + 1), kreg = reg(pc + 2);
         if (!ok_reg(rcv) || !ok_reg(kreg)) return false;
+            // Any other receiver and key (`table[name] = fn`): Op::SetKeyed as the interpreter's handler does it, through helper_rt_setkeyed, the value
+            // in the frame's accumulator.
+        auto generic_set = [&]() -> bool {
+            if ((config().rt_mask & 8) && !F().mixed_strict && F().chunk->ic_feedback && read_u16(code, pc + 3) < F().chunk->ic_feedback->keyed_feedback.size()) {
+                auto d = std::make_unique<JitCode::OptUnit::RtDesc>();
+                d->owner = F().gbody ? F().gbody : (F().fnp ? F().fnp : (g_.frame ? g_.frame->owner : nullptr));
+                d->kf = F().chunk->ic_feedback->keyed(read_u16(code, pc + 3));
+                d->pc = pc;
+                for (int32_t k = cf_; k > 0; k = g_.funcs[k].parent) d->pc = g_.funcs[k].call_pc;
+                JitCode::OptUnit::RtDesc* dp = d.get();
+                g_.rtdescs.push_back(std::move(d));
+                const int32_t a = tagged(value(rcv)), b = tagged(value(kreg)), c = tagged(value(acc()));
+                if (g_.root_handlers) guarded(K::Rt, Rep::Tagged, a, b, kRtSetKeyed, reinterpret_cast<uint64_t>(dp), c);
+                else emit(K::Rt, Rep::Tagged, a, b, kRtSetKeyed, reinterpret_cast<uint64_t>(dp), c);
+                return true;
+            }
+            return false;
+        };
+        if (generic_keyed_set) return generic_set();
         if (const int kind = typed_kind(pc + 3); kind >= 0) {
             if (!object_value(value(rcv)) || !numeric_value(value(kreg)) || !numeric_value(value(acc()))) return false;
             const int32_t idx = guarded(K::ToIndex, Rep::I32, num(value(kreg)));
             const int32_t obj = guarded(K::CheckObj, Rep::Ptr, tagged(value(rcv)));
             const int32_t val = num(value(acc()));
-            guarded(K::StoreTyped, Rep::None, obj, idx, static_cast<uint32_t>(kind), 0, val);
+            guarded(K::CheckTyped, Rep::None, obj, -1, static_cast<uint32_t>(kind));
+            // An int32 stored to an integer element is its low bits, which is what the double's truncation would give: no conversion back (imm 1).
+            const int32_t vi = resolve(val);
+            const bool from_int = kind != static_cast<int>(TypedArrayBase::ArrayType::FLOAT32) && kind != static_cast<int>(TypedArrayBase::ArrayType::FLOAT64) &&
+                                  g_.n[vi].op == K::I32ToF64;
+            if (from_int) guarded(K::StoreTyped, Rep::None, obj, idx, static_cast<uint32_t>(kind), 1, resolve(g_.n[vi].a));
+            else guarded(K::StoreTyped, Rep::None, obj, idx, static_cast<uint32_t>(kind), 0, val);
             return true;
         }
         if (!dense_array_receiver(pc + 3) || (plain_site && (cf_ == 0 ? avoided(pc) : generic_here))) {
@@ -2013,9 +2651,10 @@ inline bool Builder::translate_fast(const Insn& in, bool& ended) {
                 guarded(K::StoreElemPlain, Rep::None, obj, idx, 0, reinterpret_cast<uint64_t>(pdesc), tagged(value(acc())));
                 return true;
             }
+            if (generic_set()) return true;
             return false;
         }
-        if (!object_value(value(rcv)) || !numeric_value(value(kreg))) return false;
+        if (!object_value(value(rcv)) || !numeric_value(value(kreg)) || avoided(pc)) return generic_set();
         const int32_t idx = guarded(K::ToIndex, Rep::I32, num(value(kreg)));
         const int32_t obj = guarded(K::CheckObj, Rep::Ptr, tagged(value(rcv)));
         guarded(K::CheckDenseSt, Rep::None, obj);
@@ -2054,12 +2693,45 @@ inline bool Builder::translate_fast(const Insn& in, bool& ended) {
     }
     case Op::JumpIfNotNumber: {
         // The dispatch of a switch over numbers: leaves for the branch target unless the accumulator is a number.
-        const int32_t c = emit(K::NotBool, Rep::Bool, emit(K::IsNum, Rep::Bool, tagged(value(acc()))));
+        // (the test is "a number", its two ways the other way round: no negation for the branch to test)
+        const int32_t c = emit(K::IsNum, Rep::Bool, tagged(value(acc())));
         Block& B = g_.b[cb_];
         B.term.kind = T::Branch;
         B.term.cond = c;
-        B.term.t = B.succs[0];
-        B.term.f = B.succs[1];
+        B.term.t = B.succs[1];
+        B.term.f = B.succs[0];
+        ended = true;
+        return true;
+    }
+    case Op::JumpIfNotInt32: {
+        // The dispatch of a switch whose cases are all int32 values: stays only for a whole number in int32 range. Its bits as a double truncated and widened
+        // again are that double exactly for such a number and for no other value (anything else reads as a fraction, out of range, a NaN or +Infinity), so the
+        // test needs no type check. On the way that stays the discriminant is that widened whole number, which the binary search's compares then narrow to
+        // integer compares (a -0 becomes +0, equal to the same cases).
+        const int32_t v = tagged(value(acc()));
+        const int32_t f = emit(K::RawF64, Rep::F64, v);
+        const int32_t w = emit(K::I32ToF64, Rep::F64, emit(K::TruncKey, Rep::I32, f));
+        const int32_t c = emit(K::EqF, Rep::Bool, w, f);
+        Block& B = g_.b[cb_];
+        B.term.kind = T::Branch;
+        B.term.cond = c;
+        B.term.t = B.succs[1];
+        B.term.f = B.succs[0];
+        // Only the switch's own copy (the temporary the Ldar before this read) and the accumulator are rebound, and only on the way that stays, when it is
+        // entered from here alone.
+        const int32_t ft = B.succs[1];
+        Block& S = g_.b[ft];
+        if (S.preds.size() == 1 && !S.synthetic) {
+            write_var(acc(), ft, w);
+            const int32_t i = in.pc < F().insn_at.size() ? F().insn_at[in.pc] : -1;
+            if (i >= 1) {
+                const Insn& prev = F().insns[i - 1];
+                if (static_cast<Op>(prev.op) == Op::Ldar) {
+                    const uint32_t r = reg(prev.pc + 1);
+                    if (ok_reg(r) && resolve(value(r)) == resolve(v)) write_var(r, ft, w);
+                }
+            }
+        }
         ended = true;
         return true;
     }
@@ -2071,13 +2743,14 @@ inline bool Builder::translate_fast(const Insn& in, bool& ended) {
             c = emit(K::NotBool, Rep::Bool, emit(K::EqTag, Rep::Bool, v, undef));
         } else {
             c = emit(K::IsNullish, Rep::Bool, v);
-            if (op == Op::JumpIfNotNullish) c = emit(K::NotBool, Rep::Bool, c);
         }
+        // (JumpIfNotNullish branches on "nullish" with its two ways the other way round: the branch can then be the comparison itself)
+        const bool flip = op == Op::JumpIfNotNullish;
         Block& B = g_.b[cb_];
         B.term.kind = T::Branch;
         B.term.cond = c;
-        B.term.t = B.succs[0];       // the branch target; the fall-through is succs[1]
-        B.term.f = B.succs[1];
+        B.term.t = B.succs[flip ? 1 : 0];       // the branch target; the fall-through is succs[1]
+        B.term.f = B.succs[flip ? 0 : 1];
         ended = true;
         return true;
     }
@@ -2167,6 +2840,38 @@ inline bool Builder::translate_fast(const Insn& in, bool& ended) {
         if (!inline_enter(in, callee, ended)) {
             if (!g_.failed_site.first) g_.failed_site = {F().chunk, pc};
             fail("super() could not be entered");
+            g_.b[cb_].term.kind = T::Bail;
+            ended = true;
+        }
+        return true;
+    }
+    case Op::LdaArgAt: {
+        if (cf_ == 0 || F().argarr < 0 || !numeric_value(value(acc()))) return false;
+        const int32_t idx = guarded(K::ToIndex, Rep::I32, num(value(acc())));
+        const int32_t obj = guarded(K::CheckObj, Rep::Ptr, F().argarr);
+        guarded(K::CheckDense, Rep::None, obj);
+        set(acc(), guarded(K::LoadElem, Rep::Tagged, obj, idx));
+        return true;
+    }
+    case Op::LdaFrameArgsMarker: {
+        // The marker that stands for the frame's own arguments (the next CallViaFunctionApply reads them): an inlined callee whose arguments the unit holds keeps it as a
+        // value, which a deoptimization writes back as it is, to a frame rebuilt with those arguments.
+        if (cf_ == 0 || F().args_var < 0) return false;
+        set(acc(), const_of(Value::vm_tdz_sentinel()));
+        return true;
+    }
+    case Op::CallViaFunctionApply: {
+        if (cf_ == 0 || !frame_apply(cf_, in)) return false;
+        const int32_t callee = site_of(cf_, pc);
+        if (callee < 0) return false;
+        // (the arguments register still holds the marker: nothing between them wrote it)
+        const uint32_t ar = F().var_base + code[pc + 2] + 1;
+        if (ar >= F().acc_var) return false;
+        const Node& an = g_.n[resolve(value(ar))];
+        if (an.op != K::ConstTagged || an.imm != std::bit_cast<uint64_t>(Value::vm_tdz_sentinel())) return false;
+        if (!inline_enter(in, callee, ended)) {
+            if (!g_.failed_site.first) g_.failed_site = {F().chunk, pc};
+            fail("an inlined call could not be entered");
             g_.b[cb_].term.kind = T::Bail;
             ended = true;
         }
@@ -2263,9 +2968,17 @@ inline bool Builder::translate_fast(const Insn& in, bool& ended) {
             set(acc(), guarded(K::FrameOp, Rep::Tagged, -1, -1, static_cast<uint32_t>(op), idx));
             return true;
         }
-        if (F().cur_env_var < 0 || F().ctor || F().gctor) return false;   // (an arrow made in a construction captures its new.target)
-        const int32_t id = guarded(K::NewClosure, Rep::Tagged, tagged(value(static_cast<uint32_t>(F().cur_env_var))), tagged(value(static_cast<uint32_t>(F().this_var))), 0,
-                                   reinterpret_cast<uint64_t>(&(*F().chunk->closures)[idx]));
+        if (F().ctor || F().gctor || F().this_var < 0) return false;   // (an arrow made in a construction captures its new.target)
+        // A callee with no environment of its own runs in the one its function closed over, which is what its closures capture.
+        int32_t scope;
+        if (F().cur_env_var >= 0) scope = tagged(value(static_cast<uint32_t>(F().cur_env_var)));
+        else if (!F().chunk->env_mode && F().fn_var >= 0) scope = guarded(K::FnEnv, Rep::Tagged, tagged(value(static_cast<uint32_t>(F().fn_var))), -1, 0, 0);
+        else return false;
+        const ClosureTemplate& ctpl = (*F().chunk->closures)[idx];
+        const int32_t id = guarded(K::NewClosure, Rep::Tagged, scope, tagged(value(static_cast<uint32_t>(F().this_var))), 0,
+                                   reinterpret_cast<uint64_t>(&ctpl));
+        // (imm2: the template's image of a closure, read here: the emitter may run on the compile thread. Made once and never changed, it lives as long as the template.)
+        if (config().inline_closure && ctpl.plain_closure_state == 1 && ctpl.jit_image) g_.n[id].imm2 = reinterpret_cast<uint64_t>(ctpl.jit_image.get());
         set(acc(), id);
         return true;
     }
@@ -2340,7 +3053,10 @@ inline bool Builder::translate_block(int32_t blk) {
         B0.term.t = B0.succs[0];
         return true;
     }
-    if (B0.cold && !(cf_ != 0 && avoid_ && !avoid_->warm_in.empty() && avoid_->warm_in.count({F().chunk, F().insns[B0.first_insn].pc}))) {
+    // (A native thunk's own callee is the unit's whole body: its cold blocks are compiled as well, generically where there is nothing to go by. Left as traps, each one
+    // the body met would throw the thunk away and build it again.)
+    const bool thunk_body = g_.native_thunk && g_.thunk_big && cf_ != 0 && F().parent == 0 && config().thunk_warm;
+    if (B0.cold && !thunk_body && !(cf_ != 0 && avoid_ && !avoid_->warm_in.empty() && avoid_->warm_in.count({F().chunk, F().insns[B0.first_insn].pc}))) {
         // Never executed: reaching it means the speculation was wrong; leave through the deopt path (which, in a callee,
         // rebuilds the interpreter frames).
         begin_op(F().insns[B0.first_insn].pc);
@@ -2416,6 +3132,7 @@ inline std::vector<int32_t> Builder::compute_rpo() {
 // stackless (so a deoptimization can rebuild its frame) or that is a leaf (so a deoptimization can leave through the call).
 // One target is inlined behind an identity check; several are told apart by a chain of checks.
 inline bool via_call_pristine_in(const BytecodeChunk& chunk, uint32_t pc, const Value& target);
+inline bool via_apply_pristine_in(const BytecodeChunk& chunk, uint32_t pc, const Value& target);
 
 inline bool Builder::inline_targets(int32_t fi, const Insn& in, std::vector<Function*>& out) {
     auto no = [&](int why) {
@@ -2434,6 +3151,10 @@ inline bool Builder::inline_targets(int32_t fi, const Insn& in, std::vector<Func
     const Func& P = g_.funcs[fi];
     uint32_t depth = 0;
     for (int32_t k = fi; g_.funcs[k].parent >= 0; k = g_.funcs[k].parent) depth++;
+    // A native thunk's one call is its callee's body standing as the unit: that call is sized as a unit (thunk_insns), and the calls in the body are at the
+    // depths they have in the callee's own unit.
+    const bool thunk_root = g_.native_thunk && fi == 0;
+    if (g_.native_thunk && g_.thunk_big && depth) depth--;
     if (depth >= config().inline_depth || in.pc + in.len >= P.chunk->code.size()) return no(1);
     const Site key{P.chunk, in.pc};
     // A call whose guards kept failing (the Avoid table holds its pc) is left as it is: a step.
@@ -2443,7 +3164,8 @@ inline bool Builder::inline_targets(int32_t fi, const Insn& in, std::vector<Func
     for (const auto& cs : fb->call_sites) {
         if (cs.pc != in.pc) continue;
         const bool construct = static_cast<Op>(in.op) == Op::Construct;
-        if (cs.mega || cs.n == 0 || cs.n > config().poly_max || (construct && cs.n != 1)) return no(4);
+        const bool apply = static_cast<Op>(in.op) == Op::CallViaFunctionApply;
+        if (cs.mega || cs.n == 0 || cs.n > config().poly_max || ((construct || apply) && cs.n != 1)) return no(4);
         uint32_t poly_total = 0;
         for (uint8_t t = 0; t < cs.n; t++) {
             Function* fn = cs.fns[t];
@@ -2491,17 +3213,20 @@ inline bool Builder::inline_targets(int32_t fi, const Insn& in, std::vector<Func
             if (c.uses_super && (c.super_via_ctx || !fn->class_slots().home_object || fn->is_arrow() || fn->is_class_constructor())) return no(8);
             if (v & kInlineEnv) {
                 // An environment-mode callee the unit can make the environment of itself: seedable by index, a few bindings.
-                if (!config().callee_envmode || g_.native_thunk || !fn->fast_env_callable() || !c.env || !c.env->env_seed_ok || !c.env->env_keys_ready || c.env->env_seed_plan.size() > 24 || c.env_params_tdz || c.needs_arguments) return no(8);
+                if (!config().callee_envmode || (g_.native_thunk && !config().thunk_env) || !fn->fast_env_callable() || !c.env || !c.env->env_seed_ok || !c.env->env_keys_ready || c.env->env_seed_plan.size() > 24 || c.env_params_tdz || c.needs_arguments) return no(8);
             }
             const bool strict = (v & kInlineLeaf) ? (fn->is_strict() || exe->fast_strict) : (v & kInlineStrict) != 0;
             if (!(v & kInlineLeaf) && g_.frame->ctx->is_strict_mode() != strict && !(config().mixed_strict && mixed_strict_ok(c))) return no(9);
             // A sloppy body that reads `this` boxes a primitive receiver: only a method call can promise an object.
-            if (!strict && c.uses_this && static_cast<Op>(in.op) != Op::CallResolved && static_cast<Op>(in.op) != Op::CallViaFunctionCall) return no(10);
+            if (!strict && c.uses_this && static_cast<Op>(in.op) != Op::CallResolved && static_cast<Op>(in.op) != Op::CallViaFunctionCall && !apply) return no(10);
+            // `fn.apply(t, arguments)` likewise, while `apply` is Function.prototype.apply.
+            if (apply && !via_apply_pristine_in(*P.chunk, in.pc, Value(fn))) return no(14);
             // `fn.call(...)` is the call of fn only while `call` is still Function.prototype.call (the unit checks that again: the epochs and fn's shape).
             if (static_cast<Op>(in.op) == Op::CallViaFunctionCall && !via_call_pristine_in(*P.chunk, in.pc, Value(fn))) return no(14);
             uint32_t n = 0;
             if (!inline_scan(fn, c, n)) return no(11);
-            if (n > config().inline_insns || (depth >= config().deep_from && n > config().deep_insns)) { if (config().log) std::fprintf(stderr, "[scan] too-big %u\n", n); return no(11); }
+            if (thunk_root ? n > config().thunk_insns : (n > config().inline_insns || (depth >= config().deep_from && n > (cs.n > 1 ? std::max(config().deep_insns, config().poly_deep_insns) : config().deep_insns)))) { if (config().log) std::fprintf(stderr, "[scan] too-big %u\n", n); return no(11); }
+            if (thunk_root && n > config().inline_insns) g_.thunk_big = true;
             poly_total += n;
             out.push_back(fn);
         }
@@ -2530,6 +3255,26 @@ constexpr struct { const char* name; uint8_t recv; bool any_arg; uint8_t max_arg
     {"hasOwnProperty", 4, false, 1}, {"push", 2, true, 1}, {"pop", 2, false, 0}, {"sin", 8, false, 1}, {"cos", 8, false, 1},
     {"tan", 8, false, 1}, {"atan", 8, false, 1}, {"atan2", 8, false, 2}, {"exp", 8, false, 1}, {"log", 8, false, 1},
     {"hasOwn", 8, true, 2}};
+
+// What a call of a whitelisted native (K::CallNative) can do besides answer, for the passes that ask what a node breaks: 0 nothing (s.charCodeAt(i) and
+// Array.isArray(x), which read and allocate at most: the helper's other cases run the native on a string receiver and primitive arguments, or on a proxy,
+// and neither runs script); 1 what a store to an element does (a.push(x) and a.pop() write their array's elements and length, and a push may move the
+// prototype epoch, but neither changes a shape, a density or a prototype, nor runs script: the helper deoptimizes whatever its dense case does not take);
+// 2 anything (the call runs the native, which may run script).
+inline int native_effect(const Node& nd) {
+    if (nd.op != K::CallNative) return 2;
+    const auto* d = reinterpret_cast<const JitCode::OptUnit::NativeDesc*>(nd.imm);
+    if (!d || !config().native_effects) return 2;
+    if (d->special == 1 || d->special == 5) return 0;
+    if (d->special == 2 || d->special == 6) return 1;
+    return 2;
+}
+// The node's op as the passes that ask what it breaks should see it.
+inline K effect_op(const Node& nd) {
+    if (nd.op != K::CallNative) return nd.op;
+    const int e = native_effect(nd);
+    return e == 0 ? K::ConstI32 : e == 1 ? K::StoreElem : K::CallNative;
+}
 
 inline bool Builder::generic_op(const Insn& in) {
     if (F().no_light) return false;
@@ -2574,14 +3319,84 @@ inline bool Builder::generic_op(const Insn& in) {
         const uint32_t r = reg(pc + 1);
         if (!ok_reg(r)) return false;
         const int32_t l = tagged(value(r)), rr = tagged(value(acc()));
-        set(acc(), runtime(l, rr, kRtBinary, (static_cast<uint64_t>(root_pc) << 8) | static_cast<uint64_t>(bop)));
+        const int32_t v = runtime(l, rr, kRtBinary, (static_cast<uint64_t>(root_pc) << 8) | static_cast<uint64_t>(bop));
+        // `instanceof` answers a boolean whatever its operands: the unit takes it as one, so a branch on it (`if (x instanceof C)`, `!(x instanceof C)`)
+        // tests the bit instead of asking a tagged value whether it is truthy.
+        if (op == Op::TestInstanceOf && config().inline_instanceof && config().instanceof_bool) g_.n[v].rep = Rep::Bool;
+        set(acc(), v);
         return true;
     }
     switch (op) {
     case Op::TypeOf:
         if (!(config().rt_mask & 2)) return false;
-        set(acc(), runtime(tagged(value(acc())), -1, kRtTypeof, 0));
+    {
+        const int32_t tv = runtime(tagged(value(acc())), -1, kRtTypeof, 0);
+        // (imm2: the thread's typeof answers, read here on the thread that runs the unit, for the inline typeof)
+        if (config().inline_typeof) g_.n[tv].imm2 = reinterpret_cast<uint64_t>(Value::typeof_names());
+        set(acc(), tv);
         return true;
+    }
+    case Op::CreateObjectT: {
+        // A literal whose template has no shape (yet, or for good): an ordinary object of the template's size, its properties added one by one.
+        const uint32_t ti = read_u16(code, pc + 1);
+        const auto* ic = F().chunk->ic_feedback.get();
+        if (!(config().rt_mask & 2) || !ic || ti >= ic->literal_templates.size()) return false;
+        set(acc(), runtime(-1, -1, kRtNewObject, ic->literal_templates[ti].count));
+        return true;
+    }
+    case Op::SetFunctionNameIfUnnamed: {
+        // `f = function () {}`: the closure takes the binding's name when it has none of its own (helper_rt_setfnname, as the handler does).
+        const uint32_t nidx = read_u16(code, pc + 1);
+        static const bool off = std::getenv("QUANTA_OPT_NO_SETFNNAME") != nullptr;
+        if (off || nidx >= F().chunk->names.size()) return false;
+        auto d = std::make_unique<JitCode::OptUnit::RtDesc>();
+        d->name = F().chunk->names[nidx];
+        d->pc = root_pc;
+        JitCode::OptUnit::RtDesc* dp = d.get();
+        g_.rtdescs.push_back(std::move(d));
+        {
+            // A closure this unit makes in place, of a template with no name of its own whose executable already holds this one (a function expression bound to
+            // a variable, made again): taking the name is clearing its name_is_empty_ bit, which the closure's own code does (K::NewClosure, aux: the desc + 1).
+            const int32_t cv = value(acc());
+            if (config().inline_closure && cv >= 0 && g_.n[cv].op == K::NewClosure && g_.n[cv].imm2 && g_.n[cv].aux == 0) {
+                const auto* ctpl = reinterpret_cast<const ClosureTemplate*>(g_.n[cv].imm);
+                if (ctpl->name.empty() && ctpl->executable && !ctpl->executable->name.empty() && ctpl->executable->name == *dp->name) {
+                    g_.n[cv].aux = static_cast<uint32_t>(g_.rtdescs.size());
+                    return true;
+                }
+            }
+        }
+        set(acc(), runtime(tagged(value(acc())), -1, kRtSetFnName, reinterpret_cast<uint64_t>(dp)));
+        return true;
+    }
+    case Op::DefineOwn: {
+        const uint32_t rcv = reg(pc + 1), nidx = read_u16(code, pc + 2), fbi = read_u16(code, pc + 4);
+        if (!(config().rt_mask & 2) || !ok_reg(rcv) || nidx >= F().chunk->names.size() || fbi >= F().chunk->feedback.size()) return false;
+        auto d = std::make_unique<JitCode::OptUnit::RtDesc>();
+        d->name = F().chunk->names[nidx];
+        d->slot = const_cast<FeedbackSlot*>(&F().chunk->feedback[fbi]);
+        d->pc = root_pc;
+        JitCode::OptUnit::RtDesc* dp = d.get();
+        g_.rtdescs.push_back(std::move(d));
+        runtime(tagged(value(rcv)), tagged(value(acc())), kRtDefineOwn, reinterpret_cast<uint64_t>(dp));
+        return true;
+    }
+    case Op::BuildTemplateString: {
+        // The pieces (strings all: Op::ToTemplateString made them so) joined left to right, as `+` joins two strings.
+        const uint32_t start = reg(pc + 1), count = code[pc + 2];
+        if (!(config().rt_mask & 2) || count == 0 || !ok_reg(start + count - 1)) return false;
+        int32_t v = tagged(value(start));
+        for (uint32_t i = 1; i < count; i++)
+            v = runtime(v, tagged(value(start + i)), kRtBinary, (static_cast<uint64_t>(root_pc) << 8) | static_cast<uint64_t>(BinaryExpression::Operator::ADD));
+        set(acc(), v);
+        return true;
+    }
+    case Op::Neg: case Op::ToNumber: case Op::ToNumeric: case Op::ToTemplateString: {
+        if (!(config().rt_mask & 2)) return false;
+        const uint64_t kind = op == Op::Neg ? 0 : op == Op::ToNumber ? 1 : op == Op::ToNumeric ? 2 : 3;
+        set(acc(), runtime(tagged(value(acc())), -1, kRtUnary, (static_cast<uint64_t>(root_pc) << 8) | kind));
+        return true;
+    }
     case Op::GetNamed: case Op::GetNamedStar: {
         if (!(config().rt_mask & 4)) return false;
         const bool fused = op == Op::GetNamedStar;
@@ -2711,7 +3526,7 @@ inline bool Builder::native_call(const Insn& in) {
         d->argc = static_cast<uint8_t>(argc);
         d->recv = rule.recv;
         d->any_arg = rule.any_arg;
-        d->special = name == "charCodeAt" ? 1 : name == "push" ? 2 : 0;
+        d->special = name == "charCodeAt" ? 1 : name == "push" ? 2 : name == "pop" && argc == 0 ? 6 : 0;
         if (name == "hasOwn") {
             // Object.hasOwn(o, key) is answered in place for an ordinary object and a string key; it must be the real one for that.
             Object* global = g_.frame->ctx->get_global_object();
@@ -2809,7 +3624,23 @@ inline bool Builder::call_fn(const Insn& in) {
                     }
         std::fprintf(stderr, "\n");
     }
-    const int32_t id = guarded(K::CallFn, Rep::Tagged, calleev, thisv, argc | (construct ? 0x10u : 0u) | (root_pc << 8), 0, a0);
+    // A call of the realm's own Function.prototype.call known to the unit (a constant: the read of `.call` was compiled under the epochs) calls its receiver,
+    // with the first argument as the receiver and the rest as the arguments: the call is made to the receiver directly (`F.call.call(f, t, a, b)` is a call of f).
+    // A receiver that cannot be called is the helper's "not a function", and the unit leaves to the instruction, which throws as the native would.
+    int32_t calleef = calleev, thisf = thisv, a0f = a0;
+    uint32_t argcf = argc;
+    if (!construct && config().unwrap_call) {
+        const uint64_t call_bits = std::bit_cast<uint64_t>(Value(ObjectFactory::get_pristine_function_call()));
+        auto is_call = [&](int32_t x) { const Node& nd = g_.n[resolve(x)]; return nd.op == K::ConstTagged && nd.imm == call_bits; };
+        while (is_call(calleef)) {
+            calleef = thisf;
+            if (argcf == 0) { thisf = const_of(Value()); break; }
+            thisf = a0f;
+            argcf--;
+            if (argcf) { a0f = rest[0]; rest.erase(rest.begin()); } else a0f = const_of(Value());
+        }
+    }
+    const int32_t id = guarded(K::CallFn, Rep::Tagged, calleef, thisf, argcf | (construct ? 0x10u : 0u) | (root_pc << 8), 0, a0f);
     g_.n[id].ins = std::move(rest);
     set(acc(), id);
     return true;
@@ -3078,6 +3909,121 @@ inline bool Builder::inline_scan(const Function* scan_fn, const BytecodeChunk& c
 // Makes one inlined instance of `target` for the call `call` of function `fi`: its variables, its blocks (appended to the
 // graph, the reachable ones listed in `added`), its returns wired to the block after the call. Returns its function
 // number, or -1 (with nothing wired) when the callee does not fit the budgets.
+// The value of a getter `getter` called on `obj` (whose shape word is `receiver_word`, already checked), made in the unit when the getter's body is plain: it reads own
+// data properties of `this` that its own feedback found under that shape, builds object literals from templates and puts values in them, moves values between its
+// registers and returns one. Such a body runs no script, cannot throw and leaves nothing another piece of code could see before it returns: the guards it needs (the
+// literals' shapes) are made at the read that called it, which is where a failing one resumes the interpreter. -1 when the body is anything else.
+inline int32_t Builder::inline_plain_getter(Function* getter, uint64_t receiver_word, int32_t obj, int32_t thisv) {
+    if (!getter || getter->is_native() || getter->get_function_kind() != Function::FunctionKind::Plain || getter->is_arrow()) return -1;
+    const FunctionExecutable* exe = getter->get_executable().get();
+    if (!exe || !exe->bytecode_chunk || exe->owner_realm() != g_current_realm) return -1;
+    const BytecodeChunk& c = *exe->bytecode_chunk;
+    const auto* ic = c.ic_feedback.get();
+    const uint8_t* code = c.code.data();
+    const uint32_t size = static_cast<uint32_t>(c.code.size());
+    const uint32_t nregs = std::max<uint32_t>(c.register_count, c.parameter_count);
+    if (size == 0 || size > 160 || nregs > 16 || c.handlers) return -1;
+    auto u16at = [&](uint32_t at) -> uint32_t { return static_cast<uint32_t>(code[at]) | (static_cast<uint32_t>(code[at + 1]) << 8); };
+    // Two passes over the same instructions: the first only decides (and emits nothing), the second makes the nodes.
+    for (int pass = 0; pass < 2; pass++) {
+        const bool make = pass == 1;
+        // What each register and the accumulator hold: -2 nothing known, -3 `this`, -4 a literal made here (lit[] says which), else a node.
+        int32_t regs[16];
+        int32_t lit_of_reg[16];
+        for (uint32_t k = 0; k < 16; k++) { regs[k] = -2; lit_of_reg[k] = -1; }
+        int32_t acc = -2, acc_lit = -1;
+        // The literals made so far: node, the shape they have now (a template's, then what each DefineOwn's feedback says).
+        struct Lit { int32_t node; const Shape* shape; };
+        Lit lits[4];
+        int32_t nlits = 0;
+        auto node_of = [&](int32_t v, int32_t litk) -> int32_t {
+            if (v == -3) return thisv;
+            if (v == -4) return litk >= 0 && litk < nlits ? lits[litk].node : -1;
+            return v;
+        };
+        uint32_t steps = 0;
+        for (uint32_t at = 0; at < size;) {
+            const uint8_t raw = code[at];
+            if (raw >= static_cast<uint8_t>(Op::kCount)) return -1;
+            const Op o = static_cast<Op>(raw);
+            const uint32_t len = 1 + static_cast<uint32_t>(op_operand_bytes(o));
+            if (at + len > size || ++steps > 48) return -1;
+            auto R = [&](uint32_t off) -> int32_t { const uint32_t r = code[at + off]; return r < nregs && r < 16 ? static_cast<int32_t>(r) : -1; };
+            switch (o) {
+            case Op::LdaThis: acc = -3; acc_lit = -1; break;
+            case Op::LdaThisStar: { const int32_t r = R(1); if (r < 0) return -1; acc = regs[r] = -3; acc_lit = lit_of_reg[r] = -1; break; }
+            case Op::Star: { const int32_t r = R(1); if (r < 0 || acc == -2) return -1; regs[r] = acc; lit_of_reg[r] = acc_lit; break; }
+            case Op::Ldar: { const int32_t r = R(1); if (r < 0 || regs[r] == -2) return -1; acc = regs[r]; acc_lit = lit_of_reg[r]; break; }
+            case Op::LdaUndefined: acc = make ? const_of(Value()) : 0; acc_lit = -1; break;
+            case Op::LdaNull: acc = make ? const_of(Value::null()) : 0; acc_lit = -1; break;
+            case Op::LdaZero: acc = make ? const_of(Value(0.0)) : 0; acc_lit = -1; break;
+            case Op::LdaTrue: acc = make ? const_of(Value(true)) : 0; acc_lit = -1; break;
+            case Op::LdaFalse: acc = make ? const_of(Value(false)) : 0; acc_lit = -1; break;
+            case Op::LdaSmi: acc = make ? const_of(Value(static_cast<double>(static_cast<int8_t>(code[at + 1])))) : 0; acc_lit = -1; break;
+            case Op::LdaConst: {
+                const uint32_t k = u16at(at + 1);
+                if (k >= c.constants.size()) return -1;
+                const Value cv = c.constants[k];
+                if (!cv.is_number() && !cv.is_string() && !cv.is_boolean() && !cv.is_undefined() && !cv.is_null()) return -1;
+                acc = make ? const_of(cv) : 0; acc_lit = -1;
+                break;
+            }
+            case Op::CreateObjectT: {
+                const uint32_t ti = u16at(at + 1);
+                if (!ic || ti >= ic->literal_templates.size() || !ic->literal_templates[ti].shape || nlits >= 4) return -1;
+                const int32_t nd = make ? guarded(K::NewLiteral, Rep::Tagged, -1, -1, 0, reinterpret_cast<uint64_t>(&ic->literal_templates[ti])) : 0;
+                lits[nlits] = {nd, ic->literal_templates[ti].shape};
+                acc = -4; acc_lit = nlits++;
+                break;
+            }
+            case Op::GetNamed: case Op::GetNamedStar: {
+                // A read of an own data property of `this` under the receiver's shape, as the getter's own feedback learned it.
+                const int32_t r = R(1);
+                const uint32_t fbi = u16at(at + 4);
+                if (r < 0 || regs[r] != -3 || fbi >= c.feedback.size()) return -1;
+                const FeedbackBody* fb = c.feedback[fbi].peek();
+                if (!fb || fb->mega) return -1;
+                int32_t hit = -1;
+                for (uint8_t k = 0; k < fb->count; k++)
+                    if (fb->entries[k].word == receiver_word && !fb->entries[k].is_accessor && !(fb->entries[k].word & FeedbackBody::Entry::kSlow)) hit = k;
+                if (hit < 0) return -1;
+                int32_t v = 0;
+                if (make) v = emit(K::LoadSlot, Rep::Tagged, obj, -1, fb->entries[hit].slot_index);
+                acc = v; acc_lit = -1;
+                if (o == Op::GetNamedStar) { const int32_t d = R(6); if (d < 0) return -1; regs[d] = v; lit_of_reg[d] = -1; }
+                break;
+            }
+            case Op::DefineOwn: {
+                // A property of a literal made above, at the slot the site's feedback learned for the shape the literal has (the template's, a property at a time).
+                const int32_t r = R(1);
+                const uint32_t fbi = u16at(at + 4);
+                if (r < 0 || regs[r] != -4 || lit_of_reg[r] < 0 || fbi >= c.feedback.size() || acc == -2 || acc == -4) return -1;
+                const FeedbackBody* fb = c.feedback[fbi].peek();
+                if (!fb || !fb->lit_shape() || fb->lit_shape() != lits[lit_of_reg[r]].shape) return -1;
+                if (make) {
+                    const int32_t lo = guarded(K::CheckObj, Rep::Ptr, lits[lit_of_reg[r]].node);
+                    guarded(K::CheckShape, Rep::None, lo, -1, 0, reinterpret_cast<uint64_t>(fb->lit_shape()) | JitObjectLayout::kOrdinaryType);
+                    emit(K::StoreSlot, Rep::None, lo, tagged(node_of(acc, acc_lit)), fb->lit_slot());
+                }
+                break;
+            }
+            case Op::Return: {
+                if (acc == -2) return -1;
+                if (!make) goto next_pass;
+                if (std::find(g_.keep_fns.begin(), g_.keep_fns.end(), getter) == g_.keep_fns.end()) g_.keep_fns.push_back(getter);
+                return node_of(acc, acc_lit);
+            }
+            default:
+                return -1;
+            }
+            at += len;
+        }
+        return -1;       // (fell off the end without a return)
+    next_pass:;
+    }
+    return -1;
+}
+
 inline int32_t Builder::make_instance(int32_t fi, const Insn& call, Function* target, std::vector<int32_t>& added) {
     const bool is_super = static_cast<Op>(call.op) == Op::SuperCall;
     const bool is_ctor = is_super || static_cast<Op>(call.op) == Op::Construct;
@@ -3096,16 +4042,52 @@ inline int32_t Builder::make_instance(int32_t fi, const Insn& call, Function* ta
     if (!is_ctor || generic || is_super) inline_scan(target, c, n);
     const uint32_t nregs = std::max<uint32_t>(c.register_count, c.parameter_count);
     const bool env_callee = !is_ctor && (c.inline_state & kInlineEnv) != 0;
-    if (env_callee && c.needs_arguments) return false;      // (its frame makes the object; an inlined copy has none)
+    if (env_callee && c.needs_arguments) return -1;      // (its frame makes the object; an inlined copy has none)
     // A body that opens block scopes but has no call environment of its own (its bindings are all in blocks): it runs in the scope its function captured, and its blocks are made inside it.
     const bool block_callee = !g_.native_thunk && !env_callee && !is_ctor && c.env_mode && c.env && !c.env->loop_envs.empty() && config().callee_envmode;
     const uint32_t nextra = (env_callee || block_callee) ? 5 : 3;      // (registers, the accumulator, `this`, the function, and for an environment-mode callee its environment)
+    // The arguments the call passes, kept in variables of their own when the body passes them on (`f.apply(this, arguments)`): the inlined call of f takes them,
+    // and a deoptimization rebuilds the frame with them.
+    uint32_t call_argc = 0;
     {
-        const uint32_t k = n <= config().tiny_insns ? 2 : 1;
-        if (inline_insns_ + n > k * config().inline_total || inline_vars_ + nregs + nextra > k * config().inline_vars) return -1;
+        const uint8_t* pcode = g_.funcs[fi].chunk->code.data();
+        switch (static_cast<Op>(call.op)) {
+        case Op::Call: case Op::Construct: call_argc = pcode[call.pc + 3]; break;
+        case Op::CallResolved: call_argc = pcode[call.pc + 4]; break;
+        case Op::CallViaFunctionCall: call_argc = pcode[call.pc + 3] ? pcode[call.pc + 3] - 1u : 0u; break;
+        case Op::SuperCall: call_argc = pcode[call.pc + 2]; break;
+        case Op::CallViaFunctionApply: call_argc = g_.funcs[fi].argc; break;
+        default: break;
+        }
     }
-    inline_insns_ += n;
-    inline_vars_ += nregs + nextra;
+    // A body that reads its arguments at all (passes them on, or asks `arguments.length`) keeps them: a deoptimization inside it rebuilds its frame, and the
+    // interpreter answers both from the frame's arguments. One that cannot keep them is not inlined (rebuilt without them, it would see none).
+    bool keep_args = false, argat_body = false;
+    {
+        bool marker = false, arglen = false, argat = false;
+        static const bool argat_off = std::getenv("QUANTA_OPT_NO_ARGAT") != nullptr;
+        for (uint32_t at = 0; at < c.code.size(); at += 1 + static_cast<uint32_t>(op_operand_bytes(static_cast<Op>(c.code[at])))) {
+            const Op o = static_cast<Op>(c.code[at]);
+            if (o == Op::LdaFrameArgsMarker) marker = true;
+            else if (o == Op::LdaArgLength) arglen = true;
+            else if (o == Op::LdaArgAt && !argat_off) argat = true;
+        }
+        argat_body = argat;
+        if (marker || arglen || argat) {
+            const bool can_keep = call_argc <= 8 && (!is_ctor || generic) && (!marker || (config().inline_apply && !g_.native_thunk));
+            if (!can_keep) return -1;
+            keep_args = true;
+        }
+    }
+    const uint32_t nargs = keep_args ? call_argc : 0;
+    if (g_.native_thunk && fi == 0 && g_.thunk_big) {
+        // (A large thunk's callee is the unit's body: its own unit would not count it against what it inlines.)
+    } else {
+        const uint32_t k = n <= config().tiny_insns ? 2 : 1;
+        if (inline_insns_ + n > k * config().inline_total || inline_vars_ + nregs + nextra + nargs > k * config().inline_vars) return -1;
+        inline_insns_ += n;
+    }
+    inline_vars_ += nregs + nextra + nargs;
     const bool leaf = (is_ctor && !generic) || (c.inline_state & kInlineLeaf) != 0;
     const bool strict = (is_ctor && !generic) || (leaf ? (target->is_strict() || exe->fast_strict) : (c.inline_state & kInlineStrict) != 0);
 
@@ -3119,6 +4101,9 @@ inline int32_t Builder::make_instance(int32_t fi, const Insn& call, Function* ta
     f.fn_var = static_cast<int32_t>(f.acc_var + 2);
     if (env_callee) f.env_var = static_cast<int32_t>(f.acc_var + 3);
     if (env_callee || block_callee) f.cur_env_var = static_cast<int32_t>(f.acc_var + 4);
+    if (keep_args) f.args_var = static_cast<int32_t>(f.var_base + nregs + nextra);
+    f.needs_argarr = keep_args && argat_body;
+    f.argc = call_argc;
     f.call_pc = call.pc;
     f.call_len = call.len;
     f.cont_block = g_.funcs[fi].block_at[call.pc + call.len];
@@ -3150,7 +4135,7 @@ inline int32_t Builder::make_instance(int32_t fi, const Insn& call, Function* ta
             g_.ctors.push_back(plan);
         }
     }
-    g_.nvars += nregs + nextra;
+    g_.nvars += nregs + nextra + nargs;
     g_.funcs.push_back(std::move(f));
     const int32_t ci = static_cast<int32_t>(g_.funcs.size() - 1);
     const size_t first = g_.b.size();
@@ -3218,14 +4203,16 @@ inline bool Builder::expand_inline(int32_t blk, std::vector<int32_t>& added) {
             vars += std::max<uint32_t>(c.register_count, c.parameter_count) + 3;
         }
         const uint32_t k = insns <= config().tiny_insns ? 2 : 1;
-        if (inline_insns_ + insns > k * config().inline_total || inline_vars_ + vars > k * config().inline_vars) return false;
+        if (!(g_.native_thunk && fi == 0 && g_.thunk_big) && (inline_insns_ + insns > k * config().inline_total || inline_vars_ + vars > k * config().inline_vars)) return false;
     }
     // A call that can also be made through the runtime is inlined behind its identity checks and calls what none of them matched, where a call the profile
     // knew too few callees of would leave the unit (and be built again, again and again as more turned up).
     const bool failed_before = avoid_ && avoid_->fallback.count({g_.funcs[fi].chunk, call.pc});
     if (failed_before && !call_fn_ok(fi, call)) return false;      // (it cannot be called through the runtime either: not inlined)
-    // A site the profile saw several callees at is the likelier to meet another; one callee only is inlined with a plain check until it is seen to fail.
-    const bool fallback = static_cast<Op>(call.op) != Op::SuperCall && config().fallback && (failed_before || config().fallback_every || targets.size() >= 2 || (avoid_ && avoid_->fallback_all)) && call_fn_ok(fi, call);
+    // A site is inlined with a plain check on its last callee (a miss leaves the unit) until a miss is seen, and then built with the call through the runtime
+    // for what matches none. (A call in the loop, even one never made, is what runs script as far as the loop is concerned: nothing in it is moved out, every
+    // guard of the loop's objects is made again on every turn, as DeltaBlue's plan loop did around its four constraint kinds.)
+    const bool fallback = static_cast<Op>(call.op) != Op::SuperCall && config().fallback && (failed_before || config().fallback_every || (targets.size() >= 2 && config().poly_fallback) || (avoid_ && avoid_->fallback_all)) && call_fn_ok(fi, call);
     if (targets.size() == 1 && !fallback) {
         const int32_t ci = make_instance(fi, call, targets[0], added);
         if (ci < 0) return false;
@@ -3303,17 +4290,20 @@ inline bool Builder::poly_dispatch(int32_t site, int32_t t, bool& ended) {
 inline bool Builder::inline_define(const Insn& in, int32_t ci, int32_t fv_in, bool guard) {
     const uint8_t* code = F().chunk->code.data();
     const Op op = static_cast<Op>(in.op);
-    const bool via = op == Op::CallViaFunctionCall;
+    const bool apply = op == Op::CallViaFunctionApply;
+    const bool via = op == Op::CallViaFunctionCall || apply;
     const bool resolved = op == Op::CallResolved || via;
     const bool construct = op == Op::Construct;
     const bool is_super = op == Op::SuperCall;
     const uint32_t callee_r = is_super ? 0 : F().var_base + code[in.pc + 1];
     // `fn.call(thisArg, a, b)`: the receiver is the first of the registers from `start`, the arguments the ones after it.
-    if (via && code[in.pc + 3] == 0) return false;
-    const uint32_t this_r = via ? F().var_base + code[in.pc + 2] : resolved ? F().var_base + code[in.pc + 2] : 0;
-    const uint32_t start = is_super ? F().var_base + code[in.pc + 1] : via ? this_r + 1 : F().var_base + code[in.pc + (resolved ? 3 : 2)];
-    const uint32_t argc = is_super ? code[in.pc + 2] : via ? code[in.pc + 3] - 1u : code[in.pc + (resolved ? 4 : 3)];
-    if ((!is_super && callee_r >= F().acc_var) || (resolved && this_r >= F().acc_var) || start + argc > F().acc_var) return false;
+    if (op == Op::CallViaFunctionCall && code[in.pc + 3] == 0) return false;
+    // `fn.apply(thisArg, arguments)`: the receiver is the register at `start`; the arguments are the ones this function was called with (see frame_apply).
+    if (apply && (!frame_apply(cf_, in) || F().args_var < 0)) return false;
+    const uint32_t this_r = resolved ? F().var_base + code[in.pc + 2] : 0;
+    const uint32_t start = apply ? static_cast<uint32_t>(F().args_var) : is_super ? F().var_base + code[in.pc + 1] : via ? this_r + 1 : F().var_base + code[in.pc + (resolved ? 3 : 2)];
+    const uint32_t argc = apply ? F().argc : is_super ? code[in.pc + 2] : via ? code[in.pc + 3] - 1u : code[in.pc + (resolved ? 4 : 3)];
+    if ((!is_super && callee_r >= F().acc_var) || (resolved && this_r >= F().acc_var) || (!apply && start + argc > F().acc_var)) return false;
     const Func C = g_.funcs[ci];
     const int32_t fv = fv_in >= 0 ? fv_in : is_super ? const_of(Value(C.fnp)) : tagged(value(callee_r));
     int32_t entry_state;
@@ -3327,7 +4317,7 @@ inline bool Builder::inline_define(const Insn& in, int32_t ci, int32_t fv_in, bo
         entry_state = snapshot();
     }
     if (via) {
-        // `call` is still the real Function.prototype.call for this function: nothing about it changed (the epochs), and the function's own shape is the one the
+        // `call` (or `apply`) is still the real Function.prototype one for this function: nothing about it changed (the epochs), and the function's own shape is the one the
         // check was made for (an own property called `call` would be found first).
         epoch_guard(0, Object::proto_epoch());
         epoch_guard(1, Object::descriptor_epoch());
@@ -3338,6 +4328,12 @@ inline bool Builder::inline_define(const Insn& in, int32_t ci, int32_t fv_in, bo
     if (construct && C.gctor) {
         auto pd = std::make_unique<JitCode::OptUnit::NewDesc>();
         pd->plain = true;
+        if (C.fnp) {
+            // (the bare object new_construct_object makes: room for the hint rounded to even, in its cell, which is what the template the first `new` leaves is)
+            const uint32_t hint = C.fnp->get_construct_slot_hint();
+            const uint32_t room = C.fnp->construct_room(hint);
+            if (hint <= 12 && room > 0) pd->guess_bytes = static_cast<uint32_t>(sizeof(Object) + sizeof(ButterflyCore) + room * sizeof(Value));
+        }
         JitCode::OptUnit::NewDesc* plain_desc = pd.get();
         g_.descs.push_back(std::move(pd));
         thisv = guarded(K::NewObject, Rep::Tagged, fv, -1, 0, reinterpret_cast<uint64_t>(plain_desc));
@@ -3352,6 +4348,12 @@ inline bool Builder::inline_define(const Insn& in, int32_t ci, int32_t fv_in, bo
         // The constructor's object: made with the shape the stores will give it, so they are plain slot writes.
         const Graph::CtorPlan& plan = g_.ctors[C.plan];
         epoch_guard(0, plan.proto_epoch);
+        if (plan.desc && C.fnp) {
+            // (new_construct_object makes the cell with room for the hint, rounded to even, and the template is that cell when the plan's slots fit in it)
+            const uint32_t hint = C.fnp->get_construct_slot_hint();
+            const uint32_t room = C.fnp->construct_room(hint);
+            if (hint <= 12 && room >= plan.desc->nslots) plan.desc->guess_bytes = static_cast<uint32_t>(sizeof(Object) + sizeof(ButterflyCore) + room * sizeof(Value));
+        }
         thisv = guarded(K::NewObject, Rep::Tagged, fv, -1, 0, reinterpret_cast<uint64_t>(plan.desc));
         if (plan.inner) {
             // The forwarded-to method is still what the prototype holds, and `apply` is still the real one.
@@ -3369,13 +4371,32 @@ inline bool Builder::inline_define(const Insn& in, int32_t ci, int32_t fv_in, bo
     g_.funcs[ci].argc = argc;
     const uint32_t copy = std::min<uint32_t>(C.params, argc);
     for (uint32_t i = 0; i < C.nregs; i++) set(C.var_base + i, i < copy ? value(start + i) : undef);
+    if (C.args_var >= 0) {
+        if (C.argc != argc) return false;
+        for (uint32_t i = 0; i < argc; i++) set(static_cast<uint32_t>(C.args_var) + i, value(start + i));
+        if (C.needs_argarr) {
+            // `arguments[i]` of the callee: its arguments in an array of their own, made here (Op::LdaArgAt reads it, and leaves the unit for an index it does not have).
+            const int32_t arr = guarded(K::NewArray, Rep::Tagged, -1, -1, argc);
+            for (uint32_t i = 0; i < argc; i++) guarded(K::DefineElem, Rep::None, arr, tagged(value(start + i)), i);
+            g_.funcs[ci].argarr = arr;
+        }
+    }
     set(C.acc_var, undef);
     set(static_cast<uint32_t>(C.this_var), thisv);
     set(static_cast<uint32_t>(C.fn_var), fv);
     if (C.env_var >= 0) {
         // The environment the call makes, with the arguments stored in it (a call that sees one fewer than the chunk has parameters leaves the rest undefined, as seeded).
         const BytecodeChunk::EnvBundle& eb = *C.chunk->env;
-        const int32_t e = guarded(K::NewEnv, Rep::Tagged, fv, -1, 0, 0);
+        if (eb.env_image_state == 0 && eb.env_seed_ok && eb.env_keys_ready)
+            eb.env_image_state = Environment::build_image(eb.env_slot_total, eb.env_seed_plan.size(), &seed_call_env, &eb, eb.env_image) ? 1 : 2;
+        // (aux, imm2: the words and the address of the chunk's image of the environment, taken here: the emitter may run on the compile thread, and reads nothing of the chunk)
+        const bool img = eb.env_image_state == 1 && eb.env_image.size() <= 128;
+        // (aux bit 16: the callee's code is known here, a CheckFn on it or the thunk's own key having held, so the environment's tests of it can be left out)
+        const bool fn_known = config().env_fn_known && !is_super && ((guard && !(g_.native_thunk && cf_ == 0)) || (g_.native_thunk && cf_ == 0)) && C.exe &&
+                              static_cast<const FunctionExecutable*>(C.exe)->bytecode_chunk.get() == C.chunk;
+        const int32_t e = guarded(K::NewEnv, Rep::Tagged, fv, -1, (img ? static_cast<uint32_t>(eb.env_image.size()) : 0) | (fn_known ? 0x10000u : 0u), reinterpret_cast<uint64_t>(C.chunk));      // (imm: the chunk whose seed plan lays it out)
+        if (img) g_.n[e].imm2 = reinterpret_cast<uint64_t>(eb.env_image.data());
+        if (fn_known) g_.env_exe[e] = C.exe;
         set(static_cast<uint32_t>(C.env_var), e);
         set(static_cast<uint32_t>(C.cur_env_var), e);
         for (size_t k = 0; k < eb.env_seed_plan.size(); k++) {
@@ -3436,7 +4457,7 @@ inline bool Builder::setup_func(int32_t fi, size_t max_insns) {
     if (config().inl && g_.frame) {
         for (const Insn& in : F().insns) {
             const Op op = static_cast<Op>(in.op);
-            if (op != Op::Call && op != Op::CallResolved && op != Op::Construct && op != Op::CallViaFunctionCall) continue;
+            if (op != Op::Call && op != Op::CallResolved && op != Op::Construct && op != Op::CallViaFunctionCall && !(op == Op::CallViaFunctionApply && frame_apply(fi, in))) continue;
             if (F().ctor) continue;        // a constructor that is inlined stays free of calls
             std::vector<Function*> ts;
             if (inline_targets(fi, in, ts)) for (Function* t : ts) F().cand.push_back({in.pc, t});
@@ -3517,6 +4538,9 @@ inline bool Builder::setup_func(int32_t fi, size_t max_insns) {
 inline bool Builder::build(const std::vector<uint32_t>& entry_pcs, size_t max_insns) {
     const BytecodeChunk& c = *g_.chunk;
     const uint32_t size = static_cast<uint32_t>(c.code.size());
+    // Room for about as many nodes as a unit of this much bytecode ends with (inlined callees add to it): growing the node vector a step at a time
+    // moved every node (each holds a vector of its own) once per doubling.
+    g_.n.reserve(std::min<size_t>(size_t{size} * 2 + 256, size_t{1} << 16));
     {
         Func root;
         root.chunk = &c;
@@ -3583,7 +4607,9 @@ inline bool Builder::build(const std::vector<uint32_t>& entry_pcs, size_t max_in
             for (size_t i = 0; i < nb0; i++) if (in[i]) reach[i] = 1;
         }
     }
-    for (int32_t i = 0; i < static_cast<int32_t>(nb0); i++) {
+    // (A function's entry unit has that one entry: a way into a loop from the side would keep everything the loop does not change in it. A frame the
+    // interpreter has in a loop goes in through a unit compiled for that loop.)
+    for (int32_t i = 0; i < static_cast<int32_t>(nb0) && !(g_.fn_entry && config().entry_only); i++) {
         if (reach[i] && g_.b[i].loop_header && std::find(pcs.begin(), pcs.end(), g_.b[i].start_pc) == pcs.end())
             pcs.push_back(g_.b[i].start_pc);
     }
@@ -3717,6 +4743,7 @@ inline bool Builder::build(const std::vector<uint32_t>& entry_pcs, size_t max_in
     for (int32_t blk : g_.rpo)
         if (!g_.b[blk].sealed) return fail("unsealed block");
 
+    if (defer_finalize_) return g_.why == nullptr;
     finalize();
     return g_.why == nullptr;
 }
@@ -3745,14 +4772,20 @@ inline void Builder::finalize() {
     complete_defs();
     remove_trivial_phis();
     remove_dead_phis();
+    if (config().env_chains) resolve_env_chains();
     materialize_mem_operands();
     select_representations();
     lower();
+    split_butterflies();
     optimize();
+    // (Reads value numbering made of polymorphic ones, on a receiver whose shape it learned: their butterfly pointer shared too.)
+    if (late_slots_ && config().share_bfly) { split_butterflies(); cse(); }
     narrow_integers();
     hoist_invariants();
     compute_ranges();
     eliminate_dead();
+    if (config().thread_bools) thread_bool_phis();
+    if (config().split_conds) split_branch_conds();
     // A region that spends its time in steps is slower than the interpreter (every step writes the whole
     // register file back and reads it again), so it is not worth having.
     size_t steps = 0, insns = 0;
@@ -3774,14 +4807,14 @@ inline void Builder::finalize() {
         size_t calls = 0;
         for (int32_t blk : g_.rpo) for (int32_t id : g_.b[blk].nodes) if (g_.n[id].op == K::CallFn) calls++;
         if (config().log) std::fprintf(stderr, "[opt] %zu calls left to helpers, %zu instructions\n", calls, insns);
-        if (calls > config().max_helper_calls) fail("too many calls left to helpers");
+        if (calls > g_.max_helper_calls) fail("too many calls left to helpers");
     }
     // Entering and leaving a unit costs a few dozen instructions; a body that is not much longer than that, with
     // nothing inlined into it, is cheaper to interpret.
-    if (g_.fn_entry && !g_.why && g_.inl_count == 0 && insns < config().entry_min_insns && !F().chunk->unit_callee) {
+    if (g_.fn_entry && !g_.why && g_.inl_count == 0 && insns < config().entry_min_insns && !g_.unit_callee) {
         bool loops = false;
         for (int32_t blk : g_.rpo) if (g_.b[blk].loop_header) loops = true;
-        if (!loops) { F().chunk->entry_too_small = true; fail("too small to enter"); }
+        if (!loops) { g_.too_small = true; fail("too small to enter"); }
     }
     // A call the unit has to leave to a step runs on the native stack and through the slow call path, which costs
     // more than the interpreter's own stackless call. A loop pays for that with the iterations around it; a whole
@@ -3793,6 +4826,29 @@ inline void Builder::finalize() {
                 const Op op = static_cast<Op>(F().chunk->code[g_.n[id].aux]);
                 if (op == Op::Call || op == Op::CallResolved || op == Op::Construct || op == Op::CallViaFunctionCall || op == Op::CallViaFunctionApply) { fail("calls remain"); return; }
             }
+    }
+}
+
+// A slot read or write names its object's butterfly pointer as an operand of its own (K::LoadBfly, right before it), which value numbering then shares among
+// the reads and writes of one object between stores: one load of the pointer and one of each slot, where each read used to test whether the slots
+// are in the object's own cell and each write loaded the pointer again. (Not the global object's split reads, which go by their own epoch.)
+inline void Builder::split_butterflies() {
+    if (!config().share_bfly) return;
+    for (int32_t blk : g_.rpo) {
+        std::vector<int32_t> out;
+        bool changed = false;
+        for (int32_t id : g_.b[blk].nodes) {
+            const Node nd = g_.n[id];
+            const bool load = nd.op == K::LoadSlot && nd.b < 0;
+            const bool store = nd.op == K::StoreSlot && nd.c < 0;
+            if (nd.dead || (!load && !store) || nd.imm2 == 1 || nd.a < 0) { out.push_back(id); continue; }
+            const int32_t bf = add_node(blk, K::LoadBfly, Rep::Ptr, nd.a, -1, 0, 0);
+            out.push_back(bf);
+            out.push_back(id);
+            if (load) g_.n[id].b = bf; else g_.n[id].c = bf;
+            changed = true;
+        }
+        if (changed) g_.b[blk].nodes = std::move(out);
     }
 }
 
@@ -3876,6 +4932,13 @@ inline void Builder::materialize_mem_operands() {
     }
 }
 
+// The bits of a Value that CheckNum lets through: a double, or one of the tags NaN and the infinities are kept under.
+inline bool const_is_number(uint64_t bits) {
+    if ((bits >> 52) != 0x7FF) return true;
+    const uint64_t hi = bits >> 48;
+    return hi == 0x7FF8 || hi == 0x7FFA || hi == 0x7FFB;
+}
+
 inline void Builder::select_representations() {
     std::vector<int32_t> phis;
     for (int32_t blk : g_.rpo)
@@ -3893,12 +4956,14 @@ inline void Builder::select_representations() {
         return g_.fn_entry && on.op == K::LoadReg && g_.b[on.blk].synthetic;
     };
     for (int32_t p : phis) {
-        if (avoid_ && avoid_->phis.count({g_.b[g_.n[p].blk].start_pc, g_.n[p].aux})) { disq[p] = 1; continue; }
         const Block& PB = g_.b[g_.n[p].blk];
+        if (PB.func == 0 ? (avoid_ && avoid_->phis.count({PB.start_pc, g_.n[p].aux})) : (avoid_ && avoid_->phis_in.count({g_.funcs[PB.func].chunk, PB.start_pc}))) { disq[p] = 1; continue; }
         for (size_t ii = 0; ii < g_.n[p].ins.size(); ii++) {
             const int32_t o = resolve(g_.n[p].ins[ii]);
             const Node& on = g_.n[o];
             if (on.op == K::Phi) continue;
+            // A constant that is not a number (undefined, null, a string) fails the check on its edge every time it comes in.
+            if (on.op == K::ConstTagged && !const_is_number(on.imm)) { disq[p] = 1; continue; }
             // (A value that was a number as it was made, and boxed for the variable, is one.)
             if (on.rep == Rep::F64 || (on.op == K::ToTagged && g_.n[resolve(on.a)].rep == Rep::F64)) cand[p] = 1;
             else if (entry_is_number(on)) { /* neutral: a number at the entry */ }
@@ -3920,6 +4985,95 @@ inline void Builder::select_representations() {
         }
     }
     for (int32_t p : phis) g_.n[p].rep = (cand[p] && !disq[p]) ? Rep::F64 : Rep::Tagged;
+    if (!config().bool_phis) return;
+    // A phi of booleans (the results of the callees inlined at a call site whose answer is a test, a condition's two arms) is a boolean: what comes in is a
+    // boolean that was boxed for the variable or a boolean constant, and what reads it only tests it, boxes it or merges it on. Kept as the raw bit, it needs no
+    // box on each way in and no generic test of the box after.
+    auto is_bool_const = [](const Node& on) {
+        return on.op == K::ConstBool || (on.op == K::ConstTagged && (on.imm == kTrueBits || on.imm == kFalseBits));
+    };
+    std::vector<uint8_t> bcand(g_.n.size(), 0), bdisq(g_.n.size(), 0);
+    std::vector<uint8_t> is_phi(g_.n.size(), 0);
+    for (int32_t p : phis) if (g_.n[p].rep == Rep::Tagged) { bcand[p] = 1; is_phi[p] = 1; }
+    for (int32_t p : phis) {
+        if (!bcand[p]) continue;
+        for (int32_t o : g_.n[p].ins) {
+            o = resolve(o);
+            const Node& on = g_.n[o];
+            if (on.op == K::Phi) { if (!bcand[o]) bdisq[p] = 1; continue; }
+            if (on.rep == Rep::Bool || is_bool_const(on) || (on.op == K::ToTagged && on.a >= 0 && g_.n[resolve(on.a)].rep == Rep::Bool)) continue;
+            bdisq[p] = 1;
+        }
+    }
+    // What reads each phi: only a test (ToBool), a box (ToTagged) or another phi. (A frame state takes a boolean as it is.)
+    for (int32_t blk : g_.rpo) {
+        const Block& B = g_.b[blk];
+        if (B.term.cond >= 0) { const int32_t c = resolve(B.term.cond); if (c < static_cast<int32_t>(bdisq.size()) && is_phi[c]) bdisq[c] = 1; }
+        for (int32_t id : B.nodes) {
+            const Node& nd = g_.n[id];
+            if (nd.dead) continue;
+            const bool ok_user = nd.op == K::ToBool || nd.op == K::ToTagged || nd.op == K::Phi;
+            auto see = [&](int32_t x) { if (x < 0) return; x = resolve(x); if (is_phi[x] && !ok_user) bdisq[x] = 1; };
+            see(nd.a); see(nd.b); see(nd.c);
+            for (int32_t o : nd.ins) see(o);
+        }
+    }
+    for (bool changed = true; changed;) {
+        changed = false;
+        for (int32_t p : phis) {
+            if (!bcand[p] || bdisq[p]) continue;
+            for (int32_t o : g_.n[p].ins) {
+                o = resolve(o);
+                if (g_.n[o].op == K::Phi && bdisq[o]) { bdisq[p] = 1; changed = true; break; }
+            }
+        }
+    }
+    for (int32_t p : phis) if (bcand[p] && !bdisq[p]) g_.n[p].rep = Rep::Bool;
+    // A phi that stays tagged (a callee that is none of those inlined is called, and its answer is whatever it returns) but is tested, and takes a boolean on
+    // some way in: the tests read a phi of the booleans next to it, the inlined callees' raw bits and the truth of whatever else comes in, so that the generic
+    // test of a box runs only on the way the box came by. (The tagged phi stays for whatever else reads it: a frame state, a store.)
+    std::vector<int32_t> shadow(g_.n.size(), -1);
+    for (int32_t p : phis) {
+        if (g_.n[p].rep != Rep::Tagged || g_.n[p].dead) continue;
+        const Block& PB = g_.b[g_.n[p].blk];
+        if (PB.loop_header || g_.n[p].ins.size() != PB.preds.size()) continue;
+        bool any_bool = false;
+        for (int32_t o : g_.n[p].ins) {
+            const Node& on = g_.n[resolve(o)];
+            if (on.rep == Rep::Bool || is_bool_const(on) || (on.op == K::ToTagged && on.a >= 0 && g_.n[resolve(on.a)].rep == Rep::Bool)) any_bool = true;
+        }
+        if (any_bool) shadow[p] = -2;
+    }
+    for (int32_t blk : g_.rpo) {
+        const std::vector<int32_t> ids = g_.b[blk].nodes;
+        for (int32_t id : ids) {
+            Node& nd = g_.n[id];
+            if (nd.dead || nd.op != K::ToBool || nd.a < 0) continue;
+            const int32_t p = resolve(nd.a);
+            if (p >= static_cast<int32_t>(shadow.size()) || shadow[p] == -1) continue;
+            if (shadow[p] == -2) {
+                const int32_t pb = g_.n[p].blk;
+                const int32_t q = add_node(pb, K::Phi, Rep::Bool);
+                g_.n[q].aux = 0xFFFFFFFFu;
+                std::vector<int32_t> ins;
+                for (size_t i = 0; i < g_.n[p].ins.size(); i++) {
+                    const int32_t o = resolve(g_.n[p].ins[i]);
+                    const Node& on = g_.n[o];
+                    const int32_t pr = g_.b[pb].preds[i];
+                    if (on.rep == Rep::Bool) ins.push_back(o);
+                    else if (on.op == K::ToTagged && on.a >= 0 && g_.n[resolve(on.a)].rep == Rep::Bool) ins.push_back(resolve(on.a));
+                    else if (is_bool_const(on)) ins.push_back(emit_in(pr, K::ConstBool, Rep::Bool, -1, -1, 0, on.op == K::ConstBool ? on.imm : on.imm == kTrueBits ? 1 : 0));
+                    else ins.push_back(emit_in(pr, K::ToBool, Rep::Bool, o));
+                }
+                g_.n[q].ins = std::move(ins);
+                auto& nodes = g_.b[pb].nodes;
+                nodes.insert(nodes.begin(), q);
+                shadow[p] = q;
+            }
+            g_.repl[id] = shadow[p];
+            g_.n[id].dead = true;
+        }
+    }
 }
 
 // Every reference goes through the replacement map (the way lower() ends).
@@ -4003,6 +5157,10 @@ inline void Builder::hoist_invariants() {
     for (size_t li = 0; li < loops.size(); li++)
         for (int32_t p : g_.b[loops[li].header].preds)
             if (g_.b[p].synthetic && g_.b[p].osr_pc == static_cast<int32_t>(g_.b[loops[li].header].start_pc)) hot[li] = 1;
+    // (A function's entry unit has no way into its loops but the top: a loop in it has run, the function having been called until it was hot. A guard that fails
+    // where the loop would not have turned is learned from, and the next unit keeps that loop's.)
+    if (g_.fn_entry && config().entry_only)
+        for (size_t li = 0; li < loops.size(); li++) if (!hot[li]) hot[li] = 1;
     for (size_t li = 0; li < loops.size(); li++)
         for (size_t lj = 0; lj < loops.size(); lj++)
             if (lj != li && loops[lj].body.count(loops[li].header)) { hot[li] = hot[li] ? hot[li] : 2; break; }      // (a loop inside another repeats what it holds)
@@ -4013,30 +5171,57 @@ inline void Builder::hoist_invariants() {
         if (g_.b[H].synthetic) continue;
         if (avoid_ && avoid_->nohoist.count(g_.b[H].start_pc)) continue;
         // Nothing may run script, and nothing may store a variable, in the loop.
-        bool opaque = false, env_store = false, reg_store = false, slot_store = false, elem_store = false;
+        bool opaque = false, stepping = false, env_store = false, reg_store = false, slot_store = false, elem_store = false;
+        // For a named slot's read (and its butterfly): what moves a butterfly or changes a shape (bfly_move), what writes a property other than through a slot of a
+        // shape the unit checked (other_named), and the slot stores, by index.
+        bool bfly_move = false, other_named = false;
+        std::vector<int32_t> field_stores;
         // For a global on an object (forms 1 and 2): the names the loop assigns, and whether anything else in it can write a named property (a store to an object's
         // slot, a store or a load through a name the unit resolves at run time) -- with none of that, a global the loop does not assign is the same every turn.
         std::vector<uint64_t> lookup_names;
         bool named_store = false;
+        // What can move the prototype or descriptor epoch, or a shape's facts (cse's breaks_epochs): with none of it, their checks hold on every turn.
+        bool epoch_break = false;
         for (int32_t b : L.body) {
-            if (g_.b[b].term.kind == T::StepBranch) opaque = true;
+            if (g_.b[b].term.kind == T::StepBranch) opaque = stepping = epoch_break = true;
             for (int32_t id : g_.b[b].nodes) {
                 const Node& nd = g_.n[id];
                 if (nd.dead) continue;
-                switch (nd.op) {
-                case K::Step: case K::StepExit: case K::CallNative: case K::CallFn: case K::Rt: case K::FrameOp: case K::LoadElemPlain: case K::StoreElemPlain: case K::NewLiteral: case K::NewObject: case K::NewArray: case K::NewArrayConst: opaque = true; break;
+                switch (effect_op(nd)) {
+                case K::Step: case K::StepExit: case K::FrameOp: case K::CallNative: case K::CallFn: case K::Rt: case K::LoadElemPlain: case K::StoreElemPlain:
+                case K::StorePoly: case K::StoreElem: case K::StoreTrans: case K::DefineElem: case K::StoreLookup: case K::StoreEnvName: case K::InitEnvName:
+                case K::NewObject: case K::NewLiteral: case K::NewArray: case K::NewArrayConst: case K::Trap: case K::IterElem: case K::LoadEnvName:
+                    epoch_break = true; break;
+                default: break;
+                }
+                switch (effect_op(nd)) {
+                case K::Step: case K::StepExit: case K::FrameOp: opaque = stepping = true; break;
+                case K::CallNative: case K::CallFn: case K::Rt: case K::LoadElemPlain: case K::StoreElemPlain: case K::NewLiteral: case K::NewObject: case K::NewArray: case K::NewArrayConst: opaque = true; break;
                 case K::StoreEnv: case K::NewBlockEnv: case K::AdvanceEnv: env_store = true; break;      // (a new block environment answers the next read with other bindings)
-                case K::StoreLookup: env_store = true; slot_store = true; if (nd.imm2) lookup_names.push_back(nd.imm2); else named_store = true; break;
-                case K::StoreSlot: case K::StoreTrans: slot_store = true; named_store = true; break;
-                case K::StoreEnvName: case K::InitEnvName: env_store = true; named_store = true; break;
+                case K::StoreLookup: env_store = true; slot_store = true; if ((nd.aux & 3) != 0) other_named = true; if (nd.imm2) lookup_names.push_back(nd.imm2); else named_store = true; break;
+                case K::StoreSlot: case K::StoreTrans: slot_store = true; named_store = true; field_stores.push_back(id); if (nd.op == K::StoreTrans) bfly_move = true; break;
+                case K::StorePoly: slot_store = true; named_store = true; opaque = true; break;      // (it can change the shape of an object the loop checks)
+                case K::StoreEnvName: case K::InitEnvName: env_store = true; named_store = true; other_named = true; break;
                 case K::LoadEnvName: case K::IterElem: case K::Trap: named_store = true; break;
-                case K::StoreElem: case K::StoreTyped: case K::DefineElem: elem_store = true; break;
+                case K::StoreElem: case K::StoreTyped: case K::DefineElem: elem_store = true; if (nd.op != K::StoreTyped) bfly_move = true; break;
                 case K::StoreReg: case K::StoreAcc: reg_store = true; break;
                 default: break;
                 }
             }
         }
-        if (opaque) continue;
+        // A loop that can run script keeps everything that reads memory; what only looks at a value's own bits (its type, its range) is the same on every turn
+        // whatever runs, and so is the running function's `this` when no step of the interpreter (a super() among them) is in the loop.
+        if (config().log && opaque) {
+            for (int32_t b : L.body) for (int32_t id : g_.b[b].nodes) {
+                const Node& nd = g_.n[id];
+                if (nd.dead) continue;
+                const K eo = effect_op(nd);
+                if (eo == K::Step || eo == K::StepExit || eo == K::FrameOp || eo == K::CallNative || eo == K::CallFn || eo == K::Rt || eo == K::LoadElemPlain || eo == K::StoreElemPlain ||
+                    eo == K::NewLiteral || eo == K::NewObject || eo == K::NewArray || eo == K::NewArrayConst || eo == K::StorePoly)
+                    std::fprintf(stderr, "[hoist] loop at pc %u opaque: node %d op %d in block %d (cold %d)\n", g_.b[H].start_pc, id, static_cast<int>(eo), b, g_.b[b].cold ? 1 : 0);
+            }
+        }
+        if (opaque && !config().hoist_pure) continue;
         // The ways into the loop, and the edge blocks that will hold what is moved.
         std::vector<size_t> fwd;                       // indices into the header's preds
         for (size_t i = 0; i < g_.b[H].preds.size(); i++) if (!L.body.count(g_.b[H].preds[i])) fwd.push_back(i);
@@ -4105,6 +5290,43 @@ inline void Builder::hoist_invariants() {
             return x;
         };
         bool edges_made = false;
+        // The shapes the unit's guards give each object, and where: a guard outside the loop vouches for the whole of it, one inside for what it dominates.
+        std::unordered_map<int32_t, std::vector<std::pair<uint64_t, int32_t>>> shape_guards;
+        auto collect_shapes = [&]() {
+            shape_guards.clear();
+            for (int32_t b : g_.rpo)
+                for (int32_t id : g_.b[b].nodes) {
+                    const Node& g2 = g_.n[id];
+                    if (!g2.dead && g2.op == K::CheckShape && g2.aux == 0) shape_guards[resolve(g2.a)].push_back({g2.imm, b});
+                }
+        };
+        const bool field_hoist = config().hoist_fields && !opaque && !other_named;
+        if (field_hoist) collect_shapes();
+        // The one shape a guard that dominates `at` gives obj (0: none, or two that disagree); `outside`: only a guard outside the loop counts.
+        auto shape_at = [&](int32_t obj, int32_t at, bool outside_only) -> uint64_t {
+            auto it = shape_guards.find(resolve(obj));
+            if (it == shape_guards.end()) return 0;
+            uint64_t sh = 0;
+            for (const auto& [w, gb] : it->second) {
+                if (outside_only && L.body.count(gb)) continue;
+                if (!dominates(gb, at)) continue;
+                if (sh && sh != w) return 0;
+                sh = w;
+            }
+            return sh;
+        };
+        // Whether no slot store of the loop can write the slot `idx` of obj (read in block `at`): each such store is into an object of another shape.
+        auto no_field_alias = [&](int32_t obj, uint32_t idx, int32_t at) {
+            const uint64_t mine = shape_at(obj, at, true);
+            if (!mine) return false;
+            for (int32_t sid : field_stores) {
+                const Node& st = g_.n[sid];
+                if (st.dead || st.aux != idx) continue;
+                const uint64_t theirs = shape_at(st.a, st.blk, false);
+                if (!theirs || theirs == mine) return false;
+            }
+            return true;
+        };
         // Candidates, in the order the blocks come, so that what one takes from another has been moved already.
         std::vector<int32_t> order(g_.rpo.begin(), g_.rpo.end());
         for (int32_t b : order) {
@@ -4117,8 +5339,24 @@ inline void Builder::hoist_invariants() {
                 bool guard = false;
                 uint32_t cls = 0;
                 switch (nd.op) {
-                case K::CheckObj: case K::CheckDense: case K::CheckDenseSt: case K::CheckShape: case K::CheckProto: case K::CheckNotNullish: case K::CheckBits: case K::CheckFn:
+                case K::CheckObj: case K::CheckDense: case K::CheckDenseSt: case K::CheckShape: case K::CheckProto: case K::CheckNotNullish: case K::CheckBits: case K::CheckKey: case K::CheckFn:
+                case K::CheckTyped:
                     movable = true; guard = true; cls = 1; break;
+                case K::CheckEpoch: {
+                    // (the prototype and descriptor epochs, and a shape's facts; not the others, which other stores move)
+                    const uint32_t ek = nd.aux & 0xF;
+                    movable = config().hoist_epochs && !epoch_break && nd.aux < 0x10 && (ek == 0 || ek == 1 || ek == 5);
+                    guard = true; cls = 1; break;
+                }
+                case K::TypedData:
+                    // Only with the check that vouches for the view leaving the loop with it (it comes first, in the same block, and its operand is the same).
+                    movable = true;
+                    for (int32_t b2 : L.body)
+                        for (int32_t id2 : g_.b[b2].nodes) {
+                            const Node& g2 = g_.n[id2];
+                            if (!g2.dead && g2.op == K::CheckTyped && resolve(g2.a) == resolve(nd.a)) movable = false;
+                        }
+                    cls = 1; break;
                 case K::LoadElem: {
                     // An element of an array nothing in the loop writes to: only with the array's own guards leaving the loop with it (the load reads the storage they vouch for).
                     movable = !slot_store && !elem_store && (config().hoist_mask & 1);
@@ -4129,8 +5367,17 @@ inline void Builder::hoist_invariants() {
                         }
                     guard = true; cls = 4; break;
                 }
-                case K::CheckNum: case K::CheckI32: case K::NonNegI32: case K::ToIndex: case K::ToI32:
+                case K::CheckNum: case K::CheckI32: case K::NonNegI32: case K::ToIndex: case K::ToI32: case K::EnvHop: case K::CheckEnvLayout:
                     movable = true; guard = true; cls = 2; break;
+                case K::FnEnv:
+                    // (The scope a function closed over: only with the checks that the value is that function leaving the loop with it, as for a load through it.)
+                    movable = true; guard = true; cls = 2;
+                    for (int32_t b2 : L.body)
+                        for (int32_t id2 : g_.b[b2].nodes) {
+                            const Node& g2 = g_.n[id2];
+                            if (!g2.dead && g2.op == K::CheckFn && resolve(g2.a) == resolve(nd.a) && !invariant(g2.a)) movable = false;
+                        }
+                    break;
                 case K::LoadEnv:
                     movable = !env_store;
                     // A load through a function's own scope chain: only with the checks that the value is that function leaving the loop with it.
@@ -4143,6 +5390,12 @@ inline void Builder::hoist_invariants() {
                     cls = 4; break;
                 case K::LoadReg: movable = !reg_store; cls = 4; break;
                 case K::LoadThis: movable = true; guard = true; cls = 4; break;
+                // An object's butterfly, where nothing in the loop moves one; a named slot of it, where every store to that slot in the loop is into an object of
+                // another shape than the one a guard before the loop gives this one (a plan's list of constraints, read while the constraints' values are written).
+                case K::LoadBfly: movable = field_hoist && !bfly_move; cls = 4; break;
+                case K::LoadSlot:
+                    movable = field_hoist && !bfly_move && !(nd.imm2 == 1) && no_field_alias(nd.a, nd.aux, b);
+                    cls = 4; break;
                 case K::LoadLookup:
                     // (a global or a module variable: nothing in the loop writes an object's property or an environment's slot)
                     movable = !env_store && !slot_store;
@@ -4154,6 +5407,16 @@ inline void Builder::hoist_invariants() {
                 default: movable = false; break;
                 }
                 if (movable && !(config().hoist_mask & cls)) movable = false;
+                if (opaque) {
+                    switch (nd.op) {
+                    case K::CheckObj: case K::CheckNum: case K::CheckI32: case K::NonNegI32: case K::ToIndex: case K::ToI32:
+                    case K::I32ToF64: case K::U32ToF64: case K::AddF: case K::SubF: case K::MulF: case K::DivF: case K::NegF: case K::AndI: case K::OrI: case K::XorI: case K::ShlI: case K::SarI:
+                    case K::ShrI: case K::NotI: break;
+                    case K::LoadThis: if (stepping) movable = false; break;
+                    default: movable = false; break;
+                    }
+                }
+                if (nd.op == K::CheckShape && nd.imm2 == 1 && named_store) movable = false;   // (the global object's shape: a loop that can add a global keeps it)
                 if (!movable) continue;
                 guard = guard || nd.state >= 0;       // (a load of an environment variable leaves when there is no such slot)
                 if (guard && nd.state < 0) continue;
@@ -4174,6 +5437,10 @@ inline void Builder::hoist_invariants() {
                     g_.n[cl].imm2 = nd.imm2;
                     g_.n[cl].state = guard ? edge_state[k] : -1;
                     clones[k] = cl;
+                    if (nd.op == K::CheckEpoch) {
+                        auto ex = g_.epoch_extra.find(id);
+                        if (ex != g_.epoch_extra.end()) { auto copy = ex->second; g_.epoch_extra[cl] = std::move(copy); }
+                    }
                 }
                 int32_t result = -1;
                 if (nd.rep != Rep::None) {
@@ -4191,6 +5458,7 @@ inline void Builder::hoist_invariants() {
                 }
                 g_.n[id].dead = true;
                 hoisted_total++;
+                if (field_hoist && nd.op == K::CheckShape) collect_shapes();
             }
         }
     }
@@ -4244,6 +5512,9 @@ inline void Builder::narrow_integers() {
             for (int32_t o : {nd.a, nd.b, nd.c}) if (o >= 0) users[resolve(o)].push_back(id);
             if (nd.op == K::Phi) for (int32_t o : nd.ins) if (o >= 0) users[resolve(o)].push_back(id);
         }
+    std::vector<uint32_t> intish_seen(nn, 0u);
+    uint32_t intish_mark = 0;
+    std::vector<int32_t> intish_stack;
     auto intish = [&](int32_t id) {
         const Node& nd = g_.n[id];
         if (nd.op != K::CheckNum || nd.state < 0) return false;
@@ -4251,19 +5522,21 @@ inline void Builder::narrow_integers() {
         if (st.func == 0 && avoid_ && avoid_->nonarrow.count(st.pc)) return false;
         if (st.func != 0 && avoid_ && avoid_->nonarrow_in.count({g_.funcs[st.func].chunk, st.pc})) return false;
         // (Only where an arithmetic operation sits between the number and the bit operation: a number that is only ever masked or shifted is converted as it is.)
-        std::vector<int32_t> stack;
-        std::vector<uint8_t> seen(nn, 0);
-        seen[id] = 1;
+        // (One stamp array for every question, not a cleared array each: a unit with tens of thousands of nodes asks it for every number check.)
+        std::vector<int32_t>& stack = intish_stack;
+        stack.clear();
+        if (++intish_mark == 0) { std::fill(intish_seen.begin(), intish_seen.end(), 0u); intish_mark = 1; }
+        auto seen_set = [&](int32_t x) { if (intish_seen[x] == intish_mark) return false; intish_seen[x] = intish_mark; return true; };
+        seen_set(id);
         for (int32_t u : users[id]) {
             const K k = g_.n[u].op;
-            if (!seen[u] && (k == K::AddF || k == K::SubF || k == K::MulF || k == K::Phi)) { seen[u] = 1; stack.push_back(u); }
+            if ((k == K::AddF || k == K::SubF || k == K::MulF || k == K::Phi) && seen_set(u)) stack.push_back(u);
         }
         while (!stack.empty()) {
             const int32_t x = stack.back();
             stack.pop_back();
             for (int32_t u : users[x]) {
-                if (seen[u]) continue;
-                seen[u] = 1;
+                if (!seen_set(u)) continue;
                 const K k = g_.n[u].op;
                 if (k == K::ToI32 || k == K::ToIndex) return true;      // (an array index is wanted as an int32 too)
                 if (k == K::AddF || k == K::SubF || k == K::MulF || k == K::Phi) stack.push_back(u);      // (a loop variable steps through sums too)
@@ -4411,6 +5684,7 @@ inline void Builder::narrow_integers() {
             if (g_.n[id].op == K::Step && !g_.n[id].light) conv.clear();     // nothing may be live across a step
             if (!takes_i32(g_.n[id].op)) {
                 for (int slot = 0; slot < 3; slot++) {
+                    if (slot == 2 && g_.n[id].op == K::StoreTyped && g_.n[id].imm == 1) continue;     // (an integer store takes its integer)
                     const int32_t x = slot == 0 ? g_.n[id].a : slot == 1 ? g_.n[id].b : g_.n[id].c;
                     if (x < 0 || !is_int_node(x)) continue;
                     auto it = conv.find(x);
@@ -4500,6 +5774,18 @@ inline void Builder::compute_ranges() {
                     break;
                 }
                 case K::NonNegI32: { const R a = get(nd.a); nr = R{std::max<int64_t>(a.lo, 0), std::max<int64_t>(a.hi, 0), true}; break; }
+                case K::ArrayLen: nr = R{0, INT32_MAX, true}; break;
+                case K::LoadTyped: {
+                    using AT = TypedArrayBase::ArrayType;
+                    switch (static_cast<AT>(nd.aux)) {
+                    case AT::INT8: nr = R{-128, 127, true}; break;
+                    case AT::UINT8: nr = R{0, 255, true}; break;
+                    case AT::INT16: nr = R{-32768, 32767, true}; break;
+                    case AT::UINT16: nr = R{0, 65535, true}; break;
+                    default: full(nr); break;
+                    }
+                    break;
+                }
                 case K::NotI: { const R a = get(nd.a); nr = R{~a.hi, ~a.lo, true}; break; }
                 case K::Phi: {
                     R u{0, 0, false};
@@ -4561,8 +5847,21 @@ inline void Builder::lower() {
                 break;
             }
             case K::ToBool: {
+                // (The test of a box made a moment ago: the test of what was boxed. A callee's boolean answer, boxed for its return, tested by the caller.)
+                if ((g_.n[nd.a].op == K::BoxBool || g_.n[nd.a].op == K::ToTagged || g_.n[nd.a].op == K::BoxF64) && g_.n[nd.a].a >= 0 && config().bool_phis) {
+                    const int32_t inner = resolve(g_.n[nd.a].a);
+                    if (g_.n[inner].rep == Rep::Bool) { g_.repl[id] = inner; nd.dead = true; continue; }
+                    if (g_.n[inner].rep == Rep::F64) { nd.a = inner; nd.op = K::TruthyF; break; }
+                }
                 const Node& x = g_.n[nd.a];
                 if (x.rep == Rep::Bool) { g_.repl[id] = nd.a; nd.dead = true; continue; }
+                if (x.op == K::ConstF64 || x.op == K::ConstI32) {     // (`while (1)`: a branch that goes one way)
+                    bool truthy;
+                    if (x.op == K::ConstI32) truthy = static_cast<int32_t>(x.imm) != 0;
+                    else { const double d = std::bit_cast<double>(x.imm); truthy = d == d && d != 0; }
+                    nd.op = K::ConstBool; nd.rep = Rep::Bool; nd.imm = truthy ? 1 : 0; nd.a = -1; nd.state = -1;
+                    break;
+                }
                 nd.op = x.rep == Rep::F64 ? K::TruthyF : K::Truthy;
                 break;
             }
@@ -4587,6 +5886,11 @@ inline void Builder::lower() {
                     const uint32_t pc = g_.b[blk].start_pc;
                     if (want == Rep::F64 && g_.n[o].op == K::BoxF64) {
                         o = resolve(g_.n[o].a);      // (boxed a moment ago from a number: that number)
+                    } else if (want == Rep::Bool) {
+                        // (select_representations took only booleans for such a phi: a boxed one, or a constant)
+                        if ((g_.n[o].op == K::BoxBool || g_.n[o].op == K::ToTagged) && g_.n[resolve(g_.n[o].a)].rep == Rep::Bool) o = resolve(g_.n[o].a);
+                        else if (g_.n[o].op == K::ConstTagged && (g_.n[o].imm == kTrueBits || g_.n[o].imm == kFalseBits)) o = emit_in(p, K::ConstBool, Rep::Bool, -1, -1, 0, g_.n[o].imm == kTrueBits ? 1 : 0);
+                        else o = emit_in(p, K::Truthy, Rep::Bool, o);
                     } else if (want == Rep::F64) {
                         // The incoming value is a Tagged one: it has to be a number.
                         const int32_t st = snapshot_at(p, g_.b[blk].func, pc, static_cast<int32_t>(g_.n[id].aux));
@@ -4615,6 +5919,261 @@ inline void Builder::lower() {
             keep.push_back({v, r});
         }
         s.defs = std::move(keep);
+    }
+}
+
+// `if (a || b)` and its kin: a block that has nothing but a boolean phi and branches on it, where each way in already knows the phi's value (the
+// branch that came here when its own condition was true or false, a constant) or has the value to branch on itself (a jump that brought it): each
+// way in goes straight to the side its value picks, so the condition is never made into a boolean, and the block and its phi are gone.
+// A branch on a comparison that is not the last thing its block does, or that something else uses too (two inlined predicates testing one field, a value kept
+// for a later test): the comparison made again at the end of the branch's block, for the branch alone, so that the emitter makes it the branch's own compare
+// and jump (compute_fusion) instead of a boolean in a register that is then tested.
+inline void Builder::split_branch_conds() {
+    std::vector<int32_t> uses(g_.n.size(), 0);
+    auto use = [&](int32_t x) { if (x >= 0) uses[x]++; };
+    for (int32_t blk : g_.rpo) {
+        const Block& B = g_.b[blk];
+        use(B.term.cond);
+        for (int32_t id : B.nodes) {
+            const Node& nd = g_.n[id];
+            if (nd.dead) continue;
+            use(nd.a); use(nd.b); use(nd.c);
+            for (int32_t o : nd.ins) use(o);
+        }
+    }
+    for (const State& st : g_.states) for (auto& [v, d] : st.defs) use(d);
+    for (int32_t blk : g_.rpo) {
+        Block& B = g_.b[blk];
+        if (B.term.kind != T::Branch || B.term.cond < 0) continue;
+        const int32_t c = B.term.cond;
+        const Node cn = g_.n[c];
+        if (cn.dead || cn.rep != Rep::Bool) continue;
+#ifdef QUANTA_JIT_ARCH_A64
+        const bool fusable = cn.op == K::CmpI || cn.op == K::LtF || cn.op == K::GtF || cn.op == K::LeF || cn.op == K::GeF || cn.op == K::EqF || cn.op == K::NeF;
+#else
+        const bool fusable = cn.op == K::CmpI || cn.op == K::LtF || cn.op == K::GtF || cn.op == K::LeF || cn.op == K::GeF || cn.op == K::EqF || cn.op == K::NeF ||
+                             cn.op == K::IsNullish || cn.op == K::IsNum || cn.op == K::TruthyF;
+#endif
+        if (!fusable || cn.state >= 0) continue;
+        int32_t last = -1;
+        for (int32_t id : B.nodes) if (!g_.n[id].dead) last = id;
+        if (last == c && uses[c] == 1) continue;       // (the emitter fuses it as it is)
+        const int32_t cl = emit_in(blk, cn.op, cn.rep, cn.a, cn.b, cn.aux, cn.imm, cn.c);
+        g_.n[cl].imm2 = cn.imm2;
+        g_.n[cl].rlo = cn.rlo;
+        g_.n[cl].rhi = cn.rhi;
+        B.term.cond = cl;
+        if (--uses[c] == 0) g_.n[c].dead = true;
+    }
+}
+
+inline void Builder::thread_bool_phis() {
+    std::vector<int32_t> uses(g_.n.size(), 0);
+    auto use = [&](int32_t x) { if (x >= 0) uses[x]++; };
+    for (int32_t blk : g_.rpo) {
+        const Block& B = g_.b[blk];
+        use(B.term.cond);
+        for (int32_t id : B.nodes) {
+            const Node& nd = g_.n[id];
+            use(nd.a); use(nd.b); use(nd.c);
+            for (int32_t o : nd.ins) use(o);
+        }
+    }
+    for (const State& st : g_.states) for (auto& [v, d] : st.defs) use(d);
+    bool changed = false;
+    // A branch in a block of its own, that only the jump at the end of one block reaches (an inlined predicate's result, tested after its return): the branch is
+    // that block's, so that where the boolean is made and where it is tested are one block, which the threading below wants.
+    for (int32_t J : g_.rpo) {
+        Block& BJ = g_.b[J];
+        if (BJ.term.kind != T::Branch || !BJ.nodes.empty() || BJ.preds.size() != 1 || BJ.loop_header || BJ.poly_kind || BJ.synthetic) continue;
+        const int32_t X = BJ.preds[0];
+        Block& BX = g_.b[X];
+        if (X == J || BX.term.kind != T::Jump || BX.term.t != J || BX.succs.size() != 1 || BX.poly_kind || BX.synthetic) continue;
+        if (BJ.term.t == J || BJ.term.f == J) continue;
+        BX.term = BJ.term;
+        BX.succs = BJ.succs;
+        for (int32_t S : BJ.succs) for (int32_t& q : g_.b[S].preds) if (q == J) q = X;
+        BJ.preds.clear();
+        BJ.succs.clear();
+        BJ.term.kind = T::None;
+        changed = true;
+    }
+    for (int32_t J : g_.rpo) {
+        Block& BJ = g_.b[J];
+        if (BJ.term.kind != T::Branch || BJ.loop_header || BJ.preds.size() < 2 || BJ.poly_kind || BJ.synthetic) continue;
+        const int32_t p = BJ.term.cond;
+        if (p < 0 || g_.n[p].op != K::Phi || g_.n[p].rep != Rep::Bool || uses[p] != 1) continue;
+        if (BJ.nodes.size() != 1 || BJ.nodes[0] != p) continue;
+        const int32_t Tb = BJ.term.t, Fb = BJ.term.f;
+        if (Tb == Fb || Tb == J || Fb == J) continue;
+        auto plain_target = [&](int32_t x) {
+            const Block& X = g_.b[x];
+            if (X.loop_header || X.poly_kind) return false;
+            for (int32_t id : X.nodes) if (g_.n[id].op == K::Phi) return false;
+            return true;
+        };
+        if (!plain_target(Tb) || !plain_target(Fb)) continue;
+        const Node& pn = g_.n[p];
+        if (pn.ins.size() != BJ.preds.size()) continue;
+        // What each way in becomes: 0 the side picked (to `to`), 1 a branch of its own on the value.
+        struct Way { int32_t pred; int kind; int32_t to; int32_t cond; };
+        std::vector<Way> ways;
+        bool ok = true;
+        for (size_t i = 0; i < BJ.preds.size() && ok; i++) {
+            const int32_t P = BJ.preds[i];
+            const int32_t x = pn.ins[i];
+            const Block& BP = g_.b[P];
+            if (P == J || x < 0 || g_.n[x].rep != Rep::Bool) { ok = false; break; }
+            const bool to_t_already = std::find(BP.succs.begin(), BP.succs.end(), Tb) != BP.succs.end();
+            const bool to_f_already = std::find(BP.succs.begin(), BP.succs.end(), Fb) != BP.succs.end();
+            if (g_.n[x].op == K::ConstBool) {
+                const int32_t to = g_.n[x].imm ? Tb : Fb;
+                if ((to == Tb ? to_t_already : to_f_already) || (BP.term.kind != T::Jump && BP.term.kind != T::Branch)) { ok = false; break; }
+                if (BP.term.kind == T::Branch && BP.term.t == BP.term.f) { ok = false; break; }
+                ways.push_back({P, 0, to, -1});
+            } else if (BP.term.kind == T::Branch && BP.term.cond == x && BP.term.t != BP.term.f) {
+                const int32_t to = BP.term.t == J ? Tb : Fb;
+                if (to == Tb ? to_t_already : to_f_already) { ok = false; break; }
+                ways.push_back({P, 0, to, -1});
+            } else if (BP.term.kind == T::Jump && BP.term.t == J) {
+                if (to_t_already || to_f_already) { ok = false; break; }
+                ways.push_back({P, 1, -1, x});
+            } else ok = false;
+        }
+        if (!ok) continue;
+        for (const Way& w : ways) {
+            Block& BP = g_.b[w.pred];
+            if (w.kind == 0) {
+                if (BP.term.kind == T::Jump) BP.term.t = w.to;
+                else if (BP.term.t == J) BP.term.t = w.to;
+                else BP.term.f = w.to;
+                for (int32_t& sx : BP.succs) if (sx == J) sx = w.to;
+                g_.b[w.to].preds.push_back(w.pred);
+            } else {
+                BP.term.kind = T::Branch;
+                BP.term.cond = w.cond;
+                BP.term.t = Tb;
+                BP.term.f = Fb;
+                BP.succs.clear();
+                BP.succs.push_back(Tb);
+                BP.succs.push_back(Fb);
+                g_.b[Tb].preds.push_back(w.pred);
+                g_.b[Fb].preds.push_back(w.pred);
+            }
+        }
+        for (int32_t X : {Tb, Fb}) std::erase(g_.b[X].preds, J);
+        BJ.preds.clear();
+        BJ.succs.clear();
+        BJ.nodes.clear();
+        BJ.term.kind = T::None;
+        g_.n[p].dead = true;
+        changed = true;
+    }
+    if (changed) std::erase_if(g_.rpo, [&](int32_t b) { return g_.b[b].term.kind == T::None && g_.b[b].preds.empty() && g_.b[b].nodes.empty(); });
+}
+
+// An inlined callee's variable of an enclosing scope, where that scope is one this unit made: the callee is a closure the unit made (K::NewClosure) in an
+// environment the unit holds, so the scope its own environment hangs from is that node, and so on outward. The read or the write then names that environment
+// directly with no hops, which the emitter makes without walking the chain (and, for a scope K::NewEnv laid out from a plan, without testing the entry).
+inline void Builder::resolve_env_chains() {
+    auto strip = [&](int32_t x) {      // (before lowering, a value is reached through its ToTagged)
+        for (int k = 0; k < 4 && x >= 0 && g_.n[x].op == K::ToTagged; k++) x = g_.n[x].a;
+        return x;
+    };
+    // The environment node a value is, seen through what changes nothing: a ToTagged, an EnvOuter of a scope whose outer is known, and a phi whose every way
+    // in is that same environment (the scope variable of a loop that enters and leaves a block scope each time round). -1 when it is not known here.
+    std::function<int32_t(int32_t, int)> canon;
+    std::function<int32_t(int32_t, int)> outer_of;
+    outer_of = [&](int32_t e, int depth) -> int32_t {
+        e = canon(e, depth);
+        if (e < 0 || depth > 24) return -1;
+        const Node& E = g_.n[e];
+        if (E.op == K::NewBlockEnv) return canon(E.a, depth + 1);
+        if (E.op == K::AdvanceEnv) return outer_of(E.a, depth + 1);      // (the next iteration's copy of a loop's scope: the same outer one)
+        if (E.op == K::NewEnv) {
+            const int32_t fv = strip(E.a);
+            if (fv < 0) return -1;
+            const Node& C = g_.n[fv];
+            if (C.dead || C.op != K::NewClosure || !C.imm) return -1;
+            const auto* tpl = reinterpret_cast<const ClosureTemplate*>(C.imm);
+            // (a closure that keeps only the outermost scope, or that puts its own name in a scope of its own, hangs from something else)
+            if (tpl->capture_free || tpl->needs_self_binding) return -1;
+            return canon(C.a, depth + 1);
+        }
+        return -1;
+    };
+    canon = [&](int32_t e, int depth) -> int32_t {
+        e = strip(e);
+        if (e < 0 || depth > 24 || g_.n[e].dead) return -1;
+        const Node& E = g_.n[e];
+        if (E.op == K::EnvOuter || E.op == K::EnvHop) return outer_of(E.a, depth + 1);
+        if (E.op == K::CheckEnvLayout) {
+            const int32_t c = canon(E.a, depth + 1);
+            return c >= 0 && c != strip(E.a) ? c : e;      // (the test stays where nothing better is known)
+        }
+        if (E.op == K::FnEnv) {
+            // The scope a closure this unit made closed over: the environment it was made in (make_plain_closure and instantiate_closure keep it as given, but for
+            // a closure that keeps only the outermost scope, or puts its own name in a scope of its own).
+            const int32_t fv = strip(E.a);
+            if (fv >= 0 && !g_.n[fv].dead && g_.n[fv].op == K::NewClosure && g_.n[fv].imm) {
+                const auto* tpl = reinterpret_cast<const ClosureTemplate*>(g_.n[fv].imm);
+                if (!tpl->capture_free && !tpl->needs_self_binding) {
+                    const int32_t c = canon(g_.n[fv].a, depth + 1);
+                    if (c >= 0) return c;
+                }
+            }
+            return e;
+        }
+        if (E.op == K::Phi) {
+            // Every value the phi stands for, through the phis it takes (a cycle of them is one variable round a loop): one leaf, and the phi is it.
+            std::vector<int32_t> work{e}, seen;
+            int32_t same = -1;
+            while (!work.empty()) {
+                const int32_t p = work.back();
+                work.pop_back();
+                if (std::find(seen.begin(), seen.end(), p) != seen.end()) continue;
+                seen.push_back(p);
+                if (seen.size() > 32) return -1;
+                for (int32_t in : g_.n[p].ins) {
+                    const int32_t si = strip(in);
+                    if (si < 0) return -1;
+                    if (g_.n[si].op == K::Phi && !g_.n[si].dead) { work.push_back(si); continue; }
+                    // (a way in that leaves a block scope of the loop: EnvOuter of a block scope made from one of these phis)
+                    if (g_.n[si].op == K::EnvOuter) {
+                        int32_t inner = strip(g_.n[si].a);
+                        while (inner >= 0 && g_.n[inner].op == K::AdvanceEnv) inner = strip(g_.n[inner].a);
+                        if (inner >= 0 && g_.n[inner].op == K::NewBlockEnv) {
+                            const int32_t base = strip(g_.n[inner].a);
+                            if (base >= 0 && g_.n[base].op == K::Phi) { work.push_back(base); continue; }
+                        }
+                    }
+                    const int32_t c = canon(si, depth + 1);
+                    if (c < 0 || (same >= 0 && c != same)) return -1;
+                    same = c;
+                }
+            }
+            return same;
+        }
+        return e;
+    };
+    for (int32_t blk : g_.rpo) {
+        for (int32_t id : g_.b[blk].nodes) {
+            Node& n = g_.n[id];
+            if (n.dead || (n.op != K::LoadEnv && n.op != K::StoreEnv)) continue;
+            if (!(n.aux & 0x10000)) continue;
+            uint32_t hops = (n.aux >> 8) & 0xFF;
+            const int32_t start = n.op == K::StoreEnv ? n.b : n.a;
+            int32_t e = canon(start, 0);
+            while (hops > 0 && e >= 0) {
+                e = outer_of(e, 0);
+                hops--;
+            }
+            if (hops != 0 || e < 0 || e == strip(start)) continue;
+            if (n.op == K::StoreEnv) n.b = e;
+            else n.a = e;
+            n.aux &= ~0xFF00u;
+            n.aux &= ~0x1C0000u;       // (the layout the test vouched for is not this environment's: the emitter goes by what it knows of the new one)
+        }
     }
 }
 
@@ -4814,22 +6373,38 @@ inline void Builder::cse() {
         }
     };
     std::unordered_map<Key, int32_t, KeyHash> table;
+    // The slot reads in the table, by field epoch and index: what a store to that index forgets.
+    std::map<std::pair<uint64_t, uint32_t>, std::vector<Key>> slot_reads;
     uint64_t next_epoch = 1;
-    std::vector<uint64_t> end_epoch(nb, 0), end_bepoch(nb, 0), end_gepoch(nb, 0), end_oepoch(nb, 0);
-    auto kind_of = [](const Node& nd) {   // 0 not shared, 1 pure, 2 memory-dependent, 3 binding-dependent, 4 guard (shape, density, prototype), 5 global on an object
+    std::vector<uint64_t> end_epoch(nb, 0), end_bepoch(nb, 0), end_gepoch(nb, 0), end_oepoch(nb, 0), end_pepoch(nb, 0), end_fepoch(nb, 0), end_yepoch(nb, 0);
+    const bool slot_alias = config().slot_alias;
+    auto kind_of = [slot_alias](const Node& nd) {   // 0 not shared, 1 pure, 2 memory-dependent, 3 binding-dependent, 4 guard (shape, density, prototype), 5 global on an object
         const K op = nd.op;
         // A variable held in an environment slot (form 0) changes only by an assignment to it, which is a store to the
         // environment or something that runs script; a global that lives on an object (forms 1 and 2) can be written like any
         // property -- by a store to a named slot, by an assignment to a name, by what runs script -- so it has an epoch of its own (5) that those move, and not the
         // stores to elements (of an array or a typed array) a loop over globals is full of, which never reach a named property.
         if (op == K::LoadLookup) return (nd.aux & 3) == 0 ? 3 : 5;
+        // The prototype and descriptor epochs move only when a property is added to, removed from or redefined on an object used as a prototype, when a
+        // prototype is set, or when a descriptor appears anywhere: what runs script, or a store of this tier that adds -- not one that writes a slot or an
+        // element that is there.
+        // (The constant epoch moves with a store into a slot of the global object: what can write a global.)
+        if (op == K::CheckEpoch && (nd.aux & 0xF) == 4) return 5;
+        if (op == K::CheckEpoch && config().epoch_gvn) return 6;
+        // The guard on the global object's shape and the read of its slot a global was split into go with what can write a global, not only with memory.
+        if ((op == K::LoadSlot || op == K::CheckShape) && nd.imm2 == 1) return 5;
+        // A named slot is written only by a store to a slot of the same index (or by what can write any property: a polymorphic or keyed store, what runs
+        // script), and a butterfly moves only when an object grows (a transition, an element store): see the field and butterfly epochs below.
+        if (slot_alias && op == K::LoadSlot) return 7;
+        if (slot_alias && op == K::LoadBfly) return 8;
         switch (op) {
         case K::ConstTagged: case K::ConstF64: case K::ConstBool: case K::ConstI32:
         case K::CheckNum: case K::BoxF64: case K::BoxBool: case K::ToI32: case K::I32ToF64: case K::U32ToF64:
         case K::AddF: case K::SubF: case K::MulF: case K::DivF: case K::NegF: case K::ModF:
         case K::AndI: case K::OrI: case K::XorI: case K::ShlI: case K::SarI: case K::ShrI: case K::NotI:
         case K::LtF: case K::GtF: case K::LeF: case K::GeF: case K::EqF: case K::NeF: case K::EqTag: case K::NeTag:
-        case K::NotBool: case K::TruthyF: case K::Truthy: case K::NotTdz: case K::CheckObj: case K::ToIndex: case K::NonNegI32: case K::CheckFn: case K::IsNullish: case K::CheckNotNullish: case K::CheckBits: case K::IsFn: case K::IsNum:
+        case K::NotBool: case K::TruthyF: case K::Truthy: case K::NotTdz: case K::CheckObj: case K::ToIndex: case K::NonNegI32: case K::CheckFn: case K::IsNullish: case K::CheckNotNullish: case K::CheckBits: case K::CheckKey: case K::IsFn: case K::IsNum:
+        case K::RawF64: case K::TruncKey: case K::EnvHop: case K::FnEnv: case K::CheckEnvLayout:
             return 1;
         // A variable of an environment is changed only by a store to the environment or by something that runs script, which is what the binding epoch counts: a
         // store to an array's element or an object's slot cannot touch it.
@@ -4838,9 +6413,11 @@ inline void Builder::cse() {
         // What a guard says about an object -- its shape, that it is a dense array, its prototype -- stays true across the stores of this tier (an element or a slot
         // that exists is written, an append keeps the array dense) and goes only with what runs script or builds an object another way.
         case K::CheckShape: case K::CheckDense: case K::CheckDenseSt: case K::CheckProto:
+        // (A view's type, its buffer and that buffer's storage change only by what detaches or resizes a buffer, and that runs script.)
+        case K::CheckTyped: case K::TypedData:
             return 4;
         case K::LoadReg: case K::LoadAcc: case K::LoadSlot: case K::LoadElem: case K::ArrayLen:
-        case K::LoadThis: case K::CheckEpoch: case K::LoadHolder: case K::LoadPoly: case K::LoadTyped: case K::LoadProtoPoly:
+        case K::LoadThis: case K::CheckEpoch: case K::LoadHolder: case K::LoadPoly: case K::LoadTyped: case K::LoadProtoPoly: case K::LoadBfly:
             return 2;
         default: return 0;
         }
@@ -4849,18 +6426,59 @@ inline void Builder::cse() {
         return op == K::Step || op == K::StoreEnv || op == K::StoreEnvName || op == K::InitEnvName || op == K::NewBlockEnv || op == K::AdvanceEnv || op == K::StoreLookup || op == K::CallNative || op == K::CallFn || op == K::Rt || op == K::FrameOp || op == K::LoadElemPlain || op == K::StoreElemPlain;
     };
     auto breaks_guards = [](K op) {   // what can change an object's shape, density or prototype
-        return op == K::Step || op == K::CallNative || op == K::CallFn || op == K::Rt || op == K::FrameOp || op == K::LoadElemPlain || op == K::StoreElemPlain;
+        return op == K::Step || op == K::StorePoly || op == K::CallNative || op == K::CallFn || op == K::Rt || op == K::FrameOp || op == K::LoadElemPlain || op == K::StoreElemPlain;
     };
     auto breaks_globals = [](K op) {   // what can write a named property of the global object or its descriptor
-        return op == K::Step || op == K::StoreSlot || op == K::StoreTrans || op == K::StoreElemPlain || op == K::StoreEnv || op == K::StoreLookup ||
+        return op == K::Step || op == K::StoreSlot || op == K::StoreTrans || op == K::StorePoly || op == K::StoreElemPlain || op == K::StoreEnv || op == K::StoreLookup ||
                op == K::CallNative || op == K::CallFn || op == K::Rt || op == K::FrameOp || op == K::LoadElemPlain ||
                op == K::StoreEnvName || op == K::InitEnvName || op == K::LoadEnvName || op == K::IterElem || op == K::Trap;
     };
+    auto breaks_epochs = [&](K op) {   // what can move the prototype or descriptor epoch
+        return breaks_guards(op) || op == K::StoreElem || op == K::StoreTrans || op == K::StorePoly || op == K::DefineElem || op == K::StoreLookup || op == K::StoreEnvName || op == K::InitEnvName ||
+               op == K::NewObject || op == K::NewLiteral || op == K::NewArray || op == K::NewArrayConst || op == K::Trap || op == K::IterElem || op == K::LoadEnvName;
+    };
     auto breaks_memory = [](K op) {
-        return op == K::Step || op == K::StoreSlot || op == K::StoreTrans || op == K::StoreElem || op == K::StoreElemPlain || op == K::StoreEnv || op == K::StoreLookup || op == K::StoreReg || op == K::StoreAcc ||
+        return op == K::Step || op == K::StoreSlot || op == K::StoreTrans || op == K::StorePoly || op == K::StoreElem || op == K::StoreElemPlain || op == K::StoreEnv || op == K::StoreLookup || op == K::StoreReg || op == K::StoreAcc ||
                op == K::CallNative || op == K::CallFn || op == K::Rt || op == K::FrameOp || op == K::LoadElemPlain || op == K::StoreTyped || op == K::DefineElem;
     };
-    struct Frame2 { int32_t blk; size_t kid; std::vector<Key> added; };
+    // What can write a named slot of any index (the field epoch: a store to one slot only forgets the reads of that index), and what can move a butterfly.
+    auto breaks_fields = [](K op) {
+        return op == K::Step || op == K::StorePoly || op == K::StoreElemPlain || op == K::StoreLookup || op == K::CallNative || op == K::CallFn || op == K::Rt || op == K::FrameOp ||
+               op == K::LoadElemPlain;
+    };
+    auto breaks_bfly = [&](K op) { return breaks_fields(op) || op == K::StoreTrans || op == K::StoreElem || op == K::DefineElem; };
+    // What each block can break (bit 0 memory, 1 bindings, 2 guards, 3 globals, 4 epochs, 5 fields (a slot store included), 6 butterflies): a block where paths meet
+    // again keeps what its dominator knew of every kind that nothing on the way from the dominator breaks.
+    std::vector<uint8_t> breaks(nb, 0);
+    for (int32_t blk : g_.rpo)
+        for (int32_t id : g_.b[blk].nodes) {
+            const K op = effect_op(g_.n[id]);
+            breaks[blk] |= (breaks_memory(op) ? 1 : 0) | (breaks_bindings(op) ? 2 : 0) | (breaks_guards(op) ? 4 : 0) | (breaks_globals(op) ? 8 : 0) | (breaks_epochs(op) ? 16 : 0) |
+                           (breaks_fields(op) || op == K::StoreSlot || op == K::StoreTrans ? 32 : 0) | (breaks_bfly(op) ? 64 : 0);
+        }
+    std::vector<int32_t> seen_mark(nb, -1);
+    auto merged_breaks = [&](int32_t blk, int32_t d) -> uint8_t {
+        // The blocks on the paths from d to blk (d and blk excluded): those that reach blk going backwards without passing d. A path that does not go
+        // through d at all, or a loop on the way, breaks everything.
+        uint8_t acc = 0;
+        std::vector<int32_t> work(g_.b[blk].preds.begin(), g_.b[blk].preds.end());
+        while (!work.empty()) {
+            const int32_t x = work.back();
+            work.pop_back();
+            if (x == d || seen_mark[x] == blk) continue;
+            if (x == blk || g_.b[x].loop_header || g_.b[x].preds.empty() || rpo_num[x] < 0 || rpo_num[x] <= rpo_num[d]) return 0x7F;
+            seen_mark[x] = blk;
+            acc |= breaks[x];
+            if (acc == 0x7F) return acc;
+            for (int32_t p : g_.b[x].preds) work.push_back(p);
+        }
+        return acc;
+    };
+    // The shape a CheckShape has established for an object, and under which guard epoch: a polymorphic read of that object is then a plain slot read.
+    std::unordered_map<int32_t, std::pair<uint64_t, uint64_t>> known_shape;
+    // The guard epoch each prototype-polymorphic read was made under (what its shape test still says, while that epoch holds).
+    std::unordered_map<int32_t, uint64_t> proto_poly_epoch;
+    struct Frame2 { int32_t blk; size_t kid; std::vector<Key> added; std::vector<std::pair<int32_t, std::pair<uint64_t, uint64_t>>> shapes; };
     std::vector<Frame2> stack;
     auto enter = [&](int32_t blk) {
         // Epochs at the start of the block.
@@ -4868,36 +6486,184 @@ inline void Builder::cse() {
         uint64_t bepoch = next_epoch++;
         uint64_t gepoch = next_epoch++;
         uint64_t oepoch = next_epoch++;
+        uint64_t pepoch = next_epoch++;
+        uint64_t fepoch = next_epoch++;
+        uint64_t yepoch = next_epoch++;
         const Block& B = g_.b[blk];
-        if (B.preds.size() == 1 && idom[blk] == B.preds[0]) { epoch = end_epoch[B.preds[0]]; bepoch = end_bepoch[B.preds[0]]; gepoch = end_gepoch[B.preds[0]]; oepoch = end_oepoch[B.preds[0]]; }
-        stack.push_back({blk, 0, {}});
+        if (B.preds.size() == 1 && idom[blk] == B.preds[0]) {
+            epoch = end_epoch[B.preds[0]]; bepoch = end_bepoch[B.preds[0]]; gepoch = end_gepoch[B.preds[0]]; oepoch = end_oepoch[B.preds[0]]; pepoch = end_pepoch[B.preds[0]];
+            fepoch = end_fepoch[B.preds[0]]; yepoch = end_yepoch[B.preds[0]];
+        }
+        else if (B.preds.size() > 1 && !B.loop_header && idom[blk] >= 0 && idom[blk] < kRoot && config().cse_merge) {
+            const int32_t d = idom[blk];
+            const uint8_t br = merged_breaks(blk, d);
+            if (!(br & 1)) epoch = end_epoch[d];
+            if (!(br & 2)) bepoch = end_bepoch[d];
+            if (!(br & 4)) gepoch = end_gepoch[d];
+            if (!(br & 8)) oepoch = end_oepoch[d];
+            if (!(br & 16)) pepoch = end_pepoch[d];
+            if (!(br & 32)) fepoch = end_fepoch[d];
+            if (!(br & 64)) yepoch = end_yepoch[d];
+        }
+        stack.push_back({blk, 0, {}, {}});
         Frame2& fr = stack.back();
+        auto note_shape = [&](int32_t obj, uint64_t word, uint64_t ep) {
+            auto it = known_shape.find(obj);
+            fr.shapes.push_back({obj, it == known_shape.end() ? std::pair<uint64_t, uint64_t>{0, 0} : it->second});
+            known_shape[obj] = {word, ep};
+        };
+        // The callee a polymorphic call was told to be, when the function came from a prototype-polymorphic read and only one receiver shape gives it: on that
+        // side of the test the receiver has that shape and that prototype (what LoadProtoPoly matched), so the inlined body's own guards on it are known to pass.
+        if (config().poly_facts && B.preds.size() == 1 && idom[blk] == B.preds[0]) {
+            const Block& P = g_.b[B.preds[0]];
+            const int32_t c = P.term.kind == T::Branch && P.term.t == blk && P.term.f != blk ? resolve(P.term.cond) : -1;
+            const int32_t fv = c >= 0 && g_.n[c].op == K::IsFn && !g_.n[c].dead ? resolve(g_.n[c].a) : -1;
+            auto le = fv >= 0 ? proto_poly_epoch.find(fv) : proto_poly_epoch.end();
+            if (le != proto_poly_epoch.end() && le->second == gepoch && g_.n[fv].op == K::LoadProtoPoly && !g_.n[fv].dead) {
+                const Graph::ProtoPoly& pp = g_.proto_polys[g_.n[fv].aux];
+                // (The test is of the function itself, or of its executable: every closure of one literal.)
+                const bool by_identity = g_.n[c].aux == 1;
+                const uint64_t want = g_.n[c].imm;
+                // (Nothing here reads the functions themselves: this can run on the compile thread, beside a program that is ending.)
+                auto gives = [&](uint8_t k) {
+                    if ((pp.value[k] >> 48) != kTopFunction) return false;
+                    return by_identity ? (pp.value[k] & 0x0000FFFFFFFFFFFFull) == want : pp.exe[k] != 0 && pp.exe[k] == want;
+                };
+                int hit = -1, hits = 0;
+                for (uint8_t k = 0; k < pp.n; k++) {
+                    if ((pp.kind[k] == 1 || pp.kind[k] == 3) && !gives(k)) continue;
+                    if (pp.kind[k] == 2) continue;
+                    hit = k;
+                    hits++;      // (a slot read at run time may hold the function too: then the case is not alone)
+                }
+                if (hits == 1 && (pp.kind[hit] == 1 || pp.kind[hit] == 3)) {
+                    const int32_t obj = g_.n[fv].a;
+                    auto know = [&](const Key& k) { if (!table.count(k)) { table.emplace(k, fv); fr.added.push_back(k); } };
+                    if (!pp.same_shape) {
+                        know(Key{K::CheckShape, obj, -1, -1, 0, pp.word[hit], gepoch});
+                        note_shape(obj, pp.word[hit], gepoch);
+                    }
+                    know(Key{K::CheckProto, obj, -1, -1, 0, pp.proto[hit], gepoch});
+                }
+            }
+        }
         for (int32_t id : g_.b[blk].nodes) {
             Node& nd = g_.n[id];
             if (nd.dead) continue;
             nd.a = resolve(nd.a); nd.b = resolve(nd.b); nd.c = resolve(nd.c);
+            // A polymorphic read of an object whose shape a guard has already settled: the slot of that shape, with nothing to check.
+            if (nd.op == K::LoadPoly && config().cse_merge) {
+                auto it = known_shape.find(nd.a);
+                if (it != known_shape.end() && it->second.second == gepoch && it->second.first) {
+                    const Graph::Poly& p = g_.polys[nd.aux];
+                    for (uint8_t k = 0; k < p.n; k++)
+                        if (p.word[k] == it->second.first) { nd.op = K::LoadSlot; nd.aux = p.slot[k]; nd.state = -1; nd.imm = 0; late_slots_ = true; break; }
+                }
+            }
+            // A function check of a constant the check passes for: nothing to check.
+            if (nd.op == K::CheckFn && nd.a >= 0 && g_.n[nd.a].op == K::ConstTagged) {
+                const Value cv = std::bit_cast<Value>(g_.n[nd.a].imm);
+                if (cv.is_function()) {
+                    const Function* cf = cv.as_function();
+                    const bool pass = nd.aux == 1 ? reinterpret_cast<uint64_t>(cf) == nd.imm
+                                                  : reinterpret_cast<uint64_t>(cf->get_executable().get()) == nd.imm;
+                    if (pass) { nd.dead = true; continue; }
+                }
+            }
+            // What the facts of a guarded shape say (Shape::facts, under its CheckEpoch kind 5 that nothing has broken since): its objects' prototype, so
+            // that a prototype guard of one is settled; that none of them is somebody's prototype, so that a store into one needs no test for that.
+            if ((nd.op == K::CheckProto || nd.op == K::StoreSlot) && config().shape_facts && !g_.shape_facts.empty()) {
+                auto ks = known_shape.find(nd.a);
+                if (ks != known_shape.end() && ks->second.second == gepoch && ks->second.first) {
+                    const uint64_t sw = ks->second.first & ~uint64_t(31);
+                    auto fi = g_.shape_facts.find(sw);
+                    if (fi != g_.shape_facts.end() && fi->second.first) {
+                        const uint8_t deps = fi->second.first;
+                        auto ek = table.find(Key{K::CheckEpoch, -1, -1, -1, 5, sw | deps, pepoch});
+                        if (ek != table.end() && !g_.n[ek->second].dead) {
+                            if (nd.op == K::CheckProto && (deps & Shape::kFactMixed) && fi->second.second == nd.imm) { nd.dead = true; continue; }
+                            if (nd.op == K::StoreSlot && (deps & Shape::kFactProto)) {
+                                if (g_.store_noproto.size() < g_.n.size()) g_.store_noproto.resize(g_.n.size(), 0);
+                                g_.store_noproto[id] = 1;
+                            }
+                        }
+                    }
+                }
+            }
             const int kind = kind_of(nd);
             if (kind) {
-                Key k{nd.op, nd.a, nd.b, nd.c, nd.aux, nd.imm, kind == 2 ? epoch : kind == 3 ? bepoch : kind == 4 ? gepoch : kind == 5 ? oepoch : 0};
+                Key k{nd.op, nd.a, nd.b, nd.c, nd.aux, nd.imm, kind == 2 ? epoch : kind == 3 ? bepoch : kind == 4 ? gepoch : kind == 5 ? oepoch : kind == 6 ? pepoch : kind == 7 ? fepoch : kind == 8 ? yepoch : 0};
                 auto it = table.find(k);
                 // A dense array is also dense enough for a store.
                 if (nd.op == K::CheckDenseSt && it == table.end()) it = table.find(Key{K::CheckDense, nd.a, nd.b, nd.c, nd.aux, nd.imm, gepoch});
+                // An object, or a function, is an object or a function.
+                if (nd.op == K::CheckObj && nd.aux == 4 && it == table.end()) {
+                    it = table.find(Key{K::CheckObj, nd.a, nd.b, nd.c, 0, nd.imm, 0});
+                    if (it == table.end()) it = table.find(Key{K::CheckObj, nd.a, nd.b, nd.c, 3, nd.imm, 0});
+                }
                 if (it != table.end() && !g_.n[it->second].dead) {
                     g_.repl[id] = it->second;
                     nd.dead = true;
                     continue;
                 }
-                if (it == table.end()) { table.emplace(k, id); fr.added.push_back(k); }
+                if (it == table.end() && nd.op == K::CheckEpoch && kind == 6 && kPatchable && config().epoch_patch && config().merge_epochs && nd.aux < 0x10 &&
+                    ((nd.aux & 0xF) == 0 || (nd.aux & 0xF) == 1 || (nd.aux & 0xF) == 5) && nd.state >= 0) {
+                    // Another patched check of the same kind of state that nothing since can have moved: this one is made by its site.
+                    const Key mk{K::CheckEpoch, -2, -2, -2, 0xFFFFu, static_cast<uint64_t>(static_cast<int64_t>(g_.states[nd.state].edge_var)), pepoch};
+                    auto mi = table.find(mk);
+                    if (mi != table.end() && !g_.n[mi->second].dead) {
+                        g_.epoch_extra[mi->second].push_back({nd.aux, nd.imm});
+                        table.emplace(k, mi->second);
+                        fr.added.push_back(k);
+                        nd.dead = true;
+                        continue;
+                    }
+                    table.emplace(mk, id);
+                    fr.added.push_back(mk);
+                }
+                if (it == table.end()) {
+                    table.emplace(k, id);
+                    fr.added.push_back(k);
+                    if (kind == 7) slot_reads[{fepoch, nd.aux}].push_back(k);
+                }
+                if (nd.op == K::CheckShape && nd.aux == 0) note_shape(nd.a, nd.imm, gepoch);
             }
-            if (breaks_memory(nd.op)) epoch = next_epoch++;
-            if (breaks_bindings(nd.op)) bepoch = next_epoch++;
-            if (breaks_guards(nd.op)) gepoch = next_epoch++;
-            if (breaks_globals(nd.op)) oepoch = next_epoch++;
+            if (nd.op == K::LoadProtoPoly && !nd.dead) proto_poly_epoch[id] = gepoch;
+            if (nd.op == K::StoreTrans || nd.op == K::StorePoly) note_shape(nd.a, 0, 0);
+            if (slot_alias && (nd.op == K::StoreSlot || nd.op == K::StoreTrans)) {
+                // The reads of this index are forgotten (of any object: two may be the same one); the other indexes are not touched. (A key a dominating block
+                // made is forgotten for its other children as well: what they miss is a read made again, not a wrong one.)
+                auto sit = slot_reads.find({fepoch, nd.aux});
+                if (sit != slot_reads.end()) {
+                    for (const Key& rk : sit->second) table.erase(rk);
+                    slot_reads.erase(sit);
+                }
+                // What was stored is what a read of the same object's same slot through the same butterfly finds next.
+                if (nd.op == K::StoreSlot && nd.b >= 0 && g_.n[nd.b].rep == Rep::Tagged && config().store_forward) {
+                    const Key fk{K::LoadSlot, nd.a, nd.c, -1, nd.aux, 0, fepoch};
+                    table[fk] = nd.b;
+                    fr.added.push_back(fk);
+                    slot_reads[{fepoch, nd.aux}].push_back(fk);
+                }
+            }
+            const K eop = effect_op(nd);
+            if (slot_alias) {
+                if (breaks_fields(eop)) fepoch = next_epoch++;
+                if (breaks_bfly(eop)) yepoch = next_epoch++;
+            }
+            if (breaks_memory(eop)) epoch = next_epoch++;
+            if (breaks_bindings(eop)) bepoch = next_epoch++;
+            if (breaks_guards(eop)) gepoch = next_epoch++;
+            if (breaks_globals(eop)) oepoch = next_epoch++;
+            if (breaks_epochs(eop)) pepoch = next_epoch++;
         }
         end_epoch[blk] = epoch;
         end_oepoch[blk] = oepoch;
         end_bepoch[blk] = bepoch;
         end_gepoch[blk] = gepoch;
+        end_pepoch[blk] = pepoch;
+        end_fepoch[blk] = fepoch;
+        end_yepoch[blk] = yepoch;
     };
     for (int32_t e : kids[kRoot]) {
         enter(e);
@@ -4908,6 +6674,10 @@ inline void Builder::cse() {
                 enter(child);
             } else {
                 for (const Key& k : fr.added) table.erase(k);
+                for (auto it = fr.shapes.rbegin(); it != fr.shapes.rend(); ++it) {
+                    if (it->second.first || it->second.second) known_shape[it->first] = it->second;
+                    else known_shape.erase(it->first);
+                }
                 stack.pop_back();
             }
         }
@@ -5077,6 +6847,17 @@ inline QUANTA_JIT_ABI uint64_t helper_call_native(VM::Frame* f, const JitCode::O
             }
         }
     }
+    if (d->special == 6) {
+        // a.pop() on a dense array with an ordinary length: the last element and the length one less, as the native's own dense case does.
+        Object* arr = th.as_object();
+        if (arr->has_only_dense_elements() && arr->has_plain_array_length()) {
+            const uint32_t len = static_cast<uint32_t>(arr->element_count());
+            if (len > 0 && static_cast<double>(arr->get_length()) == static_cast<double>(len)) {
+                const Value last = arr->get_element_unchecked(len - 1);
+                if (arr->set_array_length_coerced(len - 1)) return std::bit_cast<uint64_t>(last);
+            }
+        }
+    }
     if (d->special == 3 && args[0].is_object() && args[1].is_string()) {
         // Object.hasOwn(o, "key") for an object that is not a proxy: [[GetOwnProperty]] with the key as it stands (a string is its own property key).
         Object* o = args[0].as_object();
@@ -5112,8 +6893,9 @@ inline QUANTA_JIT_ABI uint64_t helper_call_native(VM::Frame* f, const JitCode::O
             if (out) return std::bit_cast<uint64_t>(Value(out));
         }
     }
-    // (A push that the dense case did not take is the interpreter's: its argument may be anything, and the call is not made twice.)
-    if (d->special == 2) return kNo;
+    // (A push or a pop that the dense case did not take is the interpreter's: its argument may be anything, a pop of an array with an accessor on an index runs
+    // script, and the call is not made twice. So neither of these calls ever runs script: see native_effect.)
+    if (d->special == 2 || d->special == 6) return kNo;
     Context& ctx = *f->ctx;
     const Value r = d->fn->call_register_args(ctx, std::span<const Value>(args, d->argc), th);
     if (ctx.has_exception()) { ctx.clear_exception(); return kNo; }
@@ -5169,6 +6951,27 @@ inline bool via_call_pristine_in(const BytecodeChunk& chunk, uint32_t pc, const 
     return false;
 }
 
+// Whether `target.apply` at the CallViaFunctionApply of `pc` is still Function.prototype.apply, from what the site has cached (h_gen_CallViaFunctionApply's test).
+inline bool via_apply_pristine_in(const BytecodeChunk& chunk, uint32_t pc, const Value& target) {
+    if (!target.is_function()) return false;
+    const uint8_t* code = chunk.code.data();
+    const uint32_t fb_idx = read_u16(code, pc + 3);
+    if (fb_idx >= chunk.feedback.size()) return false;
+    const FeedbackBody& fb = chunk.feedback[fb_idx].read();
+    Object* obj = target.as_object();
+    if (fb.proto_mega || obj->has_any_descriptor_override()) return false;
+    Shape* rs = obj->get_shape();
+    Object* p0 = obj->get_prototype();
+    const uint64_t pep = Object::proto_epoch();
+    for (uint8_t k = 0; k < fb.proto_count; k++) {
+        const FeedbackSlot::ProtoEntry& pe = fb.proto_entries[k];
+        if (pe.receiver_shape == rs && pe.prototype == p0 && pe.proto_epoch == pep)
+            return pe.from_descriptor && pe.desc_epoch == Object::descriptor_epoch() && pe.cached_value.is_function() &&
+                   pe.cached_value.as_function() == ObjectFactory::get_pristine_function_apply();
+    }
+    return false;
+}
+
 // A call from a unit of a chunk with try regions left an exception pending: the handler of the region the call is in (its pc, with the exception in the
 // accumulator and cleared on the context), or -1 when there is none and the activation finishes with the exception pending, as before.
 inline QUANTA_JIT_ABI int32_t helper_throw_resume(VM::Frame* f, uint32_t pc) noexcept {
@@ -5199,8 +7002,29 @@ inline QUANTA_JIT_ABI uint64_t helper_call_fn(VM::Frame* f, uint64_t fn_bits, ui
     // The unit wrote the receiver and the arguments as Values into its frame; they are read where they lie.
     const Value fv = std::bit_cast<Value>(fn_bits);
     if (!fv.is_function()) return kNotFn;
+    uint64_t meta = argv[kCallFnMetaSlot];
+    // `f.call(t, ...)` called as a value (`(0, f.call)(...)`, `Function.prototype.call.call(f, t, ...)`): the realm's own Function.prototype.call does
+    // nothing but call its receiver with the first argument as the receiver and the rest as the arguments, so the call is made to its receiver directly
+    // (several such layers at once), with the arguments one place along. Not a receiver that cannot be called: the native throws for that.
+    uint64_t shifted[kCallFnAreaSlots];
+    if (__builtin_expect(!(meta & 0x30), 1) && fv.as_function() == ObjectFactory::get_pristine_function_call() && std::bit_cast<Value>(this_bits).is_function()) {
+        uint32_t n = static_cast<uint32_t>(meta & 0x0F);
+        for (uint32_t i = 0; i < n; i++) shifted[i] = argv[i];
+        Function* const call_fn = fv.as_function();
+        do {
+            fn_bits = this_bits;
+            this_bits = n ? shifted[0] : std::bit_cast<uint64_t>(Value());
+            if (n) { for (uint32_t i = 1; i < n; i++) shifted[i - 1] = shifted[i]; n--; }
+        } while (std::bit_cast<Value>(fn_bits).as_function() == call_fn && std::bit_cast<Value>(this_bits).is_function());
+        meta = (meta & ~0x0Full) | n;
+        shifted[kCallFnRecvSlot] = this_bits;
+        shifted[kCallFnMetaSlot] = meta;
+        shifted[kCallFnIcSlot] = 0;          // (the site's cache is for the calls it makes to Function.prototype.call)
+        for (uint32_t i = kCallFnIcSlot + 1; i < kCallFnAreaSlots; i++) shifted[i] = argv[i];
+        argv = shifted;
+        return helper_call_fn(f, fn_bits, this_bits, argv);
+    }
     const Value th = std::bit_cast<Value>(this_bits);
-    const uint64_t meta = argv[kCallFnMetaSlot];
     const uint32_t argc = static_cast<uint32_t>(meta & 0x0F);
     const Value* args = reinterpret_cast<const Value*>(argv);
     Function* fn = fv.as_function();
@@ -5218,8 +7042,15 @@ inline QUANTA_JIT_ABI uint64_t helper_call_fn(VM::Frame* f, uint64_t fn_bits, ui
             uint8_t& nmade = is_new ? nch->native_new_made : nch->native_made;
             const void* id = nc0->uses_lookup_cache ? static_cast<const void*>(fn) : static_cast<const void*>(ex);
             const uint64_t key = ((reinterpret_cast<uint64_t>(id) << 3) ^ argc) ^ (is_new ? 0x8000000000000000ull : 0);
-            auto it = nstate == 1 ? g_native_thunks.find(key) : g_native_thunks.end();
-            if (it == g_native_thunks.end()) {
+            NativeThunkFront& front = native_thunk_front_slot(key);
+            auto it = g_native_thunks.end();
+            NativeThunk* fnt = nullptr;
+            if (nstate == 1) {
+                if (front.key == key && front.nt) fnt = front.nt;
+                else if ((it = g_native_thunks.find(key)) != g_native_thunks.end()) { fnt = it->second.get(); if (fnt) front = {key, fnt}; }
+            }
+            if (fnt && fnt->building) native_thunk_poll(*f, *fnt, th, args, argc);
+            if (!fnt && it == g_native_thunks.end()) {
                 // (A thunk of a closure is no use to the next closure of the same code: a program that makes closures all the time gets a few thunks per function.)
                 if (nstate == 0 && ++ncalls >= g_native_at) {
                     ncalls = 0;
@@ -5229,30 +7060,33 @@ inline QUANTA_JIT_ABI uint64_t helper_call_fn(VM::Frame* f, uint64_t fn_bits, ui
                         nstate = 1;
                         if (!g_native_thunks.count(key)) {
                             g_native_thunks[key].reset(native_thunk_make(*f, fn, th, args, argc, is_new));
-                            if (!g_native_thunks[key] || !g_native_thunks[key]->ok) { nstate = 2; const_cast<BytecodeChunk*>(nc0)->native_off |= is_new ? 2 : 1; }       // (nothing to look for any more)
+                            native_thunk_front_clear();
+                            if (!g_native_thunks[key] || (!g_native_thunks[key]->ok && !g_native_thunks[key]->building)) { nstate = 2; const_cast<BytecodeChunk*>(nc0)->native_off |= is_new ? 2 : 1; }       // (nothing to look for any more)
                         }
                     }
                 } else if (nstate == 1 && nmade < 3 && ++ncalls >= g_native_at) {
                     // another closure of the code, hot as well
                     ncalls = 0;
                     nmade++;
-                    if (!g_native_thunks.count(key)) g_native_thunks[key].reset(native_thunk_make(*f, fn, th, args, argc, is_new));
+                    if (!g_native_thunks.count(key)) { g_native_thunks[key].reset(native_thunk_make(*f, fn, th, args, argc, is_new)); native_thunk_front_clear(); }
                 }
                 else if (nstate == 1 && nmade >= 3 && !is_new && nc0->direct) {
                     // Every thunk this code will have is made: a closure without one is called the stub's way from now on, not the helper's (its thunk is
                     // looked for here no more; one that has a thunk still gets it from the call sites that cached it).
                     const_cast<BytecodeChunk::DirectCall*>(nc0->direct)->no_thunk = true;
                 }
-            } else if (it->second && it->second->closed) {
+            } else if (fnt && fnt->building) {
+                // Its unit is being made on the compile thread: the helper's way until it is taken.
+            } else if (fnt && fnt->closed) {
                 // No more rebuilds: the callee is the helper's from now on, and the thunk table is not asked again.
                 { nstate = 2; const_cast<BytecodeChunk*>(nc0)->native_off |= is_new ? 2 : 1; }
-            } else if (it->second && it->second->stale && g_thunk_rebuilt_total >= g_thunk_rebuild_total && it->second->runs_before_stale < 1000 &&
-                       ++it->second->stale_calls < g_stale_calls_limit) {
+            } else if (fnt && fnt->stale && g_thunk_rebuilt_total >= g_thunk_rebuild_total && fnt->runs_before_stale < 1000 &&
+                       ++fnt->stale_calls < g_stale_calls_limit) {
                 // (The rebuild budget is spent and the unit had not run much: this callee goes the helper's way until it has shown it is hot.)
-            } else if (it->second && it->second->stale) {
+            } else if (fnt && fnt->stale) {
                 // The unit was found wrong and learned from: build it again (a few times at most), for this call's callee.
-                if (!native_thunk_rebuild(*f, *it->second, fn, th, args, argc)) { it->second->closed = true; { nstate = 2; const_cast<BytecodeChunk*>(nc0)->native_off |= is_new ? 2 : 1; } }
-            } else if (it->second && it->second->ok) {
+                if (!native_thunk_rebuild(*f, *fnt, fn, th, args, argc)) { fnt->closed = true; { nstate = 2; const_cast<BytecodeChunk*>(nc0)->native_off |= is_new ? 2 : 1; } }
+            } else if (fnt && fnt->ok) {
                 if (JitCallIC* ic = reinterpret_cast<JitCallIC*>(argv[kCallFnIcSlot])) {
                     // Only an empty way is filled (a retired thunk empties the ones that named it). A site with more callees than ways keeps the first ones: replacing
                     // in turn missed at every call of a site that goes round its callees, and each replacement left a record behind in the thunk, without end.
@@ -5262,20 +7096,39 @@ inline QUANTA_JIT_ABI uint64_t helper_call_fn(VM::Frame* f, uint64_t fn_bits, ui
                     while (w < JitCallIC::kWays && ic->fn_bits[w] != 0) w++;
                     // A cache way names its function by its bits, so the thunk keeps that function alive (the bits of a function that was freed must not become another function's: its next owner would be
                     // run by this unit). The thunk of a code shared by closures holds up to 64 of them; more go through the helper.
+                    // A callee whose entry stands on its code alone (the thunk's key is its executable), at a site that has bound one way already: a code way, so that
+                    // the closures the same code makes at every call (each a new identity) find the entry without this helper.
+                    if (!have && w > 0 && !nc0->uses_lookup_cache && config().code_ways) {
+                        for (int k = 0; k < JitCallIC::kCodeWays; k++) if (ic->fn_bits[JitCallIC::kWays + k] == reinterpret_cast<uint64_t>(ex)) have = true;
+                        int cw = 0;
+                        while (cw < JitCallIC::kCodeWays && ic->fn_bits[JitCallIC::kWays + cw] != 0) cw++;
+                        bool alive = false;       // (a function of this code that the thunk holds keeps the executable alive, so its address names no other code)
+                        for (const Value& h : fnt->held) if (h.is_function() && h.as_function()->get_executable().get() == ex) { alive = true; break; }
+                        if (!alive && fnt->held.size() < 64) { fnt->held.push_back(fv); alive = true; }
+                        if (!have && alive && cw < JitCallIC::kCodeWays) {
+                            const int way = JitCallIC::kWays + cw;
+                            ic->entry[way] = reinterpret_cast<void*>(fnt->slim);
+                            ic->code_chunk[cw] = nc0;
+                            ic->fn_bits[way] = reinterpret_cast<uint64_t>(ex);
+                            fnt->ics.push_back({ic, way});
+                            ic->code_any = 1;
+                        }
+                        have = true;
+                    }
                     if (!have && w < JitCallIC::kWays) {
                         bool held = false;
-                        for (const Value& h : it->second->held) if (std::bit_cast<uint64_t>(h) == fn_bits) { held = true; break; }
-                        if (!held && it->second->held.size() < 64) { it->second->held.push_back(fv); held = true; }
+                        for (const Value& h : fnt->held) if (std::bit_cast<uint64_t>(h) == fn_bits) { held = true; break; }
+                        if (!held && fnt->held.size() < 64) { fnt->held.push_back(fv); held = true; }
                         have = !held;
                     }
                     if (!have && w < JitCallIC::kWays) {
-                        ic->entry[w] = reinterpret_cast<void*>(it->second->slim);
+                        ic->entry[w] = reinterpret_cast<void*>(fnt->slim);
                         ic->fn_bits[w] = fn_bits;
-                        it->second->ics.push_back({ic, w});
+                        fnt->ics.push_back({ic, w});
                         ic->any = 1;
                     }
                 }
-                return it->second->entry(f, fn_bits, this_bits, argv);
+                return fnt->entry(f, fn_bits, this_bits, argv);
             }
         }
     }
@@ -5288,6 +7141,12 @@ inline QUANTA_JIT_ABI uint64_t helper_call_fn(VM::Frame* f, uint64_t fn_bits, ui
             if (n >= 0 && n < 4294967296.0 && n == std::floor(n)) {
                 std::unique_ptr<Object> arr = ObjectFactory::create_array();
                 if (argc && !arr->set_array_length_coerced(static_cast<uint32_t>(n))) { /* (cannot fail on a fresh array) */ }
+                // A short one is given its room now, as V8 gives `new Array(n)` its n holes: the program fills it front to back, and each element then lands
+                // in place (the unit's append) instead of growing the storage. It is dense up to its (empty) element count, which the bit says.
+                if (argc && n > 0 && n <= config().new_array_room && config().dense_prefix) {
+                    arr->reserve_elements(static_cast<uint32_t>(n));
+                    arr->note_dense_prefix();
+                }
                 return std::bit_cast<uint64_t>(Value(arr.release()));
             }
         }
@@ -5415,6 +7274,16 @@ inline QUANTA_JIT_ABI uint64_t helper_rt_binary(VM::Frame* f, uint64_t l, uint64
             return std::bit_cast<uint64_t>(Value(bop == BinaryExpression::Operator::STRICT_EQUAL ? eq : !eq));
         }
     }
+    if (bop == BinaryExpression::Operator::EQUAL || bop == BinaryExpression::Operator::NOT_EQUAL) {
+        // Loose (in)equality where no conversion happens: two objects are equal when they are the same one, and an object is never equal to null
+        // or undefined (IsLooselyEqual steps 1 and 2; nothing here is an [[IsHTMLDDA]] object).
+        const Value lv = std::bit_cast<Value>(l), rv = std::bit_cast<Value>(r);
+        const bool lo = lv.is_object_like(), ro = rv.is_object_like();
+        if ((lo && ro) || (lo && rv.is_nullish()) || (ro && lv.is_nullish())) {
+            const bool eq = l == r;
+            return std::bit_cast<uint64_t>(Value(bop == BinaryExpression::Operator::EQUAL ? eq : !eq));
+        }
+    }
     if (Value quick; VM::binary_primitive_quick(bop, std::bit_cast<Value>(l), std::bit_cast<Value>(r), quick)) return std::bit_cast<uint64_t>(quick);
     if (bop == BinaryExpression::Operator::INSTANCEOF) {
         // The common `instanceof` (an object, an unbound function, no Proxy, no Symbol.hasInstance anywhere): a walk up the prototype chain, as the interpreter's handler does it.
@@ -5470,7 +7339,8 @@ inline QUANTA_JIT_ABI uint64_t helper_rt_binary(VM::Frame* f, uint64_t l, uint64
 inline QUANTA_JIT_ABI uint64_t helper_str_equal(uint64_t l, uint64_t r, uint64_t want) noexcept {
     const String* a = std::bit_cast<Value>(l).as_string();
     const String* b = std::bit_cast<Value>(r).as_string();
-    const bool eq = a == b || a->str() == b->str();
+    // (Two atoms are the same text only as the same cell: string literals are atoms.)
+    const bool eq = a == b || (!(a->interned() && b->interned() && !Engine::multi_engine()) && a->str() == b->str());
     return std::bit_cast<uint64_t>(Value(eq == (want != 0)));
 }
 // Two strings joined, asked straight from the unit: 0 when the result would be too long (the generic path throws the RangeError).
@@ -5480,15 +7350,100 @@ inline QUANTA_JIT_ABI uint64_t helper_str_concat(uint64_t l, uint64_t r) noexcep
     if (a->byte_size() + b->byte_size() > String::kMaxBytes) return 0;
     return std::bit_cast<uint64_t>(Value(String::make_concat(a, b)));
 }
+// The unary operators the unit has no numbers for (kRtUnary; imm is the root pc above the kind): -x, +x, the numeric conversion, a template literal's piece.
+// As the interpreter's handlers do them.
+inline QUANTA_JIT_ABI uint64_t helper_rt_unary(VM::Frame* f, uint64_t v, uint64_t, uint64_t meta) noexcept {
+    const Value x = std::bit_cast<Value>(v);
+    const uint32_t kind = static_cast<uint32_t>(meta & 0xFF);
+    if (kind == 0 && x.is_number()) return std::bit_cast<uint64_t>(x.unary_minus());
+    if (kind == 3 && x.is_string()) return v;
+    return rt_run(f, static_cast<uint32_t>(meta >> 8), [&](Context& ctx) -> Value {
+        switch (kind) {
+        case 0: {
+            Value a = x;
+            if (a.is_object() || a.is_function()) { a = UnaryExpression::to_numeric(ctx, a); if (ctx.has_exception()) return Value(); }
+            return a.unary_minus();
+        }
+        case 1: {
+            if (x.is_object() || x.is_function()) {
+                Value a = UnaryExpression::to_numeric(ctx, x);
+                if (ctx.has_exception()) return Value();
+                if (a.is_bigint()) { ctx.throw_type_error("Cannot convert a BigInt value to a number"); return Value(); }
+                return a;
+            }
+            return x.unary_plus();
+        }
+        case 2: return UnaryExpression::to_numeric(ctx, x);
+        default: return Value(TemplateLiteral::stringify_element(ctx, x));
+        }
+    });
+}
+// Op::SetFunctionNameIfUnnamed, as h_gen_SetFunctionNameIfUnnamed does it: the value back, named when it is a function with no name.
+// SetFunctionNameIfUnnamed folded into the closure before it (K::NewClosure with a desc), for one the helper made: the name taken as helper_rt_setfnname
+// takes it from a closure with no descriptor map. 0 (the unit leaves, and the instruction runs again) for anything else.
+inline QUANTA_JIT_ABI uint64_t helper_closure_take_name(uint64_t v, uint64_t desc) noexcept {
+    const auto* d = reinterpret_cast<const JitCode::OptUnit::RtDesc*>(desc);
+    const Value fv = std::bit_cast<Value>(v);
+    if (!fv.is_function()) return 0;
+    Function* fn = fv.as_function();
+    const std::string& cur = fn->get_name();
+    if (!cur.empty() && cur != "<arrow>") return v;
+    return fn->set_name_plain(*d->name) ? v : 0;
+}
+inline QUANTA_JIT_ABI uint64_t helper_rt_setfnname(VM::Frame* f, uint64_t v, uint64_t, uint64_t desc) noexcept {
+    const auto* d = reinterpret_cast<const JitCode::OptUnit::RtDesc*>(desc);
+    const Value fv = std::bit_cast<Value>(v);
+    if (!fv.is_function()) return v;
+    Function* fn = fv.as_function();
+    const std::string& cur = fn->get_name();
+    if (!cur.empty() && cur != "<arrow>") return v;
+    if (fn->set_name_plain(*d->name)) return v;
+    return rt_run(f, d->pc, [&](Context&) -> Value {
+        fn->set_name(*d->name);
+        return fv;
+    });
+}
+// Op::DefineOwn of a literal the unit has no final shape for, as h_gen_DefineOwn does it.
+inline QUANTA_JIT_ABI uint64_t helper_rt_defineown(VM::Frame* f, uint64_t obj_bits, uint64_t v, uint64_t desc) noexcept {
+    const auto* d = reinterpret_cast<const JitCode::OptUnit::RtDesc*>(desc);
+    return rt_run(f, d->pc, [&](Context&) -> Value {
+        VM::define_own_cached(VM::as_object_like(std::bit_cast<Value>(obj_bits)), *d->name, std::bit_cast<Value>(v), d->slot);
+        return Value();
+    });
+}
 inline QUANTA_JIT_ABI uint64_t helper_rt_typeof(VM::Frame* f, uint64_t v, uint64_t, uint64_t) noexcept {
     (void)f;   // typeof cannot throw or run script
     return std::bit_cast<uint64_t>(std::bit_cast<Value>(v).typeof_op());
+}
+// (Out of line, like helper_rt_getkeyed_slow: the runtime wrapper would lengthen every call's prologue.)
+[[gnu::noinline]] inline uint64_t helper_rt_getnamed_slow(VM::Frame* f, uint64_t recv, uint64_t desc) noexcept {
+    const auto* d = reinterpret_cast<const JitCode::OptUnit::RtDesc*>(desc);
+    const Value rv = std::bit_cast<Value>(recv);
+    const bool rooted = d->owner && (d->owner != f->owner || f->feedback_rooted);
+    return rt_run(f, d->pc, [&](Context& ctx) {
+        Value r = VM::get_named(ctx, rv, *d->name, d->slot, d->owner, rooted);
+        // The shared cache is filled from here too (as the interpreter's read does): a site only units run would miss it for good.
+        if (const FeedbackBody* fb = d->slot->peek(); fb && (fb->mega || fb->proto_mega) && rv.is_object_like() && !ctx.has_exception())
+            VM::mega_learn(rv.is_function() ? static_cast<Object*>(rv.as_function()) : rv.as_object(), d->name);
+        return r;
+    });
 }
 inline QUANTA_JIT_ABI uint64_t helper_rt_getnamed(VM::Frame* f, uint64_t recv, uint64_t, uint64_t desc) noexcept {
     const auto* d = reinterpret_cast<const JitCode::OptUnit::RtDesc*>(desc);
     // What the interpreter's read handler answers from the site's cache before it asks the general path.
     const Value rv = std::bit_cast<Value>(recv);
     if (d->is_length && rv.is_string()) return std::bit_cast<uint64_t>(Value(static_cast<double>(rv.as_string()->utf16_length())));
+    // An array's length (what get_named answers first, and what the site learns there: a unit built before it had learned it reads it here).
+    if (d->is_length && rv.is_object()) {
+        Object* o = rv.as_object();
+        if (o->get_type() == Object::ObjectType::Array && o->has_only_dense_elements()) {
+            if (const FeedbackBody* fb = d->slot->peek(); !fb || !fb->array_length) d->slot->ensure().array_length = true;
+            return std::bit_cast<uint64_t>(Value(static_cast<double>(o->element_count())));
+        }
+        // Any other array (one with holes, `new Array(n)`): the length in its header, unless defineProperty gave it a descriptor (Object::get_length).
+        if (o->get_type() == Object::ObjectType::Array && !o->has_any_descriptor_override())
+            return std::bit_cast<uint64_t>(Value(static_cast<double>(o->get_length())));
+    }
     // A method read from String.prototype, from what the site has learned (the interpreter's read handler asks this first too).
     if (rv.is_string()) {
         if (const FeedbackBody* fb = d->slot->peek(); fb && fb->prim_valid() && !fb->prim_is_getter() && fb->prim_desc_epoch() == Object::descriptor_epoch() &&
@@ -5500,6 +7455,12 @@ inline QUANTA_JIT_ABI uint64_t helper_rt_getnamed(VM::Frame* f, uint64_t recv, u
     if (rv.is_object_like()) {
         Object* obj = rv.is_function() ? static_cast<Object*>(rv.as_function()) : rv.as_object();
         if (const FeedbackBody* fb = d->slot->peek()) {
+            // A site that has seen too many shapes is answered from the shared cache first: its own entries are a handful of the shapes it meets, and walking
+            // them (and its prototype entries) before the probe was most of what such a read cost.
+            if (fb->mega) {
+                Value shared;
+                if (VM::mega_probe(obj, d->name, shared)) return std::bit_cast<uint64_t>(shared);
+            }
             const uint64_t word = obj->raw_shape_word();
             if (!obj->has_any_descriptor_override()) {
                 for (uint8_t k = 0; k < fb->count; k++) {
@@ -5519,6 +7480,12 @@ inline QUANTA_JIT_ABI uint64_t helper_rt_getnamed(VM::Frame* f, uint64_t recv, u
                 }
             }
         }
+        // An arguments object keeps its length as an ordinary own data property in its descriptor map: read it there.
+        if (d->is_length && obj->get_type() == Object::ObjectType::Arguments) {
+            static const std::string kLength("length");
+            if (const PropertyDescriptor* p = obj->find_descriptor_override(kLength); p && p->is_data_descriptor() && p->has_value())
+                return std::bit_cast<uint64_t>(p->get_value());
+        }
         if (d->is_length && obj->get_type() == Object::ObjectType::TypedArray && VM::typed_length_ok(obj))
             return std::bit_cast<uint64_t>(Value(static_cast<double>(static_cast<TypedArrayBase*>(obj)->length())));
         // A site that has seen too many shapes: the cache all such sites share.
@@ -5527,14 +7494,12 @@ inline QUANTA_JIT_ABI uint64_t helper_rt_getnamed(VM::Frame* f, uint64_t recv, u
     }
     // A site the optimized code reaches before the interpreter ever did still learns here. The owner is the running frame's own, or an inlined callee's, which the unit keeps
     // alive (jit_trace marks it, and with it the executable whose feedback this site is in), so what the site learns is traced.
+    return helper_rt_getnamed_slow(f, recv, desc);
+}
+[[gnu::noinline]] inline uint64_t helper_rt_setnamed_slow(VM::Frame* f, uint64_t recv, uint64_t val, uint64_t desc) noexcept {
+    const auto* d = reinterpret_cast<const JitCode::OptUnit::RtDesc*>(desc);
     const bool rooted = d->owner && (d->owner != f->owner || f->feedback_rooted);
-    return rt_run(f, d->pc, [&](Context& ctx) {
-        Value r = VM::get_named(ctx, rv, *d->name, d->slot, d->owner, rooted);
-        // The shared cache is filled from here too (as the interpreter's read does): a site only units run would miss it for good.
-        if (const FeedbackBody* fb = d->slot->peek(); fb && (fb->mega || fb->proto_mega) && rv.is_object_like() && !ctx.has_exception())
-            VM::mega_learn(rv.is_function() ? static_cast<Object*>(rv.as_function()) : rv.as_object(), d->name);
-        return r;
-    });
+    return rt_run(f, d->pc, [&](Context& ctx) { VM::set_named(ctx, std::bit_cast<Value>(recv), *d->name, std::bit_cast<Value>(val), d->slot, d->owner, rooted); return Value(); });
 }
 inline QUANTA_JIT_ABI uint64_t helper_rt_setnamed(VM::Frame* f, uint64_t recv, uint64_t val, uint64_t desc) noexcept {
     const auto* d = reinterpret_cast<const JitCode::OptUnit::RtDesc*>(desc);
@@ -5560,6 +7525,7 @@ inline QUANTA_JIT_ABI uint64_t helper_rt_setnamed(VM::Frame* f, uint64_t recv, u
                     if (!fb->entries[i].is_accessor) {
                         if (Value* slot = obj->get_shape_slot_unchecked(fb->entries[i].slot_index)) {
                             VM::write_barrier_for(obj, v);
+                            obj->note_slot_store(slot, v);
                             *slot = v;
                             return std::bit_cast<uint64_t>(Value());
                         }
@@ -5582,9 +7548,32 @@ inline QUANTA_JIT_ABI uint64_t helper_rt_setnamed(VM::Frame* f, uint64_t recv, u
                 }
             }
         }
+        // A site that has seen more shapes than it holds: the caches every site shares. An own data slot the read cache knows (a
+        // receiver with no descriptor map has the shape's default attributes, writable among them), or the property-adding
+        // transition some spent site learned for this shape, name and prototype in this epoch (VM::set_named learns both).
+        if (obj->get_type() == Object::ObjectType::Ordinary && !obj->has_any_descriptor_override()) {
+            if (Shape* shape = obj->get_shape()) {
+                const Value v = std::bit_cast<Value>(val);
+                const VM::MegaEntry& e = VM::mega_entry(shape, d->name, obj->get_prototype_raw());
+                if (e.kind == VM::MegaEntry::Own && e.shape == shape && e.name == d->name && e.generation == Collector::sweep_generation()) {
+                    if (Value* slot = obj->get_shape_slot_unchecked(e.slot)) {
+                        VM::write_barrier_for(obj, v);
+                        obj->note_slot_store(slot, v);
+                        *slot = v;
+                        return std::bit_cast<uint64_t>(Value());
+                    }
+                }
+                if (fb && fb->transition_mega) {
+                    if (Shape* to = VM::mega_transition_probe(obj, d->name)) {
+                        VM::write_barrier_for(obj, v);
+                        obj->add_shape_property_cached(*d->name, v, to);
+                        return std::bit_cast<uint64_t>(Value());
+                    }
+                }
+            }
+        }
     }
-    const bool rooted = d->owner && (d->owner != f->owner || f->feedback_rooted);
-    return rt_run(f, d->pc, [&](Context& ctx) { VM::set_named(ctx, std::bit_cast<Value>(recv), *d->name, std::bit_cast<Value>(val), d->slot, d->owner, rooted); return Value(); });
+    return helper_rt_setnamed_slow(f, recv, val, desc);
 }
 // super.name in an inlined method (its frame would have run Op::GetSuper with the method's home object and `this`).
 inline QUANTA_JIT_ABI uint64_t helper_rt_getsuper(VM::Frame* f, uint64_t thisv, uint64_t fnv, uint64_t desc) noexcept {
@@ -5597,6 +7586,55 @@ inline QUANTA_JIT_ABI uint64_t helper_rt_getsuper(VM::Frame* f, uint64_t thisv, 
     });
 }
 // h_gen_GetKeyed as a function of values, in its order.
+// Where a key's entry sits in a site's table; the generated code computes the same.
+inline uint32_t keyed_way_index(uint64_t q1, uint64_t q2, uint32_t len) noexcept {
+    uint64_t h = ((q2 >> 3) ^ q1) + len;
+    h ^= h >> 32; h ^= h >> 16; h ^= h >> 8;
+    return static_cast<uint32_t>(h) & (JitCode::OptUnit::RtDesc::kKeyWays - 1);
+}
+// An entry of the site's machine-code cache for this (ordinary object's shape, key) pair. A site that keeps meeting new pairs stops learning.
+[[gnu::noinline]] inline void keyed_way_learn(const JitCode::OptUnit::RtDesc* cd, Object* obj, const std::string& key, uint32_t slot_index) noexcept {
+    auto* d = const_cast<JitCode::OptUnit::RtDesc*>(cd);
+    if (key.empty() || key.size() > 16 || !keyic_layout().on) return;
+    const uint64_t word = obj->raw_shape_word();
+    uint64_t q1, q2;
+    keyed_key_words(key.data(), key.size(), q1, q2);
+    const uint32_t len = static_cast<uint32_t>(key.size());
+    const bool first = !d->kh;
+    if (first) d->kh = new JitCode::OptUnit::RtDesc::KeyWay[d->kKeyWays + 1]();
+    auto& w = d->kh[first ? d->kKeyWays : keyed_way_index(q1, q2, len)];
+    if (w.shape == word && w.len == len && w.q1 == q1 && w.q2 == q2) return;
+    d->kh_fills++;
+    w.shape = 0;
+    w.len = len;
+    w.q1 = q1;
+    w.q2 = q2;
+    w.slot = slot_index;
+    w.shape = word;
+}
+// (Kept out of line: its runtime wrapper and string work would give the fast paths above a long prologue at every call.)
+[[gnu::noinline]] inline uint64_t helper_rt_getkeyed_slow(VM::Frame* f, uint64_t recv_bits, uint64_t key_bits, uint64_t desc) noexcept {
+    const auto* d = reinterpret_cast<const JitCode::OptUnit::RtDesc*>(desc);
+    const Value recv = std::bit_cast<Value>(recv_bits), key = std::bit_cast<Value>(key_bits);
+    return rt_run(f, d->pc, [&](Context& ctx) -> Value {
+        if (recv.is_null() || recv.is_undefined()) {
+            std::string message = std::string("Cannot read properties of ") + (recv.is_null() ? "null" : "undefined");
+            if (key.is_string() || key.is_number()) message += " (reading '" + key.to_string() + "')";
+            ctx.throw_type_error(message);
+            return Value();
+        }
+        uint32_t i;
+        if (array_index_key(key, i)) {
+            if (Object* host = as_object_like(recv); host && is_host_object(host)) return host->get_element(i);
+        }
+        const bool rooted = d->owner && (d->owner != f->owner || f->feedback_rooted);
+        if (key.is_string()) return get_keyed(ctx, recv, key.as_string()->str(), d->kf, d->owner, rooted);
+        if (key.is_symbol()) return get_keyed(ctx, recv, key.as_symbol()->property_key(), d->kf, d->owner, rooted);
+        std::string name = key.to_property_key();
+        if (ctx.has_exception()) return Value();
+        return get_keyed(ctx, recv, name, d->kf, d->owner, rooted);
+    });
+}
 inline QUANTA_JIT_ABI uint64_t helper_rt_getkeyed(VM::Frame* f, uint64_t recv_bits, uint64_t key_bits, uint64_t desc) noexcept {
     const auto* d = reinterpret_cast<const JitCode::OptUnit::RtDesc*>(desc);
     const Value recv = std::bit_cast<Value>(recv_bits), key = std::bit_cast<Value>(key_bits);
@@ -5616,31 +7654,47 @@ inline QUANTA_JIT_ABI uint64_t helper_rt_getkeyed(VM::Frame* f, uint64_t recv_bi
         const std::string& name = ks->str();
         if (d->kf && !d->kf->mega && shape_fast_path_ok(obj->get_type()) && !obj->has_descriptor_override(name))
             if (KeyedFeedback::Entry* e = find_keyed_entry_hashed(d->kf, obj->get_shape(), name, ks->hash()))
-                if (const Value* slot = obj->get_shape_slot_unchecked(e->slot_index)) return std::bit_cast<uint64_t>(*slot);
+                if (const Value* slot = obj->get_shape_slot_unchecked(e->slot_index)) {
+                    if (d->kh_fills < 256 && recv.is_object() && obj->get_type() == Object::ObjectType::Ordinary && !obj->has_any_descriptor_override()) keyed_way_learn(d, obj, name, e->slot_index);
+                    return std::bit_cast<uint64_t>(*slot);
+                }
         // A site that has seen more (shape, key) pairs than it keeps (a table of handlers looked up by name): an own data property is read from the
         // shape, which cannot run script either.
         if (d->kf && d->kf->mega && obj->get_type() == Object::ObjectType::Ordinary && !obj->has_any_descriptor_override()) {
+            if (d->kh_fills < 256 && recv.is_object())
+                if (const Shape* sh = obj->get_shape(); sh && !name.empty() && name.size() <= 16)
+                    if (const int32_t idx = sh->find_data_slot(name); idx >= 0 && obj->get_shape_slot_unchecked(static_cast<uint32_t>(idx)))
+                        keyed_way_learn(d, obj, name, static_cast<uint32_t>(idx));
             Value v;
             if (obj->try_read_own_data_slot(name, v)) return std::bit_cast<uint64_t>(v);
         }
+        // An inherited data property this site has read before under this key (the GetNamed cache get_keyed keeps for it): get_named's prototype entry, its
+        // own checks (the receiver's shape and type in one word, its prototype, the chain's epoch, nothing of the receiver's own over the key).
+        if (d->kf && !d->kf->named_reads.empty() && d->owner && (d->owner != f->owner || f->feedback_rooted)) {
+            for (const auto& r : d->kf->named_reads) {
+                if (r->key != name) continue;
+                const FeedbackBody* nb = r->slot.peek();
+                if (!nb || nb->proto_mega || obj->has_descriptor_override(name)) break;
+                const uint64_t word = obj->raw_shape_word();
+                Object* proto0 = obj->get_prototype();
+                const uint64_t epoch = Object::proto_epoch();
+                for (uint8_t i = 0; i < nb->proto_count; i++) {
+                    const auto& pe = nb->proto_entries[i];
+                    if (pe.receiver_word != word || pe.prototype != proto0 || pe.proto_epoch != epoch) continue;
+                    if (pe.is_getter || pe.is_setter) break;
+                    if (pe.absent) return std::bit_cast<uint64_t>(Value());
+                    if (pe.from_descriptor) {
+                        if (pe.desc_epoch == Object::descriptor_epoch()) return std::bit_cast<uint64_t>(pe.cached_value);
+                        break;
+                    }
+                    if (const Value* slot = pe.holder->get_shape_slot_unchecked(pe.slot_index)) return std::bit_cast<uint64_t>(*slot);
+                    break;
+                }
+                break;
+            }
+        }
     }
-    return rt_run(f, d->pc, [&](Context& ctx) -> Value {
-        if (recv.is_null() || recv.is_undefined()) {
-            std::string message = std::string("Cannot read properties of ") + (recv.is_null() ? "null" : "undefined");
-            if (key.is_string() || key.is_number()) message += " (reading '" + key.to_string() + "')";
-            ctx.throw_type_error(message);
-            return Value();
-        }
-        uint32_t i;
-        if (array_index_key(key, i)) {
-            if (Object* host = as_object_like(recv); host && is_host_object(host)) return host->get_element(i);
-        }
-        if (key.is_string()) return get_keyed(ctx, recv, key.as_string()->str(), d->kf);
-        if (key.is_symbol()) return get_keyed(ctx, recv, key.as_symbol()->property_key(), d->kf);
-        std::string name = key.to_property_key();
-        if (ctx.has_exception()) return Value();
-        return get_keyed(ctx, recv, name, d->kf);
-    });
+    return helper_rt_getkeyed_slow(f, recv_bits, key_bits, desc);
 }
 inline QUANTA_JIT_ABI uint64_t helper_rt_regexp(VM::Frame* f, uint64_t, uint64_t, uint64_t desc) noexcept {
     const auto* d = reinterpret_cast<const JitCode::OptUnit::RtDesc*>(desc);
@@ -5674,11 +7728,75 @@ inline QUANTA_JIT_ABI uint64_t helper_rt_iterclose(VM::Frame* f, uint64_t it_bit
     });
 }
 
+// Op::SetKeyed as h_gen_SetKeyed does it, the value in the frame's accumulator. An own data property or a property-adding transition the site's cache knows
+// (set_keyed's first two answers) is written without the runtime wrapper, which a write that cannot throw or run script does not need.
+[[gnu::noinline]] inline uint64_t helper_rt_setkeyed_slow(VM::Frame* f, uint64_t recv_bits, uint64_t key_bits, uint64_t desc) noexcept {
+    const auto* d = reinterpret_cast<const JitCode::OptUnit::RtDesc*>(desc);
+    const Value recv = std::bit_cast<Value>(recv_bits), key = std::bit_cast<Value>(key_bits);
+    const Value v = f->acc;
+    return rt_run(f, d->pc, [&](Context& ctx) -> Value {
+        if (recv.is_null() || recv.is_undefined()) {
+            ctx.throw_type_error(set_on_nullish_message(recv, key.is_object() || key.is_function() ? std::string("[object Object]") : key.to_string()));
+            return Value();
+        }
+        if (key.is_string()) set_keyed(ctx, recv, key.as_string()->str(), v, d->kf, d->owner);
+        else if (key.is_symbol()) set_keyed(ctx, recv, key.as_symbol()->property_key(), v, d->kf, d->owner);
+        else {
+            std::string name = key.to_property_key();
+            if (ctx.has_exception()) return Value();
+            set_keyed(ctx, recv, name, v, d->kf, d->owner);
+        }
+        return Value();
+    });
+}
+inline QUANTA_JIT_ABI uint64_t helper_rt_setkeyed(VM::Frame* f, uint64_t recv_bits, uint64_t key_bits, uint64_t desc) noexcept {
+    const auto* d = reinterpret_cast<const JitCode::OptUnit::RtDesc*>(desc);
+    const Value recv = std::bit_cast<Value>(recv_bits), key = std::bit_cast<Value>(key_bits);
+    const Value v = f->acc;
+    uint32_t index;
+    Object* dense;
+    TypedArrayBase* typed;
+    if (array_index_key(key, index)) {
+        if (dense_element_store_slot(recv, index, dense) && dense->store_dense_element(index, v)) return std::bit_cast<uint64_t>(Value());
+        if (typed_element_slot(recv, index, typed)) { typed->set_element_unchecked(index, v); return std::bit_cast<uint64_t>(Value()); }
+    } else if (key.is_string() && (recv.is_object() || recv.is_function()) && d->kf) {
+        Object* obj = recv.is_function() ? static_cast<Object*>(recv.as_function()) : recv.as_object();
+        const String* ks = key.as_string();
+        const std::string& name = ks->str();
+        KeyedFeedback* fb = d->kf;
+        if (shape_fast_path_ok(obj->get_type()) && !obj->has_descriptor_override(name)) {
+            Shape* shape = obj->get_shape();
+            if (!fb->mega)
+                if (KeyedFeedback::Entry* e = find_keyed_entry_hashed(fb, shape, name, ks->hash()))
+                    if (Value* slot = obj->get_shape_slot_unchecked(e->slot_index)) {
+                        write_barrier_for(obj, v);
+                        obj->note_slot_store(slot, v);
+                        *slot = v;
+                        return std::bit_cast<uint64_t>(Value());
+                    }
+            if (!fb->transition_mega && obj->is_extensible()) {
+                Object* proto0 = obj->get_prototype_raw();
+                const uint64_t epoch = Object::proto_epoch();
+                for (uint8_t i = 0; i < fb->transition_count; i++) {
+                    const auto& te = fb->transitions[i];
+                    if (te.from_shape == shape && te.prototype == proto0 && te.proto_epoch == epoch && te.key == name) {
+                        write_barrier_for(obj, v);
+                        obj->add_shape_property_cached(name, v, te.to_shape);
+                        return std::bit_cast<uint64_t>(Value());
+                    }
+                }
+            }
+        }
+    }
+    return helper_rt_setkeyed_slow(f, recv_bits, key_bits, desc);
+}
 inline const void* const kRtHelpers[] = {reinterpret_cast<const void*>(&helper_rt_binary), reinterpret_cast<const void*>(&helper_rt_typeof),
                                          reinterpret_cast<const void*>(&helper_rt_getnamed), reinterpret_cast<const void*>(&helper_rt_setnamed),
                                          reinterpret_cast<const void*>(&helper_rt_getsuper), reinterpret_cast<const void*>(&helper_rt_getkeyed),
                                          reinterpret_cast<const void*>(&helper_rt_regexp), reinterpret_cast<const void*>(&helper_rt_newobject), reinterpret_cast<const void*>(&helper_rt_arglength),
-                                         reinterpret_cast<const void*>(&helper_rt_iterclose)};
+                                         reinterpret_cast<const void*>(&helper_rt_iterclose), reinterpret_cast<const void*>(&helper_rt_setkeyed),
+                                         reinterpret_cast<const void*>(&helper_rt_unary), reinterpret_cast<const void*>(&helper_rt_defineown),
+                                         reinterpret_cast<const void*>(&helper_rt_setfnname)};
 
 // An inlined `new`: the constructor's object, already of the shape its stores would give it. 0 when the constructor's
 // prototype or the fresh object's shape is not what the unit was built for (the caller deoptimizes to run the `new`).
@@ -5734,6 +7852,22 @@ inline const void* const kRtHelpers[] = {reinterpret_cast<const void*>(&helper_r
     std::memcpy(&bits, &r, 8);
     return bits;
 }
+// The bindings a chunk's seed plan lays down in a fresh call environment (`bundle_p`: the chunk's EnvBundle), and the plan's layout stamped on it.
+inline void seed_call_env(Environment* e, const void* bundle_p) {
+    const auto& bundle = *static_cast<const BytecodeChunk::EnvBundle*>(bundle_p);
+    const auto& plan = bundle.env_seed_plan;
+    e->stamp_layout(bundle.layout_id);
+    size_t at = 0;
+    for (const auto& se : plan) {
+        Environment::BindingSlot slot{Value(), true, true, false};
+        if (se.param_index < 0) {
+            slot.mutable_flag = (se.flags & 2) == 0;
+            slot.initialized = (se.flags & 1) == 0;
+            if (se.flags & 2) slot.const_binding = true;
+        }
+        e->seed_binding(at++, se.key, slot);
+    }
+}
 // The call environment of an inlined environment-mode callee, made the way a call makes it: the scope its function captured is the outer one, the chunk's seed plan lays down the
 // bindings (the parameters undefined: the unit stores the arguments after). 0 when anything is not as the compile found it, and the unit leaves for the interpreter.
 inline QUANTA_JIT_ABI uint64_t helper_new_call_env(uint64_t fn_bits, VM::Frame* f) noexcept {
@@ -5753,22 +7887,14 @@ inline QUANTA_JIT_ABI uint64_t helper_new_call_env(uint64_t fn_bits, VM::Frame* 
     const auto& plan = chunk.env->env_seed_plan;
     Environment* e = Environment::create(Environment::Type::Function, outer, chunk.env->env_slot_total, 4);
     if (!e->fresh_with_room(plan.size())) return 0;
-    size_t at = 0;
-    for (const auto& se : plan) {
-        Environment::BindingSlot slot{Value(), true, true, false};
-        if (se.param_index < 0) {
-            slot.mutable_flag = (se.flags & 2) == 0;
-            slot.initialized = (se.flags & 1) == 0;
-            if (se.flags & 2) slot.const_binding = true;
-        }
-        e->seed_binding(at++, se.key, slot);
-    }
+    seed_call_env(e, chunk.env.get());
     return reinterpret_cast<uint64_t>(e);
 }
 // The closure an inlined callee's CreateClosure makes: instantiate_closure reads the environment and the `this` off the context, so they are put there for the call.
 inline QUANTA_JIT_ABI uint64_t helper_new_closure(VM::Frame* f, uint64_t env_bits, uint64_t this_bits, const ClosureTemplate* tpl) noexcept {
     Context& ctx = *f->ctx;
     Environment* env = reinterpret_cast<Environment*>(env_bits);
+    if (Function* fn = Function::make_plain_closure(ctx, *tpl, env, true)) return std::bit_cast<uint64_t>(Value(fn));
     Environment* saved_lex = ctx.get_lexical_environment();
     Environment* saved_var = ctx.get_variable_environment();
     const Value saved_this = ctx.get_this_value();
@@ -5814,6 +7940,11 @@ inline QUANTA_JIT_ABI uint64_t helper_frame_op(VM::Frame* f, uint64_t op_bits, u
             } else env->create_binding_interned(keys[i], Value(), true);
         }
         return 1;
+    }
+    if (op == Op::CreateClosure) {
+        Environment* env = f->call_info ? frame_lexical_env(*f) : ctx.get_lexical_environment();
+        if (Function* fn = Function::make_plain_closure(ctx, (*chunk.closures)[idx], env, f->call_info != nullptr))
+            return std::bit_cast<uint64_t>(Value(fn));
     }
     Value r;
     try {
@@ -5933,17 +8064,15 @@ inline QUANTA_JIT_ABI uint64_t helper_store_elem(uint64_t obj_ptr, uint64_t inde
     const uint32_t count = obj->element_count();
     if (idx > count) return 0;
     if (idx == count && (!obj->is_extensible() || !obj->proto_chain_has_no_indices())) return 0;
-    return obj->store_dense_element(idx, v) ? 1 : 0;
+    if (!obj->store_dense_element(idx, v)) return 0;
+    if (config().dense_prefix && !obj->is_dense_verified() && obj->is_dense_with_trailing_holes()) obj->note_dense_prefix();
+    return 1;
 }
 // An array literal's array, as Op::CreateArray makes it.
 inline QUANTA_JIT_ABI uint64_t helper_new_array(uint64_t n, Context* ctx) noexcept {
-    auto arr = ObjectFactory::create_array_with_room(static_cast<uint32_t>(n));
-    if (n) {
-        arr->set_length(static_cast<uint32_t>(n));
-        arr->reserve_elements(static_cast<uint32_t>(n));
-    }
-    Engine::fixup_new_array_realm(arr.get(), ctx);
-    const Value r(arr.release());
+    Object* arr = ObjectFactory::new_array_literal(static_cast<uint32_t>(n));
+    Engine::fixup_new_array_realm(arr, ctx);
+    const Value r(arr);
     uint64_t bits;
     std::memcpy(&bits, &r, 8);
     return bits;
@@ -5954,7 +8083,7 @@ inline QUANTA_JIT_ABI uint64_t helper_lookup_refresh(VM::Frame* f, uint64_t byte
     const size_t idx = static_cast<size_t>(byte_off / JitLookupLayout::kSize);
     const BytecodeChunk& chunk = *f->chunk;
     if (idx >= chunk.lookup_cache.size()) return 0;
-    if (chunk.uses_lookup_cache) {
+    if (chunk.uses_lookup_cache && !chunk.dynamic_scope) {
         const auto& shared = chunk.lookup_cache.data()[idx];
         if (shared.shadow_epoch == Environment::binding_shadow_epoch() && (shared.dict_desc() || shared.obj_shape())) {
             f->lookup_cache_data[idx] = shared;
@@ -5997,9 +8126,14 @@ inline QUANTA_JIT_ABI uint64_t helper_lookup_revalidate_entry(uint64_t entry, ui
 }
 // An array literal of constants, as Op::CreateArrayConst makes it.
 inline QUANTA_JIT_ABI uint64_t helper_new_array_const(const Value* values, uint64_t count, Context* ctx) noexcept {
-    Object* arr = ObjectFactory::create_array_with_room(static_cast<uint32_t>(count)).release();
-    arr->set_length(static_cast<uint32_t>(count));
-    arr->reserve_elements(static_cast<uint32_t>(count));
+    Object* arr;
+    if (count) {
+        arr = ObjectFactory::new_array_literal(static_cast<uint32_t>(count));
+    } else {
+        arr = ObjectFactory::create_array_with_room(0).release();
+        arr->set_length(0);
+        arr->reserve_elements(0);
+    }
     arr->fill_new_array(values, static_cast<uint32_t>(count));
     Engine::fixup_new_array_realm(arr, ctx);
     const Value r(arr);
@@ -6023,7 +8157,11 @@ inline QUANTA_JIT_ABI void helper_barrier(Object* obj) noexcept { Collector::wri
 inline QUANTA_JIT_ABI uint64_t helper_dense_check(Object* obj, uint64_t for_store) noexcept {
     // `new Array(n)` before it is filled: the elements there are all real, the rest holes. A store may go into it (the unit appends at the end of the storage
     // through the runtime); a read of its length may not (the length is not the storage's).
-    if (!obj->has_only_dense_elements()) return for_store && obj->is_dense_with_trailing_holes() ? 1 : 0;
+    if (!obj->has_only_dense_elements()) {
+        if (!for_store || !obj->is_dense_with_trailing_holes()) return 0;
+        if (config().dense_prefix) obj->note_dense_prefix();       // (the unit's next test of this array passes without the call)
+        return 1;
+    }
     // The test the unit makes (the flag and the extras the elements live beside), made again.
     const uint8_t* bf = *reinterpret_cast<uint8_t* const*>(reinterpret_cast<const uint8_t*>(obj) + JitObjectLayout::butterfly());
     if (!bf) return 0;
@@ -6033,6 +8171,35 @@ inline QUANTA_JIT_ABI uint64_t helper_dense_check(Object* obj, uint64_t for_stor
     return (word & want) == want;
 }
 
+// A polymorphic read (K::LoadPoly) whose receiver has none of the shapes the unit was built for: the receiver's own data property of that name, read as the
+// interpreter's cache would read it (an ordinary object with no descriptor map, a slot its shape has for the name), so nothing runs and nothing changes. A new shape
+// on a site used to leave the unit and build it again, one shape at a time; a walker of trees with many kinds of node built the same function a dozen times.
+// kPolyMissNone when it is not that (an accessor, an inherited property, an exotic object), or when the site has served enough of them that the unit is better built
+// again with them: the unit leaves, and learns, as before.
+constexpr uint64_t kPolyMissNone = ~0ull;      // (not a value: a NaN is kept in its one canonical form)
+inline QUANTA_JIT_ABI uint64_t helper_poly_miss(Object* obj, JitCode::OptUnit::RtDesc* d) noexcept {
+    if (++d->misses > config().poly_miss_max) return kPolyMissNone;
+    if (!VM::shape_fast_path_ok(obj->get_type()) || obj->has_any_descriptor_override()) return kPolyMissNone;
+    Shape* shape = obj->get_shape();
+    if (!shape || shape->is_accessor_slot(*d->name)) return kPolyMissNone;
+    const int32_t idx = shape->find_data_slot(*d->name);
+    if (idx < 0) return kPolyMissNone;
+    const Value* slot = obj->get_shape_slot_unchecked(static_cast<uint32_t>(idx));
+    return slot ? std::bit_cast<uint64_t>(*slot) : kPolyMissNone;
+}
+
+// A store into a slot of an object somebody inherits from: a function replaced there moves the epoch the units that took it as a constant check
+// (Object::note_slot_store), and the store and its barrier are done here.
+inline QUANTA_JIT_ABI void helper_proto_slot_store(Object* obj, uint64_t bits, uint64_t index) noexcept {
+    Value v;
+    std::memcpy(&v, &bits, 8);
+    Value* slot = obj->get_shape_slot_unchecked(static_cast<uint32_t>(index));
+    if (!slot) return;
+    obj->note_slot_store(slot, v);
+    *slot = v;
+    VM::write_barrier_for(obj, v);
+}
+
 inline QUANTA_JIT_ABI void helper_barrier_value(Object* obj, uint64_t bits) noexcept {
     Value v;
     std::memcpy(&v, &bits, 8);
@@ -6040,6 +8207,10 @@ inline QUANTA_JIT_ABI void helper_barrier_value(Object* obj, uint64_t bits) noex
     // record or to shade, and the collector's own probe for the cell's block is not needed to say so.
     if (__builtin_expect(!Collector::major_in_progress() && !Heap::any_large_cell().load(std::memory_order_relaxed) && !HeapBlock::from_cell(obj)->test_mark(obj), 1)) return;
     Collector::write_barrier_value(obj, v);
+    // (Remembered now: the next store into it, until the next cycle, has nothing to do. Only then: a store of a number, or of an old object, records
+    // nothing, and the next one may be of a young object that has to be.)
+    if (!Collector::major_in_progress() && Collector::majors_open_addr()->load(std::memory_order_relaxed) == 0 && !Heap::any_large_cell().load(std::memory_order_relaxed) &&
+        HeapBlock::from_cell(obj)->test_remembered(obj)) Collector::note_barrier_seen(obj);
 }
 // The store half of an assignment to a name, through the name's cache entry (what the interpreter's fast handler does once it has checked the epoch and that the binding
 // is writable): 1 when it stored, 0 with nothing done.
@@ -6084,7 +8255,11 @@ inline QUANTA_JIT_ABI uint64_t helper_plain_load(VM::Frame* f, uint64_t obj_ptr,
 inline QUANTA_JIT_ABI void helper_barrier_env(Environment* env, uint64_t bits) noexcept {
     Value v;
     std::memcpy(&v, &bits, 8);
+    // (As helper_barrier_value: an environment nothing has marked, with no major cycle open, has nothing to record.)
+    if (__builtin_expect(!Collector::major_in_progress() && !Heap::any_large_cell().load(std::memory_order_relaxed) && !HeapBlock::from_cell(env)->test_mark(env), 1)) return;
     Collector::write_barrier_env_for(env, v);
+    if (!Collector::major_in_progress() && Collector::majors_open_addr()->load(std::memory_order_relaxed) == 0 && !Heap::any_large_cell().load(std::memory_order_relaxed) &&
+        HeapBlock::from_cell(env)->test_remembered(env)) Collector::note_barrier_seen(env);
 }
 inline QUANTA_JIT_ABI double helper_fmod(double a, double b) noexcept { return std::fmod(a, b); }
 // A load from the current environment whose predicted slot was not there: the walk by name the
@@ -6176,6 +8351,10 @@ private:
     std::vector<Loc> loc_;
     std::vector<int32_t> pos_, bstart_, bend_;
     std::vector<int32_t> order_;
+    // Stores into an object this unit made a moment ago, with nothing between that can collect (no call, no allocation, no safepoint): see compute_fresh_stores.
+    std::vector<uint8_t> fresh_store_;
+    void compute_fresh_stores();
+    bool fresh_store(int32_t id) const { return id >= 0 && static_cast<size_t>(id) < fresh_store_.size() && fresh_store_[id]; }
     int32_t nslots_ = 0;
     int32_t native_args_ = -1;     // first of the four frame slots a native call's receiver and arguments are laid out in
     uint32_t used_gpr_ = 0, used_xmm_ = 0;     // masks of registers the allocator handed out
@@ -6187,12 +8366,48 @@ private:
     int32_t frame_bytes_ = 0;
     const char* cur_kind_ = "?";
     K cur_op_ = K::Trap;
-    std::map<std::pair<int32_t, int>, Label*> guard_labels_;
+    std::map<std::tuple<int32_t, int, uint32_t>, Label*> guard_labels_;
+    uint32_t cur_origin_ = 0;          // 1 + the index in guard_origins of the node being emitted's instruction (0: none)
+    std::map<std::pair<int32_t, uint32_t>, uint32_t> origin_index_;
+public:
+    std::vector<std::pair<int32_t, uint32_t>> guard_origins;
+private:
     // Where in the code each node's instructions are (offset, the node's kind): for the census of where the instructions of a unit go (QUANTA_OPT_BIN writes it, tools/jit/hotunit.py reads it).
     std::vector<std::pair<uint32_t, const char*>> code_map_;
+public:
+    // A check of the prototype or descriptor epoch compiled to nothing (a five-byte no-op at `off`): when the epoch moves away from `expect`, the
+    // no-op becomes a jump to the check's deoptimization (jit::epoch_moved), so the code that follows never runs on a stale fact.
+    struct EpochSite { uint32_t off; Label* target; uint8_t kind; uint64_t expect; };
+    std::vector<EpochSiteOut> epoch_sites() const {
+        std::vector<EpochSiteOut> out;
+        for (const EpochSite& e : epoch_sites_) if (e.target->pos >= 0) out.push_back({e.off, static_cast<uint32_t>(e.target->pos), e.kind, e.expect});
+        return out;
+    }
+    // A type check left to the memory access that follows it (implicit_obj): the access at `off` faults on a value of another type, and the fault handler
+    // (jit::fault_sites) sends it to the check's deoptimization.
+    std::vector<FaultSiteOut> fault_sites() const {
+        std::vector<FaultSiteOut> out;
+        for (const auto& [off, l] : fault_sites_) if (l->pos >= 0) out.push_back({off, static_cast<uint32_t>(l->pos)});
+        return out;
+    }
+private:
+    std::vector<EpochSite> epoch_sites_;
+    size_t last_nop_end_ = SIZE_MAX;         // the last patched no-op's end, the binds then, its place and deoptimization (a next one right after shares it)
+    uint32_t last_nop_binds_ = 0, last_nop_off_ = 0;
+    Label* last_nop_label_ = nullptr;
+    int32_t last_nop_evar_ = 0;
+    std::vector<std::pair<uint32_t, Label*>> fault_sites_;
+    std::vector<uint8_t> fault_ok_;          // per node: a CheckObj whose next code is a CheckShape of its result (see compute_fault_pairs)
+    std::vector<uint8_t> proto_by_shape_;    // per node: 1 a CheckShape that also tests the prototype flag, for the slot stores after it; 2 such a store
+    void compute_proto_by_shape();
+    std::vector<uint8_t> desc_by_proto_;     // per node: 1 a CheckShape whose descriptor test the CheckProto right after it makes, 2 that CheckProto
+    int32_t fault_obj_ = -1;                 // the CheckObj whose check the next CheckShape's access makes
+    Label* fault_label_ = nullptr;
+    void compute_fault_pairs();
     void mark(const char* kind) { code_map_.push_back({static_cast<uint32_t>(a_.size()), kind}); }
 public:
     const std::vector<std::pair<uint32_t, const char*>>& code_map() const { return code_map_; }
+    std::vector<std::pair<uint32_t, int32_t>> code_fmap_;     // (QUANTA_OPT_BIN: where each block starts, and the function it is of)
 private:
     const NativeInfo* native_ = nullptr;
     Label* native_restore_ = nullptr;   // (a native unit that returns a value leaves through here, in rax)
@@ -6202,6 +8417,24 @@ private:
     void emit_native_entry();
     void emit_native_tail(Label& restore);
     std::vector<int32_t> fused_cmp_;       // per block: the integer comparison its branch is made of (emitted by the branch, not as a value), or -1
+    // An IsFn of a method read from a prototype by receiver shape, when every shape's method is a known function (LoadProtoPoly kinds 1 and 3, or absent): the
+    // boxed functions among them that pass the test. Comparing the read value against those words is the test (the read gives nothing else, or leaves).
+    bool isfn_consts(const Node& n, std::vector<uint64_t>& bits) const {
+        if (!config().isfn_consts || n.a < 0 || g_.n[n.a].op != K::LoadProtoPoly) return false;
+        const Graph::ProtoPoly& p = g_.proto_polys[g_.n[n.a].aux];
+        bits.clear();
+        for (uint8_t k = 0; k < p.n; k++) {
+            if (p.kind[k] == 2) continue;
+            if (p.kind[k] != 1 && p.kind[k] != 3) return false;
+            const Value v = std::bit_cast<Value>(p.value[k]);
+            if (!v.is_function()) continue;
+            const Function* f = v.as_function();
+            const bool pass = n.aux == 1 ? reinterpret_cast<uint64_t>(f) == n.imm : reinterpret_cast<uint64_t>(f->get_executable().get()) == n.imm;
+            if (pass && std::find(bits.begin(), bits.end(), p.value[k]) == bits.end()) bits.push_back(p.value[k]);
+        }
+        return true;
+    }
+    std::vector<int32_t> fused_not_;       // per block: the NotBool between that comparison and the branch (the branch goes the other way; emitted by nothing), or -1
     void compute_fusion();
 
     bool fail(const char* w) { if (!why_) why_ = w; return false; }
@@ -6228,7 +8461,20 @@ private:
     Xmm use_x(int32_t id, Xmm scratch);
     Reg def_g(int32_t id, Reg scratch) { const Loc& l = loc_[id]; return l.kind == kGpr ? static_cast<Reg>(l.reg) : scratch; }
     Xmm def_x(int32_t id, Xmm scratch) { const Loc& l = loc_[id]; return l.kind == kXmm ? static_cast<Xmm>(l.reg) : scratch; }
-    void commit_g(int32_t id, Reg r) { const Loc& l = loc_[id]; if (l.kind == kStack) a_.mov_store(slot_mem(l), r); }
+    void commit_g(int32_t id, Reg r) {
+        const Loc& l = loc_[id];
+        if (l.kind != kStack) return;
+        a_.mov_store(slot_mem(l), r);
+        // (The value is still in r: a use right after, with nothing emitted or bound between, takes it from there and not from the stack.)
+        spill_cache_id_ = id;
+        spill_cache_reg_ = r;
+        spill_cache_pos_ = a_.size();
+        spill_cache_binds_ = a_.binds;
+    }
+    int32_t spill_cache_id_ = -1;
+    Reg spill_cache_reg_ = RAX;
+    size_t spill_cache_pos_ = 0;
+    uint32_t spill_cache_binds_ = 0;
     void commit_x(int32_t id, Xmm x) { const Loc& l = loc_[id]; if (l.kind == kStack) a_.movsd_store(slot_mem(l), x); }
 
     // ---- what the ranges (Builder::compute_ranges) let a check leave out ----
@@ -6244,8 +8490,363 @@ private:
     bool both_non_negative(const Node& n) const { return g_.n[n.a].rlo >= 0 && g_.n[n.b].rlo >= 0; }
 
     // ---- emission ----
+    // `r` against the word `w`: an immediate when it fits a sign-extended 32 bits (a shape from the low region, an epoch), else through `scratch`.
+    void cmp_word(Reg r, uint64_t w, Reg scratch) {
+        if (w <= 0x7FFFFFFFull) a_.cmp_imm(r, static_cast<int32_t>(w));
+        else { a_.mov_imm64(scratch, w); a_.cmp(r, scratch); }
+    }
     Label& deopt_label(int32_t state);
     void stress_guard(int32_t state);
+    // A cell of the lane `ja` names, taken from its allocation buffer (Heap::Lab): the buffer's top moved past it, when that stays within its limit. The block and the
+    // budget learn of it when the buffer is closed. Anything else (the buffer used up, or none open) goes to `slow`. RAX: the cell. Uses RCX and RDX.
+    void emit_alloc_cell(size_t size, const Heap::JitAlloc& ja, Label& slow, size_t acct = 0) {
+        (void)size;
+        (void)acct;
+        auto D = [](size_t v) { return static_cast<int32_t>(v); };
+        a_.mov_imm64(RDX, reinterpret_cast<uint64_t>(ja.active));
+        a_.mov_load(RDX, mem(RDX, 0));
+        a_.test(RDX, RDX);
+        a_.jcc(CC_E, slow);
+        a_.mov_load(RAX, mem(RDX, D(ja.lab_offset + Heap::jit_lab_top_offset())));
+        a_.lea(RCX, mem(RAX, D(ja.cell_size)));
+        a_.cmp_load(RCX, mem(RDX, D(ja.lab_offset + Heap::jit_lab_limit_offset())));
+        a_.jcc(CC_A, slow);
+        a_.mov_store(mem(RDX, D(ja.lab_offset + Heap::jit_lab_top_offset())), RCX);
+#ifndef QUANTA_JIT_ARCH_A64
+        // The cells after this one are the next ones handed out: their lines are asked for now, so the stores that fill them do not wait on memory.
+        if (config().alloc_prefetch) a_.prefetcht0(mem(RAX, 256));
+#endif
+    }
+#ifndef QUANTA_JIT_ARCH_A64
+    // Whether the processor has AVX and the system saves its registers (CPUID leaf 1: AVX and OSXSAVE; XCR0: the SSE and AVX state). Asked with CPUID itself:
+    // __builtin_cpu_supports needs the compiler's runtime library, which a Windows link with lld-link does not bring (__cpu_model).
+    static bool cpu_has_avx() {
+#if defined(_MSC_VER) && !defined(__clang__)
+        return false;       // (no GNU inline assembly: the copy is made 8 bytes at a time)
+#else
+        unsigned a = 1, b = 0, c = 0, d = 0;
+        __asm__ volatile("cpuid" : "+a"(a), "=b"(b), "+c"(c), "=d"(d));
+        if (!(c & (1u << 27)) || !(c & (1u << 28))) return false;
+        unsigned lo = 0, hi = 0;
+        __asm__ volatile("xgetbv" : "=a"(lo), "=d"(hi) : "c"(0));
+        (void)hi;
+        return (lo & 6) == 6;
+#endif
+    }
+#endif
+    // `words` words from the address in R11 to the cell in RAX. Uses RCX and RDX (XMM15 on x86-64).
+    void emit_copy_words(size_t words) {
+        auto D = [](size_t v) { return static_cast<int32_t>(v); };
+        size_t i = 0;
+#ifndef QUANTA_JIT_ARCH_A64
+        // A large image (an environment's is hundreds of bytes) 32 bytes at a time, where the machine has AVX.
+        static const bool avx = [] { const char* e = std::getenv("QUANTA_OPT_AVX_COPY"); return (!e || e[0] != '0') && cpu_has_avx(); }();
+        if (avx && words >= 12) {
+            for (; i + 4 <= words; i += 4) {
+                a_.vmovdqu_load(XMM15, mem(R11, D(i * 8)));
+                a_.vmovdqu_store(mem(RAX, D(i * 8)), XMM15);
+            }
+            a_.vzeroupper();
+        }
+#endif
+        for (; i + 2 <= words; i += 2) {
+#ifdef QUANTA_JIT_ARCH_A64
+            a_.load_pair(RCX, RDX, mem(R11, D(i * 8)));
+            a_.store_pair(mem(RAX, D(i * 8)), RCX, RDX);
+#else
+            a_.movups_load(XMM15, mem(R11, D(i * 8)));
+            a_.movups_store(mem(RAX, D(i * 8)), XMM15);
+#endif
+        }
+        if (i < words) {
+            a_.mov_load(RCX, mem(R11, D(i * 8)));
+            a_.mov_store(mem(RAX, D(i * 8)), RCX);
+        }
+    }
+    // An array literal's array made in place: the image ObjectFactory::new_array_literal took of the first one with `n` elements, copied into a cell from the
+    // lane's active block (emit_alloc_cell), when that image is there, its prototype is the running realm's array prototype and one engine runs. Anything else
+    // goes to `slow` (the helper) before anything is written. RAX holds the boxed array at the end; false when nothing was emitted.
+    bool emit_inline_array(uint32_t n, Label& slow) {
+        using AI = ObjectFactory::ArrayLiteralImage;
+        static const bool off = std::getenv("QUANTA_NO_INLINE_ALLOC") != nullptr;
+        if (off || n > ObjectFactory::kInlineArrayMax) return false;
+        const uint32_t cap = n ? n : 4;
+        const size_t size = sizeof(Object) + Object::inline_array_bytes(cap);
+        if (size % 8 != 0) return false;
+        const size_t words = size / 8;
+        Heap::JitAlloc ja;
+        if (!Heap::jit_pure_alloc(size, CellKind::Object, ja, &g_.tv.alloc)) return false;
+        auto D = [](size_t v) { return static_cast<int32_t>(v); };
+        const AI* im = &ObjectFactory::g_array_literal_images[n];
+        a_.mov_imm64(R11, reinterpret_cast<uint64_t>(im));
+        a_.cmp_mem_imm(mem(R11, D(offsetof(AI, words))), D(words));
+        a_.jcc(CC_NE, slow);
+        a_.mov_imm64(RAX, reinterpret_cast<uint64_t>(g_.tv.realm));
+        a_.mov_load(RAX, mem(RAX, 0));
+        a_.test(RAX, RAX);
+        a_.jcc(CC_E, slow);
+        a_.mov_load(RAX, mem(RAX, D(offsetof(Realm, array_proto))));
+        a_.cmp_load(RAX, mem(R11, D(offsetof(AI, proto))));
+        a_.jcc(CC_NE, slow);
+        a_.mov_imm64(RAX, reinterpret_cast<uint64_t>(g_.tv.live_engines));
+        a_.cmp_mem_imm(mem(RAX, 0), 1);
+        a_.jcc(CC_A, slow);
+        emit_alloc_cell(size, ja, slow);
+        a_.mov_imm64(R11, reinterpret_cast<uint64_t>(&im->image[0]));
+        emit_copy_words(words);
+        a_.lea(RCX, mem(RAX, D(sizeof(Object) + (cap + (sizeof(ButterflyCore) + sizeof(ButterflyExtras)) / sizeof(Value)) * sizeof(Value))));
+        a_.mov_store(mem(RAX, D(JitObjectLayout::butterfly())), RCX);
+        a_.mov_imm64(RCX, static_cast<uint64_t>(kTopObject) << 48);
+        a_.or_(RAX, RCX);
+        return true;
+    }
+    // `new F` made in place: the copy helper_new_object makes of the object the site's first `new` finished (its header, core and slots), when the site has one, F's
+    // `prototype` is still the one it was made with and one engine runs; the function is the word on top of the stack. Every check comes before anything is written, and
+    // each one goes to `slow` (the helper). RAX holds the boxed object at the end; false when nothing was emitted.
+    bool emit_inline_new(uint64_t desc, Label& slow) {
+        using ND = JitCode::OptUnit::NewDesc;
+        static const bool off = std::getenv("QUANTA_NO_INLINE_ALLOC") != nullptr;
+        const auto* d = reinterpret_cast<const ND*>(desc);
+        if (off || !config().inline_new || !d || (d->plain && !config().inline_new_plain)) return false;
+        // (the template's size, or before the first `new` made it, the one the unit expects)
+        const size_t size = d->tmpl_bytes ? d->tmpl_bytes : d->guess_bytes, words = size / 8;
+        if (size == 0 || (size & 7) || size > sizeof(d->tmpl) || size < sizeof(Object) + sizeof(ButterflyCore)) return false;
+        if (d->tmpl_bytes && (d->proto_bits >> 48) != kTopObject) return false;
+        Heap::JitAlloc ja;
+        if (!Heap::jit_pure_alloc(size, CellKind::Object, ja, &g_.tv.alloc)) return false;
+        auto D = [](size_t v) { return static_cast<int32_t>(v); };
+        a_.mov_load(R11, mem(RSP, 0));
+        a_.mov_imm64(RCX, 0x0000FFFFFFFFFFFFull);
+        a_.and_(R11, RCX);
+        a_.mov_load(RAX, mem(R11, D(JitObjectLayout::function_prototype())));
+        a_.test(RAX, RAX);
+        a_.jcc(CC_E, slow);
+        a_.mov_imm64(RCX, static_cast<uint64_t>(kTopObject) << 48);
+        a_.or_(RAX, RCX);
+        a_.mov_imm64(RDX, desc);
+        a_.cmp_load(RAX, mem(RDX, D(offsetof(ND, proto_bits))));
+        a_.jcc(CC_NE, slow);
+        a_.cmp32_mem_imm(mem(RDX, D(offsetof(ND, tmpl_bytes))), D(size));
+        a_.jcc(CC_NE, slow);
+        if (d->plain) {
+            // A constructor of no plan: the template is the bare object made while the constructor's slot hint was the one the desc keeps (helper_new_object's test).
+            a_.mov_load(RCX, mem(R11, D(JitObjectLayout::function_executable())));
+            a_.test(RCX, RCX);
+            a_.jcc(CC_E, slow);
+            a_.mov_load32(RCX, mem(RCX, D(offsetof(FunctionExecutable, construct_slot_hint))));
+            a_.cmp32_load(RCX, mem(RDX, D(offsetof(ND, hint))));
+            a_.jcc(CC_NE, slow);
+        } else {
+            a_.cmp8_mem_imm(mem(RDX, D(offsetof(ND, plain))), 0);
+            a_.jcc(CC_NE, slow);
+        }
+        a_.mov_imm64(RAX, reinterpret_cast<uint64_t>(g_.tv.live_engines));
+        a_.cmp_mem_imm(mem(RAX, 0), 1);
+        a_.jcc(CC_A, slow);
+        emit_alloc_cell(size, ja, slow);
+        a_.mov_imm64(R11, desc + offsetof(ND, tmpl));
+        emit_copy_words(words);
+        a_.lea(RCX, mem(RAX, D(sizeof(Object) + sizeof(ButterflyCore))));
+        a_.mov_store(mem(RAX, D(JitObjectLayout::butterfly())), RCX);
+        a_.mov_imm64(RCX, static_cast<uint64_t>(kTopObject) << 48);
+        a_.or_(RAX, RCX);
+        return true;
+    }
+    // The call environment of an inlined callee made in place (helper_new_call_env's work): its tests, then a cell from the environment lane, the chunk's
+    // image of a fresh seeded one copied in, the outer one patched in and told it has another inner one. The function is at [RSP+kPushBytes] (pushed first), [RSP] is a slot
+    // of the caller's to use; every test that can fail comes before anything is written and goes to `slow` (the helper). RAX holds the environment.
+    bool emit_inline_env(uint64_t chunk_bits, uint64_t image, size_t words, Label& slow, const void* known_exe = nullptr) {
+        static const bool off = std::getenv("QUANTA_NO_INLINE_ALLOC") != nullptr;
+        const size_t size = words * 8;
+        if (off || !config().inline_env || !chunk_bits || !image || words == 0 || words > 128) return false;
+        Heap::JitAlloc ja;
+        if (!Heap::jit_pure_alloc(size, CellKind::Environment, ja, &g_.tv.alloc)) return false;
+        static const auto cfi = [] { size_t b; uint8_t m; Context::jit_class_field_init_bit(b, m); return std::pair<size_t, uint8_t>(b, m); }();
+        if (cfi.second == 0) return false;
+        auto D = [](size_t v) { return static_cast<int32_t>(v); };
+        Label checked;
+        // The function, and that it still runs this chunk (known where a guard on its code dominates: the executable's chunk is set once).
+        a_.mov_load(R11, mem(RSP, static_cast<int32_t>(kPushBytes)));
+        if (known_exe) {
+            a_.shl_imm(R11, 16);
+            a_.shr_imm(R11, 16);
+            a_.mov_imm64(RDX, reinterpret_cast<uint64_t>(known_exe));
+        } else {
+            a_.mov(RAX, R11);
+            a_.shr_imm(RAX, 48);
+            a_.cmp32_imm(RAX, static_cast<int32_t>(kTopFunction));
+            a_.jcc(CC_NE, slow);
+            a_.mov_imm64(RCX, 0x0000FFFFFFFFFFFFull);
+            a_.and_(R11, RCX);
+            a_.mov_load(RDX, mem(R11, D(JitObjectLayout::function_executable())));
+            a_.test(RDX, RDX);
+            a_.jcc(CC_E, slow);
+            a_.mov_load(RAX, mem(RDX, D(offsetof(FunctionExecutable, bytecode_chunk))));
+            a_.mov_imm64(RCX, chunk_bits);
+            a_.cmp(RAX, RCX);
+            a_.jcc(CC_NE, slow);
+        }
+        // The scope it captured is the outer one.
+        a_.mov_load(R11, mem(R11, D(JitObjectLayout::function_closure_environment())));
+        a_.test(R11, R11);
+        a_.jcc(CC_E, slow);
+        // A function with closures in it: no new.target, no class-field initializer on the context, and the outer scope already marked escaped (mark_escaped).
+        a_.cmp8_mem_imm(mem(RDX, D(offsetof(FunctionExecutable, fast_no_closures))), 0);
+        a_.jcc(CC_NE, checked);
+        a_.mov_load(RAX, mem(RBX, D(offsetof(VM::Frame, ctx))));
+        a_.test8_mem_imm(mem(RAX, D(cfi.first)), cfi.second);
+        a_.jcc(CC_NE, slow);
+        a_.mov_load(RAX, mem(RAX, D(Context::jit_call_offset())));
+        a_.mov_load(RAX, mem(RAX, D(offsetof(CallState, new_target))));
+        a_.mov_imm64(RCX, std::bit_cast<uint64_t>(Value()));
+        a_.cmp(RAX, RCX);
+        a_.jcc(CC_NE, slow);
+        a_.cmp8_mem_imm(mem(R11, D(Environment::jit_escaped_offset())), 0);
+        a_.jcc(CC_E, slow);
+        a_.cmp8_mem_imm(mem(R11, D(Environment::jit_referenced_offset())), 0);
+        a_.jcc(CC_E, slow);
+        a_.bind(checked);
+        a_.mov_store(mem(RSP, 0), R11);
+        a_.mov_imm64(RAX, reinterpret_cast<uint64_t>(g_.tv.live_engines));
+        a_.cmp_mem_imm(mem(RAX, 0), 1);
+        a_.jcc(CC_A, slow);
+        emit_alloc_cell(size, ja, slow, (size + 3) / 4);
+        a_.mov_imm64(R11, image);
+        emit_copy_words(words);
+        a_.mov_load(R11, mem(RSP, 0));
+        a_.mov_store(mem(RAX, D(Environment::jit_outer_offset())), R11);
+        if (size > sizeof(Environment)) {
+            a_.lea(RCX, mem(RAX, D(sizeof(Environment))));
+            a_.mov_store(mem(RAX, D(Environment::jit_ext_offset())), RCX);
+        }
+        // outer->add_inner(): a count that stops at 255.
+        Label sat;
+        a_.movzx8_load(RCX, mem(R11, D(Environment::jit_inner_count_offset())));
+        a_.cmp32_imm(RCX, 255);
+        a_.jcc(CC_E, sat);
+        a_.add32_imm(RCX, 1);
+        a_.mov_store8(mem(R11, D(Environment::jit_inner_count_offset())), RCX);
+        a_.bind(sat);
+        // The new scope is young: the barrier filter's table is told so now (what the filter itself would put there at the first store into it, after
+        // working out from the mark bits that the scope is unmarked), so the stores made into it from other units find it at the filter's first test.
+        // Not while a major cycle is open: nothing goes into the table then. A minor collection empties the table, and a survivor is marked.
+        if (config().env_seen) {
+            Label& open = new_label();
+            a_.mov_imm64(R11, reinterpret_cast<uint64_t>(Collector::majors_open_addr()));
+            a_.cmp32_mem_imm(mem(R11), 0);
+            a_.jcc(CC_NE, open);
+            a_.mov(RCX, RAX);
+            a_.shr_imm(RCX, 4);
+            a_.and_imm(RCX, static_cast<int32_t>(Collector::kBarrierSeen - 1));
+            a_.mov_imm64(R11, reinterpret_cast<uint64_t>(Collector::barrier_seen_addr()));
+            a_.mov_store(mem_idx(R11, RCX, 8, 0), RAX);
+            a_.bind(open);
+        }
+        return true;
+    }
+    // A closure made in place (V8's inline FastNewClosure): what Function::make_plain_closure makes, copied from the template's image of the first one it made
+    // (ClosureTemplate::jit_image) with the captured scope written in, the strictness of the code that makes it, a reference taken on the executable, and the scope
+    // marked as the plain path marks it. Every test make_plain_closure makes is made first, each going to `slow` (the helper), and so is any the marking would
+    // have to walk further than one scope for. The scope is at [RSP + kPushBytes]. RAX holds the boxed function at the end; false when nothing was emitted.
+    bool emit_inline_closure(const Node& n, Label& slow) {
+        static const bool off = std::getenv("QUANTA_NO_INLINE_ALLOC") != nullptr;
+        const auto* img = reinterpret_cast<const uint64_t*>(n.imm2);
+        const auto* tpl = reinterpret_cast<const ClosureTemplate*>(n.imm);
+        if (off || !img || !tpl || !config().inline_closure) return false;
+        Heap::JitAlloc ja;
+        if (!Heap::jit_impure_alloc(sizeof(Function), CellKind::Object, ja, &g_.tv.alloc) || ja.cell_size < sizeof(Function)) return false;
+        static const auto bits = [] {
+            struct B { size_t sb, eb, pb; uint8_t sm, em, pm; } b{};
+            Function::jit_closure_bits(b.sb, b.sm, b.eb, b.em);
+            Context::jit_param_eval_bit(b.pb, b.pm);
+            return b;
+        }();
+        if (bits.sm == 0 || bits.pm == 0) return false;
+        auto D = [](size_t v) { return static_cast<int32_t>(v); };
+        const uint64_t exe = img[JitObjectLayout::function_executable() / 8];
+        if (!exe || exe != reinterpret_cast<uint64_t>(tpl->executable.get())) return false;
+        // No class has given out private names yet (make_plain_closure's any_private_brands_), and a function expression is not made in a parameter's default.
+        a_.mov_imm64(R11, reinterpret_cast<uint64_t>(Function::jit_private_brands_addr()));
+        a_.cmp8_mem_imm(mem(R11), 0);
+        a_.jcc(CC_NE, slow);
+        if (tpl->form == ClosureTemplate::Form::FunctionExpr) {
+            a_.mov_load(RAX, mem(RBX, D(offsetof(VM::Frame, ctx))));
+            a_.test8_mem_imm(mem(RAX, D(bits.pb)), bits.pm);
+            a_.jcc(CC_NE, slow);
+        }
+        // The realm the image was taken in (its prototype and its context are in it), with one engine.
+        a_.mov_imm64(RAX, reinterpret_cast<uint64_t>(g_.tv.realm));
+        a_.mov_load(RAX, mem(RAX, 0));
+        a_.mov_imm64(RCX, img[Function::kClosureImageWords - 1]);
+        a_.cmp(RAX, RCX);
+        a_.jcc(CC_NE, slow);
+        a_.mov_imm64(RAX, reinterpret_cast<uint64_t>(g_.tv.live_engines));
+        a_.cmp_mem_imm(mem(RAX, 0), 1);
+        a_.jcc(CC_A, slow);
+        // The executable as the plain path leaves it: the template's scope chain, no self binding, the template's length (each written there by the first closure).
+        a_.mov_imm64(RDX, exe);
+        a_.mov_imm64(RCX, reinterpret_cast<uint64_t>(tpl->outer_scope_chain.get()));
+        static_assert(sizeof(std::shared_ptr<const ClosureScopeChain>) == 2 * sizeof(void*), "a shared pointer is the pointer, then its count");
+        a_.cmp_load(RCX, mem(RDX, D(offsetof(FunctionExecutable, outer_scope_chain))));
+        a_.jcc(CC_NE, slow);
+        a_.cmp8_mem_imm(mem(RDX, D(offsetof(FunctionExecutable, needs_self_binding))), 0);
+        a_.jcc(CC_NE, slow);
+        a_.cmp32_mem_imm(mem(RDX, D(offsetof(FunctionExecutable, declared_length))), static_cast<int32_t>(tpl->declared_length));
+        a_.jcc(CC_NE, slow);
+        // The scope: there, and marked (referenced, and escaped when the closure needs it) or one step from a scope that is.
+        a_.mov_load(R11, mem(RSP, D(kPushBytes)));
+        a_.test(R11, R11);
+        a_.jcc(CC_E, slow);
+        auto marked_or_next = [&](size_t flag_off) {
+            Label& ok = new_label();
+            a_.cmp8_mem_imm(mem(R11, D(flag_off)), 0);
+            a_.jcc(CC_NE, ok);
+            a_.mov_load(RAX, mem(R11, D(Environment::jit_outer_offset())));
+            a_.test(RAX, RAX);
+            a_.jcc(CC_E, ok);
+            a_.cmp8_mem_imm(mem(RAX, D(flag_off)), 0);
+            a_.jcc(CC_E, slow);
+            a_.bind(ok);
+        };
+        marked_or_next(Environment::jit_referenced_offset());
+        if (tpl->needs_outer_env) marked_or_next(Environment::jit_escaped_offset());
+        emit_alloc_cell(sizeof(Function), ja, slow);
+        a_.mov_imm64(R11, reinterpret_cast<uint64_t>(img));
+        emit_copy_words(sizeof(Function) / 8);
+        a_.mov_load(R11, mem(RSP, D(kPushBytes)));
+        a_.mov_store(mem(RAX, D(JitObjectLayout::function_closure_environment())), R11);
+        if (n.aux) {
+            // (The name SetFunctionNameIfUnnamed gives it, which its executable already holds: see the builder.)
+            a_.movzx8_load(RCX, mem(RAX, D(bits.eb)));
+            a_.and32_imm(RCX, static_cast<int32_t>(static_cast<uint8_t>(~bits.em)));
+            a_.mov_store8(mem(RAX, D(bits.eb)), RCX);
+        }
+        if (tpl->body_is_strict) {
+            a_.movzx8_load(RCX, mem(RAX, D(bits.sb)));
+            a_.or32_imm(RCX, bits.sm);
+            a_.mov_store8(mem(RAX, D(bits.sb)), RCX);
+        } else {
+            Label& lax = new_label();
+            a_.mov_load(RCX, mem(RBX, D(offsetof(VM::Frame, ctx))));
+            a_.mov_load(RCX, mem(RCX, D(Context::jit_call_offset())));
+            a_.cmp8_mem_imm(mem(RCX, D(offsetof(CallState, strict))), 0);
+            a_.jcc(CC_E, lax);
+            a_.movzx8_load(RCX, mem(RAX, D(bits.sb)));
+            a_.or32_imm(RCX, bits.sm);
+            a_.mov_store8(mem(RAX, D(bits.sb)), RCX);
+            a_.bind(lax);
+        }
+        // The function's reference on its executable (ExecutableRef's copy), which its destructor gives back.
+        a_.mov_imm64(RCX, exe);
+        a_.mov_load32(RDX, mem(RCX, D(FunctionExecutable::jit_ref_count_offset())));
+        a_.add32_imm(RDX, 1);
+        a_.mov_store32(mem(RCX, D(FunctionExecutable::jit_ref_count_offset())), RDX);
+        a_.mov_store8_imm(mem(R11, D(Environment::jit_referenced_offset())), 1);
+        if (tpl->needs_outer_env) a_.mov_store8_imm(mem(R11, D(Environment::jit_escaped_offset())), 1);
+        a_.mov_imm64(RCX, 0x7FF9000000000000ull);
+        a_.or_(RAX, RCX);
+        return true;
+    }
     // An object literal made in place (V8's inline allocation): the template's checks helper_new_literal makes, then a slot from the lane's active block the way
     // HeapBlock::try_allocate picks one, the bytes accounted the way allocate_in_lane does, and the template's image copied in. Every check that can fail comes before
     // anything is written, and each one goes to `slow` (the helper). RAX holds the boxed object at the end; false when nothing was emitted.
@@ -6258,7 +8859,7 @@ private:
         if (words * 8 < sizeof(Object) + sizeof(ButterflyCore) || words > 64) return false;
         const size_t size = words * 8;
         Heap::JitAlloc ja;
-        if (!Heap::jit_pure_alloc(size, CellKind::Object, ja)) return false;
+        if (!Heap::jit_pure_alloc(size, CellKind::Object, ja, &g_.tv.alloc)) return false;
         static_assert(sizeof(std::vector<uint64_t>) == 3 * sizeof(void*), "the image vector is begin, end, capacity");
         const int32_t img = static_cast<int32_t>(offsetof(LT, image));
         auto D = [](size_t v) { return static_cast<int32_t>(v); };
@@ -6278,100 +8879,21 @@ private:
         a_.sub(RAX, RCX);
         a_.cmp_imm(RAX, D(size));
         a_.jcc(CC_NE, slow);
-        a_.mov_imm64(RAX, reinterpret_cast<uint64_t>(&g_current_realm));
+        a_.mov_imm64(RAX, reinterpret_cast<uint64_t>(g_.tv.realm));
         a_.mov_load(RAX, mem(RAX, 0));
         a_.test(RAX, RAX);
         a_.jcc(CC_E, slow);
         a_.mov_load(RAX, mem(RAX, D(offsetof(Realm, object_proto))));
         a_.cmp_load(RAX, mem(R11, D(offsetof(LT, image_proto))));
         a_.jcc(CC_NE, slow);
-        a_.mov_imm64(RAX, reinterpret_cast<uint64_t>(&Engine::live_engines_));
+        a_.mov_imm64(RAX, reinterpret_cast<uint64_t>(g_.tv.live_engines));
         a_.cmp_mem_imm(mem(RAX, 0), 1);
         a_.jcc(CC_A, slow);
-        // A collection is due: the helper asks for it.
-        a_.mov_imm64(RAX, reinterpret_cast<uint64_t>(ja.bytes_since_gc));
-        a_.mov_load(RAX, mem(RAX, 0));
-        a_.add_imm(RAX, D(size));
-        a_.mov_imm64(RCX, reinterpret_cast<uint64_t>(ja.gc_budget));
-        a_.cmp_load(RAX, mem(RCX, 0));
-        a_.jcc(CC_AE, slow);
-        // The lane's active block.
-        a_.mov_imm64(RDX, reinterpret_cast<uint64_t>(ja.active));
-        a_.mov_load(RDX, mem(RDX, 0));
-        a_.test(RDX, RDX);
-        a_.jcc(CC_E, slow);
-        a_.mov_load(RDX, mem(RDX, D(ja.active_block_offset)));
-        a_.test(RDX, RDX);
-        a_.jcc(CC_E, slow);
-        const int32_t alloc_w = D(HeapBlock::jit_alloc_word_offset());
-        static_assert(HeapBlock::jit_bits_stride() == 16, "a bitmap word pair is 16 bytes");
-        Label bump, scan, found, take;
-        a_.cmp32_mem_imm(mem(RDX, D(HeapBlock::jit_free_count_offset())), 0);
-        a_.jcc(CC_E, bump);
-        a_.cmp8_mem_imm(mem(RDX, D(HeapBlock::jit_no_reuse_offset())), 0);
-        a_.jcc(CC_NE, bump);
-        // A freed slot: the first word from scan_word with a clear bit (free_count says there is one below the bump cursor).
-        a_.mov_load32(RAX, mem(RDX, D(HeapBlock::jit_scan_word_offset())));
-        a_.bind(scan);
-        a_.mov(RCX, RAX);
-        a_.shl_imm(RCX, 4);
-        a_.mov_load(R11, mem_idx(RDX, RCX, 1, alloc_w));
-        a_.cmp_imm(R11, -1);
-        a_.jcc(CC_NE, found);
-        a_.add32_imm(RAX, 1);
-        a_.jmp(scan);
-        a_.bind(found);
-        a_.mov_store32(mem(RDX, D(HeapBlock::jit_scan_word_offset())), RAX);
-        a_.sub32_mem_imm(mem(RDX, D(HeapBlock::jit_free_count_offset())), 1);
-        a_.not64(R11);
-        a_.bsf(R11, R11);
-        a_.shl32_imm(RAX, 6);
-        a_.add32(RAX, R11);
-        a_.jmp(take);
-        // A slot at the bump cursor.
-        a_.bind(bump);
-        a_.mov_load32(RAX, mem(RDX, D(HeapBlock::jit_bump_cursor_offset())));
-        a_.cmp32_load(RAX, mem(RDX, D(HeapBlock::jit_capacity_offset())));
-        a_.jcc(CC_AE, slow);
-        a_.lea(RCX, mem(RAX, 1));
-        a_.mov_store32(mem(RDX, D(HeapBlock::jit_bump_cursor_offset())), RCX);
-        a_.mov(RCX, RAX);
-        a_.shr_imm(RCX, 6);
-        a_.shl_imm(RCX, 4);
-        a_.mov(R11, RAX);
-        a_.and_imm(R11, 63);
-        // RAX: the slot, RCX: its bitmap word pair's offset, R11: its bit there.
-        a_.bind(take);
-        a_.bts_store(mem_idx(RDX, RCX, 1, alloc_w), R11);
-        a_.mov_load32(RCX, mem(RDX, D(HeapBlock::jit_cell_size_offset())));
-        a_.imul32(RAX, RCX);
-        a_.lea(RAX, mem_idx(RDX, RAX, 1, D(HeapBlock::kHeaderSize)));
-        // Accounted as allocate_in_lane does (the budget test above said no collection is due).
-        a_.mov_imm64(RCX, reinterpret_cast<uint64_t>(ja.bytes_since_gc));
-        a_.mov_load(R11, mem(RCX, 0));
-        a_.add_imm(R11, D(size));
-        a_.mov_store(mem(RCX, 0), R11);
-        a_.mov_imm64(RCX, reinterpret_cast<uint64_t>(ja.bytes_since_major));
-        a_.mov_load(R11, mem(RCX, 0));
-        a_.add_imm(R11, D(size));
-        a_.mov_store(mem(RCX, 0), R11);
+        emit_alloc_cell(size, ja, slow);
         // The image, and the butterfly pointer the cell's own (adopt_copied_inline_butterfly).
         a_.mov_imm64(R11, tmpl);
         a_.mov_load(R11, mem(R11, img));
-        size_t i = 0;
-        for (; i + 2 <= words; i += 2) {
-#ifdef QUANTA_JIT_ARCH_A64
-            a_.load_pair(RCX, RDX, mem(R11, D(i * 8)));
-            a_.store_pair(mem(RAX, D(i * 8)), RCX, RDX);
-#else
-            a_.movups_load(XMM15, mem(R11, D(i * 8)));
-            a_.movups_store(mem(RAX, D(i * 8)), XMM15);
-#endif
-        }
-        if (i < words) {
-            a_.mov_load(RCX, mem(R11, D(i * 8)));
-            a_.mov_store(mem(RAX, D(i * 8)), RCX);
-        }
+        emit_copy_words(words);
         a_.lea(RCX, mem(RAX, D(sizeof(Object) + sizeof(ButterflyCore))));
         a_.mov_store(mem(RAX, D(JitObjectLayout::butterfly())), RCX);
         a_.mov_imm64(RCX, static_cast<uint64_t>(kTopObject) << 48);
@@ -6383,8 +8905,19 @@ private:
     void emit_phi_moves(int32_t from, int32_t to);
     void emit_box_inline(Reg d, Xmm s);      // d = boxed(s), using RCX
     // After a store of `val` into the object `o`: tells the collector unless the value cannot hold a cell.
-    void emit_barrier_check(int32_t val_node, Reg o, Reg v);
+    // `container`: the collector is told of the container itself (remembered, and traced whole at the next minor), as Collector::write_barrier tells it, and not of
+    // the value: for a big object a slot of which is written over and over (a global the program keeps assigning), where recording each value would root them all.
+    void emit_barrier_check(int32_t val_node, Reg o, Reg v, bool container = false, bool fresh = false);
     // Whether `obj` is the array a K::NewArray of this unit made with room for an element at `index`.
+    uint32_t literal_size(int32_t obj) const {
+        for (int32_t x = obj; x >= 0;) {
+            const Node& nd = g_.n[x];
+            if (nd.op == K::NewArray) return nd.aux;
+            if (nd.op != K::CheckObj && nd.op != K::ToTagged) return 0;
+            x = nd.a;
+        }
+        return 0;
+    }
     bool fresh_literal(int32_t obj, uint32_t index) const {
         for (int32_t x = obj; x >= 0;) {
             const Node& nd = g_.n[x];
@@ -6395,8 +8928,9 @@ private:
         return false;
     }
     void emit_barrier_filter(Reg o, Reg v, Label& back);
+    void emit_append_in_place(Reg o, Reg i, Reg v, int32_t val_node, Label& done);
     // The same for a store into the environment whose address is in RAX.
-    void emit_env_barrier_check(int32_t val_node, Reg v);
+    void emit_env_barrier_check(int32_t val_node, Reg v, bool fresh = false);
     void emit_deopt_stub(int32_t state);
     void emit_deopt_routine();
     std::unique_ptr<DeoptTable> deopt_table_ = std::make_unique<DeoptTable>();
@@ -6412,6 +8946,9 @@ private:
     LiveSet cur_ls_;
     LiveSet live_across(int32_t id) const;
     std::vector<int32_t> ivl_start_, ivl_end_;
+    std::vector<int32_t> split_slot_;     // per value: a stack slot written when it is made, read past its register's end (frame states only), or -1
+    int32_t cur_pos_ = 0;                 // the position (pos_) of what is being emitted; past the end, in the cold code
+    bool split_read(int32_t id) const { return id < static_cast<int32_t>(split_slot_.size()) && split_slot_[id] >= 0 && cur_pos_ > ivl_end_[id]; }
     struct InReg { int32_t start, end, id; uint32_t gm, xm; };
     std::vector<InReg> in_regs_;      // the values that have a register, by where they start
     void save_live(int32_t& bytes, const LiveSet* ls = nullptr);
@@ -6548,6 +9085,53 @@ inline bool Emitter::allocate() {
         }
     }
 
+    // The same liveness without what frame states keep (a value only a deoptimization reads after its last use): where each value's own uses end. A value
+    // whose life goes on only for frame states can leave its register there and be read from a stack slot written when it is made (split_slot_).
+    std::vector<int32_t> rend(nn, -1);
+    if (config().split_ranges) {
+        auto for_real = [&](int32_t id, auto&& fn) {
+            const Node& n = g_.n[id];
+            if (n.op == K::Phi) return;
+            if (n.a >= 0 && needs_loc(n.a)) fn(n.a);
+            if (n.b >= 0 && needs_loc(n.b)) fn(n.b);
+            if (n.c >= 0 && needs_loc(n.c)) fn(n.c);
+            for (int32_t o : n.ins) if (o >= 0 && needs_loc(o)) fn(o);
+        };
+        std::vector<std::vector<uint64_t>> rin(g_.b.size(), std::vector<uint64_t>(words, 0)), rout(g_.b.size(), std::vector<uint64_t>(words, 0));
+        for (bool changed = true; changed;) {
+            changed = false;
+            for (auto it = order_.rbegin(); it != order_.rend(); ++it) {
+                const int32_t blk = *it;
+                std::vector<uint64_t> out(words, 0);
+                for (int32_t sc : g_.b[blk].succs) {
+                    for (size_t w = 0; w < words; w++) out[w] |= rin[sc][w];
+                    for (int32_t o : phi_operand(sc, blk)) setb(out, o);
+                }
+                std::vector<uint64_t> live = out;
+                const Term& t = g_.b[blk].term;
+                if ((t.kind == T::Branch || t.kind == T::Return || t.kind == T::StepBranch) && t.cond >= 0 && needs_loc(t.cond)) setb(live, t.cond);
+                const auto& nodes = g_.b[blk].nodes;
+                for (auto nit = nodes.rbegin(); nit != nodes.rend(); ++nit) {
+                    const int32_t id = *nit;
+                    if (needs_loc(id)) clrb(live, id);
+                    for_real(id, [&](int32_t u) { setb(live, u); });
+                }
+                if (live != rin[blk]) { rin[blk] = live; changed = true; }
+                if (out != rout[blk]) { rout[blk] = out; changed = true; }
+            }
+        }
+        for (int32_t blk : order_) {
+            for (int32_t id : g_.b[blk].nodes) if (needs_loc(id)) rend[id] = std::max(rend[id], pos_[id]);
+            for (size_t w = 0; w < words; w++) {
+                for (uint64_t bits = rin[blk][w]; bits; bits &= bits - 1) { const size_t id = w * 64 + static_cast<size_t>(__builtin_ctzll(bits)); rend[id] = std::max(rend[id], bstart_[blk]); }
+                for (uint64_t bits = rout[blk][w]; bits; bits &= bits - 1) { const size_t id = w * 64 + static_cast<size_t>(__builtin_ctzll(bits)); rend[id] = std::max(rend[id], bend_[blk]); }
+            }
+            for (int32_t id : g_.b[blk].nodes) for_real(id, [&](int32_t u) { rend[u] = std::max(rend[u], pos_[id]); });
+            const Term& t = g_.b[blk].term;
+            if ((t.kind == T::Branch || t.kind == T::Return || t.kind == T::StepBranch) && t.cond >= 0 && needs_loc(t.cond)) rend[t.cond] = std::max(rend[t.cond], bend_[blk]);
+        }
+    }
+
     // How much each value is used, a use in a loop counting 8 times a use outside it for every level of nesting (the natural loops of the back edges).
     std::vector<int32_t> depth(g_.b.size(), 0), rpo_index(g_.b.size(), -1);
     for (size_t i = 0; i < order_.size(); i++) rpo_index[order_[i]] = static_cast<int32_t>(i);
@@ -6583,10 +9167,19 @@ inline bool Emitter::allocate() {
         for (int32_t sc : g_.b[blk].succs) for (int32_t o : phi_operand(sc, blk)) weight[o] += w;
     }
 
-    ivl_start_ = start;
-    ivl_end_ = end;
-    loc_.assign(nn, Loc{});
     std::sort(ids.begin(), ids.end(), [&](int32_t x, int32_t y) { return start[x] != start[y] ? start[x] < start[y] : x < y; });
+    // Where each value's block is, for the weight of the store a split value's definition makes.
+    std::vector<double> def_w(nn, 1.0);
+    for (int32_t blk : order_) { const double w = level(blk); for (int32_t id : g_.b[blk].nodes) def_w[id] = w; }
+    // One allocation over the intervals [start, endv]; split: the values whose register ends at their own last use (rend). The cost: the weighted uses of the values
+    // that got no register, and the weighted stores of the split ones.
+    auto alloc_once = [&](const std::vector<int32_t>& endv, const std::vector<uint8_t>& split, std::vector<Loc>& locs, int32_t& slots, uint32_t& ugpr, uint32_t& uxmm) -> double {
+    const std::vector<int32_t>& end = endv;
+    std::vector<Loc>& loc_ = locs;
+    int32_t& nslots_ = slots;
+    uint32_t& used_gpr_ = ugpr;
+    uint32_t& used_xmm_ = uxmm;
+    loc_.assign(nn, Loc{});
     std::vector<int32_t> active_g, active_x;
     uint32_t free_g = 0, free_x = 0;
     for (size_t i = 0; i < sizeof(kGprPool) / sizeof(kGprPool[0]); i++) if (!(native_ && kGprPool[i] == R12)) free_g |= 1u << i;
@@ -6645,6 +9238,50 @@ inline bool Emitter::allocate() {
             active.push_back(id);
         }
     }
+    double cost = 0;
+    for (int32_t id : ids) {
+        if (loc_[id].kind == kStack && !crosses_step[id]) cost += weight[id];
+        else if (split[id] && loc_[id].kind != kStack) cost += def_w[id];
+    }
+    return cost;
+    };
+    std::vector<uint8_t> nosplit(nn, 0), split(nn, 0);
+    std::vector<int32_t> end2 = end;
+    bool any_split = false;
+    if (config().split_ranges) {
+        for (int32_t id : ids) {
+            const Node& nd = g_.n[id];
+            if (nd.op == K::Phi || crosses_step[id] || rend[id] < start[id] || end[id] - rend[id] < 8) continue;
+            split[id] = 1;
+            end2[id] = rend[id];
+            any_split = true;
+        }
+    }
+    std::vector<Loc> locA;
+    int32_t slotsA = nslots_;
+    uint32_t ugA = used_gpr_, uxA = used_xmm_;
+    const double costA = alloc_once(end, nosplit, locA, slotsA, ugA, uxA);
+    bool take_split = false;
+    std::vector<Loc> locB;
+    int32_t slotsB = nslots_;
+    uint32_t ugB = used_gpr_, uxB = used_xmm_;
+    if (any_split && costA > 0) {
+        const double costB = alloc_once(end2, split, locB, slotsB, ugB, uxB);
+        take_split = costB < costA;
+    }
+    split_slot_.assign(nn, -1);
+    if (take_split) {
+        loc_ = std::move(locB); nslots_ = slotsB; used_gpr_ = ugB; used_xmm_ = uxB;
+        ivl_start_ = start;
+        ivl_end_ = end2;
+        for (int32_t id : ids) if (split[id] && loc_[id].kind != kStack) split_slot_[id] = nslots_++;
+        else if (split[id]) ivl_end_[id] = end[id];       // (no register: the slot the whole way, as before)
+    } else {
+        loc_ = std::move(locA); nslots_ = slotsA; used_gpr_ = ugA; used_xmm_ = uxA;
+        ivl_start_ = start;
+        ivl_end_ = end;
+    }
+    auto gpr_index = [&](uint8_t reg) { for (size_t i = 0; i < sizeof(kGprPool) / sizeof(kGprPool[0]); i++) if (kGprPool[i] == reg) return static_cast<int>(i); return -1; };
     in_regs_.clear();
     for (int32_t id : ids) {   // (sorted by start)
         const Loc& l = loc_[id];
@@ -6681,9 +9318,14 @@ inline Reg Emitter::use_g(int32_t id, Reg scratch) {
         return scratch;
     default: break;
     }
+    if (split_read(id)) { a_.mov_load(scratch, mem(RSP, split_slot_[id] * 8)); return scratch; }
     const Loc& l = loc_[id];
     if (l.kind == kGpr) return static_cast<Reg>(l.reg);
-    if (l.kind == kStack) { a_.mov_load(scratch, slot_mem(l)); return scratch; }
+    if (l.kind == kStack) {
+        if (spill_cache_id_ == id && spill_cache_reg_ == scratch && spill_cache_pos_ == a_.size() && spill_cache_binds_ == a_.binds && config().spill_cache) return scratch;
+        a_.mov_load(scratch, slot_mem(l));
+        return scratch;
+    }
     if (config().log) std::fprintf(stderr, "[opt] no general register for v%d %s %s (used by %s)\n", id, kname(n.op), rname(n.rep), cur_kind_ ? cur_kind_ : "?");
     why_ = "operand without a location";
     return scratch;
@@ -6696,6 +9338,7 @@ inline Xmm Emitter::use_x(int32_t id, Xmm scratch) {
         a_.movq_to_xmm(scratch, RDX);
         return scratch;
     }
+    if (split_read(id)) { a_.movsd_load(scratch, mem(RSP, split_slot_[id] * 8)); return scratch; }
     const Loc& l = loc_[id];
     if (l.kind == kXmm) return static_cast<Xmm>(l.reg);
     if (l.kind == kStack) { a_.movsd_load(scratch, slot_mem(l)); return scratch; }
@@ -6723,16 +9366,18 @@ inline Label& Emitter::deopt_label(int32_t state) {
     if (!std::get<1>(guard_kinds[state])) guard_kinds[state] = {g_.states[state].pc, cur_kind_, g_.states[state].edge_var};
     // Each kind of guard gets a stub of its own that says which one it is, then joins the state's: what the runtime learns from a deoptimization is
     // about the guard that failed, not about whichever of the guards sharing the state was emitted first.
-    const auto key = std::make_pair(state, static_cast<int>(cur_op_));
+    const auto key = std::make_tuple(state, static_cast<int>(cur_op_), cur_origin_);
     auto it = guard_labels_.find(key);
     if (it != guard_labels_.end()) return *it->second;
     Label* g = &new_label();
     guard_labels_[key] = g;
     Label* shared = state_label_[state];
     const uint32_t op = static_cast<uint32_t>(cur_op_);
-    cold_.push_back([this, g, shared, op]() {
+    const uint32_t origin = cur_origin_;
+    cold_.push_back([this, g, shared, op, origin]() {
         a_.bind(*g);
         a_.mov_store32_imm(mem(R14, static_cast<int32_t>(offsetof(JitRt, last_guard))), op);
+        a_.mov_store32_imm(mem(R14, static_cast<int32_t>(offsetof(JitRt, last_origin))), origin);
         a_.jmp(*shared);
     });
     return *g;
@@ -6763,16 +9408,158 @@ inline void Emitter::emit_box_inline(Reg d, Xmm s) {
     a_.bind(ok);
 }
 
-inline void Emitter::emit_barrier_check(int32_t val_node, Reg o, Reg v) {
+// A cell the collector has never marked records nothing when a value is stored into it while no major cycle is open (helper_barrier_value's filter: marks are
+// sticky, and only a cycle sets one). An object a K::NewObject or K::NewLiteral of this unit has just made is such a cell until something can collect: a call, an
+// allocation, a safepoint, anything that runs script. Walking each block in order (and into a block whose one predecessor jumps or branches to it), the stores into
+// such an object before any of that are marked here; their barrier only asks whether a major is open.
+inline void Emitter::compute_fresh_stores() {
+    fresh_store_.assign(g_.n.size(), 0);
+    if (!config().fresh_barrier) return;
+    std::vector<std::vector<int32_t>> out(g_.b.size());
+    std::vector<uint8_t> done(g_.b.size(), 0);
+    auto root = [&](int32_t x) {
+        while (x >= 0 && (g_.n[x].op == K::CheckObj || g_.n[x].op == K::ToTagged)) x = g_.n[x].a;
+        return x;
+    };
+    for (int32_t blk : order_) {
+        std::vector<int32_t> fresh;
+        const Block& B = g_.b[blk];
+        if (B.preds.size() == 1 && done[B.preds[0]]) {
+            const T k = g_.b[B.preds[0]].term.kind;
+            if (k == T::Jump || k == T::Branch) fresh = out[B.preds[0]];
+        }
+        for (int32_t id : B.nodes) {
+            const Node& nd = g_.n[id];
+            if (nd.dead) continue;
+            switch (nd.op) {
+            case K::NewObject: case K::NewLiteral:
+                fresh.clear();                                  // (its allocation may have collected: what was fresh before it is not any more)
+                fresh.push_back(id);
+                break;
+            // An array literal the unit makes, and the elements it writes into it in place (DefineElem's fresh_literal case: no call, no allocation).
+            case K::NewArray:
+                fresh.clear();
+                if (config().fresh_literal_barrier) fresh.push_back(id);
+                break;
+            case K::DefineElem: {
+                const int32_t r = root(nd.a);
+                if (r >= 0 && g_.n[r].op == K::NewArray && nd.aux < g_.n[r].aux && std::find(fresh.begin(), fresh.end(), r) != fresh.end()) fresh_store_[id] = 1;
+                else fresh.clear();
+                break;
+            }
+            case K::StoreSlot: case K::StoreTrans: case K::StorePoly: {
+                const int32_t r = root(nd.a);
+                if (r >= 0 && std::find(fresh.begin(), fresh.end(), r) != fresh.end()) fresh_store_[id] = 1;
+                break;
+            }
+            // An environment the unit makes (inline, or by helper_new_call_env, which runs no script) is fresh the same way, and a closure made into it
+            // (helper_new_closure: an allocation, no script, no safepoint) collects nothing: the stores of an inlined callee's closures into its scope ask no barrier.
+            case K::NewEnv:
+                if (config().fresh_env_barrier) fresh.push_back(id);
+                break;
+            case K::NewClosure:
+                if (!config().fresh_env_barrier) fresh.clear();
+                break;
+            case K::StoreEnv:
+                if (nd.b >= 0 && (nd.aux & 0x10000) && ((nd.aux >> 8) & 0xFF) == 0) {
+                    const int32_t r = root(nd.b);
+                    if (r >= 0 && g_.n[r].op == K::NewEnv && std::find(fresh.begin(), fresh.end(), r) != fresh.end()) fresh_store_[id] = 1;
+                }
+                break;
+            case K::ConstTagged: case K::ConstF64: case K::ConstBool: case K::ConstI32: case K::LoadReg: case K::LoadAcc: case K::Phi:
+            case K::CheckNum: case K::BoxF64: case K::BoxBool: case K::ToI32: case K::I32ToF64: case K::U32ToF64:
+            case K::AddF: case K::SubF: case K::MulF: case K::DivF: case K::NegF: case K::AndI: case K::OrI: case K::XorI: case K::ShlI: case K::SarI: case K::ShrI: case K::NotI:
+            case K::LtF: case K::GtF: case K::LeF: case K::GeF: case K::EqF: case K::NeF: case K::EqTag: case K::NeTag: case K::NotBool: case K::Truthy: case K::TruthyF:
+            case K::NotTdz: case K::StoreReg: case K::StoreAcc: case K::CheckObj: case K::CheckShape: case K::LoadSlot: case K::ToIndex: case K::ArrayLen:
+            case K::LoadThis: case K::NonNegI32: case K::CheckFn: case K::CheckProto: case K::CheckEpoch: case K::LoadHolder: case K::LoadPoly: case K::CheckNotNullish:
+            case K::IsFn: case K::CheckBits: case K::IsNullish: case K::AddI: case K::SubI: case K::MulI: case K::CheckI32: case K::CmpI: case K::IsNum:
+            case K::RawF64: case K::TruncKey: case K::LoadBfly: case K::EnvHop: case K::FnEnv: case K::CheckEnvLayout:
+                break;                                          // nothing that can collect
+            default:
+                fresh.clear();
+                break;
+            }
+        }
+        out[blk] = std::move(fresh);
+        done[blk] = 1;
+    }
+}
+
+// A slot store into an object whose shape a guard earlier in the same block tested, with nothing between them that runs script (which is what can make an
+// object somebody's prototype): the guard tests the prototype flag beside the descriptor flag, one test for both, and the store none (V8's prototype maps
+// keep such objects on maps of their own). A guard that finds the flag sets bit 2 of the root chunk's no_env_layout before it leaves, and the unit is built again
+// with the test at each store.
+inline void Emitter::compute_proto_by_shape() {
+    proto_by_shape_.assign(g_.n.size(), 0);
+    if (!config().proto_by_shape || !g_.chunk || (g_.chunk->no_env_layout & 2)) return;
+    auto root = [&](int32_t x) {
+        while (x >= 0 && (g_.n[x].op == K::CheckObj || g_.n[x].op == K::ToTagged)) x = g_.n[x].a;
+        return x;
+    };
+    for (int32_t blk : order_) {
+        std::vector<std::pair<int32_t, int32_t>> seen;      // (object, its CheckShape)
+        for (int32_t id : g_.b[blk].nodes) {
+            const Node& nd = g_.n[id];
+            if (nd.dead) continue;
+            switch (nd.op) {
+            case K::CheckShape:
+                if (!(nd.aux & 1) && desc_by_proto_[id] != 1) seen.push_back({root(nd.a), id});
+                break;
+            case K::StoreSlot: {
+                if (fresh_store(id)) break;
+                if (id < static_cast<int32_t>(g_.store_noproto.size()) && g_.store_noproto[id]) break;
+                const int32_t r = root(nd.a);
+                for (auto& [obj, cs] : seen)
+                    if (obj == r) { proto_by_shape_[cs] = 1; proto_by_shape_[id] = 2; break; }
+                break;
+            }
+            case K::ConstTagged: case K::ConstF64: case K::ConstBool: case K::ConstI32: case K::LoadReg: case K::LoadAcc: case K::Phi:
+            case K::CheckNum: case K::BoxF64: case K::BoxBool: case K::ToI32: case K::I32ToF64: case K::U32ToF64:
+            case K::AddF: case K::SubF: case K::MulF: case K::DivF: case K::NegF: case K::AndI: case K::OrI: case K::XorI: case K::ShlI: case K::SarI: case K::ShrI: case K::NotI:
+            case K::LtF: case K::GtF: case K::LeF: case K::GeF: case K::EqF: case K::NeF: case K::EqTag: case K::NeTag: case K::NotBool: case K::Truthy: case K::TruthyF:
+            case K::NotTdz: case K::StoreReg: case K::StoreAcc: case K::CheckObj: case K::LoadSlot: case K::ToIndex: case K::ArrayLen:
+            case K::LoadThis: case K::NonNegI32: case K::CheckFn: case K::CheckProto: case K::CheckEpoch: case K::LoadHolder: case K::LoadPoly: case K::CheckNotNullish:
+            case K::IsFn: case K::CheckBits: case K::IsNullish: case K::AddI: case K::SubI: case K::MulI: case K::CheckI32: case K::CmpI: case K::IsNum:
+            case K::RawF64: case K::TruncKey: case K::LoadBfly: case K::EnvHop: case K::FnEnv: case K::CheckEnvLayout: case K::LoadEnv:
+                break;                                          // nothing that runs script
+            default:
+                seen.clear();
+                break;
+            }
+        }
+    }
+}
+
+inline void Emitter::emit_barrier_check(int32_t val_node, Reg o, Reg v, bool container, bool fresh) {
     const Node& vn = g_.n[val_node];
     if (vn.op == K::BoxF64 || vn.op == K::BoxBool) return;      // a number or a boolean holds no cell
     if (vn.op == K::ConstTagged) {
         Value c;
         std::memcpy(&c, &vn.imm, 8);
-        if (c.is_undefined() || c.is_null()) return;
+        if (c.is_undefined() || c.is_null() || c.is_number() || c.is_boolean()) return;      // (a constant that holds no cell)
     }
     Label& cold = new_label();
     Label& back = new_label();
+    if (fresh) {
+        // An object this unit has just made (compute_fresh_stores): unmarked, so nothing to record unless a major cycle is open.
+        a_.mov_imm64(R11, reinterpret_cast<uint64_t>(Collector::majors_open_addr()));
+        a_.cmp32_mem_imm(mem(R11), 0);
+        a_.jcc(CC_NE, cold);
+        a_.bind(back);
+        cold_.push_back([this, o, v, &cold, &back]() {
+            a_.bind(cold);
+            int32_t bytes;
+            save_live(bytes);
+            a_.push(o);
+            a_.push(v);
+            a_.pop(abi::A1);
+            a_.pop(abi::A0);
+            call_c(reinterpret_cast<const void*>(&helper_barrier_value));
+            restore_live(bytes);
+            a_.jmp(back);
+        });
+        return;
+    }
     // Only a value that can hold a cell (string, symbol, bigint, object, function -- tags 4 to 9 under the quiet NaN) asks the collector: a double, undefined,
     // null, a boolean or an infinity holds nothing to record, and a store of one is most of what a constructor or a list update does.
     a_.mov(RCX, v);
@@ -6781,7 +9568,7 @@ inline void Emitter::emit_barrier_check(int32_t val_node, Reg o, Reg v) {
     a_.cmp32_imm(RCX, 5);
     a_.jcc(CC_BE, cold);
     a_.bind(back);
-    cold_.push_back([this, o, v, &cold, &back]() {
+    cold_.push_back([this, o, v, container, &cold, &back]() {
         a_.bind(cold);
         emit_barrier_filter(o, v, back);
         int32_t bytes;
@@ -6790,7 +9577,7 @@ inline void Emitter::emit_barrier_check(int32_t val_node, Reg o, Reg v) {
         a_.push(v);
         a_.pop(abi::A1);
         a_.pop(abi::A0);
-        call_c(reinterpret_cast<const void*>(&helper_barrier_value));
+        call_c(container ? reinterpret_cast<const void*>(&helper_barrier) : reinterpret_cast<const void*>(&helper_barrier_value));
         restore_live(bytes);
         a_.jmp(back);
     });
@@ -6800,12 +9587,21 @@ inline void Emitter::emit_barrier_check(int32_t val_node, Reg o, Reg v) {
 // kept, the usual store into an object made a moment ago) means there is nothing to record, and the code goes back to `back`. Anything else falls through to the
 // call, which looks again. RCX and R11 are free here; a third register (RAX or RDX, whichever holds neither operand) is kept on the stack around it.
 inline void Emitter::emit_barrier_filter(Reg o, Reg v, Label& back) {
-    Reg t;
-    if (o != RAX && v != RAX) t = RAX;
-    else if (o != RDX && v != RDX) t = RDX;
-    else return;
+    // (Any register will do for the third, which is kept on the stack around it: one that holds neither operand. RCX and R11 are the filter's own.)
+    Reg t = RAX;
+    for (Reg c : {RAX, RDX, RSI, RDI}) if (c != o && c != v) { t = c; break; }
     Label& call = new_label();
     Label& skip = new_label();
+    Label& seen = new_label();
+    // A container the table knows (one this filter or the helper has settled since the last cycle): nothing to do. Asked first: the table is emptied when
+    // a major cycle opens and nothing is put in it while one is open, and what it holds is a container of a block (remembered until the next cycle),
+    // which a large cell somewhere does not change.
+    a_.mov(RCX, o);
+    a_.shr_imm(RCX, 4);
+    a_.and_imm(RCX, static_cast<int32_t>(Collector::kBarrierSeen - 1));
+    a_.mov_imm64(R11, reinterpret_cast<uint64_t>(Collector::barrier_seen_addr()));
+    a_.cmp_load(o, mem_idx(R11, RCX, 8, 0));
+    a_.jcc(CC_E, back);
     a_.mov_imm64(R11, reinterpret_cast<uint64_t>(&Heap::any_large_cell()));
     a_.cmp8_mem_imm(mem(R11), 0);
     a_.jcc(CC_NE, call);
@@ -6840,15 +9636,101 @@ inline void Emitter::emit_barrier_filter(Reg o, Reg v, Label& back) {
     a_.mov_load(RCX, mem_idx(R11, RCX, 8, static_cast<int32_t>(HeapBlock::jit_remembered_offset())));
     a_.bt(RCX, t);
     a_.pop(t);
-    a_.jcc(CC_B, back);
-    a_.jmp(call);                                             // marked and not remembered: the full barrier
+    a_.jcc(CC_AE, call);                                      // marked and not remembered: the full barrier
+    a_.bind(seen);
+    a_.mov(RCX, o);
+    a_.shr_imm(RCX, 4);
+    a_.and_imm(RCX, static_cast<int32_t>(Collector::kBarrierSeen - 1));
+    a_.mov_imm64(R11, reinterpret_cast<uint64_t>(Collector::barrier_seen_addr()));
+    a_.mov_store(mem_idx(R11, RCX, 8, 0), o);
+    a_.jmp(back);
     a_.bind(skip);
     a_.pop(t);
-    a_.jmp(back);
+    a_.jmp(seen);
     a_.bind(call);
 }
 
-inline void Emitter::emit_env_barrier_check(int32_t val_node, Reg v) {
+// The append store_dense_element makes, in place, for the store at an array's element count (R11 its butterfly, as StoreElem left it): an array dense up to
+// that count (kDenseVerifiedBit or kDensePrefixBit, with the extras), room in the storage for one more, a prototype word with no flag (extensible, nobody's
+// prototype, no descriptor at all: neither an index descriptor nor one on length) and the chain proto_chain_has_no_indices()'s memo vouches for (the index is a
+// hole, and [[Set]] of a hole asks the chain). The element lands, the count moves up by one, the length with it when it was the count; the array is verified
+// dense when the count reaches the length. Anything else falls through, to the runtime's store.
+inline void Emitter::emit_append_in_place(Reg o, Reg i, Reg v, int32_t val_node, Label& done) {
+    Reg t1 = RAX, t2 = RAX;
+    {
+        const Reg cand[] = {RAX, RCX, RDX, RSI, RDI, R8, R9};
+        int k = 0;
+        for (Reg c : cand) {
+            if (c == o || c == i || c == v || c == R11) continue;
+            if (k == 0) t1 = c; else { t2 = c; break; }
+            k++;
+        }
+    }
+    const int32_t len_off = static_cast<int32_t>(-JitObjectLayout::kExtrasBack + static_cast<int64_t>(JitObjectLayout::kElementsLengthOff));
+    const int32_t alen_off = static_cast<int32_t>(-JitObjectLayout::kExtrasBack + static_cast<int64_t>(offsetof(ButterflyExtras, array_length)));
+    const int32_t cap_off = -static_cast<int32_t>(sizeof(Value)) + static_cast<int32_t>(offsetof(ButterflyCore, elements_capacity));
+    const int32_t flags_off = -static_cast<int32_t>(sizeof(Value));
+    const int32_t elem0 = -static_cast<int32_t>(JitObjectLayout::kElementBase * 8);
+    Label& out = new_label();
+    Label& out_pop = new_label();
+    Label& kept = new_label();
+    Label& partial = new_label();
+    a_.cmp32_load(i, mem(R11, len_off));
+    a_.jcc(CC_NE, out);
+    a_.cmp32_load(i, mem(R11, cap_off));
+    a_.jcc(CC_AE, out);
+    a_.test8_mem_imm(mem(o, static_cast<int32_t>(JitObjectLayout::proto())), 0xF);
+    a_.jcc(CC_NE, out);
+    a_.push(t1);
+    a_.push(t2);
+    a_.mov_load32(t1, mem(R11, flags_off));
+    a_.mov32(t2, t1);
+    a_.and32_imm(t2, static_cast<int32_t>(JitObjectLayout::kExtrasBit));
+    a_.cmp32_imm(t2, 0);
+    a_.jcc(CC_E, out_pop);
+    a_.and32_imm(t1, static_cast<int32_t>(JitObjectLayout::kDenseVerifiedBit | JitObjectLayout::kDensePrefixBit));
+    a_.cmp32_imm(t1, 0);
+    a_.jcc(CC_E, out_pop);
+    // (With no flag, the prototype word is the chain's head as the memo keeps it.)
+    a_.mov_imm64(t1, reinterpret_cast<uint64_t>(g_.tv.chain_answer));
+    a_.cmp8_mem_imm(mem(t1), 1);
+    a_.jcc(CC_NE, out_pop);
+    a_.mov_imm64(t1, reinterpret_cast<uint64_t>(g_.tv.chain_head));
+    a_.mov_load(t1, mem(t1));
+    a_.cmp_load(t1, mem(o, static_cast<int32_t>(JitObjectLayout::proto())));
+    a_.jcc(CC_NE, out_pop);
+    a_.mov_imm64(t1, reinterpret_cast<uint64_t>(g_.tv.chain_epoch));
+    a_.mov_load(t1, mem(t1));
+    a_.mov_imm64(t2, reinterpret_cast<uint64_t>(g_.tv.proto_epoch));
+    a_.cmp_load(t1, mem(t2));
+    a_.jcc(CC_NE, out_pop);
+    a_.mov32(t1, i);
+    a_.neg64(t1);
+    a_.mov_store(mem_idx(R11, t1, 8, elem0), v);
+    a_.mov32(t1, i);
+    a_.add32_imm(t1, 1);
+    a_.mov_store32(mem(R11, len_off), t1);
+    a_.cmp32_load(t1, mem(R11, alen_off));
+    a_.jcc(CC_BE, kept);
+    a_.mov_store32(mem(R11, alen_off), t1);
+    a_.bind(kept);
+    a_.cmp32_load(t1, mem(R11, alen_off));
+    a_.jcc(CC_NE, partial);
+    a_.mov_load32(t1, mem(R11, flags_off));
+    a_.or32_imm(t1, static_cast<int32_t>(JitObjectLayout::kDenseVerifiedBit));
+    a_.mov_store32(mem(R11, flags_off), t1);
+    a_.bind(partial);
+    a_.pop(t2);
+    a_.pop(t1);
+    emit_barrier_check(val_node, o, v);
+    a_.jmp(done);
+    a_.bind(out_pop);
+    a_.pop(t2);
+    a_.pop(t1);
+    a_.bind(out);
+}
+
+inline void Emitter::emit_env_barrier_check(int32_t val_node, Reg v, bool fresh) {
     const Node& vn = g_.n[val_node];
     if (vn.op == K::BoxF64 || vn.op == K::BoxBool) return;
     if (vn.op == K::ConstTagged) {
@@ -6858,6 +9740,28 @@ inline void Emitter::emit_env_barrier_check(int32_t val_node, Reg v) {
     }
     Label& cold = new_label();
     Label& back = new_label();
+    if (fresh) {
+        // An environment this unit has just made (compute_fresh_stores): unmarked, so nothing to record unless a major cycle is open.
+        a_.mov_imm64(R11, reinterpret_cast<uint64_t>(Collector::majors_open_addr()));
+        a_.cmp32_mem_imm(mem(R11), 0);
+        a_.jcc(CC_NE, cold);
+        a_.bind(back);
+        cold_.push_back([this, v, &cold, &back]() {
+            a_.bind(cold);
+            a_.push(RAX);          // the environment
+            a_.push(v);
+            int32_t bytes;
+            save_live(bytes);
+            a_.mov_load(abi::A1, mem(RSP, bytes));
+            a_.mov_load(abi::A0, mem(RSP, bytes + kPushBytes));
+            call_c(reinterpret_cast<const void*>(&helper_barrier_env));
+            restore_live(bytes);
+            a_.pop(v);
+            a_.pop(RAX);
+            a_.jmp(back);
+        });
+        return;
+    }
     a_.mov(RCX, v);
     a_.shr_imm(RCX, 48);
     a_.sub32_imm(RCX, 0x7FF4);
@@ -6866,6 +9770,8 @@ inline void Emitter::emit_env_barrier_check(int32_t val_node, Reg v) {
     a_.bind(back);
     cold_.push_back([this, v, &cold, &back]() {
         a_.bind(cold);
+        static const bool no_filter = std::getenv("QUANTA_OPT_NO_ENV_FILTER") != nullptr;
+        if (!no_filter) emit_barrier_filter(RAX, v, back);      // (the environment is a cell like an object: the same filter, inline)
         a_.push(RAX);          // the environment
         a_.push(v);
         int32_t bytes;
@@ -6962,6 +9868,9 @@ inline void Emitter::emit_deopt_stub(int32_t state) {
         if (constant) {
             index = t.constants.size();
             t.constants.push_back(nd.imm);
+        } else if (d < static_cast<int32_t>(split_slot_.size()) && split_slot_[d] >= 0) {
+            slot.where = DeoptTable::Stack;       // (a split value: its slot, written when it was made)
+            index = static_cast<size_t>(split_slot_[d]);
         } else if (const Loc& l = loc_[d]; l.kind == kGpr) {
             slot.where = DeoptTable::Gpr;
             while (index < kDeoptGprs && kGprPool[index] != l.reg) index++;
@@ -7005,6 +9914,7 @@ inline Emitter::LiveSet Emitter::live_across(int32_t id) const {
     const int32_t p = pos_[id];
     auto add = [&](int32_t v) {
         if (v < 0 || loc_[v].kind == kNone) return;
+        if (v < static_cast<int32_t>(split_slot_.size()) && split_slot_[v] >= 0) return;     // (read from its slot)
         const Loc& l = loc_[v];
         if (l.kind == kGpr) {
             for (size_t i = 0; i < sizeof(kGprPool) / sizeof(kGprPool[0]); i++)
@@ -7122,10 +10032,64 @@ inline void Emitter::emit_phi_moves(int32_t from, int32_t to) {
     }
 }
 
+// The CheckObj (of an object, a function or a string) whose next code is a CheckShape of its result: its tag is taken off with one xor, and the
+// shape compare's own load is the check (a value of another tag leaves a pointer the hardware refuses, and the fault handler goes to the deoptimization).
+inline void Emitter::compute_fault_pairs() {
+    fault_ok_.assign(g_.n.size(), 0);
+    desc_by_proto_.assign(g_.n.size(), 0);
+    // A CheckShape and the CheckProto of the same object right after it, for the same state: the prototype compare keeps the descriptor flag in the word it
+    // compares (a set flag fails it), so the shape check does not test the flag itself.
+    if (config().desc_by_proto) {
+        for (int32_t blk : order_) {
+            const auto& ns = g_.b[blk].nodes;
+            for (size_t k = 0; k < ns.size(); k++) {
+                const Node& n = g_.n[ns[k]];
+                if (n.dead || n.op != K::CheckShape || (n.aux & 1) || n.state < 0) continue;
+                for (size_t j = k + 1; j < ns.size(); j++) {
+                    const int32_t x = ns[j];
+                    const Node& m = g_.n[x];
+                    if (m.dead || x == fused_cmp_[blk] || x == fused_not_[blk]) continue;
+                    if (m.op == K::ConstTagged || m.op == K::ConstF64 || m.op == K::ConstBool || m.op == K::ConstI32) continue;
+                    if (m.op == K::CheckProto && m.a == n.a && m.state == n.state) { desc_by_proto_[ns[k]] = 1; desc_by_proto_[x] = 2; }
+                    break;
+                }
+            }
+        }
+    }
+#if defined(__linux__) && defined(__x86_64__)
+    if (!config().implicit_obj) return;
+    for (int32_t blk : order_) {
+        const auto& ns = g_.b[blk].nodes;
+        for (size_t k = 0; k < ns.size(); k++) {
+            const Node& n = g_.n[ns[k]];
+            if (n.dead || n.op != K::CheckObj || n.aux == 4 || n.state < 0) continue;
+            if (g_.n[n.a].op == K::ConstTagged) continue;
+            for (size_t j = k + 1; j < ns.size(); j++) {
+                const int32_t x = ns[j];
+                const Node& m = g_.n[x];
+                if (m.dead || x == fused_cmp_[blk] || x == fused_not_[blk]) continue;
+                if (m.op == K::ConstTagged || m.op == K::ConstF64 || m.op == K::ConstBool || m.op == K::ConstI32) continue;
+                if (m.op == K::CheckEpoch) continue;     // (it does not use the value: a patched no-op, or a load of an epoch)
+                if ((m.op == K::CheckShape || m.op == K::CheckProto || m.op == K::LoadBfly || m.op == K::CheckDense || m.op == K::CheckDenseSt || m.op == K::LoadPoly || m.op == K::LoadProtoPoly) && m.a == ns[k]) fault_ok_[ns[k]] = 1;
+                break;
+            }
+        }
+    }
+#endif
+}
+
 inline void Emitter::emit_node(int32_t id) {
     const Node& n = g_.n[id];
+    // (A CheckObj left to the access of the CheckShape after it: anything else in between would use an unchecked pointer.)
+    if (fault_obj_ >= 0 && n.op != K::CheckEpoch && !((n.op == K::CheckShape || n.op == K::CheckProto || n.op == K::LoadBfly || n.op == K::CheckDense || n.op == K::CheckDenseSt || n.op == K::LoadPoly || n.op == K::LoadProtoPoly) && n.a == fault_obj_)) { why_ = "a type check left to an access that did not follow"; return; }
     cur_kind_ = kname(n.op);
     cur_op_ = n.op;
+    cur_origin_ = 0;
+    if (n.state >= 0 && n.ofn >= 0) {
+        auto [it, fresh] = origin_index_.try_emplace({n.ofn, n.opc}, static_cast<uint32_t>(guard_origins.size()) + 1);
+        if (fresh) guard_origins.push_back({n.ofn, n.opc});
+        cur_origin_ = it->second;
+    }
     if (n.state >= 0 && config().stress && n.op != K::StepExit) stress_guard(n.state);   // (a StepExit's state is for after its step: nothing to do over)
     switch (n.op) {
     case K::ConstTagged: case K::ConstF64: case K::ConstBool: case K::ConstI32: case K::Phi:
@@ -7149,10 +10113,11 @@ inline void Emitter::emit_node(int32_t id) {
         const Xmm d = def_x(id, XMM0);
         Label& cold = new_label();
         Label& back = new_label();
-        a_.mov(RCX, s);
-        a_.shr_imm(RCX, 52);
-        a_.cmp32_imm(RCX, 0x7FF);
-        a_.jcc(CC_E, cold);
+        // A number is a double whose exponent is not all ones (NaN and the infinities have tags of their own): read as a signed integer, every tagged value
+        // (undefined, whose bits are the double +Infinity's, included) is at or above the floor, and every double is below it (a negative one is negative).
+        // The cold side tells the tags of NaN and the infinities from the rest.
+        a_.cmp_load(s, mem(R14, static_cast<int32_t>(offsetof(JitRt, tag_floor))));
+        a_.jcc(CC_GE, cold);
         a_.movq_to_xmm(d, s);
         a_.bind(back);
         commit_x(id, d);
@@ -7257,6 +10222,16 @@ inline void Emitter::emit_node(int32_t id) {
         return;
     }
     case K::I32ToF64: {
+        if (g_.n[n.a].op == K::ConstI32) {
+            // A constant's double is a constant: its bits in a register (or zero by itself), not a conversion at every pass.
+            const Xmm d = def_x(id, XMM0);
+            const double v = static_cast<double>(static_cast<int32_t>(g_.n[n.a].imm));
+            const uint64_t bits = std::bit_cast<uint64_t>(v);
+            if (bits == 0) a_.xorpd(d, d);
+            else { a_.mov_imm64(RCX, bits); a_.movq_to_xmm(d, RCX); }
+            commit_x(id, d);
+            return;
+        }
         const Reg s = use_g(n.a, RAX);
         const Xmm d = def_x(id, XMM0);
         a_.cvtsi2sd32(d, s);
@@ -7463,10 +10438,11 @@ inline void Emitter::emit_node(int32_t id) {
     }
     case K::CmpI: {
         const Reg a = use_g(n.a, RAX);
-        const Reg b = use_g(n.b, RCX);
+        const bool kb = g_.n[n.b].op == K::ConstI32;      // (a constant is the instruction's own operand, as in the fused branch)
+        const Reg b = kb ? RCX : use_g(n.b, RCX);
         const Reg d = def_g(id, RDX);
         static const Cond cc[6] = {CC_L, CC_G, CC_LE, CC_GE, CC_E, CC_NE};
-        a_.cmp32(a, b);
+        if (kb) a_.cmp32_imm(a, static_cast<int32_t>(g_.n[n.b].imm)); else a_.cmp32(a, b);
         a_.mov_imm32(RAX, 0);
         a_.setcc(cc[n.aux], RAX);
         if (d != RAX) a_.mov32(d, RAX);
@@ -7477,6 +10453,136 @@ inline void Emitter::emit_node(int32_t id) {
         const Reg a = use_g(n.a, RAX);
         const Reg b = use_g(n.b, RCX);
         const Reg d = def_g(id, RDX);
+        if (n.aux & 2) {
+            // `==` of objects, functions, null and undefined (see TestEq): the same bits, or null and undefined, are equal; an object and another object or a
+            // nullish value are not; anything else leaves.
+            const uint32_t want = n.op == K::EqTag ? 1u : 0u;
+            Label& dl = deopt_label(n.state);
+            Label& same = new_label();
+            Label& a_nullish = new_label();
+            Label& yes = new_label();
+            Label& no = new_label();
+            Label& done = new_label();
+            auto kind = [&](Reg v) { a_.mov(R11, v); a_.shr_imm(R11, 48); a_.sub32_imm(R11, 0x7FF0); };     // 0 undefined, 1 null, 7 object, 9 function
+            a_.cmp(a, b);
+            a_.jcc(CC_E, same);
+            kind(a);
+            a_.cmp32_imm(R11, 1);
+            a_.jcc(CC_BE, a_nullish);
+            a_.cmp32_imm(R11, 7);
+            Label& a_obj = new_label();
+            a_.jcc(CC_E, a_obj);
+            a_.cmp32_imm(R11, 9);
+            a_.jcc(CC_NE, dl);
+            a_.bind(a_obj);
+            kind(b);                                   // an object and: a nullish value, an object or a function is not equal; anything else leaves
+            a_.cmp32_imm(R11, 1);
+            a_.jcc(CC_BE, no);
+            a_.cmp32_imm(R11, 7);
+            a_.jcc(CC_E, no);
+            a_.cmp32_imm(R11, 9);
+            a_.jcc(CC_E, no);
+            a_.jmp(dl);
+            a_.bind(a_nullish);
+            kind(b);                                   // null and undefined: equal; a nullish value and an object: not
+            a_.cmp32_imm(R11, 1);
+            a_.jcc(CC_BE, yes);
+            a_.cmp32_imm(R11, 7);
+            a_.jcc(CC_E, no);
+            a_.cmp32_imm(R11, 9);
+            a_.jcc(CC_E, no);
+            a_.jmp(dl);
+            a_.bind(same);
+            kind(a);                                   // the same object or nullish value: equal; the same bits of another kind (a number: NaN) leave
+            a_.cmp32_imm(R11, 1);
+            a_.jcc(CC_BE, yes);
+            a_.cmp32_imm(R11, 7);
+            a_.jcc(CC_E, yes);
+            a_.cmp32_imm(R11, 9);
+            a_.jcc(CC_NE, dl);
+            a_.bind(yes);
+            a_.mov_imm32(d, want);
+            a_.jmp(done);
+            a_.bind(no);
+            a_.mov_imm32(d, 1u - want);
+            a_.bind(done);
+            commit_g(id, d);
+            return;
+        }
+        if (n.aux & 1) {
+            // `===` of two values of any kind: the same bits are equal (but NaN), +0 and -0 are, two strings (or BigInts) with other cells leave for the interpreter
+            // (the speculation was that none come here), anything else is not.
+            const uint32_t want = n.op == K::EqTag ? 1u : 0u;
+            Label& diff = new_label();
+            Label& yes = new_label();
+            Label& no = new_label();
+            Label& done = new_label();
+            a_.cmp(a, b);
+            a_.jcc(CC_NE, diff);
+            a_.mov(R11, a);
+            a_.shr_imm(R11, 48);
+            a_.cmp32_imm(R11, kTopNaN);
+            a_.jcc(CC_E, no);
+            a_.cmp32_imm(R11, 0xFFF0);
+            a_.jcc(CC_B, yes);
+            a_.mov_imm64(R11, 0xFFF0000000000000ull);                                  // -Infinity; above it, a NaN that was not made canonical
+            a_.cmp(a, R11);
+            a_.jcc(CC_NE, no);
+            a_.jmp(yes);
+            a_.bind(diff);
+            a_.mov(R11, a);
+            a_.or_(R11, b);
+            a_.shl_imm(R11, 1);
+            a_.test(R11, R11);
+            a_.jcc(CC_E, yes);                                                          // +0 and -0
+            a_.mov(R11, a);
+            a_.xor_(R11, b);
+            a_.shr_imm(R11, 48);
+            a_.test(R11, R11);
+            a_.jcc(CC_NE, no);                                                          // of two kinds
+            a_.mov(R11, a);
+            a_.shr_imm(R11, 48);
+            if (config().inline_atom_eq) {
+                // Two atoms (literals, names, symbols of a Scheme program) are other text exactly as other cells, with one engine: not equal, and no need to leave.
+                static const auto ib = [] { size_t bb; uint8_t m; String::jit_interned_bit(bb, m); return std::pair<size_t, uint8_t>(bb, m); }();
+                Label& not_str = new_label();
+                a_.cmp32_imm(R11, kTopString);
+                a_.jcc(CC_NE, not_str);
+                if (ib.second) {
+                    a_.mov(R11, a);
+                    a_.shl_imm(R11, 16);
+                    a_.shr_imm(R11, 16);
+                    a_.test8_mem_imm(mem(R11, static_cast<int32_t>(ib.first)), ib.second);
+                    a_.jcc(CC_E, deopt_label(n.state));
+                    a_.mov(R11, b);
+                    a_.shl_imm(R11, 16);
+                    a_.shr_imm(R11, 16);
+                    a_.test8_mem_imm(mem(R11, static_cast<int32_t>(ib.first)), ib.second);
+                    a_.jcc(CC_E, deopt_label(n.state));
+                    a_.mov_imm64(R11, reinterpret_cast<uint64_t>(g_.tv.live_engines));
+                    a_.cmp_mem_imm(mem(R11, 0), 1);
+                    a_.jcc(CC_A, deopt_label(n.state));
+                    a_.jmp(no);
+                } else {
+                    a_.jmp(deopt_label(n.state));
+                }
+                a_.bind(not_str);
+            } else {
+                a_.cmp32_imm(R11, kTopString);
+                a_.jcc(CC_E, deopt_label(n.state));
+            }
+            a_.cmp32_imm(R11, kTopBigInt);
+            a_.jcc(CC_E, deopt_label(n.state));
+            a_.bind(no);
+            a_.mov_imm32(RAX, 1u - want);
+            a_.jmp(done);
+            a_.bind(yes);
+            a_.mov_imm32(RAX, want);
+            a_.bind(done);
+            if (d != RAX) a_.mov32(d, RAX);
+            commit_g(id, d);
+            return;
+        }
         a_.cmp(a, b);
         a_.mov_imm32(RAX, 0);
         a_.setcc(n.op == K::EqTag ? CC_E : CC_NE, RAX);
@@ -7489,6 +10595,21 @@ inline void Emitter::emit_node(int32_t id) {
         return;
     case K::IsFn: {
         const Reg s = use_g(n.a, RAX);
+        if (std::vector<uint64_t> bits; isfn_consts(n, bits)) {
+            // (s is RAX or an allocated register, never R11, RCX or RDX)
+            a_.mov_imm32(R11, 0);
+            for (uint64_t b : bits) {
+                a_.mov_imm32(RCX, 0);
+                a_.mov_imm64(RDX, b);
+                a_.cmp(s, RDX);
+                a_.setcc(CC_E, RCX);
+                a_.or_(R11, RCX);
+            }
+            const Reg d = def_g(id, RAX);
+            a_.mov32(d, R11);
+            commit_g(id, d);
+            return;
+        }
         Label& no = new_label();
         Label& done = new_label();
         a_.mov(RCX, s);
@@ -7509,6 +10630,20 @@ inline void Emitter::emit_node(int32_t id) {
         a_.bind(done);
         const Reg d = def_g(id, RAX);
         if (d != RAX) a_.mov32(d, RAX);
+        commit_g(id, d);
+        return;
+    }
+    case K::RawF64: {
+        const Reg s = use_g(n.a, RAX);
+        const Xmm d = def_x(id, XMM0);
+        a_.movq_to_xmm(d, s);
+        commit_x(id, d);
+        return;
+    }
+    case K::TruncKey: {
+        const Xmm s = use_x(n.a, XMM0);
+        const Reg d = def_g(id, RAX);
+        a_.cvttsd2si32(d, s);
         commit_g(id, d);
         return;
     }
@@ -7537,6 +10672,52 @@ inline void Emitter::emit_node(int32_t id) {
         const Reg d = def_g(id, RAX);
         if (d != RAX) a_.mov32(d, RAX);
         commit_g(id, d);
+        return;
+    }
+    case K::CheckKey: {
+        // A flat string of the key's length whose bytes are the key's, compared as keyed_key_words reads them (RCX, RDX, R11 are scratch).
+        const auto& kb = g_.keys[n.aux];
+        const KeyIcLayout& kl = keyic_layout();
+        Label& dl = deopt_label(n.state);
+        const Reg s = use_g(n.a, RAX);
+        a_.mov(RCX, s);
+        a_.shr_imm(RCX, 48);
+        a_.cmp32_imm(RCX, kTopString);
+        a_.jcc(CC_NE, dl);
+        a_.mov_imm64(RCX, 0x0000FFFFFFFFFFFFull);
+        a_.and_(RCX, s);
+        a_.test8_mem_imm(mem(RCX, static_cast<int32_t>(kl.flags_offset)), kl.cons_bit);
+        a_.jcc(CC_NE, dl);
+        a_.mov_load(RDX, mem(RCX, 8));
+        a_.cmp_imm(RDX, static_cast<int32_t>(kb.len));
+        a_.jcc(CC_NE, dl);
+        a_.mov_load(RCX, mem(RCX, 0));
+        const int32_t len = static_cast<int32_t>(kb.len);
+        if (len >= 8) {
+            a_.mov_load(RDX, mem(RCX, 0));
+            a_.mov_imm64(R11, kb.q1);
+            a_.cmp(RDX, R11);
+            a_.jcc(CC_NE, dl);
+            a_.mov_load(RDX, mem(RCX, len - 8));
+            a_.mov_imm64(R11, kb.q2);
+            a_.cmp(RDX, R11);
+            a_.jcc(CC_NE, dl);
+        } else if (len >= 4) {
+            a_.mov_load32(RDX, mem(RCX, 0));
+            a_.cmp32_imm(RDX, static_cast<int32_t>(static_cast<uint32_t>(kb.q1)));
+            a_.jcc(CC_NE, dl);
+            a_.mov_load32(RDX, mem(RCX, len - 4));
+            a_.cmp32_imm(RDX, static_cast<int32_t>(static_cast<uint32_t>(kb.q2)));
+            a_.jcc(CC_NE, dl);
+        } else {
+            const uint32_t bytes_at[3] = {static_cast<uint32_t>(kb.q1 & 0xFF), static_cast<uint32_t>((kb.q2 >> 8) & 0xFF), static_cast<uint32_t>(kb.q2 & 0xFF)};
+            const int32_t offs[3] = {0, len >> 1, len - 1};
+            for (int k = 0; k < 3; k++) {
+                a_.movzx8_load(RDX, mem(RCX, offs[k]));
+                a_.cmp32_imm(RDX, static_cast<int32_t>(bytes_at[k]));
+                a_.jcc(CC_NE, dl);
+            }
+        }
         return;
     }
     case K::CheckBits: {
@@ -7628,6 +10809,97 @@ inline void Emitter::emit_node(int32_t id) {
             a_.jmp(*merge);
             a_.bind(*slow);
         }
+        else if (((ndesc->special == 2 && ndesc->argc == 1 && n.b >= 0) || (ndesc->special == 6 && ndesc->argc == 0)) && n.a >= 0 && config().inline_pushpop) {
+            // a.push(x) and a.pop() on an array the helper's dense case would take, in place: an array whose elements are verified dense with their extras
+            // (no holes, nothing sparse, length the element count), and whose prototype word carries no flag (extensible, no prototype of anything, no
+            // descriptor at all, so neither an index descriptor nor one on length). A push also wants room in the storage and the chain the memo of
+            // proto_chain_has_no_indices() vouches for (the same head, the same epoch, the answer yes); a pop wants an element. The counters move as
+            // store_dense_element and set_array_length_coerced would move them for this case, and the dense flag stays as true as it was. Anything
+            // else, the memo's first question included, is the helper's, which answers it and fills the memo for the next time.
+            const bool push = ndesc->special == 2;
+            merge = &new_label();
+            slow = &new_label();
+            const Reg v = push ? use_g(n.b, RAX) : RAX;
+            const Reg r = use_g(n.a, RDX);
+            const int32_t len_off = static_cast<int32_t>(-JitObjectLayout::kExtrasBack + static_cast<int64_t>(JitObjectLayout::kElementsLengthOff));
+            const int32_t alen_off = static_cast<int32_t>(-JitObjectLayout::kExtrasBack + static_cast<int64_t>(offsetof(ButterflyExtras, array_length)));
+            const int32_t cap_off = -static_cast<int32_t>(sizeof(Value)) + static_cast<int32_t>(offsetof(ButterflyCore, elements_capacity));
+            const int32_t elem0 = -static_cast<int32_t>(JitObjectLayout::kElementBase * 8);
+            a_.mov(RCX, r);
+            a_.shr_imm(RCX, 48);
+            a_.cmp32_imm(RCX, kTopObject);
+            a_.jcc(CC_NE, *slow);
+            if (r != RDX) a_.mov(RDX, r);
+            a_.shl_imm(RDX, 16);
+            a_.shr_imm(RDX, 16);
+            a_.mov_load(RCX, mem(RDX, static_cast<int32_t>(JitObjectLayout::shape())));
+            a_.and32_imm(RCX, static_cast<int32_t>(JitObjectLayout::kShapeTypeMask));
+            a_.cmp32_imm(RCX, static_cast<int32_t>(JitObjectLayout::kArrayType));
+            a_.jcc(CC_NE, *slow);
+            a_.test8_mem_imm(mem(RDX, static_cast<int32_t>(JitObjectLayout::proto())), 0xF);
+            a_.jcc(CC_NE, *slow);
+            if (push) {
+                // (With no flag, the prototype word is the chain's head as the memo keeps it.)
+                a_.mov_imm64(RCX, reinterpret_cast<uint64_t>(g_.tv.chain_answer));
+                a_.cmp8_mem_imm(mem(RCX), 1);
+                a_.jcc(CC_NE, *slow);
+                a_.mov_imm64(RCX, reinterpret_cast<uint64_t>(g_.tv.chain_head));
+                a_.mov_load(RCX, mem(RCX));
+                a_.cmp_load(RCX, mem(RDX, static_cast<int32_t>(JitObjectLayout::proto())));
+                a_.jcc(CC_NE, *slow);
+                a_.mov_imm64(RCX, reinterpret_cast<uint64_t>(g_.tv.chain_epoch));
+                a_.mov_load(RCX, mem(RCX));
+                a_.mov_imm64(R11, reinterpret_cast<uint64_t>(g_.tv.proto_epoch));
+                a_.cmp_load(RCX, mem(R11));
+                a_.jcc(CC_NE, *slow);
+            }
+            a_.mov_load(R11, mem(RDX, static_cast<int32_t>(JitObjectLayout::butterfly())));
+            a_.test(R11, R11);
+            a_.jcc(CC_E, *slow);
+            a_.mov_load32(RCX, mem(R11, -static_cast<int32_t>(sizeof(Value))));
+            a_.and32_imm(RCX, static_cast<int32_t>(JitObjectLayout::kDenseVerifiedBit | JitObjectLayout::kExtrasBit));
+            a_.cmp32_imm(RCX, static_cast<int32_t>(JitObjectLayout::kDenseVerifiedBit | JitObjectLayout::kExtrasBit));
+            a_.jcc(CC_NE, *slow);
+            a_.mov_load32(RCX, mem(R11, len_off));
+            a_.cmp32_load(RCX, mem(R11, alen_off));
+            a_.jcc(CC_NE, *slow);
+            if (push) {
+                a_.cmp32_load(RCX, mem(R11, cap_off));
+                a_.jcc(CC_AE, *slow);
+                a_.neg64(RCX);
+                a_.shl_imm(RCX, 3);
+                a_.add(RCX, R11);
+                a_.mov_store(mem(RCX, elem0), v);
+                a_.mov_load32(RCX, mem(R11, len_off));
+                a_.add32_imm(RCX, 1);
+                a_.mov_store32(mem(R11, len_off), RCX);
+                a_.mov_store32(mem(R11, alen_off), RCX);
+                emit_barrier_check(n.b, RDX, v);
+                // (The barrier's call, when it makes one, leaves nothing in the scratch registers: the new length is read again.)
+                const Reg r2 = use_g(n.a, RDX);
+                if (r2 != RDX) a_.mov(RDX, r2);
+                a_.shl_imm(RDX, 16);
+                a_.shr_imm(RDX, 16);
+                a_.mov_load(R11, mem(RDX, static_cast<int32_t>(JitObjectLayout::butterfly())));
+                a_.mov_load32(RCX, mem(R11, len_off));
+                a_.cvtsi2sd32(XMM15, RCX);
+                a_.movq_from_xmm(RAX, XMM15);
+            } else {
+                a_.test32(RCX, RCX);
+                a_.jcc(CC_E, *slow);
+                a_.sub32_imm(RCX, 1);
+                a_.mov_store32(mem(R11, len_off), RCX);
+                a_.mov_store32(mem(R11, alen_off), RCX);
+                a_.neg64(RCX);
+                a_.shl_imm(RCX, 3);
+                a_.add(RCX, R11);
+                a_.mov_load(RAX, mem(RCX, elem0));
+                a_.mov_imm64(RDX, std::bit_cast<uint64_t>(Value()));     // (the slot past the end holds nothing alive)
+                a_.mov_store(mem(RCX, elem0), RDX);
+            }
+            a_.jmp(*merge);
+            a_.bind(*slow);
+        }
         // Laid out in the frame (the spill slots are addressed from rsp, so rsp must not move before they are read):
         // [0] argument 0, [8] argument 1, [16] the receiver.
         const int32_t area = native_args_ * 8;
@@ -7658,15 +10930,10 @@ inline void Emitter::emit_node(int32_t id) {
         commit_g(id, d);
         return;
     }
-    case K::LoadTyped: case K::StoreTyped: {
-        const bool store = n.op == K::StoreTyped;
+    case K::CheckTyped: {
         const Reg o = use_g(n.a, RAX);
-        const Reg i = use_g(n.b, RCX);
-        Xmm x = XMM0;
-        if (store) x = use_x(n.c, XMM0);
         Label& dl = deopt_label(n.state);
-        const auto type = static_cast<TypedArrayBase::ArrayType>(n.aux);
-        // A plain view of the type this site was built for, inside its buffer, which is neither resizable nor detached.
+        // A plain view of the type this site was built for, inside its buffer, which is neither resizable nor detached and has its storage.
         a_.mov_load(RDX, mem(o, static_cast<int32_t>(JitObjectLayout::shape())));
         a_.and32_imm(RDX, static_cast<int32_t>(JitObjectLayout::kShapeTypeMask));
         a_.cmp32_imm(RDX, static_cast<int32_t>(JitTypedLayout::kTypedArrayType));
@@ -7688,11 +10955,45 @@ inline void Emitter::emit_node(int32_t id) {
         a_.mov_load(RDX, mem(RDX, static_cast<int32_t>(JitTypedLayout::store_data())));
         a_.test(RDX, RDX);
         a_.jcc(CC_E, dl);
+        return;
+    }
+    case K::TypedData: {
+        const Reg o = use_g(n.a, RAX);
+        const Reg d = def_g(id, RDX);
+        // (CheckTyped vouched for every pointer on the way.)
+        a_.mov_load(RDX, mem(o, static_cast<int32_t>(JitTypedLayout::buffer())));
+        a_.mov_load(RDX, mem(RDX, static_cast<int32_t>(JitTypedLayout::buf_store())));
+        a_.mov_load(RDX, mem(RDX, static_cast<int32_t>(JitTypedLayout::store_data())));
         a_.mov_load(R11, mem(o, static_cast<int32_t>(JitTypedLayout::byte_offset())));
         a_.add(RDX, R11);
+        if (d != RDX) a_.mov(d, RDX);
+        commit_g(id, d);
+        return;
+    }
+    case K::LoadTyped: case K::StoreTyped: {
+        const bool store = n.op == K::StoreTyped;
+        const bool int_val = store && n.imm == 1;           // the value is an int32 (in a general register), not a double
+        const Reg o = use_g(n.a, RAX);
+        const Reg i = use_g(n.b, RCX);
+        Xmm x = XMM0;
+        Reg xi = RAX;
+        Label& dl = deopt_label(n.state);
+        const auto type = static_cast<TypedArrayBase::ArrayType>(n.aux);
         a_.mov32(RCX, i);                                   // the index, zero-extended
         a_.cmp_load(RCX, mem(o, static_cast<int32_t>(JitTypedLayout::length())));
         a_.jcc(CC_AE, dl);
+        // Where the elements start: the load's own operand, or (a store) read here, CheckTyped having vouched for the view.
+        Reg base = RDX;
+        if (!store) base = use_g(n.c, RDX);
+        else {
+            if (!int_val) x = use_x(n.c, XMM0);             // (first: a constant goes through RDX)
+            a_.mov_load(RDX, mem(o, static_cast<int32_t>(JitTypedLayout::buffer())));
+            a_.mov_load(RDX, mem(RDX, static_cast<int32_t>(JitTypedLayout::buf_store())));
+            a_.mov_load(RDX, mem(RDX, static_cast<int32_t>(JitTypedLayout::store_data())));
+            a_.mov_load(R11, mem(o, static_cast<int32_t>(JitTypedLayout::byte_offset())));
+            a_.add(RDX, R11);
+            if (int_val) xi = use_g(n.c, RAX);              // (after: o may be in RAX)
+        }
         uint8_t scale = 1;
         switch (type) {
         case TypedArrayBase::ArrayType::INT16: case TypedArrayBase::ArrayType::UINT16: scale = 2; break;
@@ -7700,8 +11001,20 @@ inline void Emitter::emit_node(int32_t id) {
         case TypedArrayBase::ArrayType::FLOAT64: scale = 8; break;
         default: break;
         }
-        const Mem at = mem_idx(RDX, RCX, scale, 0);
+        const Mem at = mem_idx(base, RCX, scale, 0);
         if (!store) {
+            if (n.rep == Rep::I32) {
+                const Reg d = def_g(id, RAX);
+                switch (type) {
+                case TypedArrayBase::ArrayType::INT8: a_.movsx8_load(d, at); break;
+                case TypedArrayBase::ArrayType::UINT8: a_.movzx8_load(d, at); break;
+                case TypedArrayBase::ArrayType::INT16: a_.movsx16_load(d, at); break;
+                case TypedArrayBase::ArrayType::UINT16: a_.movzx16_load(d, at); break;
+                default: a_.mov_load32(d, at); break;
+                }
+                commit_g(id, d);
+                return;
+            }
             const Xmm d = def_x(id, XMM0);
             switch (type) {
             case TypedArrayBase::ArrayType::FLOAT64: a_.movsd_load(d, at); break;
@@ -7726,26 +11039,158 @@ inline void Emitter::emit_node(int32_t id) {
         case TypedArrayBase::ArrayType::FLOAT64: a_.movsd_store(at, x); break;
         case TypedArrayBase::ArrayType::FLOAT32: a_.cvtsd2ss(XMM15, x); a_.movss_store(at, XMM15); break;
         default:
-            // The integer the interpreter's own store takes: a truncation that fits 64 bits, else its general path.
-            a_.cvttsd2si64(RAX, x);
-            a_.mov_imm64(R11, 0x8000000000000000ull);
-            a_.cmp(RAX, R11);
-            a_.jcc(CC_E, dl);
+            if (!int_val) {
+                // The integer the interpreter's own store takes: a truncation that fits 64 bits, else its general path.
+                a_.cvttsd2si64(RAX, x);
+                a_.mov_imm64(R11, 0x8000000000000000ull);
+                a_.cmp(RAX, R11);
+                a_.jcc(CC_E, dl);
 #ifdef QUANTA_JIT_ARCH_A64
-            // fcvtzs saturates where x86 answers the one indefinite value: the top end (2^63 and up, +Infinity) goes the general way too.
-            a_.mov_imm64(R11, 0x7FFFFFFFFFFFFFFFull);
-            a_.cmp(RAX, R11);
-            a_.jcc(CC_E, dl);
+                // fcvtzs saturates where x86 answers the one indefinite value: the top end (2^63 and up, +Infinity) goes the general way too.
+                a_.mov_imm64(R11, 0x7FFFFFFFFFFFFFFFull);
+                a_.cmp(RAX, R11);
+                a_.jcc(CC_E, dl);
 #endif
-            if (scale == 1) a_.mov_store8(at, RAX);
-            else if (scale == 2) a_.mov_store16(at, RAX);
-            else a_.mov_store32(at, RAX);
+                xi = RAX;
+            }
+            if (scale == 1) a_.mov_store8(at, xi);
+            else if (scale == 2) a_.mov_store16(at, xi);
+            else a_.mov_store32(at, xi);
             break;
         }
         return;
     }
     case K::Rt: {
         const int32_t area = native_args_ * 8;
+        // `obj instanceof F` of a constructor the unit knows (a global the unit was compiled as, see Object::fold_slot) with a body: F's `prototype` looked for
+        // up the chain of an object here, with no call and nothing saved; anything else (not an object, Symbol.hasInstance defined anywhere, no prototype
+        // made yet, a proxy on the chain) goes the generic way below.
+        Label* fast_done = nullptr;
+        if (n.aux == kRtBinary && n.a >= 0 && n.b >= 0 && config().inline_instanceof && config().const_instanceof &&
+            static_cast<BinaryExpression::Operator>(n.imm & 0xFF) == BinaryExpression::Operator::INSTANCEOF && g_.n[n.b].op == K::ConstTagged) {
+            const Value fv = std::bit_cast<Value>(g_.n[n.b].imm);
+            if (fv.is_function() && fv.as_function()->get_executable()) {
+                Label& slow = new_label();
+                Label& loop = new_label();
+                Label& no = new_label();
+                fast_done = &new_label();
+                const Reg l = use_g(n.a, RAX);
+                a_.mov(RCX, l);
+                a_.shr_imm(RCX, 48);
+                a_.cmp32_imm(RCX, kTopObject);
+                a_.jcc(CC_NE, slow);
+                a_.mov_imm64(R11, reinterpret_cast<uint64_t>(Object::has_instance_broken_anywhere_addr()));
+                a_.cmp8_mem_imm(mem(R11), 0);
+                a_.jcc(CC_NE, slow);
+                a_.mov_imm64(R11, reinterpret_cast<uint64_t>(fv.as_function()));
+                a_.mov_load(R11, mem(R11, static_cast<int32_t>(JitObjectLayout::function_prototype())));
+                a_.test(R11, R11);
+                a_.jcc(CC_E, slow);
+                a_.mov(RDX, l);
+                a_.shl_imm(RDX, 16);
+                a_.shr_imm(RDX, 16);                                                      // obj
+                a_.bind(loop);
+                a_.mov_load32(RCX, mem(RDX, static_cast<int32_t>(JitObjectLayout::shape())));
+                a_.and32_imm(RCX, 0x1F);
+                a_.cmp32_imm(RCX, static_cast<int32_t>(Object::ObjectType::Proxy));
+                a_.jcc(CC_E, slow);
+                a_.mov_load(RDX, mem(RDX, static_cast<int32_t>(JitObjectLayout::proto())));
+                a_.and_imm(RDX, -16);
+                a_.jcc(CC_E, no);
+                a_.cmp(RDX, R11);
+                a_.jcc(CC_NE, loop);
+                if (n.rep == Rep::Bool) a_.mov_imm32(RAX, 1); else a_.mov_imm64(RAX, kTrueBits);
+                a_.jmp(*fast_done);
+                a_.bind(no);
+                if (n.rep == Rep::Bool) a_.mov_imm32(RAX, 0); else a_.mov_imm64(RAX, kFalseBits);
+                a_.jmp(*fast_done);
+                a_.bind(slow);
+            }
+        }
+        // typeof, from the tag: one of the thread's eight answers (Value::typeof_names), with nothing saved; a proxy (typeof asks whether its target was
+        // callable) goes on below.
+        if (n.aux == kRtTypeof && n.a >= 0 && n.imm2) {
+            static constexpr uint8_t kTypeofOfTop[16] = {0, 1, 3, 3, 5, 6, 7, 1, 4, 2, 4, 4, 4, 4, 4, 4};     // 0x7FF0.. -> the answer's index (0x7FF7 checked first)
+            Label& slow = new_label();
+            Label& number = new_label();
+            Label& object = new_label();
+            Label& load = new_label();
+            if (!fast_done) fast_done = &new_label();
+            const Reg v = use_g(n.a, RAX);
+            a_.mov(RCX, v);
+            a_.shr_imm(RCX, 48);
+            a_.sub32_imm(RCX, 0x7FF0);
+            a_.cmp32_imm(RCX, 15);
+            a_.jcc(CC_A, number);
+            a_.cmp32_imm(RCX, 7);
+            a_.jcc(CC_E, object);
+            a_.mov_imm64(R11, reinterpret_cast<uint64_t>(&kTypeofOfTop[0]));
+            a_.movzx8_load(RCX, mem_idx(R11, RCX, 1, 0));
+            a_.bind(load);
+            a_.mov_imm64(R11, n.imm2);
+            a_.mov_load(RAX, mem_idx(R11, RCX, 8, 0));
+            a_.jmp(*fast_done);
+            a_.bind(number);
+            a_.mov_imm32(RCX, 4);
+            a_.jmp(load);
+            a_.bind(object);
+            a_.mov(RCX, v);
+            a_.shl_imm(RCX, 16);
+            a_.shr_imm(RCX, 16);
+            a_.mov_load32(RCX, mem(RCX, static_cast<int32_t>(JitObjectLayout::shape())));
+            a_.and32_imm(RCX, 0x1F);
+            a_.cmp32_imm(RCX, static_cast<int32_t>(Object::ObjectType::Proxy));
+            a_.jcc(CC_E, slow);
+            a_.mov_imm32(RCX, 1);
+            a_.jmp(load);
+            a_.bind(slow);
+        }
+        // Two strings compared for equality, answered before anything is saved when helper_str_equal's first answers decide it: the same cell is equal, and two
+        // atoms (string literals, property names, a Scheme program's symbols) are equal only as the same cell, with one engine. Anything else goes on below.
+        if (n.aux == 0 && n.a >= 0 && n.b >= 0 && n.c < 0 && config().inline_charcode && config().inline_atom_eq) {
+            using BO = BinaryExpression::Operator;
+            const auto bop = static_cast<BO>(n.imm & 0xFF);
+            static const auto ib = [] { size_t b; uint8_t m; String::jit_interned_bit(b, m); return std::pair<size_t, uint8_t>(b, m); }();
+            if ((bop == BO::STRICT_EQUAL || bop == BO::EQUAL || bop == BO::STRICT_NOT_EQUAL || bop == BO::NOT_EQUAL) && ib.second) {
+                const bool want = bop == BO::STRICT_EQUAL || bop == BO::EQUAL;
+                Label& slow = new_label();
+                Label& same = new_label();
+                if (!fast_done) fast_done = &new_label();
+                const Reg l = use_g(n.a, RAX);
+                const Reg r = use_g(n.b, RDX);
+                a_.mov(RCX, l);
+                a_.shr_imm(RCX, 48);
+                a_.cmp32_imm(RCX, kTopString);
+                a_.jcc(CC_NE, slow);
+                a_.mov(RCX, r);
+                a_.shr_imm(RCX, 48);
+                a_.cmp32_imm(RCX, kTopString);
+                a_.jcc(CC_NE, slow);
+                a_.cmp(l, r);
+                a_.jcc(CC_E, same);
+                a_.mov(RCX, l);
+                a_.shl_imm(RCX, 16);
+                a_.shr_imm(RCX, 16);
+                a_.test8_mem_imm(mem(RCX, static_cast<int32_t>(ib.first)), ib.second);
+                a_.jcc(CC_E, slow);
+                a_.mov(RCX, r);
+                a_.shl_imm(RCX, 16);
+                a_.shr_imm(RCX, 16);
+                a_.test8_mem_imm(mem(RCX, static_cast<int32_t>(ib.first)), ib.second);
+                a_.jcc(CC_E, slow);
+                a_.mov_imm64(R11, reinterpret_cast<uint64_t>(g_.tv.live_engines));
+                a_.cmp_mem_imm(mem(R11, 0), 1);
+                a_.jcc(CC_A, slow);
+                if (n.rep == Rep::Bool) a_.mov_imm32(RAX, want ? 0 : 1); else a_.mov_imm64(RAX, want ? kFalseBits : kTrueBits);
+                a_.jmp(*fast_done);
+                a_.bind(same);
+                if (n.rep == Rep::Bool) a_.mov_imm32(RAX, want ? 1 : 0); else a_.mov_imm64(RAX, want ? kTrueBits : kFalseBits);
+                a_.jmp(*fast_done);
+                a_.bind(slow);
+            }
+        }
+        // A third operand (kRtSetKeyed's value) goes to the frame's accumulator, where the helper reads it.
+        if (n.c >= 0) { const Reg r = use_g(n.c, RAX); a_.mov_store(mem(RBX, static_cast<int32_t>(kOffAcc)), r); }
         if (n.a >= 0) { const Reg r = use_g(n.a, RAX); a_.mov_store(mem(RSP, area), r); }
         if (n.b >= 0) { const Reg r = use_g(n.b, RAX); a_.mov_store(mem(RSP, area + 8), r); }
         int32_t bytes;
@@ -7788,14 +11233,218 @@ inline void Emitter::emit_node(int32_t id) {
                 a_.bind(generic);
             }
         }
+        if (n.aux == kRtBinary && n.a >= 0 && n.b >= 0 && config().inline_instanceof &&
+            static_cast<BinaryExpression::Operator>(n.imm & 0xFF) == BinaryExpression::Operator::INSTANCEOF) {
+            // `obj instanceof F` for an object and a function with a body, while nothing has its own Symbol.hasInstance: F's `prototype` looked for up obj's chain,
+            // here. A native F (a bound function among them), a prototype not made yet, a proxy on the chain: the generic operator.
+            Label& generic = new_label();
+            Label& loop = new_label();
+            Label& yes = new_label();
+            Label& no = new_label();
+            rt_done = &new_label();
+            Label& object = new_label();
+            a_.mov_load(abi::A0, mem(RSP, bytes + area));
+            a_.mov_load(abi::A1, mem(RSP, bytes + area + 8));
+            a_.mov(RAX, abi::A1);
+            a_.shr_imm(RAX, 48);
+            a_.cmp32_imm(RAX, kTopFunction);
+            a_.jcc(CC_NE, generic);
+            a_.mov_imm64(R11, reinterpret_cast<uint64_t>(Object::has_instance_broken_anywhere_addr()));
+            a_.cmp8_mem_imm(mem(R11), 0);
+            a_.jcc(CC_NE, generic);
+            a_.mov_imm64(R11, 0x0000FFFFFFFFFFFFull);
+            a_.mov(RCX, abi::A1);
+            a_.and_(RCX, R11);                                                        // F
+            a_.cmp_mem_imm(mem(RCX, static_cast<int32_t>(JitObjectLayout::function_executable())), 0);
+            a_.jcc(CC_E, generic);                                                    // a native (a bound function, a proxy among them)
+            a_.mov(RAX, abi::A0);
+            a_.shr_imm(RAX, 48);
+            a_.cmp32_imm(RAX, kTopObject);
+            a_.jcc(CC_E, object);
+            // Not an object (a function is one, and goes the generic way): false, before F's `prototype` is asked for.
+            a_.cmp32_imm(RAX, kTopBigInt);
+            a_.jcc(CC_BE, no);                                                        // undefined .. a BigInt, and the positive numbers below them
+            a_.cmp32_imm(RAX, kTopNaN);
+            a_.jcc(CC_E, no);
+            a_.cmp32_imm(RAX, 0x8000);
+            a_.jcc(CC_AE, no);                                                        // the negative numbers
+            a_.jmp(generic);
+            a_.bind(object);
+            a_.mov_load(R8, mem(RCX, static_cast<int32_t>(JitObjectLayout::function_prototype())));
+            a_.test(R8, R8);
+            a_.jcc(CC_E, generic);
+            a_.mov(RDX, abi::A0);
+            a_.and_(RDX, R11);                                                        // obj
+            a_.bind(loop);
+            a_.mov_load32(RAX, mem(RDX, static_cast<int32_t>(JitObjectLayout::shape())));
+            a_.and32_imm(RAX, 0x1F);
+            a_.cmp32_imm(RAX, static_cast<int32_t>(Object::ObjectType::Proxy));
+            a_.jcc(CC_E, generic);
+            a_.mov_load(RDX, mem(RDX, static_cast<int32_t>(JitObjectLayout::proto())));
+            a_.and_imm(RDX, -16);
+            a_.jcc(CC_E, no);
+            a_.cmp(RDX, R8);
+            a_.jcc(CC_NE, loop);
+            a_.bind(yes);
+            if (n.rep == Rep::Bool) a_.mov_imm32(RAX, 1); else a_.mov_imm64(RAX, kTrueBits);
+            a_.jmp(*rt_done);
+            a_.bind(no);
+            if (n.rep == Rep::Bool) a_.mov_imm32(RAX, 0); else a_.mov_imm64(RAX, kFalseBits);
+            a_.jmp(*rt_done);
+            a_.bind(generic);
+        }
+        if (n.aux == kRtGetKeyed && n.a >= 0 && n.b >= 0 && keyic_layout().on) {
+            // `obj[key]` of an ordinary object without descriptors, whose shape word and key bytes a way of the site's cache names: the slot, read here.
+            using JD = JitCode::OptUnit::RtDesc;
+            const KeyIcLayout& kl = keyic_layout();
+            Label& generic = new_label();
+            Label& found = new_label();
+            Label& four = new_label();
+            Label& one = new_label();
+            Label& words = new_label();
+            rt_done = &new_label();
+            a_.mov_load(abi::A0, mem(RSP, bytes + area));
+            a_.mov_load(abi::A1, mem(RSP, bytes + area + 8));
+            a_.mov(RAX, abi::A1);
+            a_.shr_imm(RAX, 48);
+            a_.cmp32_imm(RAX, kTopString);
+            a_.jcc(CC_NE, generic);
+            a_.mov(RAX, abi::A0);
+            a_.shr_imm(RAX, 48);
+            a_.cmp32_imm(RAX, kTopObject);
+            a_.jcc(CC_NE, generic);
+            a_.mov_imm64(R8, 0x0000FFFFFFFFFFFFull);
+            a_.mov(RCX, abi::A0);
+            a_.and_(RCX, R8);
+            a_.and_(R8, abi::A1);                                                     // the key's cell
+            a_.test8_mem_imm(mem(RCX, static_cast<int32_t>(JitObjectLayout::proto())), static_cast<uint8_t>(JitObjectLayout::kHasDescriptors));
+            a_.jcc(CC_NE, generic);
+            a_.test8_mem_imm(mem(R8, static_cast<int32_t>(kl.flags_offset)), kl.cons_bit);   // a rope or a slice: not its bytes
+            a_.jcc(CC_NE, generic);
+            a_.mov_load(R9, mem(R8, 8));                                              // the byte count
+            a_.test(R9, R9);
+            a_.jcc(CC_E, generic);
+            a_.cmp_imm(R9, 16);
+            a_.jcc(CC_A, generic);
+            a_.mov_load(R10, mem(R8, 0));                                             // the bytes
+            // The key's two words, as keyed_key_words makes them: RAX and R10.
+            a_.cmp_imm(R9, 8);
+            a_.jcc(CC_B, four);
+            a_.mov_load(RAX, mem(R10, 0));
+            a_.add(R10, R9);
+            a_.mov_load(R10, mem(R10, -8));
+            a_.jmp(words);
+            a_.bind(four);
+            a_.cmp_imm(R9, 4);
+            a_.jcc(CC_B, one);
+            a_.mov_load32(RAX, mem(R10, 0));
+            a_.add(R10, R9);
+            a_.mov_load32(R10, mem(R10, -4));
+            a_.jmp(words);
+            a_.bind(one);
+            a_.movzx8_load(RAX, mem(R10, 0));
+            a_.mov(abi::A0, R9);
+            a_.shr_imm(abi::A0, 1);
+            a_.add(abi::A0, R10);
+            a_.movzx8_load(abi::A0, mem(abi::A0, 0));
+            a_.shl_imm(abi::A0, 8);
+            a_.add(R10, R9);
+            a_.movzx8_load(R10, mem(R10, -1));
+            a_.or_(R10, abi::A0);
+            a_.bind(words);
+            // The entry keyed_way_index names: R11.
+            a_.mov_imm64(R11, n.imm);
+            a_.mov_load(R11, mem(R11, static_cast<int32_t>(offsetof(JD, kh))));
+            a_.test(R11, R11);
+            a_.jcc(CC_E, generic);
+            a_.mov_load(RDX, mem(RCX, static_cast<int32_t>(JitObjectLayout::shape())));
+            {
+                // The site's first pair, before the table (a site that reads one key of one shape is most of them).
+                Label& miss = new_label();
+                const int32_t m = static_cast<int32_t>(JD::kKeyWays * sizeof(JD::KeyWay));
+                a_.mov_load(abi::A0, mem(R11, m + static_cast<int32_t>(offsetof(JD::KeyWay, shape))));
+                a_.cmp(abi::A0, RDX);
+                a_.jcc(CC_NE, miss);
+                a_.mov_load32(abi::A0, mem(R11, m + static_cast<int32_t>(offsetof(JD::KeyWay, len))));
+                a_.cmp(abi::A0, R9);
+                a_.jcc(CC_NE, miss);
+                a_.mov_load(abi::A0, mem(R11, m + static_cast<int32_t>(offsetof(JD::KeyWay, q1))));
+                a_.cmp(abi::A0, RAX);
+                a_.jcc(CC_NE, miss);
+                a_.mov_load(abi::A0, mem(R11, m + static_cast<int32_t>(offsetof(JD::KeyWay, q2))));
+                a_.cmp(abi::A0, R10);
+                a_.jcc(CC_NE, miss);
+                a_.mov_load32(RAX, mem(R11, m + static_cast<int32_t>(offsetof(JD::KeyWay, slot))));
+                a_.jmp(found);
+                a_.bind(miss);
+            }
+            a_.mov(RDX, R10);
+            a_.shr_imm(RDX, 3);
+            a_.xor_(RDX, RAX);
+            a_.add(RDX, R9);
+            for (uint8_t sh : {32, 16, 8}) {
+                a_.mov(abi::A0, RDX);
+                a_.shr_imm(abi::A0, sh);
+                a_.xor_(RDX, abi::A0);
+            }
+            a_.and32_imm(RDX, static_cast<int32_t>(JD::kKeyWays - 1));
+            static_assert(sizeof(JD::KeyWay) == 32);
+            a_.shl_imm(RDX, 5);
+            a_.add(R11, RDX);
+            a_.mov_load(RDX, mem(RCX, static_cast<int32_t>(JitObjectLayout::shape())));
+            a_.mov_load(abi::A0, mem(R11, static_cast<int32_t>(offsetof(JD::KeyWay, shape))));
+            a_.cmp(abi::A0, RDX);
+            a_.jcc(CC_NE, generic);
+            a_.mov_load32(abi::A0, mem(R11, static_cast<int32_t>(offsetof(JD::KeyWay, len))));
+            a_.cmp(abi::A0, R9);
+            a_.jcc(CC_NE, generic);
+            a_.mov_load(abi::A0, mem(R11, static_cast<int32_t>(offsetof(JD::KeyWay, q1))));
+            a_.cmp(abi::A0, RAX);
+            a_.jcc(CC_NE, generic);
+            a_.mov_load(abi::A0, mem(R11, static_cast<int32_t>(offsetof(JD::KeyWay, q2))));
+            a_.cmp(abi::A0, R10);
+            a_.jcc(CC_NE, generic);
+            a_.mov_load32(RAX, mem(R11, static_cast<int32_t>(offsetof(JD::KeyWay, slot))));
+            a_.jmp(found);
+            a_.bind(found);
+            a_.mov_load(RCX, mem(RCX, static_cast<int32_t>(JitObjectLayout::butterfly())));
+            a_.test(RCX, RCX);
+            a_.jcc(CC_E, generic);
+            a_.mov_load32(RDX, mem(RCX, -static_cast<int32_t>(sizeof(Value))));      // the core's capacity word
+            a_.and32_imm(RDX, 0x1FFFFFFF);
+            a_.cmp(RDX, RAX);
+            a_.jcc(CC_BE, generic);
+            a_.shl_imm(RAX, 3);
+            a_.add(RCX, RAX);
+            a_.mov_load(RAX, mem(RCX, 0));
+            a_.jmp(*rt_done);
+            a_.bind(generic);
+        }
         a_.mov(abi::A0, RBX);
         if (n.a >= 0) a_.mov_load(abi::A1, mem(RSP, bytes + area));
         if (n.b >= 0) a_.mov_load(abi::A2, mem(RSP, bytes + area + 8));
         a_.mov_imm64(abi::A3, n.imm);
         call_c(kRtHelpers[n.aux]);
+        if (n.rep == Rep::Bool) {
+            // (A result the operator always gives as a boolean, wanted as one: true and false become 1 and 0; the two values that say it threw stay as they are, for the exits below.)
+            Label& not_true = new_label();
+            Label& conv_done = new_label();
+            a_.mov_imm64(R11, kTrueBits);
+            a_.cmp(RAX, R11);
+            a_.jcc(CC_NE, not_true);
+            a_.mov_imm32(RAX, 1);
+            a_.jmp(conv_done);
+            a_.bind(not_true);
+            a_.mov_imm64(R11, kFalseBits);
+            a_.cmp(RAX, R11);
+            a_.jcc(CC_NE, conv_done);
+            a_.mov_imm32(RAX, 0);
+            a_.bind(conv_done);
+        }
         if (rt_done) a_.bind(*rt_done);
         restore_live(bytes, &cur_ls_);
         emit_rt_exits(n.state);
+        if (fast_done) a_.bind(*fast_done);
         const Reg d = def_g(id, RAX);
         if (d != RAX) a_.mov(d, RAX);
         commit_g(id, d);
@@ -7831,40 +11480,82 @@ inline void Emitter::emit_node(int32_t id) {
             // The site's cache: a callee that has a native entry is called through it, directly; anything else through the helper (which fills the cache when it finds one).
             g_.call_ics.push_back(std::make_unique<JitCallIC>());
             JitCallIC* ic = g_.call_ics.back().get();
-            Label& generic = new_label();
+            Label& rest = new_label();
             Label& after = new_label();
-            a_.mov_imm64(RAX, reinterpret_cast<uint64_t>(ic));
-            Label* hit[JitCallIC::kWays];
-            for (int w = 0; w < JitCallIC::kWays; w++) {
-                hit[w] = &new_label();
-                a_.cmp_load(abi::A1, mem(RAX, static_cast<int32_t>(offsetof(JitCallIC, fn_bits) + 8 * w)));
-                a_.jcc(CC_E, *hit[w]);
-                if (w == 0) {       // (a site that has found nothing: one test, not four compares)
-                    a_.cmp32_mem_imm(mem(RAX, static_cast<int32_t>(offsetof(JitCallIC, any))), 0);
-                    a_.jcc(CC_E, generic);
-                }
-            }
-            a_.jmp(generic);
-            for (int w = 0; w < JitCallIC::kWays; w++) {
-                a_.bind(*hit[w]);
+            // In line: the cache's first way only, which is the callee nearly every site has. The other ways and the helper are on the cold side,
+            // so a call costs the code it runs and not four ways of it (a unit makes dozens of these).
+            const uint32_t instr_pc = n.aux >> 8;
+            auto direct = [this, instr_pc](int w) {
                 a_.mov_load(RAX, mem(RAX, static_cast<int32_t>(offsetof(JitCallIC, entry) + 8 * w)));
-                a_.mov_store32_imm(mem(RBX, static_cast<int32_t>(FrameOff::instr_pc)), n.aux >> 8);      // (where a stack trace names the call)
+                a_.mov_store32_imm(mem(RBX, static_cast<int32_t>(FrameOff::instr_pc)), instr_pc);      // (where a stack trace names the call)
                 if (abi::kShadow) a_.sub_imm(RSP, abi::kShadow);
                 a_.call_reg(RAX);
                 if (abi::kShadow) a_.add_imm(RSP, abi::kShadow);
-                a_.jmp(after);
-            }
-            a_.bind(generic);
+            };
             a_.mov_imm64(RAX, reinterpret_cast<uint64_t>(ic));
-            a_.mov_store(mem(RSP, bytes + area + 8 * kCallFnIcSlot), RAX);        // (the helper learns which cache it is for)
-            a_.mov_imm64(RAX, static_cast<uint64_t>(n.aux));       // (and the call's count of arguments, flags and pc: a native entry needs none of it)
-            a_.mov_store(mem(RSP, bytes + area + 8 * kCallFnMetaSlot), RAX);
-            call_c(compiled_call_entry());
+            a_.cmp_load(abi::A1, mem(RAX, static_cast<int32_t>(offsetof(JitCallIC, fn_bits))));
+            a_.jcc(CC_NE, rest);
+            direct(0);
             a_.bind(after);
+            cold_.push_back([this, &rest, &after, ic, direct, aux = n.aux, slot_ic = bytes + area + 8 * kCallFnIcSlot, slot_meta = bytes + area + 8 * kCallFnMetaSlot]() {
+                Label& generic = new_label();
+                a_.bind(rest);
+                // (a site that has found nothing: one test, not the other compares)
+                a_.cmp32_mem_imm(mem(RAX, static_cast<int32_t>(offsetof(JitCallIC, any))), 0);
+                a_.jcc(CC_E, generic);
+                Label* hit[JitCallIC::kWays];
+                // The code ways first: a site that misses its first way is mostly one that is handed a new closure of the same code at each call (a
+                // Scheme-style loop made and called in place), which none of the function ways can hold; a function a function way holds is found by its code
+                // way as well when it has one (the same entry for every closure of the code).
+                Label* chit[JitCallIC::kCodeWays];
+                Label& fn_ways = new_label();
+                if (config().code_ways) {
+                    a_.cmp32_mem_imm(mem(RAX, static_cast<int32_t>(offsetof(JitCallIC, code_any))), 0);
+                    a_.jcc(CC_E, fn_ways);
+                    a_.mov(R11, abi::A1);
+                    a_.shr_imm(R11, 48);
+                    a_.cmp32_imm(R11, 0x7FF9);
+                    a_.jcc(CC_NE, generic);
+                    a_.mov(R11, abi::A1);
+                    a_.shl_imm(R11, 16);
+                    a_.shr_imm(R11, 16);
+                    a_.mov_load(R11, mem(R11, static_cast<int32_t>(JitObjectLayout::function_executable())));
+                    for (int w = 0; w < JitCallIC::kCodeWays; w++) {
+                        chit[w] = &new_label();
+                        a_.cmp_load(R11, mem(RAX, static_cast<int32_t>(offsetof(JitCallIC, fn_bits) + 8 * (JitCallIC::kWays + w))));
+                        a_.jcc(CC_E, *chit[w]);
+                    }
+                }
+                a_.bind(fn_ways);
+                for (int w = 1; w < JitCallIC::kWays; w++) {
+                    hit[w] = &new_label();
+                    a_.cmp_load(abi::A1, mem(RAX, static_cast<int32_t>(offsetof(JitCallIC, fn_bits) + 8 * w)));
+                    a_.jcc(CC_E, *hit[w]);
+                }
+                a_.jmp(generic);
+                for (int w = 1; w < JitCallIC::kWays; w++) {
+                    a_.bind(*hit[w]);
+                    direct(w);
+                    a_.jmp(after);
+                }
+                if (config().code_ways)
+                    for (int w = 0; w < JitCallIC::kCodeWays; w++) {
+                        a_.bind(*chit[w]);
+                        direct(JitCallIC::kWays + w);
+                        a_.jmp(after);
+                    }
+                a_.bind(generic);
+                a_.mov_imm64(RAX, reinterpret_cast<uint64_t>(ic));
+                a_.mov_store(mem(RSP, slot_ic), RAX);        // (the helper learns which cache it is for)
+                a_.mov_imm64(RAX, static_cast<uint64_t>(aux));       // (and the call's count of arguments, flags and pc: a native entry needs none of it)
+                a_.mov_store(mem(RSP, slot_meta), RAX);
+                call_c(g_.tv.call_entry);
+                a_.jmp(after);
+            });
         } else {
             a_.mov_imm64(RAX, static_cast<uint64_t>(n.aux));
             a_.mov_store(mem(RSP, bytes + area + 8 * kCallFnMetaSlot), RAX);
-            call_c(compiled_call_entry());
+            call_c(g_.tv.call_entry);
         }
         restore_live(bytes, &cur_ls_);
         {
@@ -7928,6 +11619,12 @@ inline void Emitter::emit_node(int32_t id) {
     }
     case K::NewArray: {
         Label& dl = deopt_label(n.state);
+        Label slow, made;
+        const bool inline_alloc = emit_inline_array(static_cast<uint32_t>(n.aux), slow);
+        if (inline_alloc) {
+            a_.jmp(made);
+            a_.bind(slow);
+        }
         int32_t bytes;
         save_live(bytes, &cur_ls_);
         a_.mov_imm64(abi::A0, n.aux);
@@ -7936,6 +11633,7 @@ inline void Emitter::emit_node(int32_t id) {
         restore_live(bytes, &cur_ls_);
         a_.test(RAX, RAX);
         a_.jcc(CC_E, dl);
+        if (inline_alloc) a_.bind(made);
         const Reg d = def_g(id, RAX);
         if (d != RAX) a_.mov(d, RAX);
         commit_g(id, d);
@@ -7943,6 +11641,29 @@ inline void Emitter::emit_node(int32_t id) {
     }
     case K::NewArrayConst: {
         Label& dl = deopt_label(n.state);
+        // A literal of numbers, booleans, null and undefined (nothing a barrier has to hear of) small enough for an image: made in place as `new_array_literal` makes
+        // it, its elements written from the constants, its count set and the array marked dense (every index below the length is there, nothing else is).
+        const auto* cvals = reinterpret_cast<const Value*>(n.imm);
+        bool plain_consts = config().inline_array_const && n.aux >= 1 && n.aux <= ObjectFactory::kInlineArrayMax;
+        for (uint32_t i = 0; plain_consts && i < n.aux; i++)
+            if (!(cvals[i].is_finite_double() || cvals[i].is_boolean() || cvals[i].is_nullish())) plain_consts = false;
+        Label slowc, madec;
+        if (plain_consts && emit_inline_array(n.aux, slowc)) {
+            a_.mov(RCX, RAX);
+            a_.shl_imm(RCX, 16);
+            a_.shr_imm(RCX, 16);
+            a_.mov_load(RDX, mem(RCX, static_cast<int32_t>(JitObjectLayout::butterfly())));
+            for (uint32_t i = 0; i < n.aux; i++) {
+                a_.mov_imm64(R11, std::bit_cast<uint64_t>(cvals[i]));
+                a_.mov_store(mem(RDX, -static_cast<int32_t>((JitObjectLayout::kElementBase + i) * sizeof(Value))), R11);
+            }
+            a_.mov_store32_imm(mem(RDX, -static_cast<int32_t>(JitObjectLayout::kExtrasBack) + static_cast<int32_t>(JitObjectLayout::kElementsLengthOff)), n.aux);
+            a_.mov_load32(R11, mem(RDX, -static_cast<int32_t>(sizeof(Value))));
+            a_.or32_imm(R11, static_cast<int32_t>(JitObjectLayout::kDenseVerifiedBit));
+            a_.mov_store32(mem(RDX, -static_cast<int32_t>(sizeof(Value))), R11);
+            a_.jmp(madec);
+            a_.bind(slowc);
+        }
         int32_t bytes;
         save_live(bytes, &cur_ls_);
         a_.mov_imm64(abi::A0, n.imm);
@@ -7952,6 +11673,7 @@ inline void Emitter::emit_node(int32_t id) {
         restore_live(bytes, &cur_ls_);
         a_.test(RAX, RAX);
         a_.jcc(CC_E, dl);
+        a_.bind(madec);
         const Reg d = def_g(id, RAX);
         if (d != RAX) a_.mov(d, RAX);
         commit_g(id, d);
@@ -7973,7 +11695,15 @@ inline void Emitter::emit_node(int32_t id) {
             a_.jcc(CC_NE, dl);
             a_.mov_store(mem(RCX, -static_cast<int32_t>((JitObjectLayout::kElementBase + n.aux) * sizeof(Value))), v);
             a_.mov_store32_imm(length, n.aux + 1);
-            emit_barrier_check(n.b, RAX, v);
+            const bool fresh_def = fresh_store(id);
+            if (config().dense_prefix && n.aux + 1 == literal_size(n.a)) {
+                // The last element: every index below the length is there and nothing else is, so the array is dense (as NewArrayConst marks its own), and
+                // the first indexed read of it asks nobody.
+                a_.mov_load32(R11, mem(RCX, -static_cast<int32_t>(sizeof(Value))));
+                a_.or32_imm(R11, static_cast<int32_t>(JitObjectLayout::kDenseVerifiedBit));
+                a_.mov_store32(mem(RCX, -static_cast<int32_t>(sizeof(Value))), R11);
+            }
+            emit_barrier_check(n.b, RAX, v, false, fresh_def);
             return;
         }
         int32_t bytes;
@@ -8004,8 +11734,15 @@ inline void Emitter::emit_node(int32_t id) {
     case K::NewObject: {
         Label& dl = deopt_label(n.state);
         const Reg fr = use_g(n.a, RAX);
-        a_.mov_imm64(RCX, n.imm);
         a_.push(fr);
+        Label slow, made;
+        const bool inline_alloc = emit_inline_new(n.imm, slow);
+        if (inline_alloc) {
+            a_.pop(RCX);
+            a_.jmp(made);
+            a_.bind(slow);
+        }
+        a_.mov_imm64(RCX, n.imm);
         a_.push(RCX);
         int32_t bytes;
         save_live(bytes, &cur_ls_);
@@ -8017,6 +11754,7 @@ inline void Emitter::emit_node(int32_t id) {
         a_.pop(RCX);
         a_.test(RAX, RAX);
         a_.jcc(CC_E, dl);
+        if (inline_alloc) a_.bind(made);
         const Reg d = def_g(id, RAX);
         if (d != RAX) a_.mov(d, RAX);
         commit_g(id, d);
@@ -8027,6 +11765,16 @@ inline void Emitter::emit_node(int32_t id) {
         const Reg fr = use_g(n.a, RAX);
         a_.push(fr);
         a_.push(RCX);
+        Label slow, made;
+        const void* known_exe = nullptr;
+        if (n.aux & 0x10000u) { auto it = g_.env_exe.find(id); if (it != g_.env_exe.end()) known_exe = it->second; }
+        const bool inline_env = emit_inline_env(n.imm, n.imm2, n.aux & 0xFFFFu, slow, known_exe);
+        if (inline_env) {
+            a_.pop(RCX);
+            a_.pop(RCX);
+            a_.jmp(made);
+            a_.bind(slow);
+        }
         int32_t bytes;
         save_live(bytes, &cur_ls_);
         a_.mov_load(abi::A0, mem(RSP, bytes + kPushBytes));
@@ -8037,6 +11785,7 @@ inline void Emitter::emit_node(int32_t id) {
         a_.pop(RCX);
         a_.test(RAX, RAX);
         a_.jcc(CC_E, dl);
+        if (inline_env) a_.bind(made);
         const Reg d = def_g(id, RAX);
         if (d != RAX) a_.mov(d, RAX);
         commit_g(id, d);
@@ -8171,6 +11920,36 @@ inline void Emitter::emit_node(int32_t id) {
         commit_g(id, d);
         return;
     }
+    case K::CheckEnvLayout: {
+        Label& dl = deopt_label(n.state);
+        const Reg e = use_g(n.a, RAX);
+        const Reg d = def_g(id, RAX);
+        Label& cold = new_label();
+        a_.cmp32_mem_imm(mem(e, static_cast<int32_t>(Environment::jit_layout_id_offset())), static_cast<int32_t>(n.imm));
+        a_.jcc(CC_NE, cold);
+        if (d != e) a_.mov(d, e);
+        commit_g(id, d);
+        // (Laid out some other way: the chunk's reads go back to their own tests when the unit is built again.)
+        cold_.push_back([this, &cold, dl = &dl, flag = n.imm2]() {
+            a_.bind(cold);
+            a_.mov_imm64(R11, flag);
+            a_.movzx8_load(RCX, mem(R11, 0));
+            a_.or32_imm(RCX, 1);
+            a_.mov_store8(mem(R11, 0), RCX);
+            a_.jmp(*dl);
+        });
+        return;
+    }
+    case K::EnvHop: {
+        Label& dl = deopt_label(n.state);
+        const Reg e = use_g(n.a, RAX);
+        const Reg d = def_g(id, RAX);
+        a_.mov_load(d, mem(e, static_cast<int32_t>(JitEnvLayout::outer())));
+        a_.test(d, d);
+        a_.jcc(CC_E, dl);
+        commit_g(id, d);
+        return;
+    }
     case K::FrameOp: {
         int32_t bytes;
         save_live(bytes, &cur_ls_);
@@ -8193,6 +11972,14 @@ inline void Emitter::emit_node(int32_t id) {
         const Reg tv = use_g(n.b, RCX);
         a_.push(ev);
         a_.push(tv);
+        Label slow, made;
+        const bool inline_fn = emit_inline_closure(n, slow);
+        if (inline_fn) {
+            a_.pop(RCX);
+            a_.pop(RCX);
+            a_.jmp(made);
+            a_.bind(slow);
+        }
         int32_t bytes;
         save_live(bytes, &cur_ls_);
         a_.mov(abi::A0, RBX);
@@ -8200,11 +11987,22 @@ inline void Emitter::emit_node(int32_t id) {
         a_.mov_load(abi::A2, mem(RSP, bytes));
         a_.mov_imm64(abi::A3, n.imm);
         call_c(reinterpret_cast<const void*>(&helper_new_closure));
+        if (n.aux) {
+            // The name the unit folded into the closure (see the builder), given here to the one the helper made.
+            a_.test(RAX, RAX);
+            Label& none = new_label();
+            a_.jcc(CC_E, none);
+            a_.mov(abi::A0, RAX);
+            a_.mov_imm64(abi::A1, reinterpret_cast<uint64_t>(g_.rtdescs[n.aux - 1].get()));
+            call_c(reinterpret_cast<const void*>(&helper_closure_take_name));
+            a_.bind(none);
+        }
         restore_live(bytes, &cur_ls_);
         a_.pop(RCX);
         a_.pop(RCX);
         a_.test(RAX, RAX);
         a_.jcc(CC_E, dl);
+        if (inline_fn) a_.bind(made);
         const Reg d = def_g(id, RAX);
         if (d != RAX) a_.mov(d, RAX);
         commit_g(id, d);
@@ -8216,25 +12014,61 @@ inline void Emitter::emit_node(int32_t id) {
         const Graph::ProtoPoly& p = g_.proto_polys[n.aux];
         Label& dl = deopt_label(n.state);
         Label& done = new_label();
+        if (fault_obj_ >= 0) { fault_sites_.push_back({static_cast<uint32_t>(a_.size()), fault_label_}); fault_obj_ = -1; }
+        if (p.same_shape) {
+            // (The CheckShape before it has vouched for the shape and the descriptors: the prototype alone decides.)
+            a_.mov_load(RCX, mem(o, static_cast<int32_t>(JitObjectLayout::proto())));
+            a_.shr_imm(RCX, 4);
+            a_.shl_imm(RCX, 4);
+            for (uint8_t k = 0; k < p.n; k++) {
+                Label& miss = new_label();
+                a_.mov_imm64(R11, p.proto[k]);
+                a_.cmp(RCX, R11);
+                a_.jcc(CC_NE, miss);
+                if (p.kind[k] == 0) {
+                    a_.mov_imm64(RDX, p.holder[k]);
+                    a_.mov_load(RDX, mem(RDX, static_cast<int32_t>(JitObjectLayout::butterfly())));
+                    a_.mov_load(d, mem(RDX, static_cast<int32_t>(p.slot[k] * sizeof(Value))));
+                } else if (p.kind[k] == 1 || p.kind[k] == 3) {
+                    a_.mov_imm64(d, p.value[k]);
+                } else {
+                    a_.mov_imm64(d, std::bit_cast<uint64_t>(Value()));
+                }
+                a_.jmp(done);
+                a_.bind(miss);
+            }
+            a_.jmp(dl);
+            a_.bind(done);
+            commit_g(id, d);
+            return;
+        }
         a_.mov_load(RCX, mem(o, static_cast<int32_t>(JitObjectLayout::shape())));
-        a_.test8_mem_imm(mem(o, static_cast<int32_t>(JitObjectLayout::proto())), static_cast<uint8_t>(JitObjectLayout::kHasDescriptors));
-        a_.jcc(CC_NE, dl);
+        // (What every case's shape's facts say, checked before it: no object of those shapes has had a descriptor map, and each has had the case's prototype.)
+        bool all_nodesc = true;
+        for (uint8_t k = 0; k < p.n; k++) if (!(g_.facts_of(p.word[k]) & Shape::kFactDesc)) all_nodesc = false;
+        if (!all_nodesc) {
+            a_.test8_mem_imm(mem(o, static_cast<int32_t>(JitObjectLayout::proto())), static_cast<uint8_t>(JitObjectLayout::kHasDescriptors));
+            a_.jcc(CC_NE, dl);
+        }
         for (uint8_t k = 0; k < p.n; k++) {
             Label& miss = new_label();
-            a_.mov_imm64(RDX, p.word[k]);
-            a_.cmp(RCX, RDX);
+            cmp_word(RCX, p.word[k], RDX);
             a_.jcc(CC_NE, miss);
-            a_.mov_load(RDX, mem(o, static_cast<int32_t>(JitObjectLayout::proto())));
-            a_.shr_imm(RDX, 4);
-            a_.shl_imm(RDX, 4);
-            a_.mov_imm64(R11, p.proto[k]);
-            a_.cmp(RDX, R11);
-            a_.jcc(CC_NE, miss);
+            const auto fi = g_.shape_facts.find(p.word[k] & ~uint64_t(31));
+            const bool known_proto = fi != g_.shape_facts.end() && (fi->second.first & Shape::kFactMixed) && fi->second.second == p.proto[k];
+            if (!known_proto) {
+                a_.mov_load(RDX, mem(o, static_cast<int32_t>(JitObjectLayout::proto())));
+                a_.shr_imm(RDX, 4);
+                a_.shl_imm(RDX, 4);
+                a_.mov_imm64(R11, p.proto[k]);
+                a_.cmp(RDX, R11);
+                a_.jcc(CC_NE, miss);
+            }
             if (p.kind[k] == 0) {
                 a_.mov_imm64(RDX, p.holder[k]);
                 a_.mov_load(RDX, mem(RDX, static_cast<int32_t>(JitObjectLayout::butterfly())));
                 a_.mov_load(d, mem(RDX, static_cast<int32_t>(p.slot[k] * sizeof(Value))));
-            } else if (p.kind[k] == 1) {
+            } else if (p.kind[k] == 1 || p.kind[k] == 3) {
                 a_.mov_imm64(d, p.value[k]);
             } else {
                 a_.mov_imm64(d, std::bit_cast<uint64_t>(Value()));
@@ -8253,21 +12087,46 @@ inline void Emitter::emit_node(int32_t id) {
         const Graph::Poly& p = g_.polys[n.aux];
         Label& dl = deopt_label(n.state);
         Label& done = new_label();
+        if (fault_obj_ >= 0) { fault_sites_.push_back({static_cast<uint32_t>(a_.size()), fault_label_}); fault_obj_ = -1; }
         a_.mov_load(RCX, mem(o, static_cast<int32_t>(JitObjectLayout::shape())));
-        // An object with a descriptor map of its own may override the slot: not served here, as for CheckShape.
-        a_.test8_mem_imm(mem(o, static_cast<int32_t>(JitObjectLayout::proto())), static_cast<uint8_t>(JitObjectLayout::kHasDescriptors));
-        a_.jcc(CC_NE, dl);
+        // An object with a descriptor map of its own may override the slot: not served here, as for CheckShape. (None of the shapes' objects has had one: Shape::facts.)
+        bool all_nodesc = true;
+        for (uint8_t k = 0; k < p.n; k++) if (!(g_.facts_of(p.word[k]) & Shape::kFactDesc)) all_nodesc = false;
+        if (!all_nodesc) {
+            a_.test8_mem_imm(mem(o, static_cast<int32_t>(JitObjectLayout::proto())), static_cast<uint8_t>(JitObjectLayout::kHasDescriptors));
+            a_.jcc(CC_NE, dl);
+        }
         for (uint8_t k = 0; k < p.n; k++) {
             Label& miss = new_label();
-            a_.mov_imm64(RDX, p.word[k]);
-            a_.cmp(RCX, RDX);
+            cmp_word(RCX, p.word[k], RDX);
             a_.jcc(CC_NE, miss);
             a_.mov_load(RCX, mem(o, static_cast<int32_t>(JitObjectLayout::butterfly())));
             a_.mov_load(d, mem(RCX, static_cast<int32_t>(p.slot[k] * sizeof(Value))));
             a_.jmp(done);
             a_.bind(miss);
         }
-        a_.jmp(dl);
+        if (p.miss) {
+            // None of the shapes: the receiver's own slot through helper_poly_miss, which says when it cannot (kPolyMissNone) and the unit leaves after all.
+            Label& slow = new_label();
+            a_.jmp(slow);
+            JitCode::OptUnit::RtDesc* md = p.miss;
+            cold_.push_back([this, o, d, md, &slow, &done, &dl]() {
+                a_.bind(slow);
+                int32_t bytes;
+                save_live(bytes);
+                if (o != abi::A0) a_.mov(abi::A0, o);
+                a_.mov_imm64(abi::A1, reinterpret_cast<uint64_t>(md));
+                call_c(reinterpret_cast<const void*>(&helper_poly_miss));
+                restore_live(bytes);
+                a_.mov_imm64(RCX, kPolyMissNone);
+                a_.cmp(RAX, RCX);
+                a_.jcc(CC_E, dl);
+                if (d != RAX) a_.mov(d, RAX);
+                a_.jmp(done);
+            });
+        } else {
+            a_.jmp(dl);
+        }
         a_.bind(done);
         commit_g(id, d);
         return;
@@ -8466,7 +12325,10 @@ inline void Emitter::emit_node(int32_t id) {
         const bool init_store = store && (n.aux & 0x20000) != 0;
         // A load that misses its slot asks the runtime to find the binding, and so does the first store into the running scope, whose slot is only laid out.
         const bool soft_init = init_store && !from_fn;
-        Label& slow = ((store && !soft_init) || from_fn) ? dl : new_label();
+        // ... and so does a store into the running scope whose slot is not where the unit was built to find it (the scope laid out another way at run time): the
+        // store by name, where leaving would cost a rebuild of the whole unit for every such site.
+        const bool soft_store = store && !init_store && !from_fn && config().soft_env_store;
+        Label& slow = ((store && !soft_init && !soft_store) || from_fn) ? dl : new_label();
         Label& done = new_label();
         const Reg v = store ? use_g(n.a, RDX) : RDX;
         if (from_fn) {
@@ -8487,14 +12349,42 @@ inline void Emitter::emit_node(int32_t id) {
             a_.mov_load(RAX, mem(RAX, static_cast<int32_t>(JitEnvLayout::ctx_lexical_environment())));
         }
         a_.bind(have);
-        a_.test(RAX, RAX);
-        a_.jcc(CC_E, slow);
+        const K env_op = from_fn && env_operand ? g_.n[store ? n.b : n.a].op : K::LoadReg;
+        if (!(env_op == K::NewEnv || env_op == K::CheckEnvLayout || env_op == K::EnvHop || env_op == K::FnEnv)) {      // (a made one is never null: K::NewEnv leaves the unit when it cannot make one; the others leave when there is none)
+            a_.test(RAX, RAX);
+            a_.jcc(CC_E, slow);
+        }
         for (uint32_t h = (n.aux >> 8) & 0xFF; h > 0; h--) {      // the enclosing scopes, for a variable of an outer function
             a_.mov_load(RAX, mem(RAX, static_cast<int32_t>(JitEnvLayout::outer())));
             a_.test(RAX, RAX);
             a_.jcc(CC_E, slow);
         }
         const uint32_t slot_index = n.aux & 0xFF;
+        // An environment this unit made (K::NewEnv, seeded by its chunk's plan) holds the plan's binding in this entry for good: seeded bindings are never deleted
+        // and entries never move, and a parameter's or a var's binding is initialized and mutable from the start. Its key, and those flags, need no test.
+        bool known_key = false, known_init = false, known_mut = false;
+        if (from_fn && env_operand && (n.aux & 0x40000) && ((n.aux >> 8) & 0xFF) == 0) {
+            // A scope the unit tested the layout of (K::CheckEnvLayout): its seed plan holds this key here, and says whether the binding starts initialized and mutable.
+            known_key = true;
+            known_init = (n.aux & 0x80000) != 0;
+            known_mut = (n.aux & 0x100000) != 0;
+        }
+        // (The same holds of an entry in the array behind the inline ones: an environment made from the plan has that array sized to the plan, and when it grows
+        // later the entries keep their places in the new one. Its pointer is read as ever; its capacity, the key and the flags need no test.)
+        if (from_fn && env_operand && config().fresh_env && ((n.aux >> 8) & 0xFF) == 0 &&
+            (slot_index < JitEnvLayout::kInlineSlots || config().fresh_env_ext)) {
+            const int32_t en = store ? n.b : n.a;
+            const Node& E = g_.n[en];
+            if (E.op == K::NewEnv && E.imm) {
+                const BytecodeChunk* ec = reinterpret_cast<const BytecodeChunk*>(E.imm);
+                if (ec->env && slot_index < ec->env->env_seed_plan.size() && reinterpret_cast<uint64_t>(ec->env->env_seed_plan[slot_index].key) == n.imm) {
+                    const auto& se = ec->env->env_seed_plan[slot_index];
+                    known_key = true;
+                    known_init = se.param_index >= 0 || (se.flags & 1) == 0;
+                    known_mut = se.param_index >= 0 || (se.flags & 2) == 0;
+                }
+            }
+        }
         // The entry: one of the inline ones, or one in the exact-sized array behind them.
         Reg base = RAX;
         int32_t disp;
@@ -8502,33 +12392,37 @@ inline void Emitter::emit_node(int32_t id) {
             disp = static_cast<int32_t>(JitEnvLayout::entry(slot_index));
         } else {
             const uint32_t e = slot_index - JitEnvLayout::kInlineSlots;
-            a_.mov_load32(RCX, mem(RAX, static_cast<int32_t>(JitEnvLayout::ext_capacity())));
-            a_.and32_imm(RCX, 0xFFFF);
-            a_.cmp32_imm(RCX, static_cast<int32_t>(e));
-            a_.jcc(CC_BE, slow);
+            if (!known_key) {
+                a_.mov_load32(RCX, mem(RAX, static_cast<int32_t>(JitEnvLayout::ext_capacity())));
+                a_.and32_imm(RCX, 0xFFFF);
+                a_.cmp32_imm(RCX, static_cast<int32_t>(e));
+                a_.jcc(CC_BE, slow);
+            }
             a_.mov_load(RCX, mem(RAX, static_cast<int32_t>(JitEnvLayout::ext())));
             base = RCX;
             disp = static_cast<int32_t>(e * JitEnvLayout::kEntrySize);
         }
-        a_.mov_imm64(R11, n.imm);
-        a_.cmp_load(R11, mem(base, disp + static_cast<int32_t>(JitEnvLayout::key())));
-        a_.jcc(CC_NE, slow);
-        if (!init_store) {
+        if (!known_key) {
+            a_.mov_imm64(R11, n.imm);
+            a_.cmp_load(R11, mem(base, disp + static_cast<int32_t>(JitEnvLayout::key())));
+            a_.jcc(CC_NE, slow);
+        }
+        if (!init_store && !known_init) {
             a_.cmp8_mem_imm(mem(base, disp + static_cast<int32_t>(JitEnvLayout::initialized())), 0);
             a_.jcc(CC_E, slow);
         }
         if (store) {
-            if (!init_store) {
+            if (!init_store && !known_mut) {
                 a_.cmp8_mem_imm(mem(base, disp + static_cast<int32_t>(JitEnvLayout::mutable_flag())), 0);
                 a_.jcc(CC_E, dl);
             }
             a_.mov_store(mem(base, disp + static_cast<int32_t>(JitEnvLayout::value())), v);
             if (init_store) a_.mov_store8_imm(mem(base, disp + static_cast<int32_t>(JitEnvLayout::initialized())), 1);
-            emit_env_barrier_check(n.a, v);
-            if (soft_init) {
+            emit_env_barrier_check(n.a, v, fresh_store(id));
+            if (soft_init || soft_store) {
                 a_.bind(done);
                 const uint64_t key = n.imm;
-                cold_.push_back([this, &slow, &done, key, v]() {
+                cold_.push_back([this, &slow, &done, dl_ = &dl, key, v, soft_store]() {
                     a_.bind(slow);
                     int32_t bytes;
                     save_live(bytes);
@@ -8536,8 +12430,12 @@ inline void Emitter::emit_node(int32_t id) {
                     a_.mov_imm64(abi::A2, key);
                     a_.mov_imm64(abi::A1, 0);
                     a_.mov(abi::A0, RBX);
-                    call_c(reinterpret_cast<const void*>(&helper_env_init_by));
+                    call_c(reinterpret_cast<const void*>(soft_store ? reinterpret_cast<const void*>(&helper_env_store_by) : reinterpret_cast<const void*>(&helper_env_init_by)));
                     restore_live(bytes);
+                    if (soft_store) {
+                        a_.test(RAX, RAX);
+                        a_.jcc(CC_E, *dl_);       // (a binding that is not a plain mutable one: the interpreter's store says what happens)
+                    }
                     a_.jmp(done);
                 });
             }
@@ -8693,11 +12591,11 @@ inline void Emitter::emit_node(int32_t id) {
             a_.shl_imm(RAX, 5);
             a_.test(RAX, RAX);
             a_.jcc(CC_NE, dl);                       // it must still have no shape
-            a_.mov_imm64(RAX, reinterpret_cast<uint64_t>(JitObjectLayout::descriptor_epoch_addr()));
+            a_.mov_imm64(RAX, reinterpret_cast<uint64_t>(g_.tv.desc_epoch));
             a_.mov_load(RAX, mem(RAX));
             a_.cmp_load(RAX, mem(RCX, static_cast<int32_t>(JitLookupLayout::descriptor_epoch())));
             a_.jcc(CC_NE, reval_ok ? reval : dl);
-            a_.cmp32_mem_imm(mem(RDX, static_cast<int32_t>(JitObjectLayout::descriptor_type())), 0);
+            a_.cmp8_mem_imm(mem(RDX, static_cast<int32_t>(JitObjectLayout::descriptor_type())), 0);      // (type_ is one byte)
             a_.jcc(CC_NE, dl);
             a_.mov_load(d, mem(RDX, static_cast<int32_t>(JitObjectLayout::descriptor_value())));
             if (form == 3) a_.jmp(done);
@@ -8716,7 +12614,7 @@ inline void Emitter::emit_node(int32_t id) {
             a_.shl_imm(RAX, 5);
             a_.cmp(RAX, RDX);
             a_.jcc(CC_NE, dl);
-            a_.mov_imm64(RAX, reinterpret_cast<uint64_t>(JitObjectLayout::descriptor_epoch_addr()));
+            a_.mov_imm64(RAX, reinterpret_cast<uint64_t>(g_.tv.desc_epoch));
             a_.mov_load(RAX, mem(RAX));
             a_.cmp_load(RAX, mem(RCX, static_cast<int32_t>(JitLookupLayout::descriptor_epoch())));
             a_.jcc(CC_NE, reval_ok ? reval : dl);
@@ -8774,17 +12672,16 @@ inline void Emitter::emit_node(int32_t id) {
                 std::memcpy(&c, &vn.imm, 8);
                 no_cell = c.is_undefined() || c.is_null() || c.is_number() || c.is_boolean();
             }
-            if (!no_cell) {
-                a_.mov(RAX, v);
-                a_.shr_imm(RAX, 48);
-                a_.sub32_imm(RAX, 0x7FF4);
-                a_.cmp32_imm(RAX, 5);
-                a_.jcc(CC_BE, slow);
-            }
+            // A value that may hold a cell is stored here too, and then the collector is told as a store into any environment or object tells it: the
+            // environment the binding is in, or the global object (the container is old, and once the filter has seen it the next store is a few instructions).
             a_.cmp8_mem_imm(mem(RCX, static_cast<int32_t>(JitLookupLayout::kind())), JitLookupLayout::kSlot);
             a_.jcc(CC_NE, not_slot);
             a_.mov_load(RAX, mem(RCX, static_cast<int32_t>(JitLookupLayout::slot())));
             a_.mov_store(mem(RAX), v);
+            if (!no_cell) {
+                a_.mov_load(RAX, mem(RCX, static_cast<int32_t>(JitLookupLayout::env())));
+                emit_env_barrier_check(n.a, v);
+            }
             a_.jmp(done);
             a_.bind(not_slot);
             const auto& flags = JitObjectLayout::descriptor_flags();
@@ -8793,7 +12690,7 @@ inline void Emitter::emit_node(int32_t id) {
             a_.mov_load(R11, mem(R11, static_cast<int32_t>(JitEnvLayout::binding_object())));
             a_.test(R11, R11);
             a_.jcc(CC_E, slow);
-            a_.mov_imm64(RAX, reinterpret_cast<uint64_t>(JitObjectLayout::descriptor_epoch_addr()));
+            a_.mov_imm64(RAX, reinterpret_cast<uint64_t>(g_.tv.desc_epoch));
             a_.mov_load(RAX, mem(RAX));
             a_.cmp_load(RAX, mem(RCX, static_cast<int32_t>(JitLookupLayout::descriptor_epoch())));
             a_.jcc(CC_NE, slow);
@@ -8816,6 +12713,10 @@ inline void Emitter::emit_node(int32_t id) {
                 a_.cmp32_imm(R11, flags.has_value);
                 a_.jcc(CC_NE, slow);                     // that holds a value no cache has copied
                 a_.mov_store(mem(RAX, static_cast<int32_t>(JitObjectLayout::descriptor_value())), v);
+                if (!no_cell) {
+                    a_.mov(RAX, R11);
+                    emit_barrier_check(n.a, RAX, v, true);
+                }
                 a_.jmp(done);
             }
             a_.bind(shape_form);
@@ -8825,13 +12726,51 @@ inline void Emitter::emit_node(int32_t id) {
             a_.jcc(CC_NE, slow);
             a_.mov_load32(RAX, mem(RCX, static_cast<int32_t>(JitLookupLayout::obj_slot_index())));
             a_.and_imm(RAX, 0xFFFF);                     // the kind and the flag lie after the index
+            // The global object watched for constants (Object::fold_global_slot): a slot some unit was compiled from is written by the runtime, which moves the epoch.
+            {
+                Label& plain = new_label();
+                a_.test8_mem_imm(mem(R11, static_cast<int32_t>(JitObjectLayout::proto())), static_cast<uint8_t>(Object::kUsedAsPrototype));
+                a_.jcc(CC_E, plain);
+                if (!g_.tv.const_slots) { a_.jmp(slow); }
+                else {
+                    static_assert(Object::kConstSlots >= 0x10000, "the index is masked to 16 bits above");
+                    a_.mov_imm64(RCX, reinterpret_cast<uint64_t>(g_.tv.const_slots));
+                    a_.test8_mem_imm(mem_idx(RCX, RAX, 1, 0), Object::kConstSlowStore);
+                    a_.jcc(CC_NE, slow);
+                }
+                a_.bind(plain);
+            }
+            if (!no_cell) a_.mov(RDX == v ? RCX : RDX, R11);       // (the global object, for the barrier: RCX is not needed past here)
             a_.mov_load(R11, mem(R11, static_cast<int32_t>(JitObjectLayout::butterfly())));
             a_.mov_store(mem_idx(R11, RAX, 8, 0), v);
+            if (!no_cell) {
+                a_.mov(RAX, RDX == v ? RCX : RDX);
+                emit_barrier_check(n.a, RAX, v, true);
+            }
             a_.jmp(done);
             a_.bind(slow);
         } else {
             a_.cmp8_mem_imm(mem(RCX, static_cast<int32_t>(JitLookupLayout::kind())), JitLookupLayout::kSlot);
             a_.jcc(CC_E, done);
+            // The object form's check made here, as the helper makes it: the global object still with the entry's shape, under the descriptor epoch the entry
+            // was made under (the same facts the store above writes under). Anything else asks the helper.
+            Label& ask = new_label();
+            a_.cmp8_mem_imm(mem(RCX, static_cast<int32_t>(JitLookupLayout::kind())), JitLookupLayout::kShape);
+            a_.jcc(CC_NE, ask);
+            a_.mov_load(R11, mem(RCX, static_cast<int32_t>(JitLookupLayout::env())));
+            a_.mov_load(R11, mem(R11, static_cast<int32_t>(JitEnvLayout::binding_object())));
+            a_.test(R11, R11);
+            a_.jcc(CC_E, ask);
+            a_.mov_imm64(RAX, reinterpret_cast<uint64_t>(g_.tv.desc_epoch));
+            a_.mov_load(RAX, mem(RAX));
+            a_.cmp_load(RAX, mem(RCX, static_cast<int32_t>(JitLookupLayout::descriptor_epoch())));
+            a_.jcc(CC_NE, ask);
+            a_.mov_load(RAX, mem(R11, static_cast<int32_t>(JitObjectLayout::shape())));
+            a_.shr_imm(RAX, 5);
+            a_.shl_imm(RAX, 5);
+            a_.cmp_load(RAX, mem(RCX, static_cast<int32_t>(JitLookupLayout::obj_shape())));
+            a_.jcc(CC_E, done);
+            a_.bind(ask);
         }
         int32_t bytes;
         save_live(bytes);
@@ -8855,7 +12794,13 @@ inline void Emitter::emit_node(int32_t id) {
         a_.and32_imm(RCX, static_cast<int32_t>(JitObjectLayout::kShapeTypeMask));
         a_.cmp32_imm(RCX, static_cast<int32_t>(JitObjectLayout::kOrdinaryType));
         a_.jcc(CC_E, typed);
-        a_.cmp32_imm(RCX, static_cast<int32_t>(JitObjectLayout::kArrayType));
+        if (n.aux == 1) {
+            a_.cmp32_imm(RCX, static_cast<int32_t>(JitObjectLayout::kArrayType));
+            a_.jcc(CC_E, typed);
+            a_.cmp32_imm(RCX, static_cast<int32_t>(Object::ObjectType::Arguments));
+        } else {
+            a_.cmp32_imm(RCX, static_cast<int32_t>(JitObjectLayout::kArrayType));
+        }
         a_.jcc(CC_NE, dl);
         a_.bind(typed);
         a_.test8_mem_imm(mem(o, static_cast<int32_t>(JitObjectLayout::proto())), static_cast<uint8_t>(JitObjectLayout::kHasIndexDescriptor));
@@ -8958,21 +12903,26 @@ inline void Emitter::emit_node(int32_t id) {
     case K::CheckProto: {
         const Reg o = use_g(n.a, RAX);
         Label& dl = deopt_label(n.state);
+        if (fault_obj_ >= 0) { fault_sites_.push_back({static_cast<uint32_t>(a_.size()), fault_label_}); fault_obj_ = -1; }
         a_.mov_load(RCX, mem(o, static_cast<int32_t>(JitObjectLayout::proto())));
-        a_.shr_imm(RCX, 4);
-        a_.shl_imm(RCX, 4);
-        a_.mov_imm64(RDX, n.imm);
-        a_.cmp(RCX, RDX);
+        a_.and_imm(RCX, desc_by_proto_[id] == 2 ? -8 : -16);       // (the flags off; but the descriptor flag, for the shape check before it)
+        if (n.imm <= 0x7FFFFFFFull) {
+            a_.cmp_imm(RCX, static_cast<int32_t>(n.imm));
+        } else {
+            a_.mov_imm64(RDX, n.imm);
+            a_.cmp(RCX, RDX);
+        }
         a_.jcc(CC_NE, dl);
         return;
     }
     case K::CheckEpoch: {
         Label& dl = deopt_label(n.state);
-        if (n.aux == 2) {
+        const uint32_t eaux = n.aux & 0xF;      // (0x10: a global split's own, see LdaLookup)
+        if (eaux == 2) {
             auto* guard = reinterpret_cast<HeldPropertyGuard*>(n.imm);
             Label& moved = new_label();
             Label& back = new_label();
-            a_.mov_imm64(RCX, reinterpret_cast<uint64_t>(JitObjectLayout::descriptor_epoch_addr()));
+            a_.mov_imm64(RCX, reinterpret_cast<uint64_t>(g_.tv.desc_epoch));
             a_.mov_load(RCX, mem(RCX));
             a_.mov_imm64(RDX, reinterpret_cast<uint64_t>(&guard->epoch));
             a_.mov_load(RDX, mem(RDX));
@@ -8993,10 +12943,51 @@ inline void Emitter::emit_node(int32_t id) {
             });
             return;
         }
-        a_.mov_imm64(RCX, reinterpret_cast<uint64_t>(n.aux ? JitObjectLayout::descriptor_epoch_addr() : JitObjectLayout::proto_epoch_addr()));
+        if (eaux == 3 && !(config().epoch_patch && config().shadow_patch && kPatchable)) {
+            // The binding shadow epoch (32 bits).
+            a_.mov_imm64(RCX, reinterpret_cast<uint64_t>(JitEnvLayout::shadow_epoch_addr()));
+            a_.mov_load32(RCX, mem(RCX));
+            a_.cmp32_imm(RCX, static_cast<int32_t>(n.imm));
+            a_.jcc(CC_NE, dl);
+            return;
+        }
+#if defined(__linux__) && defined(__x86_64__)
+        if (config().epoch_patch) {
+            const uint64_t expect = eaux == 3 ? (n.imm & 0xFFFFFFFFull) : n.imm;
+            // Right after another such no-op, with nothing done between and no other way in: one site for both, leaving at the first one's
+            // deoptimization (its state, which nothing since has changed) when either moves.
+            const int32_t evar = n.state >= 0 ? g_.states[n.state].edge_var : 0;
+            auto extras = [&](uint32_t off, Label* at) {      // (the checks value numbering gave this one to make: Graph::epoch_extra)
+                auto ex = g_.epoch_extra.find(id);
+                if (ex != g_.epoch_extra.end()) for (auto& [xa, xi] : ex->second) epoch_sites_.push_back({off, at, static_cast<uint8_t>(xa & 0xF), xi});
+            };
+            if (config().merge_epoch_sites && last_nop_end_ == a_.size() && last_nop_binds_ == a_.binds && last_nop_label_ && last_nop_evar_ == evar) {
+                epoch_sites_.push_back({last_nop_off_, last_nop_label_, static_cast<uint8_t>(eaux), expect});
+                extras(last_nop_off_, last_nop_label_);
+                return;
+            }
+            last_nop_off_ = static_cast<uint32_t>(a_.size());
+            last_nop_label_ = &dl;
+            last_nop_evar_ = evar;
+            epoch_sites_.push_back({last_nop_off_, &dl, static_cast<uint8_t>(eaux), expect});
+            extras(last_nop_off_, &dl);
+            static const uint8_t kNop5[5] = {0x0F, 0x1F, 0x44, 0x00, 0x00};
+            for (uint8_t b : kNop5) a_.byte(b);
+            last_nop_end_ = a_.size();
+            last_nop_binds_ = a_.binds;
+            return;
+        }
+#endif
+        if (eaux == 5) {
+            // A shape's facts (Shape::facts): those this unit needs off are off still.
+            a_.mov_imm64(RCX, reinterpret_cast<uint64_t>(reinterpret_cast<const Shape*>(n.imm & ~uint64_t(31))->facts_addr()));
+            a_.test8_mem_imm(mem(RCX, 0), static_cast<uint8_t>(n.imm & 7));
+            a_.jcc(CC_NE, dl);
+            return;
+        }
+        a_.mov_imm64(RCX, reinterpret_cast<uint64_t>(eaux == 4 ? g_.tv.const_epoch : eaux ? g_.tv.desc_epoch : g_.tv.proto_epoch));
         a_.mov_load(RCX, mem(RCX));
-        a_.mov_imm64(RDX, n.imm);
-        a_.cmp(RCX, RDX);
+        cmp_word(RCX, n.imm, RDX);
         a_.jcc(CC_NE, dl);
         return;
     }
@@ -9009,6 +13000,15 @@ inline void Emitter::emit_node(int32_t id) {
         return;
     }
     case K::CheckObj: {
+        // A known object (the global object a global split reads, a constant receiver): its tag is the one checked for, so the pointer is the constant's low 48
+        // bits and there is nothing to check.
+        if (n.aux != 4 && g_.n[n.a].op == K::ConstTagged &&
+            (g_.n[n.a].imm >> 48) == (n.aux == 2 ? 0x7FF4u : n.aux == 3 ? 0x7FF9u : 0x7FF7u)) {
+            const Reg d = def_g(id, RAX);
+            a_.mov_imm64(d, g_.n[n.a].imm & 0xFFFFFFFFFFFFull);
+            commit_g(id, d);
+            return;
+        }
         const Reg s = use_g(n.a, RAX);
         const Reg d = def_g(id, RAX);
 #ifdef QUANTA_JIT_ARCH_A64
@@ -9021,6 +13021,16 @@ inline void Emitter::emit_node(int32_t id) {
             return;
         }
 #else
+        if (n.aux != 4 && fault_ok_[id] && d != s) {
+            // The tag taken off with one xor: of the right tag, the pointer; of any other, a value whose high bits make an address the hardware refuses,
+            // which the CheckShape right after loads through (see compute_fault_pairs).
+            a_.mov_imm64(d, static_cast<uint64_t>(n.aux == 2 ? 0x7FF4u : n.aux == 3 ? 0x7FF9u : 0x7FF7u) << 48);
+            a_.xor_(d, s);
+            fault_obj_ = id;
+            fault_label_ = &deopt_label(n.state);
+            commit_g(id, d);
+            return;
+        }
         if (n.aux != 4) {
             // Rotated, the tag is the low 16 bits (one 16-bit compare) and the pointer the high 48 (one shift): the checked value itself stays intact for the
             // deoptimization when the result goes to another register than the operand.
@@ -9058,17 +13068,80 @@ inline void Emitter::emit_node(int32_t id) {
     case K::CheckShape: {
         const Reg o = use_g(n.a, RAX);
         Label& dl = deopt_label(n.state);
-        a_.mov_load(RCX, mem(o, static_cast<int32_t>(JitObjectLayout::shape())));
-        a_.mov_imm64(RDX, n.imm);
-        a_.cmp(RCX, RDX);
+        if (fault_obj_ >= 0) { fault_sites_.push_back({static_cast<uint32_t>(a_.size()), fault_label_}); fault_obj_ = -1; }
+        if (n.imm <= 0x7FFFFFFFull) {
+            a_.cmp_mem_imm(mem(o, static_cast<int32_t>(JitObjectLayout::shape())), static_cast<int32_t>(n.imm));
+        } else {
+            a_.mov_load(RCX, mem(o, static_cast<int32_t>(JitObjectLayout::shape())));
+            a_.mov_imm64(RDX, n.imm);
+            a_.cmp(RCX, RDX);
+        }
         a_.jcc(CC_NE, dl);
+        if (n.aux & 1) return;       // (the global object's guard: its descriptors are the descriptor epoch's)
+        // (No object of the shape has had a descriptor map, nor any been a prototype that the stores after it write: the shape's facts, checked beside it.)
+        if ((g_.facts_of(n.imm) & Shape::kFactDesc) && (proto_by_shape_[id] != 1 || (g_.facts_of(n.imm) & Shape::kFactProto))) return;
+        if (desc_by_proto_[id] == 1) return;     // (the CheckProto right after tests the flag: see compute_fault_pairs)
+        if (proto_by_shape_[id] == 1) {
+            // (and the prototype flag, for the stores after it: see compute_proto_by_shape)
+            Label& cold = new_label();
+            a_.test8_mem_imm(mem(o, static_cast<int32_t>(JitObjectLayout::proto())), static_cast<uint8_t>(JitObjectLayout::kHasDescriptors | Object::kUsedAsPrototype));
+            a_.jcc(CC_NE, cold);
+            cold_.push_back([this, o, &cold, dl = &dl]() {
+                a_.bind(cold);
+                a_.test8_mem_imm(mem(o, static_cast<int32_t>(JitObjectLayout::proto())), static_cast<uint8_t>(Object::kUsedAsPrototype));
+                a_.jcc(CC_E, *dl);
+                a_.mov_imm64(R11, reinterpret_cast<uint64_t>(&g_.chunk->no_env_layout));
+                a_.movzx8_load(RCX, mem(R11, 0));
+                a_.or32_imm(RCX, 2);
+                a_.mov_store8(mem(R11, 0), RCX);
+                a_.jmp(*dl);
+            });
+            return;
+        }
         a_.test8_mem_imm(mem(o, static_cast<int32_t>(JitObjectLayout::proto())), static_cast<uint8_t>(JitObjectLayout::kHasDescriptors));
         a_.jcc(CC_NE, dl);
         return;
     }
-    case K::LoadSlot: {
+    case K::LoadBfly: {
         const Reg o = use_g(n.a, RAX);
         const Reg d = def_g(id, RAX);
+        if (fault_obj_ >= 0) { fault_sites_.push_back({static_cast<uint32_t>(a_.size()), fault_label_}); fault_obj_ = -1; }
+        a_.mov_load(d, mem(o, static_cast<int32_t>(JitObjectLayout::butterfly())));
+        commit_g(id, d);
+        return;
+    }
+    case K::LoadSlot: {
+        if (n.b >= 0) {
+            const Reg bf = use_g(n.b, RCX);
+            const Reg d = def_g(id, RAX);
+            a_.mov_load(d, mem(bf, static_cast<int32_t>(n.aux * sizeof(Value))));
+            commit_g(id, d);
+            return;
+        }
+        const Reg o = use_g(n.a, RAX);
+        const Reg d = def_g(id, RAX);
+        if (config().direct_slots && n.aux < 64) {
+            // An object whose slots are in its own cell (the butterfly right after the header and the core, as an object made with room for its properties has it):
+            // the slot is read from the object itself, so the read does not wait for the butterfly pointer to load; the compare that tells this case from the
+            // other runs beside it. Anything else (slots in a block of their own, a function's larger header) reads through the pointer, out of line.
+            const int32_t inl = static_cast<int32_t>(sizeof(Object) + sizeof(ButterflyCore));
+            Label& other = new_label();
+            Label& back = new_label();
+            a_.lea(RCX, mem(o, inl));
+            a_.cmp_load(RCX, mem(o, static_cast<int32_t>(JitObjectLayout::butterfly())));
+            a_.jcc(CC_NE, other);
+            a_.mov_load(d, mem(o, inl + static_cast<int32_t>(n.aux * sizeof(Value))));
+            a_.bind(back);
+            const uint32_t slot = n.aux;
+            cold_.push_back([this, o, d, slot, &other, &back]() {
+                a_.bind(other);
+                a_.mov_load(RCX, mem(o, static_cast<int32_t>(JitObjectLayout::butterfly())));
+                a_.mov_load(d, mem(RCX, static_cast<int32_t>(slot * sizeof(Value))));
+                a_.jmp(back);
+            });
+            commit_g(id, d);
+            return;
+        }
         a_.mov_load(RCX, mem(o, static_cast<int32_t>(JitObjectLayout::butterfly())));
         a_.mov_load(d, mem(RCX, static_cast<int32_t>(n.aux * sizeof(Value))));
         commit_g(id, d);
@@ -9077,9 +13150,48 @@ inline void Emitter::emit_node(int32_t id) {
     case K::StoreSlot: {
         const Reg o = use_g(n.a, RAX);
         const Reg v = use_g(n.b, RDX);
-        a_.mov_load(RCX, mem(o, static_cast<int32_t>(JitObjectLayout::butterfly())));
-        a_.mov_store(mem(RCX, static_cast<int32_t>(n.aux * sizeof(Value))), v);
+        if (fresh_store(id)) {
+            // An object this unit has just made: nobody inherits from it yet, and the collector has not marked it.
+            if (n.c >= 0) {
+                const Reg bf = use_g(n.c, RCX);
+                a_.mov_store(mem(bf, static_cast<int32_t>(n.aux * sizeof(Value))), v);
+            } else {
+                a_.mov_load(RCX, mem(o, static_cast<int32_t>(JitObjectLayout::butterfly())));
+                a_.mov_store(mem(RCX, static_cast<int32_t>(n.aux * sizeof(Value))), v);
+            }
+            emit_barrier_check(n.b, o, v, false, true);
+            return;
+        }
+        // An object somebody inherits from takes the store out of line (helper_proto_slot_store): its methods are constants elsewhere.
+        Label& proto_store = new_label();
+        Label& stored = new_label();
+        if (proto_by_shape_[id] != 2 && !(id < static_cast<int32_t>(g_.store_noproto.size()) && g_.store_noproto[id])) {
+            a_.test8_mem_imm(mem(o, static_cast<int32_t>(JitObjectLayout::proto())), static_cast<uint8_t>(Object::kUsedAsPrototype));
+            a_.jcc(CC_NE, proto_store);
+        }
+        if (n.c >= 0) {
+            const Reg bf = use_g(n.c, RCX);
+            a_.mov_store(mem(bf, static_cast<int32_t>(n.aux * sizeof(Value))), v);
+        } else {
+            a_.mov_load(RCX, mem(o, static_cast<int32_t>(JitObjectLayout::butterfly())));
+            a_.mov_store(mem(RCX, static_cast<int32_t>(n.aux * sizeof(Value))), v);
+        }
         emit_barrier_check(n.b, o, v);
+        a_.bind(stored);
+        const uint32_t slot = n.aux;
+        cold_.push_back([this, o, v, slot, &proto_store, &stored]() {
+            a_.bind(proto_store);
+            int32_t bytes;
+            save_live(bytes);
+            a_.push(o);
+            a_.push(v);
+            a_.pop(abi::A1);
+            a_.pop(abi::A0);
+            a_.mov_imm64(abi::A2, slot);
+            call_c(reinterpret_cast<const void*>(&helper_proto_slot_store));
+            restore_live(bytes);
+            a_.jmp(stored);
+        });
         return;
     }
     case K::StoreTrans: {
@@ -9097,12 +13209,52 @@ inline void Emitter::emit_node(int32_t id) {
         a_.mov_imm64(R11, n.imm);
         a_.or_(RCX, R11);
         a_.mov_store(mem(o, static_cast<int32_t>(JitObjectLayout::shape())), RCX);
-        emit_barrier_check(n.b, o, v);
+        emit_barrier_check(n.b, o, v, false, fresh_store(id));
+        return;
+    }
+    case K::StorePoly: {
+        const Reg o = use_g(n.a, RAX);
+        const Reg v = use_g(n.b, RDX);
+        const Graph::StorePolyDesc& sp = g_.store_polys[n.aux];
+        Label& dl = deopt_label(n.state);
+        Label& done = new_label();
+        a_.mov_load(RCX, mem(o, static_cast<int32_t>(JitObjectLayout::shape())));
+        for (uint8_t k = 0; k < sp.n; k++) {
+            Label& miss = new_label();
+            cmp_word(RCX, sp.word[k], R11);
+            a_.jcc(CC_NE, miss);
+            if (sp.kind[k] == 0) {
+                // An own slot: an object with descriptors of its own, or one somebody inherits from, is the runtime's.
+                a_.test8_mem_imm(mem(o, static_cast<int32_t>(JitObjectLayout::proto())), static_cast<uint8_t>(JitObjectLayout::kHasDescriptors | Object::kUsedAsPrototype));
+                a_.jcc(CC_NE, dl);
+                a_.mov_load(RCX, mem(o, static_cast<int32_t>(JitObjectLayout::butterfly())));
+                a_.mov_store(mem(RCX, static_cast<int32_t>(sp.slot[k] * sizeof(Value))), v);
+            } else {
+                // Adding it: the prototype word (with its flags all clear: extensible, nobody's prototype, no descriptors) is the transition's, and the cell has the room.
+                a_.mov_imm64(R11, sp.proto[k]);
+                a_.cmp_load(R11, mem(o, static_cast<int32_t>(JitObjectLayout::proto())));
+                a_.jcc(CC_NE, dl);
+                a_.mov_load(RCX, mem(o, static_cast<int32_t>(JitObjectLayout::butterfly())));
+                a_.mov_load32(R11, mem(RCX, -static_cast<int32_t>(sizeof(Value))));
+                a_.and32_imm(R11, 0x1FFFFFFF);
+                a_.cmp32_imm(R11, static_cast<int32_t>(sp.slot[k]));
+                a_.jcc(CC_B, dl);
+                a_.mov_store(mem(RCX, static_cast<int32_t>((sp.slot[k] - 1) * sizeof(Value))), v);
+                a_.mov_imm64(R11, sp.to[k] | static_cast<uint64_t>(Object::ObjectType::Ordinary));
+                a_.mov_store(mem(o, static_cast<int32_t>(JitObjectLayout::shape())), R11);
+            }
+            a_.jmp(done);
+            a_.bind(miss);
+        }
+        a_.jmp(dl);
+        a_.bind(done);
+        emit_barrier_check(n.b, o, v, false, fresh_store(id));
         return;
     }
     case K::CheckDense: case K::CheckDenseSt: {
         const Reg o = use_g(n.a, RAX);
         Label& dl = deopt_label(n.state);
+        if (fault_obj_ >= 0) { fault_sites_.push_back({static_cast<uint32_t>(a_.size()), fault_label_}); fault_obj_ = -1; }
         a_.mov_load(RCX, mem(o, static_cast<int32_t>(JitObjectLayout::shape())));
         a_.and32_imm(RCX, static_cast<int32_t>(JitObjectLayout::kShapeTypeMask));
         a_.cmp32_imm(RCX, static_cast<int32_t>(JitObjectLayout::kArrayType));
@@ -9119,6 +13271,14 @@ inline void Emitter::emit_node(int32_t id) {
         a_.bind(back);
         cold_.push_back([this, o, store = n.op == K::CheckDenseSt, &cold, &back, &dl]() {
             a_.bind(cold);
+            if (store && config().dense_prefix) {
+                // An array dense but for a tail of holes, already known as one (kDensePrefixBit): a store into it is the store's to make (below its elements in
+                // place, at their end the append's), with no call.
+                a_.mov_load32(RCX, mem(RDX, -static_cast<int32_t>(sizeof(Value))));
+                a_.and32_imm(RCX, static_cast<int32_t>(JitObjectLayout::kDensePrefixBit | JitObjectLayout::kExtrasBit));
+                a_.cmp32_imm(RCX, static_cast<int32_t>(JitObjectLayout::kDensePrefixBit | JitObjectLayout::kExtrasBit));
+                a_.jcc(CC_E, back);
+            }
             int32_t bytes;
             save_live(bytes);
             a_.mov(abi::A0, o);
@@ -9185,8 +13345,9 @@ inline void Emitter::emit_node(int32_t id) {
         emit_barrier_check(n.c, o, v);
         a_.bind(done);
         // At or past the end of the storage: the append (or the store into an array that is dense but for its tail of holes) is the runtime's, which does the barrier too.
-        cold_.push_back([this, o, i, v, &cold, &done, dl = &deopt_label(n.state)]() {
+        cold_.push_back([this, o, i, v, &cold, &done, dl = &deopt_label(n.state), vn = n.c]() {
             a_.bind(cold);
+            if (config().dense_prefix) emit_append_in_place(o, i, v, vn, done);
             int32_t bytes;
             save_live(bytes);
             a_.push(o);
@@ -9257,6 +13418,13 @@ inline void Emitter::emit_node(int32_t id) {
     }
     case K::ArrayLen: {
         const Reg o = use_g(n.a, RAX);
+        if (n.rep == Rep::I32) {
+            const Reg d = def_g(id, RAX);
+            a_.mov_load(RDX, mem(o, static_cast<int32_t>(JitObjectLayout::butterfly())));
+            a_.mov_load32(d, mem(RDX, -static_cast<int32_t>(JitObjectLayout::kExtrasBack) + static_cast<int32_t>(JitObjectLayout::kElementsLengthOff)));
+            commit_g(id, d);
+            return;
+        }
         const Xmm d = def_x(id, XMM0);
         a_.mov_load(RDX, mem(o, static_cast<int32_t>(JitObjectLayout::butterfly())));
         a_.mov_load32(RCX, mem(RDX, -static_cast<int32_t>(JitObjectLayout::kExtrasBack) + static_cast<int32_t>(JitObjectLayout::kElementsLengthOff)));
@@ -9274,6 +13442,7 @@ inline void Emitter::emit_node(int32_t id) {
 // A branch on an integer comparison that nothing else uses is a compare and a conditional jump, not a flag turned into a number and tested again.
 inline void Emitter::compute_fusion() {
     fused_cmp_.assign(g_.b.size(), -1);
+    fused_not_.assign(g_.b.size(), -1);
     std::vector<uint32_t> uses(g_.n.size(), 0);
     auto count = [&](int32_t x) { if (x >= 0) uses[x]++; };
     for (int32_t blk : order_) {
@@ -9290,21 +13459,36 @@ inline void Emitter::compute_fusion() {
     for (int32_t blk : order_) {
         const Term& t = g_.b[blk].term;
         if (t.kind != T::Branch || t.cond < 0 || uses[t.cond] != 1) continue;
-        const K ck = g_.n[t.cond].op;
+        int32_t cond = t.cond;
+        int32_t inv = -1;
+        if (g_.n[cond].op == K::NotBool && g_.n[cond].a >= 0 && uses[g_.n[cond].a] == 1 && config().fuse_not) {
+            // `if (!(x == null))`, `if (!(a < b))`: the comparison under the not, branching the other way.
+            inv = cond;
+            cond = g_.n[cond].a;
+        }
+        const K ck = g_.n[cond].op;
 #ifdef QUANTA_JIT_ARCH_A64
         const bool fusable = ck == K::CmpI || ck == K::LtF || ck == K::GtF || ck == K::LeF || ck == K::GeF || ck == K::EqF || ck == K::NeF;
 #else
-        const bool fusable = ck == K::CmpI || ck == K::LtF || ck == K::GtF || ck == K::LeF || ck == K::GeF || ck == K::EqF || ck == K::NeF || ck == K::IsNullish;
+        std::vector<uint64_t> fn_bits;
+        const bool fusable = ck == K::CmpI || ck == K::LtF || ck == K::GtF || ck == K::LeF || ck == K::GeF || ck == K::EqF || ck == K::NeF || ck == K::IsNullish || ck == K::IsNum || ck == K::TruthyF ||
+                             (ck == K::IsFn && isfn_consts(g_.n[cond], fn_bits));
 #endif
         if (!fusable) continue;
-        int32_t last = -1;
-        for (int32_t id : g_.b[blk].nodes) if (!g_.n[id].dead) last = id;
-        if (last == t.cond && g_.n[t.cond].blk == blk) fused_cmp_[blk] = t.cond;
+        int32_t last = -1, before = -1;
+        for (int32_t id : g_.b[blk].nodes) if (!g_.n[id].dead) { before = last; last = id; }
+        if (inv < 0) {
+            if (last == cond && g_.n[cond].blk == blk) fused_cmp_[blk] = cond;
+        } else if (last == inv && before == cond && g_.n[cond].blk == blk && g_.n[inv].blk == blk) {
+            fused_cmp_[blk] = cond;
+            fused_not_[blk] = inv;
+        }
     }
 }
 
 inline void Emitter::emit_term(int32_t blk, size_t layout_index) {
-    const Term& t = g_.b[blk].term;
+    Term t = g_.b[blk].term;
+    if (fused_not_[blk] >= 0) std::swap(t.t, t.f);      // (the branch is on the comparison the not was taken of)
     const int32_t next_blk = layout_index + 1 < order_.size() ? order_[layout_index + 1] : -1;
     auto goto_blk = [&](int32_t target) { if (target != next_blk) a_.jmp(*blk_label_[target]); };
     switch (t.kind) {
@@ -9350,6 +13534,48 @@ inline void Emitter::emit_term(int32_t blk, size_t layout_index) {
                 }
                 return;
             }
+            if (cn.op == K::TruthyF) {
+                // True unless zero or NaN: unordered (PF) is false, equal to zero (ZF) is false.
+                const Xmm a = use_x(cn.a, XMM0);
+                a_.xorpd(XMM1, XMM1);
+                a_.ucomisd(a, XMM1);
+                a_.jcc(CC_P, *blk_label_[t.f]);
+                if (t.t == next_blk) a_.jcc(CC_E, *blk_label_[t.f]);
+                else { a_.jcc(CC_NE, *blk_label_[t.t]); goto_blk(t.f); }
+                return;
+            }
+            if (cn.op == K::IsNum) {
+                // A number: not all ones in the exponent, or the boxed NaN or one of the infinities (0x7FF8, 0x7FFA, 0x7FFB in the top 16 bits), as IsNum's value.
+                const Reg a = use_g(cn.a, RAX);
+                Label& yes = t.t == next_blk ? new_label() : *blk_label_[t.t];
+                a_.mov(RCX, a);
+                a_.shr_imm(RCX, 52);
+                a_.cmp32_imm(RCX, 0x7FF);
+                a_.jcc(CC_NE, yes);
+                a_.mov(RCX, a);
+                a_.shr_imm(RCX, 48);
+                a_.cmp32_imm(RCX, 0x7FF8);
+                a_.jcc(CC_E, yes);
+                a_.sub32_imm(RCX, 0x7FFA);
+                a_.cmp32_imm(RCX, 1);
+                a_.jcc(CC_BE, yes);
+                if (t.t == next_blk) { a_.jmp(*blk_label_[t.f]); a_.bind(yes); }
+                else goto_blk(t.f);
+                return;
+            }
+            if (cn.op == K::IsFn) {
+                // (isfn_consts: the method read is one of a few known words, and the ones that pass are these)
+                std::vector<uint64_t> bits;
+                isfn_consts(cn, bits);
+                const Reg a = use_g(cn.a, RAX);
+                for (uint64_t b : bits) {
+                    a_.mov_imm64(RCX, b);
+                    a_.cmp(a, RCX);
+                    a_.jcc(CC_E, *blk_label_[t.t]);
+                }
+                if (t.f != next_blk) a_.jmp(*blk_label_[t.f]);
+                return;
+            }
             if (cn.op == K::IsNullish) {
                 // undefined is 0x7FF0 in the top 16 bits, null 0x7FF1.
                 const Reg a = use_g(cn.a, RAX);
@@ -9381,6 +13607,10 @@ inline void Emitter::emit_term(int32_t blk, size_t layout_index) {
             else a_.cmp32(a, use_g(cn.b, RCX));
             if (t.t == next_blk) { a_.jcc(inv[cn.aux], *blk_label_[t.f]); }
             else { a_.jcc(cc[cn.aux], *blk_label_[t.t]); goto_blk(t.f); }
+            return;
+        }
+        if (g_.n[t.cond].op == K::ConstBool) {               // (the other way is never taken)
+            goto_blk(g_.n[t.cond].imm ? t.t : t.f);
             return;
         }
         const Reg c = use_g(t.cond, RAX);
@@ -9567,14 +13797,18 @@ inline bool Emitter::emit(std::vector<uint8_t>& out, std::vector<std::pair<uint3
     if (native_) a_.mov_load(R12, mem(RBX, static_cast<int32_t>(kOffRegs)));
     a_.jmp_reg(abi::A2);
 
+    compute_fresh_stores();
+    compute_fault_pairs();
+    compute_proto_by_shape();      // (after compute_fault_pairs: a shape guard whose flag test the prototype check makes is left alone)
     for (size_t i = 0; i < order_.size() && !why_; i++) {
         const int32_t blk = order_[i];
         a_.bind(*blk_label_[blk]);
         if (g_.b[blk].synthetic && g_.b[blk].osr_pc >= 0)
             entries.push_back({static_cast<uint32_t>(g_.b[blk].osr_pc), static_cast<uint32_t>(a_.size())});
+        if (!config().bin_dir.empty()) code_fmap_.push_back({static_cast<uint32_t>(a_.size()), g_.b[blk].func});
         for (int32_t id : g_.b[blk].nodes) {
             if (g_.n[id].dead) continue;
-            if (id == fused_cmp_[blk]) continue;
+            if (id == fused_cmp_[blk] || id == fused_not_[blk]) continue;
             switch (g_.n[id].op) {
             case K::FrameOp:
             case K::CallFn: case K::Rt: case K::CallNative: case K::NewLiteral: case K::NewArray: case K::NewArrayConst: case K::DefineElem: case K::NewObject: case K::NewEnv: case K::NewClosure: case K::NewBlockEnv: case K::AdvanceEnv: case K::IterElem: case K::CheckIterArray: case K::LoadEnvName: case K::InitEnvName: case K::StoreEnvName:
@@ -9587,11 +13821,19 @@ inline bool Emitter::emit(std::vector<uint8_t>& out, std::vector<std::pair<uint3
                 break;
             }
             mark(kname(g_.n[id].op));
+            cur_pos_ = pos_[id];
             emit_node(id);
             if (why_) break;
+            if (id < static_cast<int32_t>(split_slot_.size()) && split_slot_[id] >= 0) {
+                // (A split value is kept in its slot as well, for the frame states that need it after its register is given to another.)
+                const Loc& sl = loc_[id];
+                if (sl.kind == kGpr) a_.mov_store(mem(RSP, split_slot_[id] * 8), static_cast<Reg>(sl.reg));
+                else if (sl.kind == kXmm) a_.movsd_store(mem(RSP, split_slot_[id] * 8), static_cast<Xmm>(sl.reg));
+            }
         }
         if (why_) break;
         mark("term/phi-moves");
+        cur_pos_ = bend_[blk];
         emit_term(blk, i);
     }
     if (why_) return false;
@@ -9620,6 +13862,7 @@ inline bool Emitter::emit(std::vector<uint8_t>& out, std::vector<std::pair<uint3
         a_.jmp(epilogue_);
     }
     mark("cold:slow paths+guard exits");
+    cur_pos_ = INT32_MAX;      // (a split value is read from its slot here)
     for (size_t i = 0; i < cold_.size(); i++) cold_[i]();   // may append more
     mark("cold:deopt stubs");
     for (size_t s = 0; s < state_label_.size(); s++) {
@@ -9683,7 +13926,7 @@ inline bool has_calls(const BytecodeChunk& chunk) {
     for (uint32_t pc = 0; pc < chunk.code.size();) {
         if (chunk.code[pc] >= static_cast<uint8_t>(Op::kCount)) return false;
         const Op op = static_cast<Op>(chunk.code[pc]);
-        if (op == Op::Call || op == Op::CallResolved || op == Op::Construct || op == Op::CallViaFunctionCall) return true;
+        if (op == Op::Call || op == Op::CallResolved || op == Op::Construct || op == Op::CallViaFunctionCall || op == Op::CallViaFunctionApply) return true;
         pc += 1 + static_cast<uint32_t>(op_operand_bytes(op));
     }
     return false;
@@ -9751,10 +13994,10 @@ inline bool leaf_graph(const Graph& g, uint8_t& regs) {
             case K::ToNum: case K::ToTagged: case K::ToBool: case K::CheckNum: case K::BoxF64: case K::BoxBool: case K::ToI32: case K::I32ToF64: case K::U32ToF64:
             case K::AddF: case K::SubF: case K::MulF: case K::DivF: case K::NegF: case K::ModF: case K::AndI: case K::OrI: case K::XorI: case K::ShlI: case K::SarI:
             case K::ShrI: case K::NotI: case K::LtF: case K::GtF: case K::LeF: case K::GeF: case K::EqF: case K::NeF: case K::EqTag: case K::NeTag: case K::NotBool:
-            case K::Truthy: case K::TruthyF: case K::NotTdz: case K::StoreReg: case K::StoreAcc: case K::CheckObj: case K::CheckShape: case K::LoadSlot:
+            case K::Truthy: case K::TruthyF: case K::NotTdz: case K::StoreReg: case K::StoreAcc: case K::CheckObj: case K::CheckShape: case K::LoadSlot: case K::LoadBfly:
             case K::CheckDense: case K::ToIndex: case K::LoadElem: case K::ArrayLen: case K::LoadThis: case K::NonNegI32: case K::CheckFn: case K::CheckProto:
-            case K::CheckEpoch: case K::LoadHolder: case K::LoadPoly: case K::LoadProtoPoly: case K::CheckNotNullish: case K::IsFn: case K::IsNum: case K::Trap: case K::CheckBits: case K::MathF:
-            case K::IsNullish: case K::LoadTyped: case K::AddI: case K::SubI: case K::MulI: case K::CheckI32: case K::CmpI:
+            case K::CheckEpoch: case K::LoadHolder: case K::LoadPoly: case K::LoadProtoPoly: case K::CheckNotNullish: case K::IsFn: case K::IsNum: case K::Trap: case K::CheckBits: case K::CheckKey: case K::MathF: case K::RawF64: case K::TruncKey:
+            case K::IsNullish: case K::LoadTyped: case K::AddI: case K::SubI: case K::MulI: case K::CheckI32: case K::CmpI: case K::CheckTyped: case K::TypedData: case K::EnvHop: case K::FnEnv: case K::CheckEnvLayout:
                 break;
             default:
                 return false;
@@ -9767,8 +14010,57 @@ inline bool leaf_graph(const Graph& g, uint8_t& regs) {
 
 #ifdef QUANTA_OPT_BACKEND
 // Builds, allocates and emits. On success the chunk's JitCode has its optimized entry points.
+// ---- compiles, and the compile thread ----
+// A compile has a front half that reads what the JS thread goes on changing (the frame it was asked from, the caches the interpreter fills, the heap) and runs
+// there: Builder::build. The back half -- the passes of finalize() and the emitter -- reads only the graph, the bytecode, and objects the graph names (kept alive
+// by the job's roots, and not freed while the job runs: the collector waits for it, see compile_quiesce). With QUANTA_OPT_CONCURRENT (on by default) it runs on a
+// thread of its own while the JS thread goes on interpreting, and the unit is installed at the next offer of the same chunk and pc (compile_poll).
+struct CompileJob {
+    enum Result : int { kOk = 0, kRefused, kRetry, kCodegen };
+    std::unique_ptr<Graph> g;
+    std::unique_ptr<Builder> b;
+    std::set<Builder::Site> no_inline;
+    int attempt = 0;
+    bool deferred = false;              // build() left finalize() to the back half
+    Avoid avoid;                        // (deferred) the chunk's Avoid as it was when the graph was built
+    const BytecodeChunk* chunk = nullptr;
+    uint32_t pc = 0;
+    bool native = false;
+    Emitter::NativeInfo ninfo;
+    std::unique_ptr<JitCode::OptUnit> made;     // (deferred) the unit the code is made for: ninfo.rt is its rt
+    Function* owner = nullptr;          // the function of the frame the compile was asked from
+    bool has_peek = false;
+    std::vector<Value> held;            // what the graph names that only it may keep alive until the unit is installed
+    std::unique_ptr<ValueVectorRoot> root;
+    std::unique_ptr<Emitter> em;
+    std::vector<uint8_t> bytes;
+    std::vector<std::pair<uint32_t, uint32_t>> entries;
+    Result result = kRefused;
+    std::atomic<int> state{0};          // 0 queued, 1 running, 2 done
+    std::atomic<int>* inflight = nullptr;
+    std::chrono::steady_clock::time_point t0;
+    double back_ms = 0;
+};
+
+inline void Graph::capture_thread() {
+    tv.realm = &g_current_realm;
+    tv.live_engines = &Engine::live_engines_;
+    tv.desc_epoch = JitObjectLayout::descriptor_epoch_addr();
+    tv.proto_epoch = JitObjectLayout::proto_epoch_addr();
+    tv.const_epoch = Object::const_epoch_addr();
+    tv.const_slots = Object::const_slot_table();
+    tv.call_entry = compiled_call_entry();
+    Object::chain_memo_addresses(tv.chain_head, tv.chain_epoch, tv.chain_answer);
+    Heap::jit_alloc_base(tv.alloc);
+    max_helper_calls = config().max_helper_calls;
+    unit_callee = chunk && chunk->unit_callee;
+}
+
 inline thread_local bool g_budget_pending = false;     // the last compile was turned down for the code budget only: the chunk is offered again later
-inline bool compile(const BytecodeChunk& chunk, uint32_t pc, const Frame* peek, JitCode::OptUnit& unit, const Emitter::NativeInfo* native = nullptr) {
+inline thread_local bool g_compile_pending = false;    // the last offer found (or left) the chunk's compile running on the compile thread: offer it again soon
+
+// Whether a compile may start now (the bisecting limits, the code budgets).
+inline bool compile_admit(const BytecodeChunk& chunk, uint32_t pc, bool native) {
     {
         const uint32_t ordinal = config().seen++;
         if (config().log) std::fprintf(stderr, "[opt] compile ordinal %u: chunk %p pc %u (%zu bytes of bytecode)%s\n", ordinal, static_cast<const void*>(&chunk), pc, chunk.code.size(), native ? " [native thunk]" : "");
@@ -9806,67 +14098,117 @@ inline bool compile(const BytecodeChunk& chunk, uint32_t pc, const Frame* peek, 
         offers = 0;
         if (config().log) std::fprintf(stderr, "[opt] code budget grows to %zu bytes (chunk %p is hot)\n", config().code_budget + g_budget_extra, static_cast<const void*>(&chunk));
     }
-    const auto t0 = std::chrono::steady_clock::now();
-    struct Timer { std::chrono::steady_clock::time_point t0; ~Timer() { if (config().log) { long rss = 0; if (FILE* sf = std::fopen("/proc/self/statm", "r")) { long a; if (std::fscanf(sf, "%ld %ld", &a, &rss) != 2) rss = 0; std::fclose(sf); } std::fprintf(stderr, "[opt] compile took %.3f ms (rss %ld KB)\n", std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(), rss * 4); } } } timer{t0};
-    // A callee that turns out to need a step makes its call site not worth inlining, and the build starts over.
-    std::set<Builder::Site> no_inline;
-    auto gp = std::make_unique<Graph>();
-    for (int attempt = 0;; attempt++) {
-        gp = std::make_unique<Graph>();
-        gp->chunk = &chunk;
-        gp->frame = peek;
-        if (peek) gp->snapshot_entry(*peek);
-        gp->entry_pc = pc;
-        gp->fn_entry = pc == 0;
-        gp->native_thunk = native != nullptr;
-        Builder b(*gp, &no_inline);
-        if (b.build({pc}, config().max_insns)) break;
-        if (gp->failed_site.first && attempt < 8) {
-            if (config().log) std::fprintf(stderr, "[opt] not inlining the call at pc %u of chunk %p: %s\n", gp->failed_site.second, static_cast<const void*>(gp->failed_site.first), gp->why ? gp->why : "?");
-            no_inline.insert(gp->failed_site);
+    return true;
+}
+
+// The front half: the graph, built on this thread (retrying without a call site that turns out to need a step). False when refused (logged).
+inline bool compile_build(CompileJob& j, const Frame* peek, bool defer) {
+    for (;; j.attempt++) {
+        j.b.reset();
+        j.g = std::make_unique<Graph>();
+        Graph& g = *j.g;
+        g.chunk = j.chunk;
+        g.frame = peek;
+        if (peek) g.snapshot_entry(*peek);
+        g.entry_pc = j.pc;
+        g.fn_entry = j.pc == 0;
+        g.native_thunk = j.native;
+        g.capture_thread();
+        j.b = std::make_unique<Builder>(g, &j.no_inline);
+        if (defer) j.b->defer_finalize();
+        j.deferred = defer;
+        if (j.b->build({j.pc}, config().max_insns)) return true;
+        if (g.failed_site.first && j.attempt < 8) {
+            if (config().log) std::fprintf(stderr, "[opt] not inlining the call at pc %u of chunk %p: %s\n", g.failed_site.second, static_cast<const void*>(g.failed_site.first), g.why ? g.why : "?");
+            j.no_inline.insert(g.failed_site);
             continue;
         }
-        if (config().log) std::fprintf(stderr, "[opt] refused (%s): %u bytes of bytecode at pc %u chunk=%p\n", gp->why ? gp->why : "?", static_cast<unsigned>(chunk.code.size()), pc, static_cast<const void*>(&chunk));
+        if (g.too_small) j.chunk->entry_too_small = true;
+        if (config().log) std::fprintf(stderr, "[opt] refused (%s): %u bytes of bytecode at pc %u chunk=%p\n", g.why ? g.why : "?", static_cast<unsigned>(j.chunk->code.size()), j.pc, static_cast<const void*>(j.chunk));
         return false;
     }
-    Graph& g = *gp;
-    if (config().dump) dump(g, stderr);
-    Emitter em(g);
-    em.set_native(native);
-    std::vector<uint8_t> bytes;
-    std::vector<std::pair<uint32_t, uint32_t>> entries;
-    if (!em.emit(bytes, entries)) {
-        if (config().log) std::fprintf(stderr, "[opt] refused in codegen (%s): %u bytes of bytecode at pc %u chunk=%p\n", em.why() ? em.why() : "?", static_cast<unsigned>(chunk.code.size()), pc, static_cast<const void*>(&chunk));
-        return false;
+}
+
+// The back half: finalize() (when the build left it) and the code. Reads nothing the JS thread changes.
+inline void compile_back(CompileJob& j) {
+    const auto t0 = std::chrono::steady_clock::now();
+    Graph& g = *j.g;
+    j.result = CompileJob::kOk;
+    if (j.deferred && !j.b->finish()) j.result = g.failed_site.first && j.attempt < 8 ? CompileJob::kRetry : CompileJob::kRefused;
+    if (j.result == CompileJob::kOk) {
+        if (config().dump) dump(g, stderr);
+        j.em = std::make_unique<Emitter>(g);
+        j.em->set_native(j.native ? &j.ninfo : nullptr);
+        if (!j.em->emit(j.bytes, j.entries)) j.result = CompileJob::kCodegen;
     }
+    j.back_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+}
+
+// What a back half that did not make code says (logged); the chunk learns that it is too small to enter.
+inline void compile_refused(CompileJob& j) {
+    Graph& g = *j.g;
+    if (j.result == CompileJob::kCodegen) {
+        if (config().log) std::fprintf(stderr, "[opt] refused in codegen (%s): %u bytes of bytecode at pc %u chunk=%p\n", j.em && j.em->why() ? j.em->why() : "?", static_cast<unsigned>(j.chunk->code.size()), j.pc, static_cast<const void*>(j.chunk));
+        return;
+    }
+    if (g.too_small) j.chunk->entry_too_small = true;
+    if (config().log) std::fprintf(stderr, "[opt] refused (%s): %u bytes of bytecode at pc %u chunk=%p\n", g.why ? g.why : "?", static_cast<unsigned>(j.chunk->code.size()), j.pc, static_cast<const void*>(j.chunk));
+}
+
+// The code made into a unit (on the JS thread).
+inline bool compile_install(CompileJob& j, JitCode::OptUnit& unit) {
+    Graph& g = *j.g;
+    std::vector<uint8_t>& bytes = j.bytes;
+    std::vector<std::pair<uint32_t, uint32_t>>& entries = j.entries;
+    const uint32_t pc = j.pc;
     if (config().log && bytes.size() > 100000) {
-        const auto& cm = em.code_map();
+        const auto& cm = j.em->code_map();
         for (size_t k = 0; k < cm.size(); k++) std::fprintf(stderr, "[opt]   section %-32s %8u bytes\n", cm[k].second, (k + 1 < cm.size() ? cm[k + 1].first : static_cast<uint32_t>(bytes.size())) - cm[k].first);
         std::fprintf(stderr, "[opt]   states %zu nodes %zu blocks %zu\n", g.states.size(), g.n.size(), g.b.size());
     }
     void* mem = nullptr;
     size_t size = 0;
     uint8_t* start = nullptr;
+    // An epoch check compiled to a no-op whose epoch has moved since the build is a jump already.
+    const std::vector<FaultSiteOut> fsites = j.em->fault_sites();
+    std::vector<EpochSiteOut> esites = j.em->epoch_sites();
+    for (auto it = esites.begin(); it != esites.end();) {
+        if (!epoch_site_holds(it->kind, it->expect)) { epoch_site_jump(bytes.data() + it->off, it->off, it->target); it = esites.erase(it); }
+        else ++it;
+    }
     if (!alloc_exec(bytes, mem, size, start)) return false;
+    epoch_sites_add(mem, start, esites);
+    fault_sites_add(mem, start, fsites);
+    if (perfmap::enabled()) {
+        const Function* owner = j.owner;
+        // (A native thunk is named for the callee it stands for.)
+        const BytecodeChunk* named = j.chunk;
+        if (j.native && g.funcs.size() > 1 && g.funcs[1].fnp) { owner = g.funcs[1].fnp; if (g.funcs[1].chunk) named = g.funcs[1].chunk; }
+        perfmap::note(start, bytes.size(), j.native ? "opt-native" : "opt", owner ? owner->get_name().c_str() : (j.has_peek ? "(top level)" : nullptr), named, pc);
+    }
     g_cfg.opt_live_bytes += size;
     g_cfg.opt_made_bytes += size;
-    unit.deopt = em.take_deopt_table();
+    unit.deopt = j.em->take_deopt_table();
     unit.rt->deopt = unit.deopt.get();
     unit.mem = mem;
     unit.mem_size = size;
     unit.code_bytes = bytes.size();
     unit.base = start;
     unit.entry = reinterpret_cast<decltype(unit.entry)>(start);
-    if (native) { unit.native_off = em.native_entry_off(); unit.native_slim_off = em.native_slim_off(); }
+    if (j.native) { unit.native_off = j.em->native_entry_off(); unit.native_slim_off = j.em->native_slim_off(); }
     unit.rt->sp_counter = g_cfg.safepoint_reload;
     unit.rt->stress = static_cast<int32_t>(config().stress);
     unit.rt->opt_pc = pc;
     all_rts().push_back(unit.rt.get());
     unit.entries = std::move(entries);
     unit.leaf = config().leaf && leaf_graph(g, unit.leaf_regs);
-    unit.guards = em.guard_kinds;
+    unit.guards = j.em->guard_kinds;
+    unit.guard_origins = std::move(j.em->guard_origins);
     unit.descs = std::move(g.descs);
     unit.natives = std::move(g.natives);
+    g_last_thunk_big = g.thunk_big;
+    for (Function* f : g.keep_fns) unit.inl_keep.push_back(f);
+    unit.obj_keep = g.keep_objs;
     unit.rtdescs = std::move(g.rtdescs);
     unit.call_ics = std::move(g.call_ics);
     if (g.funcs.size() > 1) {
@@ -9877,7 +14219,7 @@ inline bool compile(const BytecodeChunk& chunk, uint32_t pc, const Frame* peek, 
             const Func& fn = g.funcs[k];
             if (fn.fnp) unit.inl_keep.push_back(fn.fnp);
             if (fn.gbody) unit.inl_keep.push_back(fn.gbody);
-            unit.inl[k] = {fn.chunk, fn.parent, fn.var_base, fn.nregs, fn.call_pc, fn.call_len, fn.gctor, fn.gbody, fn.env_var >= 0, fn.cur_env_var >= 0};
+            unit.inl[k] = {fn.chunk, fn.parent, fn.var_base, fn.nregs, fn.call_pc, fn.call_len, fn.gctor, fn.gbody, fn.env_var >= 0, fn.cur_env_var >= 0, fn.args_var, fn.argc};
         }
         unit.inl_states.resize(g.states.size());
         for (size_t k = 0; k < g.states.size(); k++) {
@@ -9901,22 +14243,196 @@ inline bool compile(const BytecodeChunk& chunk, uint32_t pc, const Frame* peek, 
             std::fwrite(bytes.data(), 1, bytes.size(), out);
             std::fclose(out);
             if (FILE* mf = std::fopen((config().bin_dir + "/unit_" + std::to_string(n) + ".map").c_str(), "wb")) {
-                for (auto& [off, kind] : em.code_map()) std::fprintf(mf, "%u %s\n", off, kind);
+                for (auto& [off, kind] : j.em->code_map()) std::fprintf(mf, "%u %s\n", off, kind);
                 std::fclose(mf);
             }
+            if (FILE* ff = std::fopen((config().bin_dir + "/unit_" + std::to_string(n) + ".fmap").c_str(), "wb")) {
+                for (auto& [off, f] : j.em->code_fmap_) {
+                    const Function* fp = f >= 0 && f < static_cast<int32_t>(g.funcs.size()) ? g.funcs[f].fnp : nullptr;
+                    const BytecodeChunk* fc = f >= 0 && f < static_cast<int32_t>(g.funcs.size()) ? g.funcs[f].chunk : nullptr;
+                    uint32_t line = 0, col = 0;
+                    if (fc) fc->position_at(0, line, col);
+                    std::fprintf(ff, "%u %d L%u:%s\n", off, f, line, fp ? fp->get_name().c_str() : "?");
+                }
+                std::fclose(ff);
+            }
             if (FILE* idx = std::fopen((config().bin_dir + "/index.txt").c_str(), "ab")) {
-                std::fprintf(idx, "%u %s pc=%u bytecode=%u code=%zu inlined=%u base=%llx entries=", n, (peek && peek->owner) ? peek->owner->get_name().c_str() : "?", pc,
-                             static_cast<unsigned>(chunk.code.size()), bytes.size(), g.inl_count, static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(start)));
+                std::fprintf(idx, "%u %s pc=%u bytecode=%u code=%zu inlined=%u base=%llx entries=", n, j.owner ? j.owner->get_name().c_str() : "?", pc,
+                             static_cast<unsigned>(j.chunk->code.size()), bytes.size(), g.inl_count, static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(start)));
                 for (size_t e = 0; e < unit.entries.size(); e++) std::fprintf(idx, "%s%u:%u", e ? "," : "", unit.entries[e].first, unit.entries[e].second);
                 std::fprintf(idx, "\n");
                 std::fclose(idx);
             }
         }
     }
-    if (config().log && peek && peek->owner) std::fprintf(stderr, "[opt] compiling function \"%s\"\n", peek->owner->get_name().c_str());
+    if (config().log && j.owner) std::fprintf(stderr, "[opt] compiling function \"%s\"\n", j.owner->get_name().c_str());
     if (config().log) std::fprintf(stderr, "[opt] compiled loop at pc %u of %u bytes of bytecode -> %zu bytes of code, %zu entries, %u calls inlined\n",
-                                   pc, static_cast<unsigned>(chunk.code.size()), bytes.size(), unit.entries.size(), g.inl_count);
+                                   pc, static_cast<unsigned>(j.chunk->code.size()), bytes.size(), unit.entries.size(), g.inl_count);
     return true;
+}
+
+inline bool compile(const BytecodeChunk& chunk, uint32_t pc, const Frame* peek, JitCode::OptUnit& unit, const Emitter::NativeInfo* native = nullptr) {
+    prof_phase::Scope phase_scope(prof_phase::kOptCompile);
+    if (!compile_admit(chunk, pc, native != nullptr)) return false;
+    const auto t0 = std::chrono::steady_clock::now();
+    struct Timer { std::chrono::steady_clock::time_point t0; ~Timer() { if (config().log) { long rss = 0; if (FILE* sf = std::fopen("/proc/self/statm", "r")) { long a; if (std::fscanf(sf, "%ld %ld", &a, &rss) != 2) rss = 0; std::fclose(sf); } std::fprintf(stderr, "[opt] compile took %.3f ms (rss %ld KB)\n", std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(), rss * 4); } } } timer{t0};
+    CompileJob j;
+    j.chunk = &chunk;
+    j.pc = pc;
+    j.native = native != nullptr;
+    if (native) j.ninfo = *native;
+    j.owner = peek ? peek->owner : nullptr;
+    j.has_peek = peek != nullptr;
+    if (!compile_build(j, peek, false)) return false;
+    compile_back(j);
+    if (j.result != CompileJob::kOk) { compile_refused(j); return false; }
+    return compile_install(j, unit);
+}
+
+// ---- the compile thread ----
+struct CompileQueue {
+    std::mutex m;
+    std::condition_variable work, done;
+    std::deque<CompileJob*> q;
+    bool started = false;
+    int running = 0;        // a job the thread has taken and not finished
+};
+inline CompileQueue& compile_queue() { static CompileQueue* q = new CompileQueue; return *q; }      // (never destroyed: the thread waits on it until the process ends)
+inline thread_local std::atomic<int> t_compiles_inflight{0};       // this JS thread's jobs queued or running
+// The JS thread's jobs, by (chunk, pc, native thunk).
+inline thread_local std::map<std::tuple<const BytecodeChunk*, uint32_t, bool>, std::unique_ptr<CompileJob>> g_pending_compiles;
+
+inline bool concurrent_compiles() {
+    static const bool on = [] { const char* e = std::getenv("QUANTA_OPT_CONCURRENT"); return !(e && e[0] == '0'); }();
+    return on;
+}
+
+inline void* compile_thread_main(void*) {
+    CompileQueue& Q = compile_queue();
+    for (;;) {
+        CompileJob* j;
+        {
+            std::unique_lock<std::mutex> lk(Q.m);
+            Q.work.wait(lk, [&] { return !Q.q.empty(); });
+            j = Q.q.front();
+            Q.q.pop_front();
+            Q.running = 1;
+            j->state.store(1, std::memory_order_relaxed);
+        }
+        compile_back(*j);
+        j->b.reset();       // (what only the passes needed)
+        {
+            std::lock_guard<std::mutex> lk(Q.m);
+            std::atomic<int>* inflight = j->inflight;
+            j->state.store(2, std::memory_order_release);      // (the job is the JS thread's from here)
+            inflight->fetch_sub(1, std::memory_order_release);
+            Q.running = 0;
+        }
+        Q.done.notify_all();
+    }
+    return nullptr;
+}
+
+// The collector's entry: nothing is marked or freed while one of this thread's jobs reads the heap.
+inline void compile_quiesce() {
+    if (t_compiles_inflight.load(std::memory_order_acquire) == 0) return;
+    CompileQueue& Q = compile_queue();
+    std::unique_lock<std::mutex> lk(Q.m);
+    Q.done.wait(lk, [] { return t_compiles_inflight.load(std::memory_order_acquire) == 0; });
+}
+inline void compile_wait_all_at_exit() {
+    CompileQueue& Q = compile_queue();
+    std::unique_lock<std::mutex> lk(Q.m);
+    // (The job the thread is running as well as the queued ones: the build reads the program's chunks and functions, which the exit then takes down.)
+    Q.done.wait_for(lk, std::chrono::seconds(5), [&] { return Q.q.empty() && Q.running == 0; });
+}
+
+inline bool compile_thread_start() {
+    CompileQueue& Q = compile_queue();
+    if (Q.started) return true;
+    // (The passes recurse no deeper than the JS thread's build did, but that one has a large stack.)
+    if (!platform::start_detached_thread(&compile_thread_main, size_t(64) << 20)) return false;
+    Q.started = true;
+    Collector::quiesce_hook_ = &compile_quiesce;
+    std::atexit(&compile_wait_all_at_exit);
+    return true;
+}
+
+// Starts the compile of (chunk, pc) on the compile thread. True when it was handed over (g_compile_pending is set); false when refused here.
+inline bool compile_submit(const BytecodeChunk& chunk, uint32_t pc, const Frame* peek, const Emitter::NativeInfo* native, std::set<Builder::Site> no_inline = {}, int attempt = 0) {
+    prof_phase::Scope phase_scope(prof_phase::kOptCompile);
+    {
+        std::lock_guard<std::mutex> lk(compile_queue().m);
+        if (!compile_thread_start()) return false;
+    }
+    if (!compile_admit(chunk, pc, native != nullptr)) return false;
+    auto j = std::make_unique<CompileJob>();
+    j->t0 = std::chrono::steady_clock::now();
+    j->chunk = &chunk;
+    j->pc = pc;
+    j->native = native != nullptr;
+    j->made = std::make_unique<JitCode::OptUnit>();
+    if (native) { j->ninfo = *native; j->ninfo.rt = j->made->rt.get(); }
+    j->owner = peek ? peek->owner : nullptr;
+    j->has_peek = peek != nullptr;
+    j->no_inline = std::move(no_inline);
+    j->attempt = attempt;
+    if (!compile_build(*j, peek, true)) return false;
+    Graph& g = *j->g;
+    g.frame = nullptr;
+    if (chunk.ic_feedback && chunk.ic_feedback->deopt) {
+        j->avoid = *static_cast<const Avoid*>(chunk.ic_feedback->deopt.get());
+        j->b->set_avoid(&j->avoid);
+    } else {
+        j->b->set_avoid(nullptr);
+    }
+    if (j->owner) j->held.push_back(Value(j->owner));
+    for (const Func& fn : g.funcs) {
+        if (fn.fnp) j->held.push_back(Value(fn.fnp));
+        if (fn.gbody) j->held.push_back(Value(fn.gbody));
+    }
+    for (const auto& d : g.rtdescs) if (d->owner) j->held.push_back(Value(d->owner));
+    for (Function* f : g.keep_fns) j->held.push_back(Value(f));
+    for (Object* o : g.keep_objs) j->held.push_back(Value(o));
+    j->root = std::make_unique<ValueVectorRoot>(&j->held);
+    j->inflight = &t_compiles_inflight;
+    CompileJob* raw = j.get();
+    g_pending_compiles[{&chunk, pc, native != nullptr}] = std::move(j);
+    t_compiles_inflight.fetch_add(1, std::memory_order_relaxed);
+    {
+        CompileQueue& Q = compile_queue();
+        std::lock_guard<std::mutex> lk(Q.m);
+        Q.q.push_back(raw);
+    }
+    compile_queue().work.notify_one();
+    g_compile_pending = true;
+    return true;
+}
+
+// The compile of (chunk, pc) handed over earlier: -1 none, 0 still running (g_compile_pending), 1 made into `unit`, 2 refused, 3 started again (a call site that needs
+// a step is left out: g_compile_pending).
+inline int compile_poll(const BytecodeChunk& chunk, uint32_t pc, bool native, const Frame* peek, JitCode::OptUnit& unit, const Emitter::NativeInfo* native_info = nullptr) {
+    auto it = g_pending_compiles.find({&chunk, pc, native});
+    if (it == g_pending_compiles.end()) return -1;
+    CompileJob& j = *it->second;
+    if (j.state.load(std::memory_order_acquire) != 2) { g_compile_pending = true; return 0; }
+    prof_phase::Scope phase_scope(prof_phase::kOptCompile);
+    std::unique_ptr<CompileJob> jp = std::move(it->second);
+    g_pending_compiles.erase(it);
+    if (config().log) std::fprintf(stderr, "[opt] compile thread: %.3f ms, taken %.3f ms after it was asked for (chunk %p pc %u)\n", j.back_ms,
+                                   std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - j.t0).count(), static_cast<const void*>(&chunk), pc);
+    if (j.result == CompileJob::kRetry && peek && (!native || native_info)) {
+        if (config().log) std::fprintf(stderr, "[opt] not inlining the call at pc %u of chunk %p: %s\n", j.g->failed_site.second, static_cast<const void*>(j.g->failed_site.first), j.g->why ? j.g->why : "?");
+        std::set<Builder::Site> ni = std::move(j.no_inline);
+        ni.insert(j.g->failed_site);
+        const int attempt = j.attempt + 1;
+        jp.reset();
+        return compile_submit(chunk, pc, peek, native ? native_info : nullptr, std::move(ni), attempt) ? 3 : 2;
+    }
+    if (j.result != CompileJob::kOk) { compile_refused(j); return 2; }
+    if (!compile_install(j, *j.made)) return 2;
+    unit = std::move(*j.made);
+    return 1;
 }
 #endif
 

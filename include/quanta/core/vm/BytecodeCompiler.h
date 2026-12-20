@@ -7,6 +7,7 @@
 #ifndef QUANTA_VM_BYTECODE_COMPILER_H
 #define QUANTA_VM_BYTECODE_COMPILER_H
 
+#include "quanta/parser/NamePool.h"
 #include "quanta/parser/FunctionExecutable.h"
 #include "quanta/core/vm/Bytecode.h"
 #include "quanta/parser/ScriptUnit.h"
@@ -341,10 +342,10 @@ private:
     // Environment, everything else gets a register. Null = full env_mode
     // (every local in the env) when env_mode is true.
     BytecodeCompiler(const std::vector<std::string>& param_names, bool env_mode,
-                     const std::unordered_set<std::string>* env_resident = nullptr);
+                     const IdNameSet* env_resident = nullptr);
 
     bool full_env_ = true;  // env_mode_ && !full_env_ = selective storage
-    std::unordered_set<std::string> env_resident_;
+    IdNameSet env_resident_;
 
     bool compile_statement(const ASTNode* node);
     // `discard`: the caller will not read the accumulator afterwards. Only the
@@ -495,6 +496,7 @@ private:
     // case for a function with no capturing nested closures. Called once, at
     // the tail of compile(), after body compilation has finished.
     void finalize_ancestor_chains();
+    void share_lookups_if_static();
     // Records (or deliberately withholds) a pending chain site for one
     // freshly built ClosureTemplate -- the one call every
     // closure_template_for call site makes right before pushing its result
@@ -528,6 +530,7 @@ private:
     void emit_u8(uint8_t v);
     void emit_u16(uint16_t v);
     uint32_t add_constant(const Value& v);
+    static Value literal_string(const std::string& text);
     void emit_load_const(const Value& v);
     void emit_u32(uint32_t v);
     // Interns into names_/name_index_ with no ceiling of its own (besides
@@ -686,6 +689,7 @@ private:
     // before the right side runs, which the ordinary write-time resolution
     // cannot express.
     int with_depth_ = 0;
+    bool saw_with_ = false;      // the body has a `with` statement (its lookups depend on the object's contents)
     // A `with` sits in the chain this closure captured, outside the body being
     // compiled. It cannot shadow a local, but it can hold any free name.
     bool outer_with_ = false;
@@ -781,6 +785,10 @@ private:
     // below, and compile() then builds the body again the ordinary way.
     bool elide_arguments_ = false;
     bool arguments_elision_refused_ = false;
+    // `var a = arguments;` at the top of a body whose `arguments` is elided: `a` is never a binding, and
+    // `a.length` / `a[i]` read the frame's argument list like `arguments.length` / `arguments[i]` (see
+    // find_arguments_alias). Any other mention of `a` is a name lookup, which refuses the elision.
+    std::string arguments_alias_;
     // A direct eval here can add a binding between an assignment's reference
     // and its store, so those resolve ahead into a parked environment.
     bool eval_in_body_ = false;
@@ -824,7 +832,7 @@ bool closure_needs_outer_environment(const ParamList& params,
 // asks the same question of a nested body it can no longer walk, so the answer
 // is filed with the body when it is let go.
 struct FreeNameSummary {
-    std::vector<std::string> names;
+    std::vector<uint32_t> names;   // pool ids
     bool unknown = false;
     bool saw_eval = false;
     bool saw_class = false;

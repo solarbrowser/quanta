@@ -1,3 +1,4 @@
+#include "quanta/core/vm/ProfPhase.h"
 #include <cstring>
 /*
  * This Source Code Form is subject to the terms of the Mozilla Public
@@ -133,6 +134,7 @@ void release_body_after_parse(Lit& lit, bool ok) {
 void Parser::record_free_summary(FunctionNames& names, const std::vector<std::unique_ptr<Parameter>>& params,
                                  const ASTNode* body, bool is_arrow) {
     if (last_body_skipped_ || !body) return;
+    prof_phase::Scope phase_scope(prof_phase::kFreeSummary);
     FreeNameSummary summary = summarize_free_names(ParamList::from_nodes(params), body, is_arrow);
     names.record_free(summary.names, summary.unknown, summary.saw_eval, summary.saw_class);
 }
@@ -159,6 +161,7 @@ bool Parser::release_ok() const {
 }
 
 ExecutableRef<ScriptUnit> Parser::parse_program_unit(const ScriptCache* cache) {
+    prof_phase::Scope phase_scope(prof_phase::kParse);
     // The unit has to exist before the parse so BuildScope can stamp literals
     // as they are built; the root is handed over once the parse finishes.
     auto unit = ScriptUnit::create(nullptr);
@@ -268,6 +271,7 @@ std::unique_ptr<ASTNode> Parser::parse_expression_at(size_t tok_index, bool stri
 
 std::unique_ptr<ASTNode> Parser::parse_body_at(size_t tok_index, bool strict,
                                                bool is_generator, bool is_async) {
+    prof_phase::Scope phase_scope(prof_phase::kReparse);
     if (tok_index >= tokens_.size()) return nullptr;
     reading_back_ = true;
     current_token_index_ = tok_index;
@@ -318,6 +322,7 @@ std::unique_ptr<ASTNode> Parser::parse_body_at(size_t tok_index, bool strict,
 }
 
 std::unique_ptr<Program> Parser::parse_program() {
+    prof_phase::Scope phase_scope(prof_phase::kParse);
     std::vector<std::unique_ptr<ASTNode>> statements;
     Position start = get_current_position();
     
@@ -3245,20 +3250,26 @@ bool Parser::previous_token_is_dot() const {
 
 void Parser::advance() {
     if (current_token_index_ < tokens_.size() - 1) {
-        current_token_index_++;
+        size_t i = current_token_index_ + 1;
+        current_token_index_ = i;
         // Says how far the parse has got, so a streamed sequence can hand
         // back what is behind it.
-        tokens_.advance_cursor(current_token_index_);
-        while (current_token_index_ < tokens_.size() && 
-               (current_token().get_type() == TokenType::NEWLINE || 
-                current_token().get_type() == TokenType::WHITESPACE ||
-                current_token().get_type() == TokenType::COMMENT)) {
-            if (current_token_index_ < tokens_.size() - 1) {
-                current_token_index_++;
+        tokens_.advance_cursor(i);
+        // Each token's type is read once; the size is asked again each pass,
+        // because reading the next token while streaming can settle the end.
+        for (;;) {
+            const TokenType t = tokens_[i].get_type();
+            if (t != TokenType::NEWLINE && t != TokenType::WHITESPACE &&
+                t != TokenType::COMMENT) {
+                break;
+            }
+            if (i < tokens_.size() - 1) {
+                ++i;
             } else {
                 break;
             }
         }
+        current_token_index_ = i;
     }
 }
 
@@ -6394,14 +6405,31 @@ bool Parser::try_tape_assignment(ExprTape& tape) {
 bool Parser::try_tape_expression(ExprTape& tape) {
     size_t start_idx = tape.size();
     if (!try_tape_assignment(tape)) return false;
+    if (!match(TokenType::COMMA)) return true;
+    // A long sequence used to insert one COMMA header at start_idx per
+    // element, moving the whole tape each time (quadratic in the
+    // sequence's size: hundreds of MB of memmove on minified bundles).
+    // Gather where each element ends instead, then put all the headers in
+    // with one insert. The layout is the same left-nested prefix form:
+    // header j (outermost first) spans the headers after it plus elements
+    // 0 .. k-1-j.
+    std::vector<size_t> ends;
+    ends.push_back(tape.size());
     while (match(TokenType::COMMA)) {
         advance();
         if (!try_tape_assignment(tape)) return false;
-        uint32_t span = static_cast<uint32_t>(tape.size() - start_idx + 1);
-        tape.insert(tape.begin() + start_idx,
-                    TapeEntry::with_op(TapeTag::Binary, span,
-                                       static_cast<uint8_t>(BinaryExpression::Operator::COMMA)));
+        ends.push_back(tape.size());
     }
+    const size_t k = ends.size();
+    std::vector<TapeEntry> heads;
+    heads.reserve(k - 1);
+    for (size_t j = 0; j + 1 < k; j++) {
+        const size_t elems = ends[k - 1 - j] - start_idx;
+        const uint32_t span = static_cast<uint32_t>((k - 1 - j) + elems);
+        heads.push_back(TapeEntry::with_op(TapeTag::Binary, span,
+                                           static_cast<uint8_t>(BinaryExpression::Operator::COMMA)));
+    }
+    tape.insert(tape.begin() + start_idx, heads.begin(), heads.end());
     return true;
 }
 

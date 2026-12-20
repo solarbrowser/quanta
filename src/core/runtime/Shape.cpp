@@ -6,6 +6,12 @@
 
 #include "quanta/core/runtime/Shape.h"
 #include <unordered_set>
+#include <cstdlib>
+#include <mutex>
+#include <new>
+#if defined(__linux__)
+#include <sys/mman.h>
+#endif
 
 namespace Quanta {
 
@@ -14,6 +20,68 @@ static_assert(sizeof(Shape) == 128);
 #else
 static_assert(sizeof(Shape) <= 256);
 #endif
+
+namespace {
+// The low region shapes are carved from (Shape::operator new): reserved once, touched as it is used, shared by every thread under a lock.
+// Freed shapes go on a list and are handed out again (they are all one size).
+struct LowShapeArena {
+    std::mutex lock;
+    uint8_t* next = nullptr;
+    uint8_t* end = nullptr;
+    void* free_list = nullptr;
+    bool tried = false;
+    static constexpr size_t kReserve = size_t(256) << 20;
+    bool owns(const void* p) const { return base && p >= base && p < base + kReserve; }
+    uint8_t* base = nullptr;
+};
+LowShapeArena& low_shape_arena() {
+    static LowShapeArena* a = new LowShapeArena();      // (never destroyed: shapes outlive static destruction order)
+    return *a;
+}
+}  // namespace
+
+void* Shape::operator new(size_t size) {
+    constexpr size_t kAlign = alignof(Shape);
+    const size_t sz = (size + kAlign - 1) & ~(kAlign - 1);
+#if defined(__linux__) && defined(__x86_64__) && defined(MAP_32BIT)
+    if (sz == sizeof(Shape) && !std::getenv("QUANTA_NO_LOW_SHAPES")) {
+        LowShapeArena& a = low_shape_arena();
+        std::lock_guard<std::mutex> g(a.lock);
+        if (a.free_list) {
+            void* p = a.free_list;
+            a.free_list = *static_cast<void**>(p);
+            return p;
+        }
+        if (!a.tried) {
+            a.tried = true;
+            void* m = ::mmap(nullptr, LowShapeArena::kReserve, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_32BIT, -1, 0);
+            if (m != MAP_FAILED) {
+                a.base = static_cast<uint8_t*>(m);
+                a.next = a.base;
+                a.end = a.base + LowShapeArena::kReserve;
+            }
+        }
+        if (a.next && a.next + sz <= a.end) {
+            void* p = a.next;
+            a.next += sz;
+            return p;
+        }
+    }
+#endif
+    return ::operator new(sz, std::align_val_t(kAlign));
+}
+
+void Shape::operator delete(void* p) noexcept {
+    if (!p) return;
+    LowShapeArena& a = low_shape_arena();
+    if (a.owns(p)) {
+        std::lock_guard<std::mutex> g(a.lock);
+        *static_cast<void**>(p) = a.free_list;
+        a.free_list = p;
+        return;
+    }
+    ::operator delete(p, std::align_val_t(alignof(Shape)));
+}
 
 namespace {
 // Never erased from, so returned pointers are stable for the thread's
@@ -54,7 +122,11 @@ Shape* Shape::create_root() {
     // thread-local storage doesn't reliably honor over-alignment (Shape is
     // alignas(32), Object.h's TaggedShapePtr tag bits), while `new` does
     // (C++17 over-aligned dynamic allocation).
-    if (!root_instance_) root_instance_ = new Shape();
+    if (!root_instance_) {
+        root_instance_ = new Shape();
+        // (Every object starts here, some before anything notes them: nothing is promised of the objects of the root.)
+        root_instance_->set_facts(kFactDesc | kFactProto | kFactMixed | kFactHinted, nullptr);
+    }
     return root_instance_;
 }
 

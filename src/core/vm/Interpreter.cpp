@@ -4,6 +4,7 @@
  * file, You can obtain one at http://mozilla.org/MPL/2.0/.
  */
 
+#include "quanta/core/vm/ProfPhase.h"
 #include "quanta/core/runtime/ShapeCaches.h"
 #include "quanta/core/engine/HostHooks.h"
 #include "JitLayout.h"
@@ -15,6 +16,9 @@
 #include "X64Asm.h"
 #endif
 #include <deque>
+#include <mutex>
+#include <condition_variable>
+#include <atomic>
 #include <functional>
 #include <unordered_map>
 #include "JitPlatform.h"
@@ -27,6 +31,7 @@
 #include "quanta/core/runtime/DOMObject.h"
 #include "quanta/core/vm/BytecodeCompiler.h"
 #include "quanta/core/engine/CallStack.h"
+#include "quanta/core/runtime/StackFloor.h"
 #include "quanta/core/engine/Context.h"
 #include "quanta/core/engine/Engine.h"
 #include "quanta/core/gc/Collector.h"
@@ -59,6 +64,9 @@
 // The sampling profiler (Jit.inc, QUANTA_PROF) needs these, and only builds where they exist.
 #if defined(__linux__) && defined(__x86_64__)
 #include <signal.h>
+#include <sys/syscall.h>
+#include <time.h>
+#include <unistd.h>
 #include <sys/time.h>
 #include <ucontext.h>
 #endif
@@ -79,6 +87,8 @@
 #define UNLIKELY(x) (x)
 #endif
 #endif
+
+namespace Quanta::prof_phase { volatile int g_current = 0; }
 
 namespace Quanta {
 
@@ -229,8 +239,11 @@ inline int strict_equal_quick(const Value& a, const Value& b) {
     // Different bits, neither a finite double: only a pair of the same content-compared
     // kind can still be equal. Different objects, a different tag, true against false,
     // Infinity against NaN -- all false.
-    if ((a.is_string() && b.is_string()) || (a.is_bigint() && b.is_bigint()) ||
-        (a.is_symbol() && b.is_symbol())) return 2;
+    if (a.is_string() && b.is_string()) {
+        // (Two atoms -- string literals among them -- are the same text only as the same cell, and these bits differ.)
+        return a.as_string()->interned() && b.as_string()->interned() && !Engine::multi_engine() ? 0 : 2;
+    }
+    if ((a.is_bigint() && b.is_bigint()) || (a.is_symbol() && b.is_symbol())) return 2;
     return 0;
 }
 
@@ -319,12 +332,23 @@ inline bool add_strings_fast(const Value& l, const Value& r, Value& out) {
     switch (op) {
     case BinOp::STRICT_EQUAL: case BinOp::STRICT_NOT_EQUAL: case BinOp::EQUAL: case BinOp::NOT_EQUAL: {
         if (!l.is_string() || !r.is_string()) return false;
-        const bool equal = l.as_string() == r.as_string() || l.as_string()->str() == r.as_string()->str();
+        const String* ls = l.as_string();
+        const String* rs = r.as_string();
+        const bool equal = ls == rs || (!(ls->interned() && rs->interned() && !Engine::multi_engine()) && ls->str() == rs->str());
         out = Value(equal == (op == BinOp::STRICT_EQUAL || op == BinOp::EQUAL));
         return true;
     }
     case BinOp::ADD: case BinOp::SUBTRACT: case BinOp::MULTIPLY:
     case BinOp::LESS_THAN: case BinOp::GREATER_THAN: case BinOp::LESS_EQUAL: case BinOp::GREATER_EQUAL: {
+        // A string and a number joined: the number's text made in place (nothing to observe; far from the length limit, nothing to throw).
+        if (op == BinOp::ADD && l.is_string() && r.is_number() && l.as_string()->byte_size() < String::kMaxBytes - Value::kNumberCharsMax) {
+            out = Value(String::concat_number(l.as_string(), r.as_number(), false));
+            return true;
+        }
+        if (op == BinOp::ADD && l.is_number() && r.is_string() && r.as_string()->byte_size() < String::kMaxBytes - Value::kNumberCharsMax) {
+            out = Value(String::concat_number(r.as_string(), l.as_number(), true));
+            return true;
+        }
         auto number = [](const Value& v, double& n) {
             if (v.is_number()) n = v.as_number();
             else if (v.is_boolean()) n = v.as_boolean() ? 1.0 : 0.0;
@@ -1679,6 +1703,7 @@ void set_named(Context& ctx, const Value& receiver, const std::string& name,
                             return;
                         }
                     } else if (slot) {
+                        obj->note_slot_store(slot, value);
                         *slot = value;
                         return;
                     }
@@ -1694,7 +1719,7 @@ void set_named(Context& ctx, const Value& receiver, const std::string& name,
             if (fb->entries[i].shape() == shape) {
                 if (fb->entries[i].is_accessor) break;
                 Value* slot = obj->get_shape_slot_unchecked(fb->entries[i].slot_index);
-                if (slot) { *slot = value; return; }
+                if (slot) { obj->note_slot_store(slot, value); *slot = value; return; }
                 break;
             }
         }
@@ -1714,11 +1739,24 @@ void set_named(Context& ctx, const Value& receiver, const std::string& name,
         Shape* shape = obj->get_shape();
         int32_t idx = shape ? shape->find_data_slot(name) : -1;
         if (idx >= 0) {
+            obj->note_slot_store(obj->get_shape_slot_unchecked(idx), value);
             *obj->get_shape_slot_unchecked(idx) = value;
             if (fb_slot && !(fb && fb->mega)) {
                 learn_feedback(fb_slot, shape, static_cast<uint32_t>(idx), false, obj);
+            } else if (obj->get_type() == Object::ObjectType::Ordinary && mega_name_ok(name)) {
+                // A spent site: the shared cache the optimized store asks next time (keyed on the interned name).
+                if (const std::string* key = Shape::intern_existing(name)) mega_learn(obj, key);
             }
             return;
+        }
+    }
+    // A spent site adding a property: the transition some site learned for this shape, name and prototype in this epoch.
+    if (fb && fb->transition_mega && ordinary_recv && mega_name_ok(name)) {
+        if (const std::string* key = Shape::intern_existing(name)) {
+            if (Shape* to = mega_transition_probe(obj, key)) {
+                obj->add_shape_property_cached(name, value, to);
+                return;
+            }
         }
     }
 
@@ -2175,7 +2213,7 @@ inline bool typed_element_slot(const Value& receiver, uint32_t index, TypedArray
 // of the same shape. Entries validate both. Falls through to the ordinary,
 // unmodified get_named() slow path (fb=nullptr) on any miss -- own-property
 // only, no inherited-property (proto) cache here.
-Value get_keyed(Context& ctx, const Value& receiver, const std::string& key, KeyedFeedback* fb) {
+Value get_keyed(Context& ctx, const Value& receiver, const std::string& key, KeyedFeedback* fb, Function* owner = nullptr, bool rooted = false) {
     Object* obj = as_object_like(receiver);
     if (obj && fb && !fb->mega && shape_fast_path_ok(obj->get_type()) &&
         !obj->has_descriptor_override(key)) {
@@ -2185,7 +2223,10 @@ Value get_keyed(Context& ctx, const Value& receiver, const std::string& key, Key
             if (slot) return *slot;
         }
     }
-    Value result = get_named(ctx, receiver, key, nullptr, nullptr, false);
+    // What the entries cannot answer (an inherited property, a primitive's), from a GetNamed cache this site keeps for the key: get_named reads it the way
+    // a site with that name would, its prototype and descriptor entries included. Not for an index-like key, which no GetNamed site is ever asked.
+    FeedbackSlot* named = (fb && rooted && owner && !key.empty() && !(key[0] >= '0' && key[0] <= '9')) ? fb->named_read_slot(key) : nullptr;
+    Value result = get_named(ctx, receiver, key, named, named ? owner : nullptr, named != nullptr);
     if (!ctx.has_exception() && obj && fb && !fb->mega &&
         shape_fast_path_ok(obj->get_type()) && !obj->has_descriptor_override(key)) {
         Shape* s = obj->get_shape();
@@ -2210,7 +2251,7 @@ void set_keyed(Context& ctx, const Value& receiver, const std::string& key,
         Shape* shape = obj->get_shape();
         if (KeyedFeedback::Entry* e = find_keyed_entry(fb, shape, key)) {
             Value* slot = obj->get_shape_slot_unchecked(e->slot_index);
-            if (slot) { write_barrier_for(obj, value); *slot = value; return; }
+            if (slot) { write_barrier_for(obj, value); obj->note_slot_store(slot, value); *slot = value; return; }
         }
     }
     // New-property transition cache: mirrors SetNamed's own (see the
@@ -3108,7 +3149,8 @@ inline bool super_frame_ok(const FunctionExecutable& exe, const BytecodeChunk& c
 
 // Lays a fresh call environment down by index: the parameters' values, the locals as the plan says.
 template <typename Plan>
-[[gnu::always_inline]] inline void seed_call_env(Environment* call_env, const Plan& plan, const Value* argv, uint32_t argc) {
+[[gnu::always_inline]] inline void seed_call_env(Environment* call_env, const Plan& plan, const Value* argv, uint32_t argc, uint32_t layout_id) {
+    call_env->stamp_layout(layout_id);
     size_t at = 0;
     for (const auto& se : plan) {
         Environment::BindingSlot slot{Value(), true, true, false};
@@ -3206,7 +3248,7 @@ template <typename Plan>
     } else if (!existing && !chunk.env->env_seed_ok) {
         for (const auto* k : chunk.env->env_param_keys) call_env->create_uninitialized_binding_interned(k, true);
     } else if (!existing) {
-        seed_call_env(call_env, plan, argv, argc);
+        seed_call_env(call_env, plan, argv, argc, chunk.env->layout_id);
     }
     ctx.consume_pending_construct_call();
 
@@ -4780,6 +4822,20 @@ QUANTA_HANDLER Value h_CheckObjectCoercibleFast(HANDLER_PARAMS) {
     [[clang::musttail]] return h_gen_CheckObjectCoercible(f, pc, acc, regs, code);
 }
 
+// A chunk whose closures share its lookup cache (shared_lookups) keeps only the global object's entries there: a binding of a scope is a different
+// one for each closure. A frame reading through the shared cache that finds one caches nothing, and the chunk's later closures keep caches of their own.
+#ifdef QUANTA_JIT_PLATFORM_OK
+namespace jit { void forget_code_ways(const BytecodeChunk* chunk) noexcept; }
+#endif
+[[gnu::always_inline]] inline bool shared_slot_refused(const BytecodeChunk& chunk, const BytecodeChunk::LookupCacheEntry* data) {
+    if (__builtin_expect(!chunk.shared_lookups, 1) || data != chunk.lookup_cache.data()) return false;
+#ifdef QUANTA_JIT_PLATFORM_OK
+    if (!chunk.uses_lookup_cache) jit::forget_code_ways(&chunk);
+#endif
+    chunk.uses_lookup_cache = true;
+    return true;
+}
+
 QUANTA_HANDLER Value h_gen_LdaLookup(HANDLER_PARAMS) {
     const BytecodeChunk& chunk = *f.chunk;
     Context& ctx = *f.ctx;
@@ -4860,7 +4916,8 @@ QUANTA_HANDLER Value h_gen_LdaLookup(HANDLER_PARAMS) {
                         // See the identical block in the main dispatch loop.
                         if (Value* slot = env->stable_binding_slot(name, &slot_writable)) {
                             env->mark_referenced();
-                            lookup_cache_data[name_idx] = BytecodeChunk::LookupCacheEntry::make_slot(env, slot, slot_writable, Environment::binding_shadow_epoch());
+                            if (!shared_slot_refused(chunk, lookup_cache_data))
+                                lookup_cache_data[name_idx] = BytecodeChunk::LookupCacheEntry::make_slot(env, slot, slot_writable, Environment::binding_shadow_epoch());
                         } else if (bool obj_writable = false;
                                    env->cacheable_object_binding(name, obj_slot, &obj_writable)) {
                             env->mark_referenced();
@@ -4954,7 +5011,8 @@ QUANTA_HANDLER Value h_LdaLookupWide(HANDLER_PARAMS) {
                     bool dict_writable = false;
                     if (Value* slot = env->stable_binding_slot(name, &slot_writable)) {
                         env->mark_referenced();
-                        lookup_cache_data[name_idx] = BytecodeChunk::LookupCacheEntry::make_slot(env, slot, slot_writable, Environment::binding_shadow_epoch());
+                        if (!shared_slot_refused(chunk, lookup_cache_data))
+                            lookup_cache_data[name_idx] = BytecodeChunk::LookupCacheEntry::make_slot(env, slot, slot_writable, Environment::binding_shadow_epoch());
                     } else if (bool obj_writable = false;
                                env->cacheable_object_binding(name, obj_slot, &obj_writable)) {
                         env->mark_referenced();
@@ -5044,6 +5102,7 @@ QUANTA_HANDLER Value h_gen_LdaLookupTypeof(HANDLER_PARAMS) {
     Value* slot = bo->get_shape_slot_unchecked(entry.obj_slot_index);
     if (!slot) return false;
     write_barrier_for(bo, acc);
+    bo->note_slot_store(slot, acc);
     *slot = acc;
     return true;
 }
@@ -5071,7 +5130,8 @@ inline void cache_store_binding(Frame& f, Environment* env, const std::string& n
     Value* slot = beyond_frame ? env->stable_binding_slot(name, &slot_writable) : nullptr;
     if (slot && slot_writable && !env->is_per_call_scope()) {
         env->mark_referenced();  // see Op::LdaLookup's note
-        f.lookup_cache_data[name_idx] = BytecodeChunk::LookupCacheEntry::make_slot(env, slot, true, Environment::binding_shadow_epoch());
+        if (!shared_slot_refused(*f.chunk, f.lookup_cache_data))
+            f.lookup_cache_data[name_idx] = BytecodeChunk::LookupCacheEntry::make_slot(env, slot, true, Environment::binding_shadow_epoch());
         return;
     }
     // A binding on an object environment -- a global `var` or function -- is
@@ -5493,6 +5553,7 @@ bool refill_binding_entry(Frame& f, uint32_t idx) {
         Value* slot = env->stable_binding_slot_interned(key, bound, writable);
         if (!bound) continue;
         if (!slot || !beyond_frame || (env == f.entry_env && !entry_env_cacheable(f)) || env->is_per_call_scope()) return false;
+        if (shared_slot_refused(chunk, f.lookup_cache_data)) return false;
         env->mark_referenced();
         f.lookup_cache_data[idx] = BytecodeChunk::LookupCacheEntry::make_slot(env, slot, writable, Environment::binding_shadow_epoch());
         return true;
@@ -5534,7 +5595,7 @@ QUANTA_HANDLER Value h_LdaLookupFast(HANDLER_PARAMS) {
     }
     // A closure of a chunk that keeps a cache per closure starts with an empty one: a name that resolved to the global object for another closure of the chunk
     // (the scope chain's shape is the same for all of them) is taken from the chunk's shared entry instead of being looked for again.
-    if (UNLIKELY(f.chunk->uses_lookup_cache) && entry.shadow_epoch != Environment::binding_shadow_epoch()) {
+    if (UNLIKELY(f.chunk->uses_lookup_cache) && !f.chunk->dynamic_scope && entry.shadow_epoch != Environment::binding_shadow_epoch()) {
         const auto& shared = f.chunk->lookup_cache.data()[read_u16(code, pc + 1)];
         if (shared.shadow_epoch == Environment::binding_shadow_epoch() && (shared.dict_desc() || shared.obj_shape())) {
             const_cast<BytecodeChunk::LookupCacheEntry&>(entry) = shared;
@@ -5563,7 +5624,7 @@ QUANTA_HANDLER Value h_StaLookupFast(HANDLER_PARAMS) {
         DISPATCH();
     }
     // (As LdaLookup's: a closure's empty cache takes the chunk's shared entry for a global.)
-    if (UNLIKELY(f.chunk->uses_lookup_cache) && entry.shadow_epoch != Environment::binding_shadow_epoch()) {
+    if (UNLIKELY(f.chunk->uses_lookup_cache) && !f.chunk->dynamic_scope && entry.shadow_epoch != Environment::binding_shadow_epoch()) {
         const auto& shared = f.chunk->lookup_cache.data()[read_u16(code, pc + 1)];
         if (shared.shadow_epoch == Environment::binding_shadow_epoch() && (shared.dict_desc() || shared.obj_shape()) && shared.writable) {
             const_cast<BytecodeChunk::LookupCacheEntry&>(entry) = shared;
@@ -6861,6 +6922,31 @@ QUANTA_HANDLER Value h_gen_JumpIfNotNumber(HANDLER_PARAMS) {
     DISPATCH();
 }
 
+// The same for a switch whose cases are all int32 values: a number that is not a whole int32 (a fraction, NaN, an infinity, one past the range) is
+// strictly equal to none of them, and leaves with the non-numbers. A negative zero is a whole number here (it is strictly equal to a `case 0`).
+QUANTA_HANDLER Value h_gen_JumpIfNotInt32(HANDLER_PARAMS) {
+    const BytecodeChunk& chunk = *f.chunk;
+    Context& ctx = *f.ctx;
+    uint32_t& instr_pc = f.instr_pc;
+    instr_pc = pc;
+    pc += 1;
+    do {
+                {
+                int16_t off = read_i16(code, pc);
+                pc += 2;
+                bool whole = false;
+                if (acc.is_number()) {
+                    const double d = acc.as_number();
+                    whole = d >= -2147483648.0 && d <= 2147483647.0 && d == static_cast<double>(static_cast<int32_t>(d));
+                }
+                if (!whole) pc += off;
+                break;
+            }
+    } while (0);
+    CHECK_EXC_TAIL();
+    DISPATCH();
+}
+
 QUANTA_HANDLER Value h_gen_JumpIfNotString(HANDLER_PARAMS) {
     const BytecodeChunk& chunk = *f.chunk;
     Context& ctx = *f.ctx;
@@ -6889,6 +6975,12 @@ QUANTA_HANDLER Value h_gen_CreateClosure(HANDLER_PARAMS) {
                 {
                 uint16_t idx = read_u16(code, pc);
                 pc += 2;
+                if (Function* fn = Function::make_plain_closure(
+                        ctx, (*chunk.closures)[idx], f.call_info ? frame_lexical_env(f) : ctx.get_lexical_environment(),
+                        f.call_info != nullptr)) {
+                    acc = Value(fn);
+                    break;
+                }
                 // instantiate_closure (language.cpp) reads ctx.get_lexical_
                 // environment() ambiently -- both directly (needs_self_binding)
                 // and indirectly (Function's own constructor captures
@@ -6974,7 +7066,11 @@ QUANTA_HANDLER Value h_CreateClosureWide(HANDLER_PARAMS) {
     instr_pc = pc;
     uint32_t idx = read_u32(code, pc + 1);
     pc += 5;
-    if (f.call_info) {
+    if (Function* fn = Function::make_plain_closure(
+            ctx, (*chunk.closures)[idx], f.call_info ? frame_lexical_env(f) : ctx.get_lexical_environment(),
+            f.call_info != nullptr)) {
+        acc = Value(fn);
+    } else if (f.call_info) {
         Environment* saved_lex = ctx.get_lexical_environment();
         Environment* saved_var = ctx.get_variable_environment();
         // See h_gen_CreateClosure's identical rationale.
@@ -8008,6 +8104,16 @@ QUANTA_HANDLER Value h_CallViaFunctionCallRec(HANDLER_PARAMS) {
     if (UNLIKELY(f.chunk->inline_state & kInlineRecordCalls) && f.feedback_rooted && regs[code[pc + 1]].is_function())
         note_call(*f.chunk, pc, regs[code[pc + 1]].as_function(), f.owner);
     [[clang::musttail]] return h_gen_CallViaFunctionCall(f, pc, acc, regs, code);
+}
+
+QUANTA_HANDLER Value h_gen_CallViaFunctionApply(HANDLER_PARAMS);
+
+// `fn.apply(this, arguments)` with the frame's own arguments, as a call site the profile phase listens to: the function called is the receiver of `apply`.
+QUANTA_HANDLER Value h_CallViaFunctionApplyRec(HANDLER_PARAMS) {
+    if (UNLIKELY(f.chunk->inline_state & kInlineRecordCalls) && f.feedback_rooted && regs[code[pc + 1]].is_function() &&
+        regs[code[pc + 2] + 1].is_vm_tdz_sentinel())
+        note_call(*f.chunk, pc, regs[code[pc + 1]].as_function(), f.owner);
+    [[clang::musttail]] return h_gen_CallViaFunctionApply(f, pc, acc, regs, code);
 }
 
 QUANTA_HANDLER Value h_gen_CallViaFunctionCall(HANDLER_PARAMS) {
@@ -9511,6 +9617,7 @@ QUANTA_HANDLER Value h_SetNamedFast(HANDLER_PARAMS) {
         // Same word compare as the read side; the stamp is global and never revived, the
         // receiver's own map answers for itself.
         if (LIKELY(e.word == obj->raw_shape_word() && !obj->has_any_descriptor_override())) {
+            obj->note_slot_store(obj->shape_slot_for_cached_index(e.slot_index), acc);
             *obj->shape_slot_for_cached_index(e.slot_index) = acc;
             if (store_needs_barrier(acc)) [[clang::musttail]] return h_SetNamedBarrier(f, pc, acc, regs, code);
             pc += 6;
@@ -9541,6 +9648,7 @@ QUANTA_HANDLER Value h_SetNamedFast(HANDLER_PARAMS) {
                 if (fo->has_any_descriptor_override() || cand.is_accessor) break;
                 if (Value* slot = fo->get_shape_slot_unchecked(cand.slot_index)) {
                     write_barrier_for(fo, acc);
+                    fo->note_slot_store(slot, acc);
                     *slot = acc;
                     pc += 6;
                     DISPATCH();
@@ -9570,6 +9678,7 @@ QUANTA_HANDLER Value h_SetNamedRest(HANDLER_PARAMS) {
                 if (obj->has_any_descriptor_override()) break;
                 if (Value* slot = obj->get_shape_slot_unchecked(e.slot_index)) {
                     write_barrier_for(obj, acc);
+                    obj->note_slot_store(slot, acc);
                     *slot = acc;
                     pc += 6;
                     DISPATCH();
@@ -9987,18 +10096,18 @@ QUANTA_HANDLER Value h_gen_GetKeyed(HANDLER_PARAMS) {
                 // would only copy it byte-for-byte out of the cell it already
                 // sits in -- read its own backing std::string directly instead.
                 if (acc.is_string()) {
-                    acc = get_keyed(ctx, recv, acc.as_string()->str(), chunk.ic_feedback->keyed(fb_idx));
+                    acc = get_keyed(ctx, recv, acc.as_string()->str(), chunk.ic_feedback->keyed(fb_idx), f.owner, f.feedback_rooted);
                     CHECK_EXC();
                     break;
                 }
                 if (acc.is_symbol()) {
-                    acc = get_keyed(ctx, recv, acc.as_symbol()->property_key(), chunk.ic_feedback->keyed(fb_idx));
+                    acc = get_keyed(ctx, recv, acc.as_symbol()->property_key(), chunk.ic_feedback->keyed(fb_idx), f.owner, f.feedback_rooted);
                     CHECK_EXC();
                     break;
                 }
                 std::string key = acc.to_property_key();
                 CHECK_EXC();
-                acc = get_keyed(ctx, recv, key, chunk.ic_feedback->keyed(fb_idx));
+                acc = get_keyed(ctx, recv, key, chunk.ic_feedback->keyed(fb_idx), f.owner, f.feedback_rooted);
                 CHECK_EXC();
                 break;
             }
@@ -10054,18 +10163,18 @@ QUANTA_HANDLER Value h_GetKeyedWide(HANDLER_PARAMS) {
                 }
             }
             if (acc.is_string()) {
-                acc = get_keyed(ctx, recv, acc.as_string()->str(), chunk.ic_feedback->keyed(fb_idx));
+                acc = get_keyed(ctx, recv, acc.as_string()->str(), chunk.ic_feedback->keyed(fb_idx), f.owner, f.feedback_rooted);
                 CHECK_EXC();
                 break;
             }
             if (acc.is_symbol()) {
-                acc = get_keyed(ctx, recv, acc.as_symbol()->property_key(), chunk.ic_feedback->keyed(fb_idx));
+                acc = get_keyed(ctx, recv, acc.as_symbol()->property_key(), chunk.ic_feedback->keyed(fb_idx), f.owner, f.feedback_rooted);
                 CHECK_EXC();
                 break;
             }
             std::string key = acc.to_property_key();
             CHECK_EXC();
-            acc = get_keyed(ctx, recv, key, chunk.ic_feedback->keyed(fb_idx));
+            acc = get_keyed(ctx, recv, key, chunk.ic_feedback->keyed(fb_idx), f.owner, f.feedback_rooted);
             CHECK_EXC();
             break;
         }
@@ -10356,6 +10465,7 @@ QUANTA_HANDLER Value h_DefineOwnFast(HANDLER_PARAMS) {
             // An object that already has the literal's final shape (Op::CreateObjectT made it so):
             // this property is in its slot, and the value goes there.
             if (fb && fb->lit_shape() && fb->lit_shape() == obj->get_shape()) {
+                obj->note_slot_store(obj->shape_slot_for_cached_index(fb->lit_slot()), acc);
                 *obj->shape_slot_for_cached_index(fb->lit_slot()) = acc;
                 if (UNLIKELY(store_needs_barrier(acc))) [[clang::musttail]] return h_SetNamedBarrier(f, pc, acc, regs, code);
                 pc += 6;
@@ -11233,9 +11343,14 @@ QUANTA_HANDLER Value h_CreateObjectT(HANDLER_PARAMS) {
 QUANTA_HANDLER Value h_CreateArrayConst(HANDLER_PARAMS) {
     const uint32_t start = read_u16(code, pc + 1);
     const uint32_t count = read_u16(code, pc + 3);
-    Object* arr = ObjectFactory::create_array_with_room(count).release();
-    arr->set_length(count);
-    arr->reserve_elements(count);
+    Object* arr;
+    if (count) {
+        arr = ObjectFactory::new_array_literal(count);
+    } else {
+        arr = ObjectFactory::create_array_with_room(0).release();
+        arr->set_length(0);
+        arr->reserve_elements(0);
+    }
     arr->fill_new_array(f.chunk->constants.data() + start, count);
     Engine::fixup_new_array_realm(arr, f.ctx);
     acc = Value(arr);
@@ -11253,13 +11368,9 @@ QUANTA_HANDLER Value h_gen_CreateArray(HANDLER_PARAMS) {
                 {
                 uint16_t n = read_u16(code, pc);
                 pc += 2;
-                auto arr = ObjectFactory::create_array_with_room(n);
-                if (n) {
-                    arr->set_length(n);  // trailing holes count toward length
-                    arr->reserve_elements(n);
-                }
-                Engine::fixup_new_array_realm(arr.get(), &ctx);
-                acc = Value(arr.release());
+                Object* arr = ObjectFactory::new_array_literal(n);  // trailing holes count toward length
+                Engine::fixup_new_array_realm(arr, &ctx);
+                acc = Value(arr);
                 break;
             }
     } while (0);
@@ -11514,6 +11625,7 @@ constexpr std::array<Handler, 256> make_handler_table() {
     t[static_cast<uint8_t>(Op::JumpIfNotUndefined)] = &h_gen_JumpIfNotUndefined;
     t[static_cast<uint8_t>(Op::JumpIfNotNumber)] = &h_gen_JumpIfNotNumber;
     t[static_cast<uint8_t>(Op::JumpIfNotString)] = &h_gen_JumpIfNotString;
+    t[static_cast<uint8_t>(Op::JumpIfNotInt32)] = &h_gen_JumpIfNotInt32;
     t[static_cast<uint8_t>(Op::CreateClosure)] = &h_gen_CreateClosure;
     t[static_cast<uint8_t>(Op::DeclareFunction)] = &h_gen_DeclareFunction;
     t[static_cast<uint8_t>(Op::DefineClass)] = &h_gen_DefineClass;
@@ -11540,6 +11652,7 @@ constexpr std::array<Handler, 256> make_handler_table() {
     t[static_cast<uint8_t>(Op::CallViaFunctionCall)] = &h_gen_CallViaFunctionCall;
     if (g_stackless_osr_budget != INT32_MAX) t[static_cast<uint8_t>(Op::CallViaFunctionCall)] = &h_CallViaFunctionCallRec;
     t[static_cast<uint8_t>(Op::CallViaFunctionApply)] = &h_gen_CallViaFunctionApply;
+    if (g_stackless_osr_budget != INT32_MAX) t[static_cast<uint8_t>(Op::CallViaFunctionApply)] = &h_CallViaFunctionApplyRec;
     t[static_cast<uint8_t>(Op::Construct)] = &h_ConstructLean;
     if (g_stackless_osr_budget != INT32_MAX) t[static_cast<uint8_t>(Op::Construct)] = &h_ConstructLeanRec;
     t[static_cast<uint8_t>(Op::CallSpread)] = &h_gen_CallSpread;
@@ -11755,7 +11868,34 @@ template <bool Fast>
                 b.env_seed_plan.push_back({b.env_local_keys[i], static_cast<int16_t>(-1),
                                            static_cast<uint8_t>((l.is_lexical ? 1 : 0) | (l.is_lexical && l.is_const ? 2 : 0))});
             }
+            // The captured parameters the entry copies in after the locals: bound here, after them, holding their arguments (a `var` of the same name is that
+            // binding, as it is when the copy finds it). The copy then stores the same value into an entry that is already there.
+            static const bool late_off = std::getenv("QUANTA_NO_LATE_SEED") != nullptr;
+            for (size_t i = 0; i < b.env_late_params.size() && !late_off; i++) {
+                const std::string* k = Shape::intern(b.env_late_params[i].first);
+                const int16_t idx = static_cast<int16_t>(b.env_late_params[i].second);
+                const int at = find_planned(k);
+                if (at >= 0) {
+                    if (b.env_seed_plan[at].flags) continue;      // (a lexical name cannot be a parameter's; left as it was)
+                    b.env_seed_plan[at].param_index = idx;
+                } else {
+                    planned.emplace(k, static_cast<int>(b.env_seed_plan.size()));
+                    b.env_seed_plan.push_back({k, idx, 0});
+                }
+            }
             b.env_seed_ok = !chunk.env_params_tdz && !chunk.lex_scope_split;
+            if (b.env_seed_ok) {
+                std::vector<const std::string*> lkeys;
+                std::vector<uint8_t> lflags;
+                lkeys.reserve(b.env_seed_plan.size());
+                lflags.reserve(b.env_seed_plan.size());
+                for (const auto& se : b.env_seed_plan) {
+                    lkeys.push_back(se.key);
+                    const bool param = se.param_index >= 0;
+                    lflags.push_back(static_cast<uint8_t>(((param || !(se.flags & 1)) ? 1 : 0) | ((param || !(se.flags & 2)) ? 2 : 0)));
+                }
+                b.layout_id = Environment::register_layout(std::move(lkeys), std::move(lflags));
+            }
             b.env_keys_ready = true;
         }
         if (chunk.env->env_seed_ok && env->fresh_with_room(chunk.env->env_seed_plan.size())) {
@@ -11773,6 +11913,7 @@ template <bool Fast>
                 }
                 env->seed_binding(at++, se.key, slot);
             }
+            env->stamp_layout(chunk.env->layout_id);
         } else if (chunk.env_params_tdz) {
             // Spec FDI ordering: params start uninitialized (their raw values
             // sit in registers), the entry bytecode initializes each one left
@@ -12372,6 +12513,18 @@ Value run(const BytecodeChunk& chunk, Context& ctx, std::span<const Value> args,
 }
 
 
+// The stack is scanned conservatively (Collector.cpp, GcEntry), so a slot of a frame that its function never writes
+// keeps whatever word was there before -- and the frame of a script's run lives as long as the script. Before it,
+// compiling the script and freeing its tree ran deep on this same stretch of stack and left the addresses of the
+// cells they used. Once such a cell is dead and its memory serves a new object, the stale word keeps that object and
+// all it reaches: in Octane's Splay, a chain of unlinked tree nodes that grew from one collection to the next, and a
+// peak of 380-530 MB in place of 252 in some runs. Zeroing the stretch the run is about to take leaves it nothing.
+[[gnu::noinline]] static void scrub_stack_below(size_t bytes) {
+    char* p = static_cast<char*>(__builtin_alloca(bytes));
+    std::memset(p, 0, bytes);
+    __asm__ volatile("" : : "r"(p) : "memory");
+}
+
 Value run_script(std::vector<std::unique_ptr<ASTNode>>& statements,
                  Context& ctx, bool& used_vm, bool track_completion, bool keep_ast) {
     used_vm = false;
@@ -12414,6 +12567,8 @@ Value run_script(std::vector<std::unique_ptr<ASTNode>>& statements,
         ? ctx.get_this_value()
         : (ctx.get_global_this() ? Value(ctx.get_global_this()) : Value());
     HostHooks::ScriptEntry script_entry;
+    // Only a script's or a module's run: an eval's is as short as its caller's own expression.
+    if (!track_completion) scrub_stack_below(16 * 1024);
     return run(*chunk, ctx, {}, &script_this);
 }
 
@@ -12556,6 +12711,8 @@ void jit_trace(const JitCode* code, Visitor& v) {
             if (desc->owner) keep(static_cast<Object*>(desc->owner));
     for (const auto& unit : code->opt_units)
         for (Function* fn : unit.inl_keep) keep(reinterpret_cast<Object*>(fn));
+    for (const auto& unit : code->opt_units)
+        for (Object* o : unit.obj_keep) keep(o);
 }
 }
 

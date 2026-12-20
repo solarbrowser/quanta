@@ -11,6 +11,10 @@
 
 #ifdef QUANTA_JIT_ENABLED
 
+#if defined(__linux__)
+#include <sys/mman.h>
+#endif
+
 namespace {
 #if defined(__clang__)
 #pragma clang diagnostic push
@@ -258,7 +262,8 @@ inline Slot g_slots[16384];
 inline uintptr_t g_lo = ~uintptr_t(0), g_hi = 0;
 inline uint32_t g_total = 0, g_total_jit = 0, g_idle = 0;
 // Where in the function: the interpreter's last recorded instruction (instr_pc, written by every handler that can throw or call) of the innermost stackless frame.
-struct PcSlot { Function* fn; uint32_t pc; uint32_t n; uint8_t op; };
+// (The name is copied when the place is first sampled: the function may be collected before the report prints.)
+struct PcSlot { Function* fn; uint32_t pc; uint32_t n; uint8_t op; char name[40]; };
 inline PcSlot g_pcs[65536];
 inline void (*g_pc_probe)(Function*) = nullptr;
 inline void pc_probe(Function* fn) {
@@ -269,14 +274,27 @@ inline void pc_probe(Function* fn) {
     uint32_t h = ((static_cast<uint32_t>(reinterpret_cast<uintptr_t>(fn) >> 4) * 2654435761u) ^ (pc * 40503u)) >> 16;
     for (uint32_t i = 0; i < 64; i++) {
         PcSlot& ps = g_pcs[(h + i) & 65535];
-        if (!ps.fn) { ps.fn = fn; ps.pc = pc; ps.n = 0; ps.op = f.code[pc]; }
+        if (!ps.fn) {
+            ps.fn = fn; ps.pc = pc; ps.n = 0; ps.op = f.code[pc];
+            const std::string& nm = fn->get_name();
+            std::memcpy(ps.name, nm.data(), std::min(nm.size(), sizeof ps.name - 1));
+        }
         if (ps.fn == fn && ps.pc == pc) { ps.n++; return; }
     }
 }
 inline bool g_on = false;
+// QUANTA_PROF_RIP=file: every sample's instruction address (and whether the thread runs JavaScript) is also kept, and written to the file at exit,
+// for a profile of the whole process by address (the generated code's names come from QUANTA_PERF_MAP's map).
+inline uintptr_t* g_rips = nullptr;
+inline std::atomic<uint32_t> g_nrips{0};
+inline constexpr uint32_t kMaxRips = 1u << 21;
 inline void handler(int, siginfo_t*, void* uc_) {
     auto* uc = static_cast<ucontext_t*>(uc_);
     const uintptr_t rip = static_cast<uintptr_t>(uc->uc_mcontext.gregs[REG_RIP]);
+    if (g_rips) {
+        const uint32_t k = g_nrips.fetch_add(1, std::memory_order_relaxed);
+        if (k < kMaxRips) g_rips[k] = rip | (uintptr_t(prof_phase::g_current & 0x7f) << 56) | (CallStack::current_or_null() ? 0 : (uintptr_t(1) << 63));
+    }
     const bool in_jit = rip >= g_lo && rip < g_hi;
     CallStack* csp = CallStack::current_or_null();
     g_total++;
@@ -318,7 +336,25 @@ inline void start() {
     sa.sa_flags = SA_SIGINFO | SA_RESTART;
     sigemptyset(&sa.sa_mask);
     sigaction(SIGPROF, &sa, nullptr);
-    itimerval tv{{0, 500}, {0, 500}};
+    long us = 500;
+    if (std::getenv("QUANTA_PROF_RIP")) {
+        g_rips = static_cast<uintptr_t*>(std::calloc(kMaxRips, sizeof(uintptr_t)));
+        if (const char* u = std::getenv("QUANTA_PROF_US")) us = std::max(10L, std::atol(u));
+    }
+    if (g_rips) {
+        // The process's CPU timers tick at the kernel's rate (a few milliseconds): a high-resolution timer on the clock, delivered to this thread, samples finer.
+        sigevent sev{};
+        sev.sigev_notify = SIGEV_THREAD_ID;
+        sev.sigev_signo = SIGPROF;
+        sev._sigev_un._tid = static_cast<pid_t>(syscall(SYS_gettid));
+        timer_t tid;
+        if (timer_create(CLOCK_MONOTONIC, &sev, &tid) == 0) {
+            itimerspec its{{0, us * 1000}, {0, us * 1000}};
+            timer_settime(tid, 0, &its, nullptr);
+            return;
+        }
+    }
+    itimerval tv{{0, us}, {0, us}};
     setitimer(ITIMER_PROF, &tv, nullptr);
 }
 inline void note_code(void* p, size_t n) {
@@ -329,6 +365,24 @@ inline void print() {
     if (!g_on) return;
     itimerval tv{};
     setitimer(ITIMER_PROF, &tv, nullptr);
+    if (g_rips) {
+        if (FILE* f = std::fopen(std::getenv("QUANTA_PROF_RIP"), "w")) {
+            const uint32_t n = std::min(g_nrips.load(), kMaxRips);
+            for (uint32_t i = 0; i < n; i++) std::fprintf(f, "%lx\n", static_cast<unsigned long>(g_rips[i]));
+            std::fclose(f);
+        }
+        // Where the program and its libraries were loaded, to name the addresses outside the generated code.
+        std::string mp = std::string(std::getenv("QUANTA_PROF_RIP")) + ".maps";
+        if (FILE* in = std::fopen("/proc/self/maps", "r")) {
+            if (FILE* out = std::fopen(mp.c_str(), "w")) {
+                char buf[4096];
+                size_t n;
+                while ((n = std::fread(buf, 1, sizeof buf, in)) > 0) std::fwrite(buf, 1, n, out);
+                std::fclose(out);
+            }
+            std::fclose(in);
+        }
+    }
     std::vector<const Slot*> order;
     for (const Slot& sl : g_slots) if (sl.fn) order.push_back(&sl);
     std::sort(order.begin(), order.end(), [](const Slot* x, const Slot* y) { return x->jit + x->interp > y->jit + y->interp; });
@@ -348,9 +402,8 @@ inline void print() {
         std::sort(pv.begin(), pv.end(), [](const PcSlot* x, const PcSlot* y) { return x->n > y->n; });
         for (size_t i = 0; i < pv.size() && i < 400; i++) {
             const PcSlot& ps = *pv[i];
-            const FunctionExecutable* pe = ps.fn->get_executable().get();
             const char* opn = ps.op < static_cast<int>(Op::kCount) ? op_name(static_cast<Op>(ps.op)) : "?";
-            std::fprintf(stderr, "[profpc] %5.1f%% %-10s pc=%-5u %s\n", g_total ? 100.0 * ps.n / g_total : 0.0, pe && pe->bytecode_chunk ? ps.fn->get_name().c_str() : "?", ps.pc, opn);
+            std::fprintf(stderr, "[profpc] %5.1f%% %-10s pc=%-5u %s\n", g_total ? 100.0 * ps.n / g_total : 0.0, ps.name[0] ? ps.name : "?", ps.pc, opn);
         }
     }
 }
@@ -855,6 +908,7 @@ int fast_set_named_impl(Frame* f, uint32_t pc) noexcept {
         if (obj->has_any_descriptor_override()) break;
         if (Value* slot = obj->get_shape_slot_unchecked(e.slot_index)) {
             write_barrier_for(obj, acc);
+            obj->note_slot_store(slot, acc);
             *slot = acc;
             return 1;
         }
@@ -990,6 +1044,7 @@ QUANTA_JIT_ABI int fast_define_own(Frame* f, uint32_t pc, uint32_t) noexcept {
     if (!fb) return 0;
     const Value& acc = f->acc;
     if (fb->lit_shape() && fb->lit_shape() == obj->get_shape()) {
+        obj->note_slot_store(obj->shape_slot_for_cached_index(fb->lit_slot()), acc);
         *obj->shape_slot_for_cached_index(fb->lit_slot()) = acc;
         if (store_needs_barrier(acc)) Collector::write_barrier(obj);
         return 1;
@@ -1182,7 +1237,7 @@ int branch_offset_pos(Op op) {
     switch (op) {
     case Op::Jump: case Op::JumpIfTrue: case Op::JumpIfFalse:
     case Op::JumpIfNotNullish: case Op::JumpIfNullish: case Op::JumpIfNotUndefined:
-    case Op::JumpIfNotNumber: case Op::JumpIfNotString:
+    case Op::JumpIfNotNumber: case Op::JumpIfNotString: case Op::JumpIfNotInt32:
         return 1;
     case Op::IteratorNextOrJump: return 3;
     case Op::TryCollectRestArray: return 4;
@@ -1260,6 +1315,50 @@ thread_local StubSet t_stubs;
 
 QUANTA_JIT_ABI void write_barrier(Object* obj) noexcept;
 
+// QUANTA_PERF_MAP=1: each piece of machine code made is written to /tmp/perf-<pid>.map as "start size name", the file
+// `perf report` reads to name addresses in anonymous executable memory (without it they read [unknown] or [JIT]).
+// Lines are flushed as they are written, because a page's process is ended by a signal and never closes the file.
+namespace perfmap {
+inline bool enabled() {
+#if !defined(__linux__)
+    return false;
+#else
+    static const bool on = [] { const char* e = std::getenv("QUANTA_PERF_MAP"); return e && e[0] && e[0] != '0'; }();
+    return on;
+#endif
+}
+inline void note(const void* start, size_t size, const char* kind, const char* name, const BytecodeChunk* chunk, uint32_t pc) {
+#if defined(__linux__)
+    if (!enabled() || !start || !size) return;
+    static FILE* file = nullptr;
+    static long file_pid = 0;
+    const long pid = static_cast<long>(::getpid());
+    if (!file || file_pid != pid) {   // (a forked process writes a file of its own)
+        char path[64];
+        std::snprintf(path, sizeof path, "/tmp/perf-%ld.map", pid);
+        file = std::fopen(path, "a");
+        file_pid = pid;
+        if (!file) return;
+    }
+    // Where the function starts in its source (line:column), which names an anonymous one in a minified script.
+    uint32_t line = 0, column = 0;
+    if (chunk) chunk->position_at(0, line, column);
+    std::fprintf(file, "%lx %zx %s %s %u:%u [%p@%u]\n", static_cast<unsigned long>(reinterpret_cast<uintptr_t>(start)), size, kind,
+                 name && name[0] ? name : "(anonymous)", line, column, static_cast<const void*>(chunk), pc);
+    std::fflush(file);
+    // QUANTA_PERF_DUMP=dir: the code's bytes too, one file per unit named by its address (for a disassembler).
+    static const char* dump_dir = std::getenv("QUANTA_PERF_DUMP");
+    if (dump_dir && dump_dir[0]) {
+        char path[512];
+        std::snprintf(path, sizeof path, "%s/%lx.bin", dump_dir, static_cast<unsigned long>(reinterpret_cast<uintptr_t>(start)));
+        if (FILE* out = std::fopen(path, "wb")) { std::fwrite(start, 1, size, out); std::fclose(out); }
+    }
+#else
+    (void)start; (void)size; (void)kind; (void)name; (void)chunk; (void)pc;
+#endif
+}
+}  // namespace perfmap
+
 bool alloc_exec(const std::vector<uint8_t>& bytes, void*& mem, size_t& size, uint8_t*& start);
 
 // Loads the Object* of an object-tagged receiver in rax, or branches to `miss`.
@@ -1303,6 +1402,34 @@ void stub_slots(Assembler& a, Reg obj, Label& miss) {
 
 static_assert(sizeof(std::span<const Value>) == 2 * sizeof(void*), "the stub stores a span as two words");
 static constexpr uint32_t kEntryMaxDepth = 96;      // (see the optimizing tier's native entries: how deep calls nest on the native stack)
+// Past kEntryMaxDepth a unit is still entered (through the runtime's entries, not the generated call's) while the thread's own stack has room to spare: a
+// recursive function (a term rewriter, a tree walk) otherwise runs every level past the first few dozen in the interpreter. Not on a fiber's stack (a
+// generator's or an async function's, a fraction of the thread's), and not on a thread whose stack is small or not known.
+static const uint32_t kEntryDeepMax = [] { const char* e = std::getenv("QUANTA_ENTRY_DEPTH"); return e ? static_cast<uint32_t>(std::atoi(e)) : 800u; }();
+static uintptr_t deep_entry_floor() {
+    static thread_local uintptr_t floor = 0;
+    if (__builtin_expect(floor == 0, 0)) {
+        floor = UINTPTR_MAX;
+#if defined(__linux__)
+        pthread_attr_t attr;
+        if (pthread_getattr_np(pthread_self(), &attr) == 0) {
+            void* addr = nullptr;
+            size_t size = 0;
+            // (Half the stack kept free: the levels past the first ones run with the room the first ones would have had.)
+            if (pthread_attr_getstack(&attr, &addr, &size) == 0 && size >= (4u << 20)) floor = reinterpret_cast<uintptr_t>(addr) + size / 2;
+            pthread_attr_destroy(&attr);
+        }
+#endif
+    }
+    return floor;
+}
+static inline bool entry_depth_ok() {
+    const uint32_t depth = CallStack::established().depth();
+    if (__builtin_expect(depth <= kEntryMaxDepth, 1)) return true;
+    if (depth > kEntryDeepMax || current_stack_floor()) return false;
+    const char probe = 0;
+    return reinterpret_cast<uintptr_t>(&probe) > deep_entry_floor();
+}
 alignas(16) inline const uint64_t g_undefined_pair[2] = {kUndefinedBits, kUndefinedBits};      // two undefined values, for filling a register bank two at a time
 
 bool build_stubs() {
@@ -1374,7 +1501,7 @@ bool build_stubs() {
         stub_find_way(a, miss);
         a.cmp32_mem_imm(mem(RDX, offsetof(JitIC, kind)), JitIC::Own);
         a.jcc(CC_NE, miss);
-        a.test8_mem_imm(mem(RAX, static_cast<int32_t>(JitObjectLayout::proto())), static_cast<uint8_t>(JitObjectLayout::kHasDescriptors));
+        a.test8_mem_imm(mem(RAX, static_cast<int32_t>(JitObjectLayout::proto())), static_cast<uint8_t>(JitObjectLayout::kHasDescriptors | Object::kUsedAsPrototype));   // (a prototype's store goes the long way: Object::note_slot_store)
         a.jcc(CC_NE, miss);
         stub_slots(a, RAX, miss);
         a.mov_load32(RDI, mem(RDX, offsetof(JitIC, slot)));
@@ -1469,7 +1596,7 @@ bool build_stubs() {
         a.mov_load(RSI, mem(RSI));
         a.cmp_load(RSI, mem(RAX, offsetof(LCE, descriptor_epoch)));
         a.jcc(CC_NE, miss);
-        a.cmp32_mem_imm(mem(RDX, static_cast<int32_t>(JitObjectLayout::descriptor_type())), 0);
+        a.cmp8_mem_imm(mem(RDX, static_cast<int32_t>(JitObjectLayout::descriptor_type())), 0);       // (type_ is one byte: the attribute bits beside it are not zero)
         a.jcc(CC_NE, miss);
         a.mov_load(R13, mem(RDX, static_cast<int32_t>(JitObjectLayout::descriptor_value())));
         a.clc(); a.ret();
@@ -1562,6 +1689,7 @@ bool build_stubs() {
     uint8_t* start = nullptr;
     if (!alloc_exec(a.buf, t.mem, t.size, start)) return false;
     for (int i = 0; i < kStubCount; i++) t.entry[i] = start + offs[i];
+    perfmap::note(start, a.buf.size(), "stubs", "baseline", nullptr, 0);
     return true;
 }
 
@@ -2681,7 +2809,9 @@ bool alloc_exec(const std::vector<uint8_t>& bytes, void*& mem, size_t& size, uin
     const size_t page = platform::page_size();
     const size_t lines = page / 64;
     const size_t offset = (static_cast<size_t>(counter++) * 7 % lines) * 64;
-    size = (offset + bytes.size() + page - 1) / page * page;
+    // (Sixteen bytes past the code are mapped as well: a decoder that reads a whole instruction's window ahead, as valgrind's does, then does not run off
+    // the mapping after a last instruction that ends on the page's end.)
+    size = (offset + bytes.size() + 16 + page - 1) / page * page;
     if (g_cfg.mapped_bytes + size > g_cfg.max_mapped_bytes) return false;
     void* p = platform::map_writable(size);
     if (!p) return false;
@@ -2780,6 +2910,7 @@ std::unique_ptr<JitCode, JitCodeDeleter> Compiler::compile(const char*& why) {
                                 a_.size(), chunk_.env_mode ? 1 : 0);
     uint8_t* start = nullptr;
     if (!alloc_exec(a_.buf, jc->mem, jc->mem_size, start)) { why = "out of executable memory"; return nullptr; }
+    perfmap::note(start, a_.size(), "baseline", nullptr, &chunk_, 0);
     jc->rt.sp_counter = g_cfg.safepoint_reload;
     jc->rt.ics = jc->ics.data();
     for (int i = 0; i < kStubCount; i++) jc->rt.stubs[i] = t_stubs.entry[i];
@@ -2800,6 +2931,8 @@ std::unique_ptr<JitCode, JitCodeDeleter> Compiler::compile(const char*& why) {
 // Every JitCode of this thread that has optimizing-tier units, with its chunk: what the reclaim pass walks (free_code takes a JitCode out).
 inline thread_local std::unordered_map<JitCode*, const BytecodeChunk*> g_opt_codes;
 
+inline void epoch_sites_forget(void* mem);
+
 void free_code(JitCode* c) noexcept {
     if (!c) return;
     g_opt_codes.erase(c);
@@ -2809,6 +2942,7 @@ void free_code(JitCode* c) noexcept {
     }
     for (auto& u : c->opt_units) {
         if (!u.mem) continue;      // (given back by the reclaim pass)
+        epoch_sites_forget(u.mem);
         platform::unmap(u.mem, u.mem_size);
         g_cfg.mapped_bytes -= u.mem_size;
         g_cfg.opt_live_bytes -= u.mem_size;
@@ -2818,6 +2952,7 @@ void free_code(JitCode* c) noexcept {
 
 // Compiles `chunk` now. Leaves jit_state at 1 (compiled) or 2 (never).
 void compile_chunk(const BytecodeChunk& chunk) noexcept {
+    prof_phase::Scope phase_scope(prof_phase::kBaseline);
     const char* why = "";
     std::unique_ptr<JitCode, JitCodeDeleter> compiled;
     const uint32_t ordinal = g_cfg.seen++;
@@ -2920,6 +3055,8 @@ bool chunk_has_loop(const BytecodeChunk& chunk) noexcept {
 // ran out were going through the generic call path, over 400k calls.
 inline const uint32_t g_thunk_rebuild_total = [] { const char* e = std::getenv("QUANTA_THUNK_REBUILD_TOTAL"); return static_cast<uint32_t>(e ? std::atoi(e) : 40); }();
 inline uint32_t g_thunk_rebuilt_total = 0;
+inline const uint32_t g_thunk_big_min_runs = [] { const char* e = std::getenv("QUANTA_THUNK_BIG_MIN_RUNS"); return static_cast<uint32_t>(e ? std::atoi(e) : 256); }();
+inline const uint32_t g_thunk_big_first_runs = [] { const char* e = std::getenv("QUANTA_THUNK_BIG_FIRST_RUNS"); return static_cast<uint32_t>(e ? std::atoi(e) : 4); }();
 inline const uint8_t g_thunk_rebuild_limit = [] { const char* e = std::getenv("QUANTA_THUNK_REBUILDS"); return static_cast<uint8_t>(e ? std::atoi(e) : 4); }();
 struct NativeThunk {
     // The functions the unit stands on (the callee, and the ones its runtime accesses learn into) stay alive as long as the thunk does: nothing else traces it.
@@ -2936,13 +3073,38 @@ struct NativeThunk {
     uint32_t stale_calls = 0;  // calls the helper made for the callee while the thunk was stale and the rebuild budget was spent
     bool closed = false;       // no more rebuilds
     bool cold = false;         // its unit was given back by the reclaim pass for not running: the rebuild it asks for is not charged to the rebuild budget
+    bool building = false;     // its unit is being made on the compile thread (calls go the helper's way until it is taken, native_thunk_poll)
+    bool build_rebuild = false;   // ... as a rebuild
+    Function* build_fn = nullptr; // ... for this callee (the job keeps it alive)
     bool stale = false;        // its unit was found wrong (guards failing, learned from): its caches are cleared and the next call through the helper builds it again
     uint32_t ui = 0;           // the unit that is current, in its chunk's JitCode
     uint8_t rebuilds = 0;
+    bool big = false;          // its unit inlines a callee larger than an inline (opt::g_last_thunk_big): a rebuild costs as much as a function's compile
     std::vector<std::pair<JitCallIC*, int>> ics;     // the cache ways that point at this entry
 };
 inline thread_local std::unordered_map<const BytecodeChunk*, NativeThunk*> g_native_by_chunk;
 inline thread_local std::unordered_map<uint64_t, std::unique_ptr<NativeThunk>> g_native_thunks;
+// A direct-mapped front for g_native_thunks (a call through the runtime asks it at every call of a callee no call-site cache holds): the entry's key and
+// the thunk the map held for it. Emptied whenever the map changes (an entry added, replaced or erased), so it never names a thunk the map no longer has.
+struct NativeThunkFront { uint64_t key; NativeThunk* nt; };
+inline thread_local NativeThunkFront g_native_thunk_front[256] = {};
+inline void native_thunk_front_clear() noexcept { for (auto& e : g_native_thunk_front) e = {0, nullptr}; }
+// A chunk whose closures stopped sharing their caches (shared_slot_refused): an entry the call sites found for its code is no longer every closure's, so the code ways that name it go.
+void forget_code_ways(const BytecodeChunk* chunk) noexcept {
+    for (auto& [key, nt] : g_native_thunks) {
+        if (!nt) continue;
+        std::erase_if(nt->ics, [chunk](const std::pair<JitCallIC*, int>& pr) {
+            auto [ic, w] = pr;
+            if (w < JitCallIC::kWays || ic->code_chunk[w - JitCallIC::kWays] != chunk) return false;
+            ic->fn_bits[w] = 0;
+            ic->entry[w] = nullptr;
+            ic->code_chunk[w - JitCallIC::kWays] = nullptr;
+            return true;
+        });
+    }
+}
+inline void forget_pending_thunk_compile(const BytecodeChunk* chunk);
+inline NativeThunkFront& native_thunk_front_slot(uint64_t key) noexcept { return g_native_thunk_front[((key >> 4) ^ (key >> 12)) & 255]; }
 inline NativeThunk* native_thunk_make(Frame& caller, Function* fn, const Value& this_value, const Value* argv, uint32_t argc, bool construct);
 // A thunk roots the functions it stands on. Those of a heap being retired are dead, and so is the thunk: nothing can call it again.
 inline void forget_thunks_of(const Heap* heap) noexcept {
@@ -2952,14 +3114,129 @@ inline void forget_thunks_of(const Heap* heap) noexcept {
         if (nt) for (const Value& v : nt->held) if (v.is_function() && HeapBlock::from_cell(static_cast<const Object*>(v.as_function()))->heap() == heap) { dying = true; break; }
         if (!dying) { ++it; continue; }
         for (auto& [ic, way] : nt->ics) ic->fn_bits[way] = 0;
+        if (nt->building) forget_pending_thunk_compile(nt->chunk.get());
         std::erase_if(g_native_by_chunk, [nt](const auto& entry) { return entry.second == nt; });
         it = g_native_thunks.erase(it);
+        native_thunk_front_clear();
     }
 }
 inline QUANTA_JIT_ABI uint64_t native_exit(Frame* f, uint64_t status, JitRt* rt) noexcept;
 inline bool native_thunk_rebuild(Frame& caller, NativeThunk& t, Function* fn, const Value& this_value, const Value* argv, uint32_t argc);
+inline void native_thunk_poll(Frame& caller, NativeThunk& t, const Value& this_value, const Value* argv, uint32_t argc);
 bool opt_reclaim();
+// ---- patched epoch checks (Emitter::EpochSite) ----
+// Every unit's epoch check that was compiled to a five-byte no-op, with where its deoptimization is. When an epoch moves, each site expecting the old
+// value becomes `jmp rel32` to it: the units go on running until they reach such a site and leave there, as a failed check would have left.
+struct EpochSiteReg { uint8_t* at; uint8_t* target; void* mem; uint8_t kind; uint64_t expect; };
+struct EpochSiteOut { uint32_t off; uint32_t target; uint8_t kind; uint64_t expect; };      // (a unit's, by offset: Emitter::epoch_sites)
+inline void epoch_sites_add(void* mem, uint8_t* start, const std::vector<EpochSiteOut>& sites);
+static thread_local std::vector<EpochSiteReg> g_epoch_sites;   // (static: an inline one left lld-link with ThinLTO on Windows an associative COMDAT whose symbol was gone)
+// The jump written over the no-op at `at` (code at offset `off` of its unit) to the unit's offset `target`.
+inline void epoch_site_jump(uint8_t* at, uint32_t off, uint32_t target) {
+    const int32_t rel = static_cast<int32_t>(static_cast<int64_t>(target) - static_cast<int64_t>(off + 5));
+    at[0] = 0xE9;
+    std::memcpy(at + 1, &rel, 4);
+}
+void epoch_moved() noexcept;
+inline uint64_t epoch_now(uint8_t kind) {
+    return kind == 4 ? Object::const_epoch() : kind == 3 ? Environment::binding_shadow_epoch() : kind ? Object::descriptor_epoch() : Object::proto_epoch();
+}
+// Whether a site still holds: kind 5 is a shape's facts (the shape in the word, the facts it needs off in its low bits: Shape::facts), the others an epoch's value.
+inline bool epoch_site_holds(uint8_t kind, uint64_t expect) {
+    if (kind == 5) return (reinterpret_cast<const Shape*>(expect & ~uint64_t(31))->facts() & (expect & 7)) == 0;
+    return epoch_now(kind) == expect;
+}
+inline void fault_sites_forget(void* mem);
+inline void epoch_sites_forget(void* mem) {
+    if (!g_epoch_sites.empty()) std::erase_if(g_epoch_sites, [mem](const EpochSiteReg& r) { return r.mem == mem; });
+    fault_sites_forget(mem);
+}
+// ---- type checks left to a memory access (Emitter::fault_sites) ----
+// Each unit's accesses that stand for a type check, by address: a fault at one of them (a value of another tag made an address the hardware refuses)
+// continues at the check's deoptimization. Kept sorted for the handler, which runs on the thread whose code faulted and only reads.
+struct FaultSiteOut { uint32_t off; uint32_t target; };
+struct FaultSiteReg { uintptr_t at; uintptr_t target; void* mem; };
+inline constinit thread_local std::vector<FaultSiteReg>* g_fault_sites = nullptr;
+inline void fault_sites_add(void* mem, uint8_t* start, const std::vector<FaultSiteOut>& sites);
+inline void fault_sites_forget(void* mem) {
+    if (g_fault_sites && !g_fault_sites->empty()) std::erase_if(*g_fault_sites, [mem](const FaultSiteReg& r) { return r.mem == mem; });
+}
 #include "Opt.inc"
+#if defined(__linux__) && defined(__x86_64__)
+inline void epoch_sites_add(void* mem, uint8_t* start, const std::vector<EpochSiteOut>& sites) {
+    for (const auto& e : sites) g_epoch_sites.push_back({start + e.off, start + e.target, mem, e.kind, e.expect});
+    if (!sites.empty()) Object::epoch_moved_hook_ = &epoch_moved;
+}
+void epoch_moved() noexcept {
+    const size_t page = platform::page_size();
+    std::vector<uintptr_t> pages;
+    for (const EpochSiteReg& r : g_epoch_sites) {
+        if (epoch_site_holds(r.kind, r.expect)) continue;
+        const uintptr_t p0 = reinterpret_cast<uintptr_t>(r.at) & ~(page - 1), p1 = (reinterpret_cast<uintptr_t>(r.at) + 4) & ~(page - 1);
+        pages.push_back(p0);
+        if (p1 != p0) pages.push_back(p1);
+    }
+    if (pages.empty()) return;
+    std::sort(pages.begin(), pages.end());
+    pages.erase(std::unique(pages.begin(), pages.end()), pages.end());
+    for (uintptr_t pg : pages) mprotect(reinterpret_cast<void*>(pg), page, PROT_READ | PROT_WRITE);
+    std::erase_if(g_epoch_sites, [&](const EpochSiteReg& r) {
+        if (epoch_site_holds(r.kind, r.expect)) return false;
+        const int32_t rel = static_cast<int32_t>(r.target - (r.at + 5));
+        r.at[0] = 0xE9;
+        std::memcpy(r.at + 1, &rel, 4);
+        return true;
+    });
+    for (uintptr_t pg : pages) mprotect(reinterpret_cast<void*>(pg), page, PROT_READ | PROT_EXEC);
+}
+#else
+inline void epoch_sites_add(void*, uint8_t*, const std::vector<EpochSiteOut>&) {}
+void epoch_moved() noexcept {}
+#endif
+#if defined(__linux__) && defined(__x86_64__)
+inline struct sigaction g_old_segv{};
+inline void fault_handler(int sig, siginfo_t* info, void* ucv) {
+    auto* uc = static_cast<ucontext_t*>(ucv);
+    const uintptr_t pc = static_cast<uintptr_t>(uc->uc_mcontext.gregs[REG_RIP]);
+    if (const std::vector<FaultSiteReg>* v = g_fault_sites; v && !v->empty()) {
+        size_t lo = 0, hi = v->size();
+        while (lo < hi) {
+            const size_t mid = (lo + hi) / 2;
+            if ((*v)[mid].at < pc) lo = mid + 1; else hi = mid;
+        }
+        if (lo < v->size() && (*v)[lo].at == pc) {
+            uc->uc_mcontext.gregs[REG_RIP] = static_cast<greg_t>((*v)[lo].target);
+            return;
+        }
+    }
+    // Not one of ours: what was there before.
+    if ((g_old_segv.sa_flags & SA_SIGINFO) && g_old_segv.sa_sigaction) { g_old_segv.sa_sigaction(sig, info, ucv); return; }
+    if (!(g_old_segv.sa_flags & SA_SIGINFO) && g_old_segv.sa_handler != SIG_DFL && g_old_segv.sa_handler != SIG_IGN) { g_old_segv.sa_handler(sig); return; }
+    struct sigaction dfl{};
+    dfl.sa_handler = SIG_DFL;
+    sigemptyset(&dfl.sa_mask);
+    sigaction(sig, &dfl, nullptr);      // (the access runs again and the default action takes the process)
+}
+inline void fault_sites_add(void* mem, uint8_t* start, const std::vector<FaultSiteOut>& sites) {
+    if (sites.empty()) return;
+    static std::once_flag once;
+    std::call_once(once, [] {
+        struct sigaction sa{};
+        sa.sa_sigaction = &fault_handler;
+        sa.sa_flags = SA_SIGINFO | SA_NODEFER;
+        sigemptyset(&sa.sa_mask);
+        sigaction(SIGSEGV, &sa, &g_old_segv);
+    });
+    if (!g_fault_sites) g_fault_sites = new std::vector<FaultSiteReg>();
+    for (const auto& e : sites) {
+        const FaultSiteReg r{reinterpret_cast<uintptr_t>(start + e.off), reinterpret_cast<uintptr_t>(start + e.target), mem};
+        g_fault_sites->insert(std::lower_bound(g_fault_sites->begin(), g_fault_sites->end(), r, [](const FaultSiteReg& a, const FaultSiteReg& b) { return a.at < b.at; }), r);
+    }
+}
+#else
+inline void fault_sites_add(void*, uint8_t*, const std::vector<FaultSiteOut>&) {}
+#endif
+inline void forget_pending_thunk_compile(const BytecodeChunk* chunk) { opt::g_pending_compiles.erase({chunk, 0u, true}); }
 
 // The interpreter's offer at a hot back edge (see osr_try in Interpreter.cpp).
 int osr(Frame& f, uint32_t target, const Value& acc);
@@ -3105,11 +3382,25 @@ Frame* opt_materialize(Frame& root, const JitCode::OptUnit& u, const JitRt* rt, 
         Frame* cf = nullptr;
         parent->instr_pc = fr.call_pc;
         Environment* made_env = fr.env ? reinterpret_cast<Environment*>(std::bit_cast<uint64_t>(at(fr.var_base + fr.nregs + 3))) : nullptr;
-        if (!fnv.is_function() || !inline_call_enter(*parent, fnv.as_function(), nullptr, 0, at(fr.var_base + fr.nregs + 1),
+        // A frame that passes its own arguments on gets them back (put on the side stack under its registers, as inline_call_enter_copied puts an apply's).
+        Value* kept = nullptr;
+        uint32_t kept_words = 0;
+        if (fr.args_var >= 0 && fr.argc) {
+            InlineArena& arena = g_arena;
+            if (UNLIKELY(!arena.values) && !inline_arena_init()) { std::fprintf(stderr, "quanta: the optimizing tier could not rebuild an inlined frame\n"); std::abort(); }
+            kept_words = (fr.argc + 1) & ~1u;
+            if (UNLIKELY(arena.top + kept_words > arena.limit)) { std::fprintf(stderr, "quanta: the optimizing tier could not rebuild an inlined frame\n"); std::abort(); }
+            kept = arena.top;
+            for (uint32_t a = 0; a < fr.argc; a++) kept[a] = at(static_cast<uint32_t>(fr.args_var) + a);
+            if (fr.argc & 1) kept[fr.argc] = Value();
+            arena.top += kept_words;
+        }
+        if (!fnv.is_function() || !inline_call_enter(*parent, fnv.as_function(), kept, kept ? fr.argc : 0, at(fr.var_base + fr.nregs + 1),
                                                      fr.call_pc + fr.call_len, cf, made_env, true)) {
             std::fprintf(stderr, "quanta: the optimizing tier could not rebuild an inlined frame\n");
             std::abort();
         }
+        if (kept) cf->value_words += kept_words;
         if (fr.gctor) {
             // The frame of a `new` that the unit was running inline: what h_ConstructInlineGo puts on the context for a stackless construction, so the
             // frame's return picks between the value and `this`, and popping it puts the context back.
@@ -3165,6 +3456,7 @@ void opt_unit_release(JitCode::OptUnit& u) {
                 return false;
             });
     }
+    epoch_sites_forget(u.mem);
     platform::unmap(u.mem, u.mem_size);
     g_cfg.mapped_bytes -= u.mem_size;
     g_cfg.opt_live_bytes -= u.mem_size;
@@ -3242,6 +3534,7 @@ bool opt_reclaim() {
 
 int opt_osr(Frame& f, uint32_t target, const Value& acc) {
     const BytecodeChunk& chunk = *f.chunk;
+    opt::g_compile_pending = false;
     auto& refused = opt_refused();
     JitCode* jc = chunk.jit.get();
     if (jc && (jc->opt_state == 2 || jc->owner_thread != &g_thread_marker)) return 0;
@@ -3263,18 +3556,33 @@ int opt_osr(Frame& f, uint32_t target, const Value& acc) {
     if (ui < 0) {
         if (refused.count({&chunk, target})) return 0;
         init_once();
-        // The first offer only starts the profile phase: call sites note what they call, and the loop gets another
-        // budget to run with them noting it.
-        if (!(chunk.inline_state & kInlineRecordCalls) && opt::has_calls(chunk)) {
-            chunk.inline_state |= kInlineRecordCalls;
-            return 2;
-        }
-        if (chunk.ic_feedback && chunk.ic_feedback->deopt) {
-            opt::Avoid& av = opt::deopt_feedback(chunk);
-            if (av.wait) { av.wait--; return 2; }
-        }
         JitCode::OptUnit made;
-        const bool compiled = opt::compile(chunk, target, &f, made);
+        bool compiled;
+        // A compile of this entry on the compile thread: taken when it is done, and the interpreter goes on until then.
+        const int polled = opt::g_pending_compiles.empty() ? -1 : opt::compile_poll(chunk, target, false, &f, made);
+        if (polled == 0 || polled == 3) return 0;
+        if (polled >= 0) {
+            compiled = polled == 1;
+        } else {
+            // The first offer only starts the profile phase: call sites note what they call, and the loop gets another
+            // budget to run with them noting it.
+            if (!(chunk.inline_state & kInlineRecordCalls) && opt::has_calls(chunk)) {
+                chunk.inline_state |= kInlineRecordCalls;
+                return 2;
+            }
+            if (chunk.ic_feedback && chunk.ic_feedback->deopt) {
+                opt::Avoid& av = opt::deopt_feedback(chunk);
+                if (av.wait) { av.wait--; return 2; }
+            }
+            if (opt::concurrent_compiles()) {
+                compiled = false;
+                const bool handed = opt::compile_submit(chunk, target, &f, nullptr);
+                if (chunk.opt_entry != 1) chunk.inline_state &= ~kInlineRecordCalls;       // the profile has been used (a function-entry profile is still running)
+                if (handed) return 0;
+            } else {
+                compiled = opt::compile(chunk, target, &f, made);
+            }
+        }
         if (chunk.opt_entry != 1) chunk.inline_state &= ~kInlineRecordCalls;       // the profile has been used (a function-entry profile is still running)
         if (!compiled && opt::g_budget_pending) return 0;       // (only the code budget: it is offered again, and the budget grows for a chunk that keeps being offered)
         if (!compiled) {
@@ -3394,11 +3702,14 @@ int opt_unit_exit(Frame& f, const BytecodeChunk& chunk, JitCode* jc, long ui, ui
         const bool known = st < gs.size() && std::get<1>(gs[st]);
         const uint32_t lg = rt->last_guard;
         rt->last_guard = ~0u;
+        const uint32_t lo = rt->last_origin;
+        rt->last_origin = 0;
         // The guard that failed (the state's recorded kind is the first of those that share it).
         const char* gkind = known ? (lg != ~0u ? opt::kname(static_cast<opt::K>(lg)) : std::get<1>(gs[st])) : nullptr;
         uint32_t gpc = known ? std::get<0>(gs[st]) : f.pc;
         const uint32_t raw_pc = gpc;     // (the state's own pc: for an inlined callee's state, a pc of the callee)
         int32_t evar = known ? std::get<2>(gs[st]) : -1;
+        const int32_t evar0 = evar;
         uint32_t site_pc = 0;
         const bool hoisted_fail = evar == -3;
         if (inlined && !hoisted_fail) {
@@ -3407,7 +3718,7 @@ int opt_unit_exit(Frame& f, const BytecodeChunk& chunk, JitCode* jc, long ui, ui
             while (cu.inl[k].parent > 0) k = cu.inl[k].parent;
             site_pc = cu.inl[k].call_pc;
             gpc = site_pc;
-            if (evar != -2) evar = -1;       // (a moved epoch is no reason to stop inlining the callee: the next build reads the new one)
+            if (evar != -2 && evar != -4) evar = -1;       // (a moved epoch is no reason to stop inlining the callee: the next build reads the new one)
         }
         if (opt::config().log)
             std::fprintf(stderr, "[opt] deoptimized at pc %u [%s] (entered at %u, chunk %p): %s%s\n", gpc, gpc < chunk.code.size() ? op_name(static_cast<Op>(chunk.code[gpc])) : "?", target, static_cast<const void*>(&chunk),
@@ -3431,14 +3742,35 @@ int opt_unit_exit(Frame& f, const BytecodeChunk& chunk, JitCode* jc, long ui, ui
         const bool call_guard = !std::strcmp(kind, "CheckFn") || !std::strcmp(kind, "CallNative");
         const bool trap = !std::strcmp(kind, "Trap");
         const BytecodeChunk* sc = inlined ? cu.inl[cu.inl_states[st].func].chunk : &chunk;
-        const uint32_t site_in_sc = inlined ? cu.inl_states[st].pc : (known ? std::get<0>(gs[st]) : f.pc);
+        uint32_t site_in_sc = inlined ? cu.inl_states[st].pc : (known ? std::get<0>(gs[st]) : f.pc);
+        // In a callee, what is learned is about the instruction the failed guard was emitted for: the state it shares can be an earlier instruction's (one that
+        // cannot be made generic, so the next build would fail the same guard again). A cold block's Trap is about the block, which its state names.
+        if (inlined && lo && lo <= cu.guard_origins.size() && std::strcmp(gkind ? gkind : "", "Trap") != 0) {
+            const auto [ofn, opc] = cu.guard_origins[lo - 1];
+            if (ofn > 0 && static_cast<size_t>(ofn) < cu.inl.size()) { sc = cu.inl[ofn].chunk; site_in_sc = opc; }
+        }
+        if (opt::config().log && inlined && site_in_sc < sc->code.size())
+            std::fprintf(stderr, "[opt]   in the callee: pc %u [%s] (state pc %u, origin %u of %zu)\n", site_in_sc, op_name(static_cast<Op>(sc->code[site_in_sc])), raw_pc, lo, cu.guard_origins.size());
+        static const bool dis_callee = std::getenv("QUANTA_OPT_LOG_DISASM") != nullptr;
+        if (opt::config().log && inlined && dis_callee) { static std::set<const BytecodeChunk*> shown; if (shown.insert(sc).second) std::fprintf(stderr, "%s", disassemble_chunk(*sc, "callee").c_str()); }
         bool learned = false;
         if (opt::config().stress) {
             // (Forced failures say nothing.)
         } else if (hoisted_fail) {
             learned = av.nohoist.insert(raw_pc).second;        // a check taken out of a loop failed before the loop was entered
+        } else if (evar == -4) {
+            // A guard of a split global read failed (a global was added, or a binding came to shadow one): globals are read through their entries from now on.
+            // The guard holds a shape or an epoch that has moved on and never comes back, so the unit is made again even when the chunk already knew: one built
+            // before the lesson (another loop's unit, an activation still on the stack) would otherwise fail the same guard on every entry.
+            // A global added while the program warms up moves the global object's shape once and then it stays: the first such failure gets the split read
+            // again (against the shape there is now), and only a second one gives it up for good.
+            learned = !av.no_global_split || !jc->opt_units[ui].entries.empty();
+            if (++av.global_split_fails >= opt::config().split_retries + 1) av.no_global_split = true;
         } else if (evar == -2) {
             learned = av.epoch_rebuilds++ < opt::config().max_epoch_rebuilds;      // a global epoch moved: the next build reads the new one
+        } else if ((!std::strcmp(kind, "EqTag") || !std::strcmp(kind, "NeTag")) && site_in_sc < sc->code.size() &&
+                   (static_cast<Op>(sc->code[site_in_sc]) == Op::TestEq || static_cast<Op>(sc->code[site_in_sc]) == Op::TestNe)) {
+            learned = av.loose_failed.insert({sc, site_in_sc}).second;      // (`==` of objects met something else: that site takes the generic operation)
         } else if (!std::strcmp(kind, "CheckPlainElems")) {
             // The site's own feedback is what chose that road: it is told there.
             const uint8_t* code = sc->code.data();
@@ -3449,14 +3781,24 @@ int opt_unit_exit(Frame& f, const BytecodeChunk& chunk, JitCode* jc, long ui, ui
                 learned = !kf->plain_failed;
                 kf->plain_failed = true;
             }
+        } else if ((!std::strcmp(kind, "LoadProtoPoly") || !std::strcmp(kind, "LoadPoly") || !std::strcmp(kind, "StorePoly")) && av.poly_retry[{sc, site_in_sc}]++ < opt::config().poly_retries) {
+            learned = true;          // (a new receiver shape: the site's feedback now holds it, and the next build speculates on it too)
         } else if (call_guard && opt::config().fallback) {
             learned = av.fallback.insert({sc, site_in_sc}).second || !av.fallback_all;
             av.fallback_all = true;
+        } else if (inlined && evar0 >= 0 && !std::strcmp(kind, "CheckNum")) {
+            // A loop of the callee took a number phi in on an edge that was not one: its phis stay tagged (the state is the loop header's).
+            learned = av.phis_in.insert({cu.inl[cu.inl_states[st].func].chunk, raw_pc}).second;
         } else if (inlined && g_native_by_chunk.count(&chunk) && gkind && !call_guard) {
             // A thunk: its callee is the point of it. The instruction that failed is made through the interpreter's generic operation the next time (a cold block that
             // was entered is built as code), so the unit does not leave there again.
             learned = trap ? av.warm_in.insert({sc, site_in_sc}).second : !av.no_generic.count({sc, site_in_sc}) && av.generic_in.insert({sc, site_in_sc}).second;
         } else if (inlined && int_guard) learned = av.nonarrow_in.insert({sc, site_in_sc}).second;      // (the callee is no worse to inline for it)
+        else if (inlined && (!std::strcmp(kind, "EqTag") || !std::strcmp(kind, "NeTag")) && !av.no_generic.count({sc, site_in_sc}))
+            learned = av.generic_in.insert({sc, site_in_sc}).second;      // (two strings met by `===`: that comparison takes the generic operation, the callee stays inlined)
+        // A cold block of an inlined callee was entered (a branch the feedback never saw taken): the next build makes that block code, as for a thunk, and keeps
+        // the callee inlined (dropping it would turn every call there back into a call, for a branch taken once in a while).
+        else if (inlined && trap && opt::config().warm_inlined && av.warm_in.insert({sc, site_in_sc}).second) learned = true;
         else if (inlined) learned = av.no_inline.insert({&chunk, site_pc}).second;
         else if (int_guard) learned = av.nonarrow.insert(gpc).second;
         else if (evar >= 0) learned = av.phis.insert({gpc, static_cast<uint32_t>(evar)}).second;
@@ -3629,7 +3971,7 @@ inline bool env_stub_ok(const BytecodeChunk& chunk) {
     if (LIKELY(d && d->fast && chunk.opt_entry == 3 && d->owner == &g_thread_marker)) {
         // Decided once for the declaration site (below): nothing of the chunk is asked again.
         if (d->leaf && unit_leaf_call(caller, fn, *exe, d->verdict, *d, this_value, argv, argc, out)) return true;
-        if (CallStack::established().depth() > kEntryMaxDepth) return false;
+        if (!entry_depth_ok()) return false;
         if (!inline_call_enter<false>(caller, fn, argv, argc, this_value, 0, cf)) return false;
     } else {
         if (chunk.opt_entry != 3) return false;
@@ -3669,7 +4011,7 @@ inline bool env_stub_ok(const BytecodeChunk& chunk) {
             m.fast = true;
         }
         if (d && d->leaf && unit_leaf_call(caller, fn, *exe, verdict, *d, this_value, argv, argc, out)) return true;
-        if (CallStack::established().depth() > kEntryMaxDepth) return false;
+        if (!entry_depth_ok()) return false;
         if (!inline_call_enter<false>(caller, fn, argv, argc, this_value, 0, cf)) return false;
     }
     return unit_run_entered(caller, cf, chunk, d, out);
@@ -3697,7 +4039,7 @@ bool compiled_construct(Frame& caller, Function* fn, const Value* argv, uint32_t
     }
     const BytecodeChunk& chunk = *fn->get_executable()->bytecode_chunk;
     const BytecodeChunk::DirectCall* d = chunk.direct;
-    if (chunk.opt_entry != 3 || !d || d->owner != &g_thread_marker || CallStack::established().depth() > kEntryMaxDepth) return false;
+    if (chunk.opt_entry != 3 || !d || d->owner != &g_thread_marker || !entry_depth_ok()) return false;
     Context& ctx = *caller.ctx;
     const Value proto_value = fn->constructor_prototype();
     Object* proto = proto_value.is_function() ? static_cast<Object*>(proto_value.as_function()) : proto_value.is_object() ? proto_value.as_object() : nullptr;
@@ -3790,7 +4132,7 @@ static void compiled_env_enter(Frame* callee, Function* fn, const BytecodeChunk:
     Environment* outer = fn->get_closure_environment();
     if (!d->no_closures) outer->mark_escaped();
     Environment* call_env = Environment::create(Environment::Type::Function, outer, chunk.env->env_slot_total, 4);
-    seed_call_env(call_env, chunk.env->env_seed_plan, callee->args.data(), static_cast<uint32_t>(callee->args.size()));
+    seed_call_env(call_env, chunk.env->env_seed_plan, callee->args.data(), static_cast<uint32_t>(callee->args.size()), chunk.env->layout_id);
     if (!d->strict && (callee->this_value.is_undefined() || callee->this_value.is_null())) {
         callee->this_value = Value(ctx.get_global_this());
         callee->regs[-2] = callee->this_value;
@@ -4246,6 +4588,7 @@ static const void* build_compiled_call() {
     static thread_local size_t mem_size = 0;
     uint8_t* start = nullptr;
     if (!alloc_exec(a.buf, mem_block, mem_size, start)) return nullptr;
+    perfmap::note(start, a.buf.size(), "stub", "compiled_call", nullptr, 0);
     return start;
 }
 
@@ -4262,6 +4605,47 @@ const void* compiled_call_entry() {
 // A function called from a unit without being inlined is given a unit of its own that is entered without a frame of the interpreter's making: the "thunk" is a
 // chunk of two instructions, `CallResolved r0(this r1, args r2..)` and `Return`, whose call the tier inlines (the callee is seeded as the site's only target),
 // so the unit is the callee's body with the call's arguments as its registers. Whatever the inlined body cannot do, the interpreter does by resuming the thunk.
+
+// What a thunk's compile is made with (and put back after it).
+struct ThunkCompileConfig {
+    bool inl, sta;
+    decltype(opt::config().max_helper_calls) calls;
+    ThunkCompileConfig() : inl(opt::config().inl), sta(opt::config().sta_lookup), calls(opt::config().max_helper_calls) {
+        opt::config().max_helper_calls = ~0u;      // (the calls out of a thunk's unit go to other thunks' native entries: the limit is for dispatchers that call through the helper)
+        opt::config().sta_lookup = true;       // (a callee that assigns a global stays in the thunk's unit: as a step it would refuse the inline, and every call would take the helper's way)
+        opt::config().inl = true;       // (the thunk exists to have its callee inlined, whatever the call sites around it were allowed)
+    }
+    ~ThunkCompileConfig() { opt::config().inl = inl; opt::config().sta_lookup = sta; opt::config().max_helper_calls = calls; }
+};
+
+// The callee a thunk's unit is being built for (build_fn) is kept alive by the thunk itself, not only by the compile job: a job the compile thread asks to have
+// built again without an inline (kRetry), or one a refused rebuild starts again, is let go before its successor's roots exist, and the builder in between may collect.
+inline void native_thunk_hold(NativeThunk& t, Function* fn) {
+    if (!fn) return;
+    const uint64_t bits = std::bit_cast<uint64_t>(Value(fn));
+    for (const Value& h : t.held) if (std::bit_cast<uint64_t>(h) == bits) return;
+    t.held.push_back(Value(fn));
+}
+
+// A unit made for a thunk becomes its current one.
+inline void native_thunk_take(NativeThunk& t, Function* fn, JitCode* jc, JitCode::OptUnit& made, bool rebuild) {
+    t.held.push_back(Value(fn));
+    for (const auto& d : made.rtdescs) if (d->owner) t.held.push_back(Value(d->owner));
+    for (Function* k : made.inl_keep) t.held.push_back(Value(k));
+    for (Object* o : made.obj_keep) t.held.push_back(Value(o));
+    t.entry = reinterpret_cast<decltype(t.entry)>(made.base + made.native_off);
+    t.slim = made.base + made.native_slim_off;
+    jc->opt_units.push_back(std::move(made));
+    t.ui = static_cast<uint32_t>(jc->opt_units.size() - 1);
+    t.ok = true;
+    t.big = opt::g_last_thunk_big;
+    if (!rebuild) return;
+    t.deopts = 0;
+    t.stale = false;
+    t.rebuilds++;
+    g_thunk_rebuilt_total++;
+    if (t.cold) { t.cold = false; t.rebuilds--; g_thunk_rebuilt_total--; }
+}
 
 inline NativeThunk* native_thunk_make(Frame& caller, Function* fn, const Value& this_value, const Value* argv, uint32_t argc, bool construct) {
     const FunctionExecutable* exe = fn->get_executable().get();
@@ -4314,26 +4698,29 @@ inline NativeThunk* native_thunk_make(Frame& caller, Function* fn, const Value& 
     ninfo.rt = made.rt.get();
     ninfo.argc = argc;
     ninfo.nregs = 2 + argc;
-    const bool saved_inl = opt::config().inl, saved_sta = opt::config().sta_lookup;
-    const auto saved_calls = opt::config().max_helper_calls;
-    opt::config().max_helper_calls = ~0u;      // (the calls out of a thunk's unit go to other thunks' native entries: the limit is for dispatchers that call through the helper)
-    opt::config().sta_lookup = true;       // (a callee that assigns a global stays in the thunk's unit: as a step it would refuse the inline, and every call would take the helper's way)
-    opt::config().inl = true;       // (the thunk exists to have its callee inlined, whatever the call sites around it were allowed)
-    const bool compiled = opt::compile(*ch, 0, &peek, made, &ninfo);
-    opt::config().inl = saved_inl;
-    opt::config().sta_lookup = saved_sta;
-    opt::config().max_helper_calls = saved_calls;
-    if (opt::config().log) std::fprintf(stderr, "[native] thunk for \"%s\" argc %u: %s\n", fn->get_name().c_str(), argc, compiled ? "compiled" : "refused");
+    bool compiled = false;
+    {
+        ThunkCompileConfig cfg;
+        if (opt::concurrent_compiles()) {
+            if (opt::compile_submit(*ch, 0, &peek, &ninfo)) { t->building = true; t->build_rebuild = false; t->build_fn = fn; native_thunk_hold(*t, fn); }
+        } else {
+            compiled = opt::compile(*ch, 0, &peek, made, &ninfo);
+        }
+    }
+    if (opt::config().log) std::fprintf(stderr, "[native] thunk for \"%s\" argc %u: %s\n", fn->get_name().c_str(), argc, t->building ? "handed to the compile thread" : compiled ? "compiled" : "refused");
     if (compiled && made.native_off) {
         t->held.push_back(Value(fn));
         for (const auto& d : made.rtdescs) if (d->owner) t->held.push_back(Value(d->owner));
         for (Function* k : made.inl_keep) t->held.push_back(Value(k));
+        for (Object* o : made.obj_keep) t->held.push_back(Value(o));
 
         t->entry = reinterpret_cast<decltype(t->entry)>(made.base + made.native_off);
         t->slim = made.base + made.native_slim_off;
         jc->opt_units.push_back(std::move(made));
+        t->ui = static_cast<uint32_t>(jc->opt_units.size() - 1);
         g_opt_codes[jc] = ch.get();
         t->ok = true;
+        t->big = opt::g_last_thunk_big;
     }
     const BytecodeChunk* chp = ch.get();
     t->chunk = std::move(ch);
@@ -4369,11 +4756,16 @@ inline bool native_thunk_rebuild(Frame& caller, NativeThunk& t, Function* fn, co
     ninfo.rt = made.rt.get();
     ninfo.argc = t.argc;
     ninfo.nregs = 2 + t.argc;
-    const bool saved_inl = opt::config().inl, saved_sta = opt::config().sta_lookup;
-    const auto saved_calls = opt::config().max_helper_calls;
-    opt::config().max_helper_calls = ~0u;      // (the calls out of a thunk's unit go to other thunks' native entries: the limit is for dispatchers that call through the helper)
-    opt::config().sta_lookup = true;       // (a callee that assigns a global stays in the thunk's unit: as a step it would refuse the inline, and every call would take the helper's way)
-    opt::config().inl = true;
+    ThunkCompileConfig cfg;
+    if (opt::concurrent_compiles()) {
+        // (the stale unit's calls go the helper's way until the new one is taken: native_thunk_poll)
+        if (!opt::compile_submit(ch, 0, &peek, &ninfo)) return false;
+        t.building = true;
+        t.build_rebuild = true;
+        t.build_fn = fn;
+        native_thunk_hold(t, fn);
+        return true;
+    }
     bool compiled = opt::compile(ch, 0, &peek, made, &ninfo);
     if (!compiled) {
         // An instruction that the interpreter's generic operations cannot do for it (the callee would need a step) stays as the feedback now says: the unit is built without what was
@@ -4387,25 +4779,56 @@ inline bool native_thunk_rebuild(Frame& caller, NativeThunk& t, Function* fn, co
             compiled = opt::compile(ch, 0, &peek, made, &ninfo);
         }
     }
-    opt::config().inl = saved_inl;
-    opt::config().sta_lookup = saved_sta;
-    opt::config().max_helper_calls = saved_calls;
     if (opt::config().log) std::fprintf(stderr, "[native] thunk for \"%s\" rebuilt (%u): %s\n", fn->get_name().c_str(), static_cast<unsigned>(t.rebuilds) + 1, compiled ? "compiled" : "refused");
     if (!compiled || !made.native_off) return false;
-    t.held.push_back(Value(fn));
-    for (const auto& d : made.rtdescs) if (d->owner) t.held.push_back(Value(d->owner));
-    for (Function* k : made.inl_keep) t.held.push_back(Value(k));
-    t.entry = reinterpret_cast<decltype(t.entry)>(made.base + made.native_off);
-    t.slim = made.base + made.native_slim_off;
-    jc->opt_units.push_back(std::move(made));
-    t.ui = static_cast<uint32_t>(jc->opt_units.size() - 1);
-    t.deopts = 0;
-    t.stale = false;
-    t.ok = true;
-    t.rebuilds++;
-    g_thunk_rebuilt_total++;
-    if (t.cold) { t.cold = false; t.rebuilds--; g_thunk_rebuilt_total--; }
+    native_thunk_take(t, fn, jc, made, true);
     return true;
+}
+
+// The compile of a thunk's unit that the compile thread was given, taken if it is done (with the call now made as the peek a build started again would need).
+inline void native_thunk_poll(Frame& caller, NativeThunk& t, const Value& this_value, const Value* argv, uint32_t argc) {
+    BytecodeChunk& ch = *t.chunk;
+    Value bank[2 + opt::kCallFnMaxArgs];
+    bank[0] = Value(t.build_fn);
+    bank[1] = this_value;
+    for (uint32_t i = 0; i < argc && i < opt::kCallFnMaxArgs; i++) bank[2 + i] = argv[i];
+    Frame peek{nullptr, nullptr, std::span<const Value>(), nullptr, true, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, Value(), Value(), 0, 0, 0, true};
+    peek.chunk = &ch;
+    peek.ctx = caller.ctx;
+    peek.regs = bank;
+    peek.code = ch.code.data();
+    peek.constants = ch.constants.data();
+    peek.this_value = this_value;
+    opt::Emitter::NativeInfo ninfo;
+    ninfo.tmpl = t.tmpl.get();
+    ninfo.argc = t.argc;
+    ninfo.nregs = 2 + t.argc;
+    JitCode::OptUnit made;
+    ThunkCompileConfig cfg;
+    const int r = opt::compile_poll(ch, 0, true, &peek, made, &ninfo);
+    if (r == 0 || r == 3) return;
+    t.building = false;
+    Function* fn = t.build_fn;
+    t.build_fn = nullptr;
+    const bool rebuild = t.build_rebuild;
+    if (r == 1 && made.native_off) {
+        JitCode* jc = opt::ensure_jitcode(ch);
+        if (opt::config().log) std::fprintf(stderr, "[native] thunk for \"%s\" %s: compiled\n", fn->get_name().c_str(), rebuild ? "rebuilt" : "made");
+        native_thunk_take(t, fn, jc, made, rebuild);
+        if (!rebuild) g_opt_codes[jc] = &ch;
+        return;
+    }
+    if (rebuild) {
+        // As native_thunk_rebuild does: an instruction the interpreter's generic operations cannot do for it is built as the feedback now says.
+        auto& av = opt::deopt_feedback(ch);
+        if (r == 2 && !av.generic_in.empty()) {
+            av.no_generic.insert(av.generic_in.begin(), av.generic_in.end());
+            av.generic_in.clear();
+            if (opt::compile_submit(ch, 0, &peek, &ninfo)) { t.building = true; t.build_fn = fn; native_thunk_hold(t, fn); return; }
+        }
+    }
+    if (opt::config().log) std::fprintf(stderr, "[native] thunk for \"%s\" %s: refused\n", fn ? fn->get_name().c_str() : "?", rebuild ? "rebuilt" : "made");
+    t.closed = true;        // (as a refused make or rebuild: the callee is the helper's from now on)
 }
 
 #endif
@@ -4477,6 +4900,9 @@ inline QUANTA_JIT_ABI uint64_t native_exit(Frame* f, uint64_t status, JitRt* exi
             for (auto& [ic, w] : nt->ics) { ic->fn_bits[w] = 0; ic->entry[w] = nullptr; }
             nt->ics.clear();
             if (nt->rebuilds >= g_thunk_rebuild_limit) nt->closed = true;
+            // (A big unit that went wrong again, rebuilt, before it had run much is not built a third time: its calls cost little beside its body, and its compile costs as
+            // much as the function's own. The first build's failures are mostly the warm-up's: only one that failed at once is given up on.)
+            if (nt->big && rt->native_runs < (nt->rebuilds >= 1 ? g_thunk_big_min_runs : g_thunk_big_first_runs)) nt->closed = true;
             if (opt::config().log) std::fprintf(stderr, "[native] thunk stale \"%s\" (rebuilds so far %u, runs %u)\n", nt->chunk->ic_feedback->call_sites[0].fns[0]->get_name().c_str(), static_cast<unsigned>(nt->rebuilds), static_cast<unsigned>(rt->native_runs));
         }
         if (r == 1) {
@@ -4565,7 +4991,7 @@ void note_unit_callee(const BytecodeChunk& chunk) {
 int opt_fn_enter(Frame& f) {
     const BytecodeChunk& chunk = *f.chunk;
     if (chunk.opt_entry == 3) {
-        if (CallStack::established().depth() > kEntryMaxDepth) return 0;
+        if (!entry_depth_ok()) return 0;
         const int r = opt_osr(f, 0, f.acc);
         if (r == 0 && opt_refused().count({&chunk, 0})) opt_entry_settled(chunk, 2);
         return r;
@@ -4573,7 +4999,7 @@ int opt_fn_enter(Frame& f) {
     if (chunk.opt_entry != 1) return 0;
     if (chunk.opt_calls < opt::config().entry_compile_at) { chunk.opt_calls++; return 0; }
     if (opt_refused().count({&chunk, 0})) { opt_entry_settled(chunk, 2); return 0; }
-    if (CallStack::established().depth() > kEntryMaxDepth) return 0;
+    if (!entry_depth_ok()) return 0;
     const int r = opt_osr(f, 0, f.acc);
     if (JitCode* jc = chunk.jit.get()) {
         for (auto& u : jc->opt_units)
@@ -4633,6 +5059,8 @@ int osr_try(Frame& f, uint32_t target_pc, const Value& acc) {
         if (r == 3) { f.osr_budget = g_osr_budget_init; return 3; }
         // Turned down for the code budget only: asked again later. A loop that runs for seconds in one activation has no other chance.
         if (r == 0 && jit::opt::g_budget_pending) { jit::opt::g_budget_pending = false; f.osr_budget = g_osr_budget_init * 16; return 0; }
+        // Its compile is running on the compile thread: offered again soon, the interpreter running the loop until then.
+        if (r == 0 && jit::opt::g_compile_pending) { jit::opt::g_compile_pending = false; f.osr_budget = g_osr_budget_init; return 0; }
     }
 #endif
     if (const int r = jit::osr(f, target_pc, acc)) {

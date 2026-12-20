@@ -195,6 +195,34 @@ String::String(std::string_view sv) : data_(sv) {
     note_payload_bytes();
 }
 
+bool String::jit_flat_layout(uint32_t& flags_offset, uint8_t& cons_bit) noexcept {
+    String s;
+    for (const char* text : {"ab", "a key string longer than the inline buffer"}) {
+        s.data_.assign(text);
+        const auto* raw = reinterpret_cast<const unsigned char*>(&s);
+        const char* ptr; size_t len;
+        std::memcpy(&ptr, raw, sizeof ptr);
+        std::memcpy(&len, raw + 8, sizeof len);
+        if (ptr != s.data_.data() || len != s.data_.size()) return false;
+    }
+    unsigned char before[sizeof(String)], after[sizeof(String)];
+    std::memcpy(before, reinterpret_cast<const unsigned char*>(&s), sizeof(String));
+    s.is_cons_ = true;
+    std::memcpy(after, reinterpret_cast<const unsigned char*>(&s), sizeof(String));
+    s.is_cons_ = false;
+    int found = -1;
+    for (size_t i = 0; i < sizeof(String); i++) {
+        if (before[i] == after[i]) continue;
+        const unsigned diff = before[i] ^ after[i];
+        if (found >= 0 || (diff & (diff - 1)) || !(after[i] & diff)) return false;
+        found = static_cast<int>(i);
+        cons_bit = static_cast<uint8_t>(diff);
+    }
+    if (found < 16) return false;
+    flags_offset = static_cast<uint32_t>(found);
+    return true;
+}
+
 String::String(const char* str) : data_(str ? str : "") {
     canonicalize_pairs(data_);
     note_payload_bytes();
@@ -257,6 +285,7 @@ void String::collect_bytes(const String* node, std::string& out) {
 
 void String::ensure_flat() const {
     std::string result;
+    result.reserve(byte_size());
     collect_bytes(this, result);
     // Hand the union over: the children are plain pointers with nothing to
     // destroy, and the bytes have to be constructed in their place before
@@ -406,7 +435,7 @@ StrLayout detect_std_string_layout() {
 
 }  // namespace
 
-String* String::make_flat_parts(const char* a, size_t alen, const char* b, size_t blen) {
+String* String::make_flat_parts(const char* a, size_t alen, const char* b, size_t blen, bool ascii) {
     const size_t n = alen + blen;
     if (n == 0) return nullptr;
     // Up to 15 bytes live in the std::string itself (its small-string buffer): the cell owns nothing to destroy, so it goes in a block the sweep frees by bitmap, and the
@@ -416,22 +445,26 @@ String* String::make_flat_parts(const char* a, size_t alen, const char* b, size_
         if (alen) std::memcpy(small, a, alen);
         if (blen) std::memcpy(small + alen, b, blen);
         void* mem = String::operator new(sizeof(String), PureTag{});
-        return ::new (mem) String(std::string_view(small, n));
+        String* s = ::new (mem) String(std::string_view(small, n));
+        if (ascii) s->ascii_ = 1;
+        return s;
     }
     if (sizeof(String) + n + 1 > Heap::kMaxTier1Size) return nullptr;
     // canonicalize_pairs joins a high surrogate to a low one into one 4-byte sequence, and a cut can fall inside either:
     // any text that could hold a surrogate (an 0xED lead byte) takes the ordinary constructor, which does that.
-    if ((alen && std::memchr(a, 0xED, alen)) || (blen && std::memchr(b, 0xED, blen))) return nullptr;
+    // (ASCII text has no such byte: the scan is skipped when both sides are known to be ASCII.)
+    if (!ascii && ((alen && std::memchr(a, 0xED, alen)) || (blen && std::memchr(b, 0xED, blen)))) return nullptr;
     const StrLayout layout = detect_std_string_layout();
     if (layout == StrLayout::None) return nullptr;
     void* mem = String::operator new(sizeof(String) + n + 1, PureTag{});
-    String* s = ::new (mem) String(InlineTag{});
+    String* s = ::new (mem) String(InlineTag{}, ascii ? 1 : 0);
     char* bytes = reinterpret_cast<char*>(mem) + sizeof(String);
     if (alen) std::memcpy(bytes, a, alen);
     if (blen) std::memcpy(bytes + alen, b, blen);
     bytes[n] = '\0';
     fill_std_string(layout, static_cast<void*>(&s->data_), bytes, n);
-    s->inline_flat_ = true;
+    // (The flags were given to the constructor: setting them here, or in the caller, read the flag word back while the store of it was still on its way,
+    // and waited for every store before it to land, the new cell's bytes among them.)
     return s;
 }
 
@@ -486,6 +519,56 @@ bool String::jit_layout(JitLayout& out) {
     return true;
 }
 
+namespace {
+// A rope of at least this many bytes that is being appended to piece by piece (a link of the small-append form whose left side is one
+// too) has its bytes moved into an append buffer, after which the appends go to the buffer.
+constexpr size_t kBuilderMinBytes = 1024;
+
+uint8_t joined_ascii(const String* a, const String* b, uint8_t aa, uint8_t ba) {
+    (void)a; (void)b;
+    return aa == 2 || ba == 2 ? 2 : (aa == 1 && ba == 1 ? 1 : 0);
+}
+}
+
+// `a` ends where its buffer ends: `b` goes on the end of the buffer, and the result is the slice over all of it. Null when it cannot
+// (a surrogate pair would form across the seam, which rewrites bytes `a` already shows; past the length a slice can say).
+String* String::builder_append(String* a, String* b) {
+    String* p = a->slice_.parent;
+    std::string& buf = p->data_;
+    const std::string& add = b->data_;
+    if (buf.size() + add.size() >= UINT32_MAX) return nullptr;
+    if (buf.size() >= 3 && add.size() >= 3 && high_surrogate_at(buf, buf.size() - 3) && low_surrogate_at(add, 0)) return nullptr;
+    const size_t cap = buf.capacity();
+    buf.append(add);
+    if (buf.capacity() > cap && buf.capacity() > Heap::kMaxTier1Size) Heap::note_offheap_bytes(buf.capacity() - cap);
+    // What the buffer knew about its bytes is about fewer of them now (a slice asks its parent whether it is single-byte).
+    if (p->ascii_ == 1 && b->ascii_ != 1) p->ascii_ = 0;
+    p->well_formed_ = 0;
+    p->utf16_len_ = UINT32_MAX;
+    p->hash_ = 0;
+    String* s = new (link) String(p, 0u, static_cast<uint32_t>(buf.size()));
+    s->ascii_ = joined_ascii(a, b, a->ascii_, b->ascii_);
+    return s;
+}
+
+String* String::concat_number(String* s, double number, bool number_first) {
+    char buf[Value::kNumberCharsMax];
+    const size_t n = Value::number_to_chars(number, buf);
+    if (!s->is_cons_ && s->data_.size() + n <= CONS_THRESHOLD) {
+        const bool ascii = s->ascii_ == 1;
+        String* flat = number_first ? make_flat_parts(buf, n, s->data_.data(), s->data_.size(), ascii)
+                                    : make_flat_parts(s->data_.data(), s->data_.size(), buf, n, ascii);
+        if (flat) {
+            if (!ascii && s->ascii_ == 2) flat->ascii_ = 2;
+            return flat;
+        }
+    }
+    String* num = make_flat_parts(buf, n, nullptr, 0, true);
+    if (!num) num = new String(std::string(buf, n));
+    num->ascii_ = 1;
+    return number_first ? make_concat(num, s) : make_concat(s, num);
+}
+
 String* String::make_concat(String* a, String* b) {
     if (!a || a->empty()) return b;
     if (!b || b->empty()) return a;
@@ -493,11 +576,45 @@ String* String::make_concat(String* a, String* b) {
         Object::current_context_->throw_range_error("Invalid string length");
         return a;
     }
+    // An append to the newest slice of an append buffer: in place.
+    if (a->is_cons_ && a->is_slice_ && !b->is_cons_ && a->slice_.offset == 0 && a->slice_.parent->builder_ &&
+        a->slice_.length == a->slice_.parent->data_.size()) {
+        if (String* s = builder_append(a, b)) return s;
+    }
+    // A rope that a loop keeps appending small pieces to (`out += token`): its bytes go into an append buffer once, and the appends after
+    // this one go there instead of adding a link each. The rope would otherwise be a chain of one link per few bytes, walked link by link
+    // when it is finally read. (Only a link of the small-append form over another one: a string that is joined once or twice stays a rope.)
+    if (a->is_cons_ && a->is_tail_ && !b->is_cons_ && b->data_.size() <= kInlineTail && a->tail_.left->is_cons_ && a->tail_.left->is_tail_ &&
+        a->byte_size() >= kBuilderMinBytes && a->byte_size() + b->byte_size() < UINT32_MAX / 2) {
+        const uint8_t aa = a->ascii_, ba = b->ascii_;
+        std::string buf;
+        buf.reserve(std::max<size_t>((a->byte_size() + b->byte_size()) * 2, 4096));
+        collect_bytes(a, buf);
+        append_joined(buf, b->data_);
+        String* p = new String(std::move(buf));
+        p->builder_ = true;
+        p->ascii_ = (aa == 1 && ba == 1) ? 1 : 0;
+        String* s = new (link) String(p, 0u, static_cast<uint32_t>(p->data_.size()));
+        s->ascii_ = joined_ascii(a, b, aa, ba);
+        return s;
+    }
     // Flatten immediately only when BOTH sides are already flat and combined size is small.
     // Don't call str() on a cons node here — that would defeat the whole purpose.
     if (!a->is_cons_ && !b->is_cons_ && a->data_.size() + b->data_.size() <= CONS_THRESHOLD) {
-        if (String* flat = make_flat_concat(a->data_, b->data_)) return flat;
-        return new String(a->data_ + b->data_);
+        // (A side not yet asked whether it is ASCII is asked now, once: it is small, the answer stays on it -- a literal or a key joined again and again is
+        // scanned the first time only -- and with both answers the copy looks for no surrogate halves and the join is known ASCII, so its length is its size.)
+        if (!a->ascii_) (void)a->is_ascii();
+        if (!b->ascii_) (void)b->is_ascii();
+        // Both sides known to be ASCII: the copy needs no look for surrogate halves, and the join is ASCII too (a later charCodeAt or key
+        // comparison does not rescan it). A side known not to be ASCII makes the join not ASCII; otherwise it is left unknown.
+        const bool both_ascii = a->ascii_ == 1 && b->ascii_ == 1;
+        String* flat = make_flat_parts(a->data_.data(), a->data_.size(), b->data_.data(), b->data_.size(), both_ascii);
+        if (!flat) {
+            flat = new String(a->data_ + b->data_);
+            if (both_ascii) flat->ascii_ = 1;
+        }
+        if (!both_ascii && (a->ascii_ == 2 || b->ascii_ == 2)) flat->ascii_ = 2;
+        return flat;
     }
     // Whether the joined text is ASCII follows from the two sides, and carrying it keeps `s += c; s.charCodeAt(i)` from
     // rescanning all of s each turn. A side that is itself a link is not flattened to find out.
@@ -584,9 +701,10 @@ bool String::is_ascii() const {
 
 size_t String::utf16_length() const {
     if (utf16_len_ != UINT32_MAX) return utf16_len_;
-    if (is_ascii()) {   // one unit per byte; a link that knew it was ASCII has not stored the count
-        if (utf16_len_ == UINT32_MAX && str().size() < UINT32_MAX) utf16_len_ = static_cast<uint32_t>(str().size());
-        return str().size();
+    if (is_ascii()) {   // one unit per byte; a link that knew it was ASCII has not stored the count (and its size is known without flattening it)
+        const size_t n = byte_size();
+        if (n < UINT32_MAX) utf16_len_ = static_cast<uint32_t>(n);
+        return n;
     }
     size_t n = Quanta::utf16_length(str());
     if (n < UINT32_MAX) utf16_len_ = static_cast<uint32_t>(n);
@@ -1111,4 +1229,12 @@ std::string encode_utf16_unit(uint32_t unit) {
     return r;
 }
 
+
+void String::jit_interned_bit(size_t& byte, uint8_t& mask) {
+    // A bit-field has no offset to take: the flag is set on a zeroed copy of the layout, and the byte that changed is it.
+    alignas(String) unsigned char a[sizeof(String)] = {}, b[sizeof(String)] = {};
+    reinterpret_cast<String*>(b)->interned_ = true;
+    byte = 0; mask = 0;
+    for (size_t k = 0; k < sizeof(String); k++) if (a[k] != b[k]) { byte = k; mask = static_cast<uint8_t>(a[k] ^ b[k]); break; }
+}
 }

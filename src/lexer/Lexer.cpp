@@ -264,12 +264,34 @@ TokenSequence Lexer::tokenize() {
 }
 
 Token Lexer::next_token() {
+  for (;;) {
     if (at_end()) {
         return Token(TokenType::EOF_TOKEN, current_position_);
     }
 
+    const char ch = source()[position_];
+    // A name is most of what a script is made of, and an ASCII letter, `$` or
+    // `_` can start nothing else, so it goes straight to the scan.
+    if (kIdentTable[static_cast<unsigned char>(ch)] & kIdStart) {
+        return read_identifier();
+    }
     Position start = current_position_;
-    char ch = current_char();
+    // The single-character delimiters come next for the same reason; `#` is
+    // left below, where a hashbang is looked for first.
+    switch (ch) {
+        case '(': advance(); return create_token(TokenType::LEFT_PAREN, start);
+        case ')': advance(); return create_token(TokenType::RIGHT_PAREN, start);
+        case '{': advance(); return create_token(TokenType::LEFT_BRACE, start);
+        case '}': advance(); return create_token(TokenType::RIGHT_BRACE, start);
+        case '[': advance(); return create_token(TokenType::LEFT_BRACKET, start);
+        case ']': advance(); return create_token(TokenType::RIGHT_BRACKET, start);
+        case ';': advance(); return create_token(TokenType::SEMICOLON, start);
+        case ',': advance(); return create_token(TokenType::COMMA, start);
+        case ':': advance(); return create_token(TokenType::COLON, start);
+        case '~': advance(); return create_token(TokenType::BITWISE_NOT, start);
+        case '@': advance(); return create_token(TokenType::AT, start);
+        default: break;
+    }
 
     // Hashbang comment: #! at the very beginning of the source (offset 0)
     if (ch == '#' && position_ == 0 && position_ + 1 < source().size() && source()[1] == '!') {
@@ -283,7 +305,7 @@ Token Lexer::next_token() {
     if (is_whitespace(ch) && !(ch == '\r' && peek_char() != '\n')) {
         if (options_.skip_whitespace) {
             skip_whitespace();
-            return next_token();
+            continue;
         } else {
             skip_whitespace();
             return create_token(TokenType::WHITESPACE, start);
@@ -336,26 +358,10 @@ Token Lexer::next_token() {
         return read_identifier();
     }
     
-    // A single-character delimiter, checked directly rather than through a
-    // char-keyed hash map: every entry here is exactly one character, so a
-    // switch compiles to a dense jump table with no hashing or bucket chase.
-    switch (ch) {
-        case '(': advance(); return create_token(TokenType::LEFT_PAREN, start);
-        case ')': advance(); return create_token(TokenType::RIGHT_PAREN, start);
-        case '{': advance(); return create_token(TokenType::LEFT_BRACE, start);
-        case '}': advance(); return create_token(TokenType::RIGHT_BRACE, start);
-        case '[': advance(); return create_token(TokenType::LEFT_BRACKET, start);
-        case ']': advance(); return create_token(TokenType::RIGHT_BRACKET, start);
-        case ';': advance(); return create_token(TokenType::SEMICOLON, start);
-        case ',': advance(); return create_token(TokenType::COMMA, start);
-        case ':': advance(); return create_token(TokenType::COLON, start);
-        case '~': advance(); return create_token(TokenType::BITWISE_NOT, start);
-        case '#': advance(); return create_token(TokenType::HASH, start);
-        case '@': advance(); return create_token(TokenType::AT, start);
-        default: break;
-    }
+    if (ch == '#') { advance(); return create_token(TokenType::HASH, start); }
 
     return read_operator();
+  }
 }
 
 void Lexer::reset(size_t position) {

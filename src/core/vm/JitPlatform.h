@@ -47,6 +47,11 @@ bool make_executable(void* mem, size_t size);
 
 void unmap(void* mem, size_t size);
 
+// Starts a detached thread running fn(nullptr) on a stack of `stack_bytes`, or
+// returns false. Here and not with the caller because a thread is an operating-
+// system object too (pthreads, or CreateThread on Windows).
+bool start_detached_thread(void* (*fn)(void*), size_t stack_bytes);
+
 }  // namespace Quanta::VM::jit::platform
 
 #endif

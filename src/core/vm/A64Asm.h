@@ -104,7 +104,9 @@ public:
     void emit(uint32_t w) { for (int i = 0; i < 4; i++) buf.push_back(static_cast<uint8_t>(w >> (8 * i))); }
 
     // ---- labels --------------------------------------------------------
+    uint32_t binds = 0;      // labels bound so far (a place another path can come in at)
     void bind(Label& l) {
+        binds++;
         l.pos = static_cast<int32_t>(buf.size());
         for (uint32_t at : l.fixups) patch_branch(at, l.pos);
         l.fixups.clear();

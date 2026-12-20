@@ -8,6 +8,8 @@
 #include "quanta/core/gc/Heap.h"
 #include "quanta/core/runtime/SmallMapPool.h"
 #include "quanta/core/runtime/Value.h"
+#include <algorithm>
+#include <cstdlib>
 #include <cassert>
 #include <cstdio>
 #include <mimalloc.h>
@@ -145,24 +147,42 @@ constinit thread_local size_t g_bytes_since_gc = 0;
 // absolute. Clamped at both ends: a small heap still collects on a floor
 // rather than continuously, and a large one does not let garbage grow
 // without bound between collections.
-constexpr size_t kGcBudgetFloor = 1 * 1024 * 1024;
+// 8 MB: at 1 MB a program with a few MB live (a term rewriter, a parser's state sets) ran a minor every megabyte and a third of what it had just made was
+// still in use each time, so most of the collector's time went into marking cells that would have died a little later (EarleyBoyer: 1244 minors and
+// 0.64 s of them at 1 MB, 192 and 0.43 s at 8 MB). The young garbage it lets pile up is a few MB more at most; code_beautiful's peak is unchanged.
+// 16 MB: a minor's cost is marking what is still young and alive, and that is about the same whether it runs after 8 MB or after 16, so
+// at 8 EarleyBoyer spent 246 ms of 282 minors marking and at 16 it spends 135 ms (its instructions -5 %); code_beautiful's peak goes
+// from 203 to 216 MB.
+// 24 MB (and the cap with it): EarleyBoyer -3% and Splay -3% of instructions against 16, code_beautiful's peak 230 -> 246 MB, Splay's 316 -> 363 MB.
+constexpr size_t kGcBudgetFloor = 24 * 1024 * 1024;
 // 16 MB: with 8 a heap past 64 MB live ran a minor every 8 MB, and in a program that keeps most of what it allocates (a
 // growing tree) each of those marked and promoted nearly everything young anyway; at 16 the splay workload runs 12 % faster
 // for 8 % more peak RSS. Below 128 MB live the cap is not reached and nothing changes.
-constexpr size_t kGcBudgetCap = 16 * 1024 * 1024;
+constexpr size_t kGcBudgetCap = 24 * 1024 * 1024;
 constexpr size_t kLiveShareDivisor = 8;
 thread_local size_t g_gc_budget = kGcBudgetFloor;
 
 size_t gc_budget() { return g_gc_budget; }
 
+// The bytes since the last major are not counted twice per allocation: what the budget counter held is folded into them each time
+// it starts over (Heap::bytes_since_major adds what it holds now), so the allocation paths, the generated code's included, keep one counter.
 void account_bytes(size_t size) {
     g_bytes_since_gc += size;
-    Heap::note_bytes_since_major(size);
     if (g_bytes_since_gc >= gc_budget()) {
+        Heap::note_bytes_since_major(g_bytes_since_gc);
         g_bytes_since_gc = 0;
         Heap::request_gc();
     }
 }
+}
+
+size_t Heap::bytes_since_major() { return bytes_since_major_ + g_bytes_since_gc; }
+
+void Heap::note_major_done(size_t live_bytes) {
+    // (what the budget counter holds now was allocated before this point: it is taken off, to be added back when it is folded in)
+    bytes_since_major_ = 0 - g_bytes_since_gc;
+    live_after_major_ = live_bytes;
+    offheap_since_major_ = 0;
 }
 
 void Heap::retune_budget(size_t live_bytes, size_t root_scan_bytes) {
@@ -183,9 +203,13 @@ void Heap::retune_budget(size_t live_bytes, size_t root_scan_bytes) {
         if (const char* e = std::getenv("QUANTA_GC_BUDGET_DIV")) { const long d = std::atol(e); if (d > 0) return static_cast<size_t>(d); }
         return kLiveShareDivisor;
     }();
+    static const size_t floor = [] {
+        if (const char* e = std::getenv("QUANTA_GC_BUDGET_FLOOR_KB")) { const long kb = std::atol(e); if (kb > 0) return static_cast<size_t>(kb) << 10; }
+        return kGcBudgetFloor;
+    }();
     want = live_bytes / div;
     if (want < root_scan_bytes) want = root_scan_bytes;
-    if (want < kGcBudgetFloor) want = kGcBudgetFloor;
+    if (want < floor) want = floor;
     if (want > cap) want = cap;
     g_gc_budget = want;
 }
@@ -243,7 +267,7 @@ void* Heap::allocate_pure(size_t size, CellKind kind) {
 }
 
 bool Heap::jit_pure_alloc(size_t size, CellKind kind, JitAlloc& out) {
-    if (pure_cells_off() || size == 0 || kind == CellKind::Environment) return false;
+    if (pure_cells_off() || size == 0) return false;
     const size_t cls = size_class_index(size);
     if (cls == kNumSizeClasses) return false;
     out.active = &active_;
@@ -252,6 +276,42 @@ bool Heap::jit_pure_alloc(size_t size, CellKind kind, JitAlloc& out) {
     out.bytes_since_major = &bytes_since_major_;
     out.active_block_offset = offsetof(Heap, active_block_) +
         (static_cast<size_t>(kind) * kLanes + cls + kNumSizeClasses) * sizeof(HeapBlock*);
+    out.lab_offset = offsetof(Heap, labs_) +
+        (static_cast<size_t>(kind) * kLanes + cls + kNumSizeClasses) * sizeof(Lab);
+    out.cell_size = kSizeClasses[cls];
+    return true;
+}
+
+void Heap::jit_alloc_base(JitAlloc& out) {
+    out.active = &active_;
+    out.bytes_since_gc = &g_bytes_since_gc;
+    out.gc_budget = &g_gc_budget;
+    out.bytes_since_major = &bytes_since_major_;
+    out.active_block_offset = 0;
+}
+
+bool Heap::jit_pure_alloc(size_t size, CellKind kind, JitAlloc& out, const JitAlloc* base) {
+    if (!base) return jit_pure_alloc(size, kind, out);
+    if (pure_cells_off() || size == 0 || !base->active) return false;
+    const size_t cls = size_class_index(size);
+    if (cls == kNumSizeClasses) return false;
+    out = *base;
+    out.active_block_offset = offsetof(Heap, active_block_) +
+        (static_cast<size_t>(kind) * kLanes + cls + kNumSizeClasses) * sizeof(HeapBlock*);
+    out.lab_offset = offsetof(Heap, labs_) +
+        (static_cast<size_t>(kind) * kLanes + cls + kNumSizeClasses) * sizeof(Lab);
+    out.cell_size = kSizeClasses[cls];
+    return true;
+}
+
+bool Heap::jit_impure_alloc(size_t size, CellKind kind, JitAlloc& out, const JitAlloc* base) {
+    if (!base || size == 0 || !base->active) return false;
+    const size_t cls = size_class_index(size);
+    if (cls == kNumSizeClasses) return false;
+    out = *base;
+    out.active_block_offset = offsetof(Heap, active_block_) + (static_cast<size_t>(kind) * kLanes + cls) * sizeof(HeapBlock*);
+    out.lab_offset = offsetof(Heap, labs_) + (static_cast<size_t>(kind) * kLanes + cls) * sizeof(Lab);
+    out.cell_size = kSizeClasses[cls];
     return true;
 }
 
@@ -279,41 +339,122 @@ bool Heap::survives_sweep(const void* cell) {
 
 void* Heap::allocate_in_lane(size_t size, CellKind kind, HeapSegment segment, bool pure) {
     if (size == 0) size = 1;
-    // An environment is a scope's worth of bindings that nearly always dies young, and a minor frees it for the price of a bit in a bitmap: charged in full it would make collections come
-    // several times as often as for the same program with the scopes left to their owners.
-    account_bytes(kind == CellKind::Environment ? (size + 3) / 4 : size);
     size_t cls = size_class_index(size);
-    if (cls == kNumSizeClasses) return allocate_large(size, kind);
-
+    if (cls == kNumSizeClasses) {
+        account_bytes(size);
+        return allocate_large(size, kind);
+    }
     size_t k = static_cast<size_t>(kind);
     const size_t lane = cls + (pure ? kNumSizeClasses : 0);
-    HeapBlock* block = active_block_[k][lane];
-    if (block) {
-        if (void* p = block->try_allocate()) return p;
+    Lab& l = labs_[k][lane];
+    const uintptr_t top = reinterpret_cast<uintptr_t>(l.top);
+    if (top + kSizeClasses[cls] <= reinterpret_cast<uintptr_t>(l.limit)) {
+        l.top = reinterpret_cast<char*>(top + kSizeClasses[cls]);
+        // The cells after this one are the next ones handed out: their lines are asked for now, so the stores that fill them do not wait on memory.
+        __builtin_prefetch(reinterpret_cast<char*>(top) + 256, 1, 3);
+        return reinterpret_cast<void*>(top);
     }
-    return allocate_in_lane_slow(kind, segment, cls, lane, pure);
+    return refill_lab(kind, segment, cls, lane, pure);
 }
 
-// The lane's active block is full: another partial block, or a fresh one. Out of line so the common case above does not save the registers this needs.
-[[gnu::noinline]] void* Heap::allocate_in_lane_slow(CellKind kind, HeapSegment segment, size_t cls, size_t lane, bool pure) {
-    const size_t k = static_cast<size_t>(kind);
-    HeapBlock* block;
-    auto& partial = partial_blocks_[k][lane];
-    while (!partial.empty()) {
-        block = partial.back();
-        partial.pop_back();
-        if (void* p = block->try_allocate()) {
-            active_block_[k][lane] = block;
-            note_dirty(block);
-            return p;
+namespace {
+// What a cell of this kind counts for against the budget. An environment is a scope's worth of bindings that nearly always dies young, and a minor frees it for the
+// price of a bit in a bitmap: charged in full it would make collections come several times as often as for the same program with the scopes left to their owners.
+inline size_t charged_bytes(CellKind kind, size_t bytes) { return kind == CellKind::Environment ? (bytes + 3) / 4 : bytes; }
+}
+
+// The cells handed out of the buffer made allocated in its block, and charged: the buffer is empty again.
+void Heap::close_lab(Lab& l, CellKind kind) {
+    HeapBlock* b = l.block;
+    if (!b) return;
+    const size_t cs = b->cell_size();
+    const size_t used = static_cast<size_t>(l.top - l.start) / cs;
+    if (used) {
+        const uint32_t s = b->index_at(l.start);
+        b->commit_run(s, s + static_cast<uint32_t>(used));
+        account_bytes(charged_bytes(kind, used * cs));
+    }
+    b->set_lab_open(false);
+    l = Lab{};
+}
+
+void Heap::close_labs() {
+    for (size_t k = 0; k < kNumCellKinds; k++) {
+        for (size_t c = 0; c < kLanes; c++) {
+            if (labs_[k][c].block) close_lab(labs_[k][c], static_cast<CellKind>(k));
         }
     }
-    block = fresh_block(kind, segment, cls, pure);
-    active_block_[k][lane] = block;
+}
+
+void Heap::close_all_labs() {
+    for (Heap* heap : thread_heaps()) heap->close_labs();
+}
+
+void Heap::close_lab_of(HeapBlock* block) {
+    if (!block->lab_open()) return;
+    const size_t k = static_cast<size_t>(block->cell_kind());
+    const size_t cls = size_class_index(block->cell_size());
+    const size_t lane = cls + (block->pure_origin() ? kNumSizeClasses : 0);
+    if (cls < kNumSizeClasses && labs_[k][lane].block == block) {
+        close_lab(labs_[k][lane], block->cell_kind());
+        return;
+    }
+    for (size_t c = 0; c < kLanes; c++) {
+        if (labs_[k][c].block == block) close_lab(labs_[k][c], block->cell_kind());
+    }
+}
+
+// The lane's buffer is used up: it is closed, and a new one is carved from the lane's active block, another partial block, or a fresh one. Its length is held to
+// what is left of the budget, so that the cell that crosses it is the one whose closing asks for the collection, as when every cell was charged by itself.
+// Out of line so the common case above does not save the registers this needs.
+[[gnu::noinline]] void* Heap::refill_lab(CellKind kind, HeapSegment segment, size_t cls, size_t lane, bool pure) {
+    const size_t k = static_cast<size_t>(kind);
+    Lab& l = labs_[k][lane];
+    close_lab(l, kind);
+    const size_t cs = kSizeClasses[cls];
+    const size_t charge = charged_bytes(kind, cs) ? charged_bytes(kind, cs) : 1;
+    const size_t budget = gc_budget();
+    const size_t left = budget > g_bytes_since_gc ? budget - g_bytes_since_gc : 0;
+    // QUANTA_LAB_MAX: the most cells a buffer holds (1: every cell is placed in its block as it is handed out).
+    static const size_t lab_max = [] { const char* e = std::getenv("QUANTA_LAB_MAX"); return e ? static_cast<size_t>(std::atoi(e)) : size_t(HeapBlock::kMaxSlots); }();
+    const uint32_t max_cells = static_cast<uint32_t>(std::clamp<size_t>(left / charge, 1, std::max<size_t>(lab_max, 1)));
+    uint32_t s = 0, e = 0;
+    HeapBlock* block = active_block_[k][lane];
+    if (!block || !block->carve_run(max_cells, s, e)) {
+        block = nullptr;
+        auto& partial = partial_blocks_[k][lane];
+        while (!partial.empty()) {
+            HeapBlock* b = partial.back();
+            partial.pop_back();
+            if (b->carve_run(max_cells, s, e)) {
+                block = b;
+                break;
+            }
+        }
+        if (!block) {
+            block = fresh_block(kind, segment, cls, pure);
+            const bool ok = block->carve_run(max_cells, s, e);
+            assert(ok && "fresh block must have room");
+            (void)ok;
+        }
+        active_block_[k][lane] = block;
+    }
     note_dirty(block);
-    void* p = block->try_allocate();
-    assert(p && "fresh block must satisfy a Tier-1 allocation");
-    return p;
+    // QUANTA_LAB_EAGER=1: no buffer is left open; each cell is placed in its block as it is handed out (what allocation did before buffers), to tell a fault of the
+    // buffers from anything else.
+    static const bool eager = std::getenv("QUANTA_LAB_EAGER") != nullptr;
+    if (eager) {
+        block->commit_run(s, s + 1);
+        account_bytes(charged_bytes(kind, cs));
+        return block->cell_at(s);
+    }
+    block->set_lab_open(true);
+    l.block = block;
+    l.start = block->cell_at(s);
+    l.limit = block->cell_at(e);
+    l.top = l.start + cs;
+    __builtin_prefetch(l.start + 256, 1, 3);
+    return l.start;
 }
 
 // Whether any cell has ever been placed outside the blocks. Marking uses it
@@ -355,7 +496,9 @@ void Heap::free_large(void* p) {
 void Heap::cell_free(void* p) {
     if (!p) return;
     if (BlockAllocator::owns_address(p)) {
-        HeapBlock::from_cell(p)->free_cell(p);
+        HeapBlock* block = HeapBlock::from_cell(p);
+        if (block->lab_open()) block->heap()->close_lab_of(block);
+        block->free_cell(p);
     } else {
         free_large(p);
     }

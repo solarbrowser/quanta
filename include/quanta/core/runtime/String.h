@@ -74,6 +74,13 @@ class String {
     // std::string laid over them by hand (libstdc++ only; see make_flat_concat). There is no buffer of its own to free,
     // so nothing may destroy, move from or write through data_: the destructor and the moves look at this bit.
     bool inline_flat_ : 1 = false;
+    // An append buffer: a flat cell no script ever holds, only slices of it that start at 0. Its bytes only grow at the end, so every slice
+    // keeps reading what it was made with, and `s += piece` on the slice that reaches the end (the newest) appends in place instead of
+    // adding a link to a rope (see make_concat). Not copied.
+    bool builder_ : 1 = false;
+    // The rest of the flag word, never used: given a value so that a new cell's flags are one plain store. With bits left unset the constructor
+    // cleared the ones it owns by reading the word first, and on a cell fresh from the allocator that read waits for the line to come in.
+    uint8_t spare_bits_ : 5 = 0;
     // UTF-16 length, computed once. `.length` is a scan of the whole UTF-8
     // buffer, so reading it in a loop over a growing string is quadratic;
     // strings are immutable, so the answer never changes once known. Fits the
@@ -119,7 +126,8 @@ class String {
         // Moving would take a pointer into the other cell's own allocation.
         if (is_cons_) copy_link(o); else if (o.inline_flat_) new (&data_) std::string(o.data_); else new (&data_) std::string(std::move(o.data_));
     }
-    static String* make_flat_parts(const char* a, size_t alen, const char* b, size_t blen);
+    static String* make_flat_parts(const char* a, size_t alen, const char* b, size_t blen, bool ascii = false);
+    static String* builder_append(String* a, String* b);
     void calculate_hash() const noexcept;
     // Charges the bytes this cell holds outside the cell heap to the
     // collector's pacing -- see the definition.
@@ -164,11 +172,16 @@ public:
     String() { new (&data_) std::string(); }
     struct InlineTag {};
     explicit String(InlineTag) noexcept {}   // data_ is laid over the cell's own bytes by make_flat_concat
+    // The same with its flags given at once (one store of the flag word, no read of the new cell): `ascii` is 1 for text known to be ASCII.
+    String(InlineTag, uint8_t ascii) noexcept : ascii_(ascii), inline_flat_(true) {}
     explicit String(const std::string& str);
     void gc_trace(class Visitor& v) const;
     explicit String(std::string&& str) noexcept;
     explicit String(std::string_view sv);
     explicit String(const char* str);
+    // For generated code that compares a key string's bytes: where the byte holding is_cons_ (set for every non-flat form) sits and which
+    // bit it is, after checking that a flat cell starts with its bytes' pointer and their count. False: the layout is not the expected one.
+    static bool jit_flat_layout(uint32_t& flags_offset, uint8_t& cons_bit) noexcept;
     // Link nodes — created only via make_concat
     String(String* left, String* right) noexcept : cons_{left, right, left->byte_size() + right->byte_size()} { is_cons_ = true; }
     // Slice node -- created only via make_slice, which guarantees a flat
@@ -227,6 +240,8 @@ public:
         return hash_;
     }
     [[nodiscard]] bool               interned() const noexcept { return interned_; }
+    // Where interned_ lives, for the optimizing tier's inline string equality (two atoms are equal only as the same cell): its byte and bit.
+    static void jit_interned_bit(size_t& byte, uint8_t& mask);
 
     // One shared cell per single-byte character, instead of a fresh 64-byte
     // cell every time one is produced. Splitting, scanning or indexing a
@@ -285,6 +300,9 @@ public:
 
     // O(1) when both sides are large; flattens lazily on first read
     static String* make_concat(String* a, String* b);
+    // `s + number` (number_first: `number + s`): the join, with the number's text made in place (Value::number_to_chars) and no cell of its own when the
+    // join is small enough to be flat.
+    static String* concat_number(String* s, double number, bool number_first);
     // Where generated code finds what an indexed read of a flat single-byte string needs: the byte and bit of is_cons_, the byte, bits and
     // "single-byte" value of ascii_, and the std::string's pointer and size. False when the layout could not be told (the code then calls).
     struct JitLayout { uint32_t cons_off, ascii_off, data_ptr_off, data_size_off; uint8_t cons_mask, ascii_mask, ascii_one; };

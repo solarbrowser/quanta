@@ -4,6 +4,7 @@
  * file, You can obtain one at http://mozilla.org/MPL/2.0/.
  */
 
+#include "quanta/core/vm/ProfPhase.h"
 #include <type_traits>
 #include "quanta/core/runtime/ShapeCaches.h"
 #include "quanta/core/gc/Collector.h"
@@ -408,19 +409,26 @@ private:
     // when everyone has (or when the time is up, giving back what it still holds).
     void worker(ParMarker& me) {
         constexpr size_t kBatch = 256;
+        constexpr size_t kShareMax = 2048;
         unsigned counter = 0;
         for (;;) {
             while (me.step()) {
                 ++counter;
                 // Someone who has run dry is given the older half of this list (a depth-first list is a stack: its bottom holds the biggest pieces of the graph).
-                if ((counter & 7) == 0 && me.local.size() >= 8 && hungry_.load(std::memory_order_relaxed) > 0) {
-                    const size_t half = me.local.size() / 2;
+                // Only while the shared list is empty: until the hungry one wakes and takes from it, every tracer would otherwise go on adding half of its list
+                // every few steps. The share is bounded, and the slots it frees at the bottom are refilled from the top, so it costs what it hands over and
+                // never a shift of everything left (a long list given away half at a time, by shifting, was most of a round).
+                if ((counter & 7) == 0 && me.local.size() >= 16 && hungry_.load(std::memory_order_relaxed) > 0 &&
+                    shared_count_.load(std::memory_order_relaxed) == 0) {
+                    const size_t n = me.local.size();
+                    const size_t give = std::min(n / 2, kShareMax);
                     {
                         std::lock_guard<std::mutex> lock(m_);
-                        shared_.insert(shared_.end(), me.local.begin(), me.local.begin() + static_cast<long>(half));
+                        shared_.insert(shared_.end(), me.local.begin(), me.local.begin() + static_cast<long>(give));
                         shared_count_.store(shared_.size(), std::memory_order_relaxed);
                     }
-                    me.local.erase(me.local.begin(), me.local.begin() + static_cast<long>(half));
+                    std::copy(me.local.end() - static_cast<long>(give), me.local.end(), me.local.begin());
+                    me.local.resize(n - give);
                     if (sleepers_.load(std::memory_order_relaxed) > 0) cv_work_.notify_all();
                 }
                 if ((counter & 63) != 0) continue;
@@ -1059,6 +1067,91 @@ void main_thread_stack_bounds(const char** lo, const char** hi) {
     *hi = cached_hi;
 }
 
+// Where the mutator stood when it called into the collector, and the registers it held there.
+//
+// The stack is scanned conservatively, so every word in [sp, top] that looks like a cell keeps that cell. Scanned
+// from the scanner's own frame, that range takes in the collector's frames too: locals not yet written, padding, and
+// spill slots that still hold what deeper calls left behind -- the nodes of a tree the program has since unlinked.
+// One such word keeps a dead node, and a dead node keeps whatever it pointed to when it was unlinked, which in a tree
+// that is rebuilt as it runs is older dead nodes, so what one stale word keeps grows from one collection to the next
+// (Octane's Splay climbed from 250 MB to over 500 in some runs, depending on how the marking threads' frames happened
+// to lie). Nothing the mutator holds is below the point where it called in, so the scan starts there, with the
+// registers as they were at that point; and once the collection is over, the stack it used is cleared, so its leftovers
+// do not turn up later in the uninitialized slots of the mutator's own frames.
+struct GcEntry {
+    const char* sp = nullptr;
+    const char* deepest = nullptr;   // lowest scanner sp seen while inside
+    uint32_t depth = 0;
+#ifdef _WIN32
+    CONTEXT regs;
+#elif defined(__APPLE__) && defined(__aarch64__)
+    uint64_t regs[12];
+#else
+    ucontext_t regs;
+#endif
+};
+thread_local GcEntry g_gc_entry;
+
+[[gnu::noinline]] void capture_entry_registers(GcEntry& e) {
+#ifdef _WIN32
+    RtlCaptureContext(&e.regs);
+#elif defined(__APPLE__) && defined(__aarch64__)
+    __asm__ volatile(
+        "stp x19, x20, [%0, #0]\n"
+        "stp x21, x22, [%0, #16]\n"
+        "stp x23, x24, [%0, #32]\n"
+        "stp x25, x26, [%0, #48]\n"
+        "stp x27, x28, [%0, #64]\n"
+        "stp x29, x30, [%0, #80]\n"
+        : : "r"(e.regs) : "memory");
+#else
+    getcontext(&e.regs);
+#endif
+}
+
+// Zeroes the stack below the caller's frame, `bytes` deep: what the collection just used.
+void main_thread_stack_bounds(const char** lo, const char** hi);
+[[gnu::noinline]] void clear_stack_below(size_t bytes) {
+    // Bounded: a collection's own frames are a few kilobytes; this is only where they were.
+    char* p = static_cast<char*>(__builtin_alloca(bytes));
+    std::memset(p, 0, bytes);
+    __asm__ volatile("" : : "r"(p) : "memory");
+}
+
+// How much of the stack below the entry a collection is taken to have used.
+constexpr size_t kGcStackClear = 16 * 1024;
+
+class GcEntryScope {
+public:
+    [[gnu::always_inline]] GcEntryScope() {
+        if (g_gc_entry.depth++ != 0) return;
+        if (Collector::quiesce_hook_) Collector::quiesce_hook_();
+        // A collection reads the blocks' bitmaps: the cells the allocation buffers handed out are written there first.
+        Heap::close_all_labs();
+        g_gc_entry.sp = reinterpret_cast<const char*>(this);
+        g_gc_entry.deepest = g_gc_entry.sp;
+        capture_entry_registers(g_gc_entry);
+    }
+    [[gnu::always_inline]] ~GcEntryScope() {
+        if (--g_gc_entry.depth != 0) return;
+        // (A buffer opened by what the collection itself allocated is not left over a block it has just rearranged.)
+        Heap::close_all_labs();
+        const char* entry = g_gc_entry.sp;
+        const bool scanned = g_gc_entry.deepest != entry;
+        g_gc_entry.sp = g_gc_entry.deepest = nullptr;
+        // Not only down to where the scan stood: marking goes deeper than that, and what it leaves there is the most
+        // harmful kind of leftover -- the addresses of the very cells it was tracing, dead ones among them.
+        if (scanned) {
+            const char* lo;
+            const char* hi;
+            main_thread_stack_bounds(&lo, &hi);
+            if (entry > lo + 2 * kGcStackClear && entry < hi) clear_stack_below(kGcStackClear);
+        }
+    }
+    GcEntryScope(const GcEntryScope&) = delete;
+    GcEntryScope& operator=(const GcEntryScope&) = delete;
+};
+
 template <class V>
 __attribute__((no_sanitize("address")))
 void scan_stacks_t(V& v) {
@@ -1097,8 +1190,19 @@ void scan_stacks_t(V& v) {
     char probe;
     const char* sp = &probe;
     if (sp >= main_lo && sp < main_hi) {
-        // Running on the host stack: live region is [sp, top].
+        // Running on the host stack: live region is [sp, top] -- or, entered through a GcEntryScope on this stack,
+        // [where the mutator called in, top] and the registers it held there (see GcEntry).
+        const GcEntry& e = g_gc_entry;
+        if constexpr (std::is_same_v<V, MarkVisitor>) {
+            if (e.depth && e.sp >= sp && e.sp < main_hi) {
+                if (sp < e.deepest) g_gc_entry.deepest = sp;
+                scan_range(v, &e.regs, &e.regs + 1);
+                scan_range(v, e.sp, main_hi);
+                goto main_stack_scanned;
+            }
+        }
         scan_range(v, sp, main_hi);
+        main_stack_scanned:;
     } else {
         // Running inside a fiber: the host stack is suspended somewhere at or
         // below its deepest recorded fiber-enter point.
@@ -1319,7 +1423,7 @@ size_t run_sweep(bool minor) {
         switch (d.kind) {
             case CellKind::Object: {
                 Object* obj = static_cast<Object*>(d.cell);
-                prototype_died |= obj->used_as_prototype();
+                if (obj->used_as_prototype()) { prototype_died = true; Object::forget_const_watch(obj); }
                 // Explicit per-type dispatch instead of a virtual ~Object()
                 // call -- Object carries no vtable. Function/TypedArrayBase/
                 // CustomObjectBase keep their own small vtables, so casting
@@ -1476,7 +1580,11 @@ void visit_retired_contexts(MarkVisitor& v) {
 }
 
 void run_minor_collection() {
+    prof_phase::Scope phase_scope(prof_phase::kGC);
     ++Collector::sweep_generation_;
+    // (Survivors are marked and the remembered set emptied: what the table says of a container no longer holds.)
+    Collector::clear_barrier_seen();
+    struct SeenScope { ~SeenScope() { Collector::clear_barrier_seen(); } } seen_scope;
     static thread_local uint32_t minors = 0;
     if (++minors == 0) ++minors;
     struct SerialScope { ~SerialScope() { Collector::atomic_trace_serial_ = 0; } } serial_scope;
@@ -1876,6 +1984,7 @@ void finish_major_cycle(MarkVisitor& v) {
 
     if (Collector::major_in_progress_) Collector::majors_open_.fetch_sub(1, std::memory_order_relaxed);
     Collector::major_in_progress_ = false;
+    Collector::clear_barrier_seen();
 }
 
 // If allocation keeps outpacing an open cycle's marking progress this long,
@@ -1899,6 +2008,7 @@ constexpr auto kMaxCycleWallClockBeforeForceFinish = std::chrono::seconds(5);
 // whole conservative stack walk, the context re-trace and the executable
 // table for every one of a cycle's hundreds of slices.
 Collector::SliceResult run_major_slice(std::chrono::microseconds budget) {
+    prof_phase::Scope phase_scope(prof_phase::kGC);
     static const bool prof = env_flag("QUANTA_GC_PROFILE");
 
     MarkVisitor& v = mark_visitor();
@@ -1915,6 +2025,7 @@ Collector::SliceResult run_major_slice(std::chrono::microseconds budget) {
         if (++g_major_epoch == 0) ++g_major_epoch;
         Collector::major_in_progress_ = true;
         Collector::majors_open_.fetch_add(1, std::memory_order_relaxed);
+        Collector::clear_barrier_seen();
         g_major_cycle_start = std::chrono::steady_clock::now();
         g_major_slice_count = 0;
         cycle_opened = true;
@@ -1985,7 +2096,9 @@ bool barriers_disabled() {
 // before the resume point runs, which needs the same care as this
 // session's write-barrier/epoch designs, not a quick chunked-loop patch.
 std::chrono::microseconds default_major_slice_budget() {
-    return std::chrono::microseconds(500);
+    // QUANTA_GC_SLICE_US=n: a slice's budget in microseconds (diagnosis; -1 marks a cycle whole in one slice).
+    static const long us = [] { const char* e = std::getenv("QUANTA_GC_SLICE_US"); return e ? std::atol(e) : 500L; }();
+    return std::chrono::microseconds(us);
 }
 
 // QUANTA_GC_SLICE_STRESS=1: an artificially tiny per-slice budget (mark_step
@@ -2001,6 +2114,7 @@ std::chrono::microseconds next_slice_budget() {
 }
 
 void Collector::retire_heap(Heap* heap) {
+    GcEntryScope gc_entry;
     ++sweep_generation_;
     Heap::set_retiring(heap);
     jit_forget_heap(heap);
@@ -2009,10 +2123,12 @@ void Collector::retire_heap(Heap* heap) {
 }
 
 void Collector::collect() {
+    GcEntryScope gc_entry;
     run_major_slice(std::chrono::microseconds(-1));
 }
 
 void Collector::collect_minor() {
+    GcEntryScope gc_entry;
     if (barriers_disabled()) {
         run_major_slice(std::chrono::microseconds(-1));
     } else {
@@ -2167,6 +2283,7 @@ bool Collector::collect_if_pending() {
 }
 
 void Collector::safepoint_slow() {
+    GcEntryScope gc_entry;
     // Inside a pause nothing is freed, and a request stays asked for until it is over.
     if (no_collect_depth_ != 0) return;
     if (full_pending_) {
