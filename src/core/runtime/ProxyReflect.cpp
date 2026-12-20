@@ -697,6 +697,14 @@ bool Proxy::define_property_trap(const Value& key, const PropertyDescriptor& des
             fixup_object_realm(desc_obj.get(), ctx);
             if (desc.has_value()) desc_obj->set_property("value", desc.get_value());
             if (desc.has_writable()) desc_obj->set_property("writable", Value(desc.is_writable()));
+            if (desc.has_getter()) {
+                Object* getter = desc.get_getter();
+                desc_obj->set_property("get", getter ? Value(getter) : Value());
+            }
+            if (desc.has_setter()) {
+                Object* setter = desc.get_setter();
+                desc_obj->set_property("set", setter ? Value(setter) : Value());
+            }
             if (desc.has_enumerable()) desc_obj->set_property("enumerable", Value(desc.is_enumerable()));
             if (desc.has_configurable()) desc_obj->set_property("configurable", Value(desc.is_configurable()));
             std::vector<Value> args = {Value(target_), key, Value(desc_obj.release())};
