@@ -453,6 +453,9 @@ struct Config {
     bool slot_alias = true;           // QUANTA_OPT_SLOT_ALIAS=0: a store to a named slot forgets every read of memory, not only the reads of its own index (and the butterfly loads)
     bool store_forward = true;        // QUANTA_OPT_STORE_FORWARD=0: a read of a slot just stored is made again instead of being the value stored
     bool thread_bools = true;         // QUANTA_OPT_THREAD_BOOLS=0: `if (a || b)` makes the boolean and branches on it, instead of each way going straight to its side
+    bool forward_jumps = true;        // QUANTA_OPT_FORWARD_JUMPS=0: a jump to a block that only jumps on goes there first
+    bool poly_branch = true;          // QUANTA_OPT_POLY_BRANCH=0: a method read by receiver shape makes its word, and the callee test after it compares it
+    bool thread_same_cond = true;     // QUANTA_OPT_THREAD_SAME=0: a second test of a condition that each way in already decided is made again
     bool implicit_obj = true;         // QUANTA_OPT_IMPLICIT_OBJ=0: an object check before a shape check compares the tag itself, instead of leaving it to the shape check's load (Linux x86-64)
     bool const_instanceof = true;     // QUANTA_OPT_CONST_INSTANCEOF=0: `x instanceof F` of a known F saves the live registers and marshals its operands like any other
     bool desc_by_proto = true;        // QUANTA_OPT_DESC_BY_PROTO=0: a shape check tests the descriptor flag itself even when a prototype check of the same object follows
@@ -633,6 +636,9 @@ inline void config_init() {
         if (const char* e = std::getenv("QUANTA_OPT_CONST_INSTANCEOF")) c.const_instanceof = e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_IMPLICIT_OBJ")) c.implicit_obj = e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_THREAD_BOOLS")) c.thread_bools = e[0] != '0';
+        if (const char* e = std::getenv("QUANTA_OPT_THREAD_SAME")) c.thread_same_cond = e[0] != '0';
+        if (const char* e = std::getenv("QUANTA_OPT_POLY_BRANCH")) c.poly_branch = e[0] != '0';
+        if (const char* e = std::getenv("QUANTA_OPT_FORWARD_JUMPS")) c.forward_jumps = e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_STORE_FORWARD")) c.store_forward = e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_CONST_PROPS")) c.const_props = e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_CSE_MERGE")) c.cse_merge = e[0] != '0';
@@ -1091,6 +1097,8 @@ private:
     void lower();
     void eliminate_dead();
     void thread_bool_phis();
+    void thread_same_conds();
+    uint32_t thread_same_hits_ = 0;
     void split_branch_conds();
     void resolve_env_chains();
     void fold();
@@ -4764,6 +4772,7 @@ inline void Builder::finalize() {
     hoist_invariants();
     compute_ranges();
     eliminate_dead();
+    if (config().thread_same_cond) thread_same_conds();
     if (config().thread_bools) thread_bool_phis();
     if (config().split_conds) split_branch_conds();
     // A region that spends its time in steps is slower than the interpreter (every step writes the whole
@@ -5944,6 +5953,117 @@ inline void Builder::split_branch_conds() {
         g_.n[cl].rhi = cn.rhi;
         B.term.cond = cl;
         if (--uses[c] == 0) g_.n[c].dead = true;
+    }
+}
+
+// Two inlined accessors that test one field each (`input()` and `output()`: `this.direction == FORWARD ? this.v1 : this.v2`, then the other way round):
+// the first test's two ways meet in a block that holds only their phis and tests the same condition again, which each way in has already decided. Each way
+// goes straight to the side its value picks; the phis move to where the two sides meet again, and the block and its test are gone.
+inline void Builder::thread_same_conds() {
+    bool changed = false;
+    // The value of `c` on the way from P into J, when P is one side of a test of `c` (or that test's block itself, the other side being elsewhere): -1 unknown.
+    auto decided = [&](int32_t P, int32_t J, int32_t c) -> int {
+        const Block& BP = g_.b[P];
+        if (BP.term.kind == T::Branch && resolve(BP.term.cond) == c && BP.term.t != BP.term.f) return BP.term.t == J ? 1 : 0;
+        if (BP.preds.size() != 1 || BP.term.kind != T::Jump || BP.poly_kind || BP.synthetic || BP.loop_header) return -1;
+        const int32_t H = BP.preds[0];
+        const Block& BH = g_.b[H];
+        if (H == P || BH.term.kind != T::Branch || resolve(BH.term.cond) != c || BH.term.t == BH.term.f) return -1;
+        return BH.term.t == P ? 1 : 0;
+    };
+    // (A test in a block of its own that only a jump reaches -- the block of the phis, then the inlined accessor's own test -- is that jump's block's.)
+    for (bool again = true; again;) {
+    again = false;
+    for (int32_t K2 : g_.rpo) {
+        Block& BK = g_.b[K2];
+        if (BK.term.kind != T::Branch || BK.preds.size() != 1 || BK.loop_header || BK.poly_kind || BK.synthetic) continue;
+        bool empty = true;
+        for (int32_t id : BK.nodes) if (!g_.n[id].dead) { empty = false; break; }
+        if (!empty) continue;
+        const int32_t X = BK.preds[0];
+        Block& BX = g_.b[X];
+        if (X == K2 || BX.term.kind != T::Jump || BX.term.t != K2 || BX.succs.size() != 1 || BX.poly_kind || BX.synthetic) continue;
+        if (BK.term.t == K2 || BK.term.f == K2) continue;
+        BX.term = BK.term;
+        BX.succs = BK.succs;
+        for (int32_t S : BK.succs) for (int32_t& q : g_.b[S].preds) if (q == K2) q = X;
+        BK.preds.clear();
+        BK.succs.clear();
+        BK.nodes.clear();
+        BK.term.kind = T::None;
+        changed = true;
+        again = true;
+    }
+    }
+    for (int32_t J : g_.rpo) {
+        Block& BJ = g_.b[J];
+        if (BJ.term.kind != T::Branch || BJ.loop_header || BJ.poly_kind || BJ.synthetic || BJ.preds.size() != 2 || BJ.term.cond < 0) continue;
+        bool phis_only = true;
+        for (int32_t id : BJ.nodes) if (!g_.n[id].dead && g_.n[id].op != K::Phi) { phis_only = false; break; }
+        if (!phis_only) continue;
+        const int32_t c = resolve(BJ.term.cond);
+        const int32_t T2 = BJ.term.t, F2 = BJ.term.f;
+        if (T2 == F2 || T2 == J || F2 == J) continue;
+        const Block& BT = g_.b[T2];
+        const Block& BF = g_.b[F2];
+        if (BT.preds.size() != 1 || BF.preds.size() != 1 || BT.term.kind != T::Jump || BF.term.kind != T::Jump || BT.term.t != BF.term.t) continue;
+        if (BT.poly_kind || BF.poly_kind || BT.synthetic || BF.synthetic || BT.loop_header || BF.loop_header) continue;
+        const int32_t M2 = BT.term.t;
+        Block& BM = g_.b[M2];
+        if (M2 == J || M2 == T2 || M2 == F2 || BM.loop_header || BM.poly_kind || BM.synthetic || BM.preds.size() != 2) continue;
+        const int32_t P0 = BJ.preds[0], P1 = BJ.preds[1];
+        if (P0 == P1) continue;
+        const int v0 = decided(P0, J, c), v1 = decided(P1, J, c);
+        if (v0 < 0 || v1 < 0 || v0 == v1) continue;
+        // (Nothing on the two sides reads the phis: what does is past where they meet again.)
+        std::unordered_set<int32_t> mine;
+        for (int32_t id : BJ.nodes) if (!g_.n[id].dead) mine.insert(id);
+        bool reads = false;
+        for (int32_t X : {T2, F2})
+            for (int32_t id : g_.b[X].nodes) {
+                const Node& nd = g_.n[id];
+                if (nd.dead) continue;
+                for (int32_t o : {nd.a, nd.b, nd.c}) if (o >= 0 && mine.count(resolve(o))) reads = true;
+                for (int32_t o : nd.ins) if (o >= 0 && mine.count(resolve(o))) reads = true;
+                if (nd.state >= 0) for (const auto& [v, d] : g_.states[nd.state].defs) if (mine.count(resolve(d))) reads = true;
+            }
+        if (reads) continue;
+        const int32_t Ptrue = v0 ? P0 : P1, Pfalse = v0 ? P1 : P0;
+        const size_t it = v0 ? 0 : 1, iff = v0 ? 1 : 0;
+        // The phis, where the sides meet again (in the order of that block's ways in).
+        std::vector<int32_t> moved;
+        for (int32_t id : BJ.nodes) {
+            if (g_.n[id].dead) continue;
+            const Node old = g_.n[id];
+            const int32_t ph = add_node(M2, K::Phi, old.rep);
+            Node& pn = g_.n[ph];
+            pn.aux = 0xFFFFFFFFu;
+            pn.ins.assign(BM.preds.size(), -1);
+            for (size_t k = 0; k < BM.preds.size(); k++) pn.ins[k] = BM.preds[k] == T2 ? old.ins[it] : old.ins[iff];
+            g_.repl[id] = ph;
+            g_.n[id].dead = true;
+            moved.push_back(ph);
+        }
+        BM.nodes.insert(BM.nodes.begin(), moved.begin(), moved.end());
+        auto retarget = [&](int32_t P, int32_t to) {
+            Block& BP = g_.b[P];
+            if (BP.term.t == J) BP.term.t = to;
+            if (BP.term.kind == T::Branch && BP.term.f == J) BP.term.f = to;
+            for (int32_t& sx : BP.succs) if (sx == J) sx = to;
+            g_.b[to].preds.assign(1, P);
+        };
+        retarget(Ptrue, T2);
+        retarget(Pfalse, F2);
+        BJ.preds.clear();
+        BJ.succs.clear();
+        BJ.nodes.clear();
+        BJ.term.kind = T::None;
+        changed = true;
+        thread_same_hits_++;
+    }
+    if (changed) {
+        std::erase_if(g_.rpo, [&](int32_t b) { return g_.b[b].term.kind == T::None && g_.b[b].preds.empty() && g_.b[b].nodes.empty(); });
+        apply_replacements();
     }
 }
 
@@ -8340,6 +8460,7 @@ private:
     uint32_t used_gpr_ = 0, used_xmm_ = 0;     // masks of registers the allocator handed out
     std::deque<Label> labels_;
     std::vector<Label*> blk_label_;
+    int32_t cur_blk_ = -1;                // the block being emitted
     std::vector<Label*> state_label_;
     Label epilogue_, step_exit_;
     std::vector<std::function<void()>> cold_;
@@ -11996,6 +12117,31 @@ inline void Emitter::emit_node(int32_t id) {
         const Graph::ProtoPoly& p = g_.proto_polys[n.aux];
         Label& dl = deopt_label(n.state);
         Label& done = new_label();
+        // The block's branch is the callee test of this read (IsFn, fused, right after it): each case's method is a known word, so each case goes to the side
+        // the test would pick, with no compare after the read.
+        Label* side[2] = {nullptr, nullptr};      // (false, true)
+        std::vector<uint64_t> pass_bits;
+        if (config().poly_branch && loc_[id].kind == kGpr && static_cast<Reg>(loc_[id].reg) == d &&
+            !(id < static_cast<int32_t>(split_slot_.size()) && split_slot_[id] >= 0)) {      // (nothing to write after the value is made)
+            const int32_t blk = cur_blk_;
+            const int32_t c = blk >= 0 ? fused_cmp_[blk] : -1;
+            if (c >= 0 && g_.n[c].op == K::IsFn && g_.n[c].a == id && isfn_consts(g_.n[c], pass_bits)) {
+                int32_t before = -1, last = -1;
+                for (int32_t x : g_.b[blk].nodes) if (!g_.n[x].dead) { before = last; last = x; }
+                if (last == c && before == id && fused_not_[blk] < 0) {
+                    side[1] = blk_label_[g_.b[blk].term.t];
+                    side[0] = blk_label_[g_.b[blk].term.f];
+                }
+            }
+        }
+        auto case_end = [&](uint8_t k) {
+            if (side[0] && (p.kind[k] == 1 || p.kind[k] == 3 || p.kind[k] == 2)) {
+                const bool pass = p.kind[k] != 2 && std::find(pass_bits.begin(), pass_bits.end(), p.value[k]) != pass_bits.end();
+                a_.jmp(*side[pass ? 1 : 0]);
+            } else {
+                a_.jmp(done);
+            }
+        };
         if (fault_obj_ >= 0) { fault_sites_.push_back({static_cast<uint32_t>(a_.size()), fault_label_}); fault_obj_ = -1; }
         if (p.same_shape) {
             // (The CheckShape before it has vouched for the shape and the descriptors: the prototype alone decides.)
@@ -12016,7 +12162,7 @@ inline void Emitter::emit_node(int32_t id) {
                 } else {
                     a_.mov_imm64(d, std::bit_cast<uint64_t>(Value()));
                 }
-                a_.jmp(done);
+                case_end(k);
                 a_.bind(miss);
             }
             a_.jmp(dl);
@@ -12055,7 +12201,7 @@ inline void Emitter::emit_node(int32_t id) {
             } else {
                 a_.mov_imm64(d, std::bit_cast<uint64_t>(Value()));
             }
-            a_.jmp(done);
+            case_end(k);
             a_.bind(miss);
         }
         a_.jmp(dl);
@@ -13786,6 +13932,7 @@ inline bool Emitter::emit(std::vector<uint8_t>& out, std::vector<std::pair<uint3
     compute_proto_by_shape();      // (after compute_fault_pairs: a shape guard whose flag test the prototype check makes is left alone)
     for (size_t i = 0; i < order_.size() && !why_; i++) {
         const int32_t blk = order_[i];
+        cur_blk_ = blk;
         a_.bind(*blk_label_[blk]);
         if (g_.b[blk].synthetic && g_.b[blk].osr_pc >= 0)
             entries.push_back({static_cast<uint32_t>(g_.b[blk].osr_pc), static_cast<uint32_t>(a_.size())});
@@ -13879,6 +14026,7 @@ inline bool Emitter::emit(std::vector<uint8_t>& out, std::vector<std::pair<uint3
     if (abi::kPreservesRdiRsi) { a_.pop(RSI); a_.pop(RDI); }
     a_.pop(R15); a_.pop(R14); a_.pop(R13); a_.pop(R12); a_.pop(RBX); a_.pop(RBP);
     a_.ret();
+    if (config().forward_jumps) a_.forward_jumps();
 #endif
     out = std::move(a_.buf);
     return true;
