@@ -4618,6 +4618,15 @@ struct ThunkCompileConfig {
     ~ThunkCompileConfig() { opt::config().inl = inl; opt::config().sta_lookup = sta; opt::config().max_helper_calls = calls; }
 };
 
+// The callee a thunk's unit is being built for (build_fn) is kept alive by the thunk itself, not only by the compile job: a job the compile thread asks to have
+// built again without an inline (kRetry), or one a refused rebuild starts again, is let go before its successor's roots exist, and the builder in between may collect.
+inline void native_thunk_hold(NativeThunk& t, Function* fn) {
+    if (!fn) return;
+    const uint64_t bits = std::bit_cast<uint64_t>(Value(fn));
+    for (const Value& h : t.held) if (std::bit_cast<uint64_t>(h) == bits) return;
+    t.held.push_back(Value(fn));
+}
+
 // A unit made for a thunk becomes its current one.
 inline void native_thunk_take(NativeThunk& t, Function* fn, JitCode* jc, JitCode::OptUnit& made, bool rebuild) {
     t.held.push_back(Value(fn));
@@ -4693,7 +4702,7 @@ inline NativeThunk* native_thunk_make(Frame& caller, Function* fn, const Value& 
     {
         ThunkCompileConfig cfg;
         if (opt::concurrent_compiles()) {
-            if (opt::compile_submit(*ch, 0, &peek, &ninfo)) { t->building = true; t->build_rebuild = false; t->build_fn = fn; }
+            if (opt::compile_submit(*ch, 0, &peek, &ninfo)) { t->building = true; t->build_rebuild = false; t->build_fn = fn; native_thunk_hold(*t, fn); }
         } else {
             compiled = opt::compile(*ch, 0, &peek, made, &ninfo);
         }
@@ -4754,6 +4763,7 @@ inline bool native_thunk_rebuild(Frame& caller, NativeThunk& t, Function* fn, co
         t.building = true;
         t.build_rebuild = true;
         t.build_fn = fn;
+        native_thunk_hold(t, fn);
         return true;
     }
     bool compiled = opt::compile(ch, 0, &peek, made, &ninfo);
@@ -4814,7 +4824,7 @@ inline void native_thunk_poll(Frame& caller, NativeThunk& t, const Value& this_v
         if (r == 2 && !av.generic_in.empty()) {
             av.no_generic.insert(av.generic_in.begin(), av.generic_in.end());
             av.generic_in.clear();
-            if (opt::compile_submit(ch, 0, &peek, &ninfo)) { t.building = true; t.build_fn = fn; return; }
+            if (opt::compile_submit(ch, 0, &peek, &ninfo)) { t.building = true; t.build_fn = fn; native_thunk_hold(t, fn); return; }
         }
     }
     if (opt::config().log) std::fprintf(stderr, "[native] thunk for \"%s\" %s: refused\n", fn ? fn->get_name().c_str() : "?", rebuild ? "rebuilt" : "made");
