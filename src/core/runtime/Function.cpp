@@ -1161,6 +1161,9 @@ bool Function::call_pure_native(Context& ctx, std::span<const Value> args, const
             function_context.set_super_called(false);
         }
     }
+    // What the context says on entry: an arrow made after its constructor's super() starts out with that flag set, and
+    // must not hand it on to whoever calls it later (a constructor of another class still before its own super()).
+    const bool super_called_on_entry = function_context.was_super_called();
 
     // Register-mode VM frames take `this` as a run() parameter (Op::LdaThis),
     // so the per-call binding insert -- and the hash-map growth it forces in
@@ -1370,7 +1373,7 @@ bool Function::call_pure_native(Context& ctx, std::span<const Value> args, const
             // Propagate super_called flag to parent context (mirrors the
             // tree-walker path below) -- Function::construct() checks this
             // on its own ctx after call() returns.
-            if (function_context.was_super_called()) {
+            if (function_context.was_super_called() && !super_called_on_entry) {
                 ctx.set_super_called(true);
                 if (function_context.last_super_override()) {
                     ctx.set_last_super_override(function_context.last_super_override());

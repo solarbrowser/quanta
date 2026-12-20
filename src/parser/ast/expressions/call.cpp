@@ -276,7 +276,7 @@ Value perform_super_call(Context& ctx, std::span<const Value> arg_values,
             // super() throws here, AFTER the parent ran -- `this` keeps
             // its first value and field initializers don't re-run.
             if (super_already_called) {
-                ctx.throw_reference_error("Super constructor called twice");
+                ctx.throw_reference_error("Super constructor may only be called once");
                 return Value();
             }
 
