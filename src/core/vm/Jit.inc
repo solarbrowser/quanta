@@ -1191,9 +1191,9 @@ QUANTA_JIT_ABI int32_t call_op(Frame* f, uint32_t pc, uint32_t kind) noexcept {
         } else if (callee.is_function()) {
             Function* fn = callee.as_function();
             // A pure native (Math.floor, charCodeAt) needs none of the layers between here
-            // and the native itself. Not across realms: the one Engine::multi_engine() test
-            // is cheaper than asking the function which realm it belongs to.
-            if (fn->is_pure_native() && !Engine::multi_engine() && !ctx.has_pending_construct_call() &&
+            // and the native itself. Not across realms: a native of another realm is called in
+            // its own (call_native_in_realm), which only the general path does.
+            if (fn->is_pure_native() && (!Engine::multi_engine() || !fn->runs_in_foreign_realm()) && !ctx.has_pending_construct_call() &&
                 fn->call_pure_native(ctx, call_args, receiver, acc)) {
                 f->acc = acc;
                 return after_call(f, jc, pc, next);
@@ -4265,7 +4265,7 @@ static const void* build_compiled_call() {
     a.mov_load(RAX, mem(RAX, 0));
     a.cmp_load(RAX, D(offsetof(DC, realm)));
     a.jcc(CC_NE, miss);
-    a.mov_imm64(RAX, reinterpret_cast<uint64_t>(&Engine::live_engines_));
+    a.mov_imm64(RAX, reinterpret_cast<uint64_t>(&Engine::live_heaps_));
     a.cmp_mem_imm(mem(RAX, 0), 1);
     a.jcc(CC_A, miss);
     // A sloppy callee that reads `this` takes objects only (the helper boxes and substitutes).

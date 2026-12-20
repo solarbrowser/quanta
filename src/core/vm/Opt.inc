@@ -332,7 +332,7 @@ struct Graph {
     // made, so that the back half can run on the compile thread (see CompileJob).
     struct ThreadView {
         const void* realm = nullptr;            // &g_current_realm
-        const void* live_engines = nullptr;     // &Engine::live_engines_
+        const void* live_engines = nullptr;     // &Engine::live_heaps_ (the heaps on the thread)
         const void* desc_epoch = nullptr;       // JitObjectLayout::descriptor_epoch_addr()
         const void* proto_epoch = nullptr;      // JitObjectLayout::proto_epoch_addr()
         const void* const_epoch = nullptr;      // Object::const_epoch_addr()
@@ -498,6 +498,9 @@ struct Config {
     bool inline_apply = true;          // QUANTA_OPT_INLINE_APPLY=0: `f.apply(this, arguments)` in an inlined callee is not inlined
     bool strict_any = true;            // QUANTA_OPT_STRICT_ANY=0: `===` assumes numbers unless one side is undefined, null or a boolean
     bool inline_charcode = true;       // QUANTA_OPT_CHARCODE=0: s.charCodeAt(i) always calls the helper
+    bool inline_truthy_str = true;     // QUANTA_OPT_TRUTHY_STR=0: a string's truth is the helper's
+    bool native_specials = true;       // QUANTA_OPT_NATIVE_SPECIALS=0: fromCharCode, String indexOf and isNaN always call the native
+    bool unwrap_bound_call = true;     // QUANTA_OPT_UNWRAP_BOUND_CALL=0: a bound Function.prototype.call is called as the native
     bool inline_pushpop = true;        // QUANTA_OPT_PUSHPOP=0: a.push(x) and a.pop() always call the helper
     bool inline_array_const = true;    // QUANTA_OPT_ARRAY_CONST=0: an array literal of constants always calls helper_new_array_const
     bool isfn_consts = true;           // QUANTA_OPT_ISFN_CONSTS=0: the callee test of a method read by receiver shape always looks at the function
@@ -698,6 +701,9 @@ inline void config_init() {
         if (const char* e = std::getenv("QUANTA_OPT_THUNK_ENV")) c.thunk_env = e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_THUNK_INSNS")) c.thunk_insns = static_cast<uint32_t>(std::atoi(e));
         if (const char* e = std::getenv("QUANTA_OPT_CHARCODE")) c.inline_charcode = std::atoi(e) != 0;
+        if (const char* e = std::getenv("QUANTA_OPT_TRUTHY_STR")) c.inline_truthy_str = std::atoi(e) != 0;
+        if (const char* e = std::getenv("QUANTA_OPT_NATIVE_SPECIALS")) c.native_specials = std::atoi(e) != 0;
+        if (const char* e = std::getenv("QUANTA_OPT_UNWRAP_BOUND_CALL")) c.unwrap_bound_call = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_PUSHPOP")) c.inline_pushpop = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_ARRAY_CONST")) c.inline_array_const = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_ISFN_CONSTS")) c.isfn_consts = std::atoi(e) != 0;
@@ -3234,7 +3240,7 @@ constexpr struct { const char* name; uint8_t recv; bool any_arg; uint8_t max_arg
     {"endsWith", 1, false, 2}, {"includes", 1, false, 2}, {"fromCharCode", 8, false, 2}, {"isArray", 8, true, 1},
     {"hasOwnProperty", 4, false, 1}, {"push", 2, true, 1}, {"pop", 2, false, 0}, {"sin", 8, false, 1}, {"cos", 8, false, 1},
     {"tan", 8, false, 1}, {"atan", 8, false, 1}, {"atan2", 8, false, 2}, {"exp", 8, false, 1}, {"log", 8, false, 1},
-    {"hasOwn", 8, true, 2}};
+    {"hasOwn", 8, true, 2}, {"isNaN", 8, false, 1}};
 
 // What a call of a whitelisted native (K::CallNative) can do besides answer, for the passes that ask what a node breaks: 0 nothing (s.charCodeAt(i) and
 // Array.isArray(x), which read and allocate at most: the helper's other cases run the native on a string receiver and primitive arguments, or on a proxy,
@@ -3522,6 +3528,22 @@ inline bool Builder::native_call(const Insn& in) {
             const Value ia = ac.is_function() ? ac.as_function()->get_property("isArray") : Value();
             if (ia.is_function() && ia.as_function() == fn) d->special = 5;
         }
+        // String.fromCharCode(c) for one code below 128 (special 7), str.indexOf(s[, from]) on single-byte strings (special 8) and isNaN(x) or
+        // Number.isNaN(x) of a number (special 9, where the two agree) are answered in place; anything else is the native's call.
+        if (name == "fromCharCode" && argc == 1) {
+            Object* global = g_.frame->ctx->get_global_object();
+            const Value sc = global ? global->get_property("String") : Value();
+            const Value fc = sc.is_function() ? sc.as_function()->get_property("fromCharCode") : Value();
+            if (fc.is_function() && fc.as_function() == fn) d->special = 7;
+        }
+        if (name == "indexOf" && argc >= 1) {
+            Object* global = g_.frame->ctx->get_global_object();
+            const Value sc = global ? global->get_property("String") : Value();
+            const Value sp = sc.is_function() ? sc.as_function()->get_property("prototype") : Value();
+            const Value io = sp.is_object() ? sp.as_object()->get_property("indexOf") : Value();
+            if (io.is_function() && io.as_function() == fn) d->special = 8;
+        }
+        if (name == "isNaN" && argc == 1) d->special = 9;
         if (name == "slice" && argc >= 1) {
             // String.prototype.slice is cut in place for a single-byte string and number bounds (special 4); the array one stays a call.
             Object* global = g_.frame->ctx->get_global_object();
@@ -6838,6 +6860,30 @@ inline QUANTA_JIT_ABI uint64_t helper_call_native(VM::Frame* f, const JitCode::O
             }
         }
     }
+    if (d->special == 7 && args[0].is_number() && config().native_specials) {
+        const double c = args[0].as_number();
+        if (c >= 0 && c < 128 && c == static_cast<double>(static_cast<int>(c)))
+            if (String* one = String::single_char(static_cast<unsigned char>(static_cast<int>(c)))) return std::bit_cast<uint64_t>(Value(one));
+    }
+    if (d->special == 8 && th.is_string() && args[0].is_string() && (d->argc == 1 || args[1].is_number() || args[1].is_undefined()) &&
+        config().native_specials) {
+        // The same answer String.prototype.indexOf gives when both strings are single-byte: a byte offset is then a code-unit offset.
+        String* self = th.as_string();
+        String* needle = args[0].as_string();
+        if (self->is_ascii() && needle->is_ascii()) {
+            const std::string& hay = self->str();
+            const double len = static_cast<double>(hay.size());
+            double from = 0;
+            if (d->argc == 2 && args[1].is_number()) {
+                const double p = args[1].as_number();
+                from = std::isnan(p) ? 0 : std::trunc(p);
+                from = from < 0 ? 0 : from > len ? len : from;
+            }
+            const size_t at = hay.find(needle->str(), static_cast<size_t>(from));
+            return std::bit_cast<uint64_t>(Value(at == std::string::npos ? -1.0 : static_cast<double>(at)));
+        }
+    }
+    if (d->special == 9 && args[0].is_number() && config().native_specials) return std::bit_cast<uint64_t>(Value(std::isnan(args[0].as_number())));
     if (d->special == 3 && args[0].is_object() && args[1].is_string()) {
         // Object.hasOwn(o, "key") for an object that is not a proxy: [[GetOwnProperty]] with the key as it stands (a string is its own property key).
         Object* o = args[0].as_object();
@@ -7116,7 +7162,7 @@ inline QUANTA_JIT_ABI uint64_t helper_call_fn(VM::Frame* f, uint64_t fn_bits, ui
     Value r;
     if (__builtin_expect(meta & 0x10, 0)) {
         // `new Array()` and `new Array(length)` of the one realm there is: the array the Array constructor makes, without the construct's own object and the lookups behind it.
-        if (fn->intrinsic() == 3 && !Engine::multi_engine() && (argc == 0 || (argc == 1 && args[0].is_number()))) {
+        if (fn->intrinsic() == 3 && (!Engine::multi_engine() || !fn->runs_in_foreign_realm()) && (argc == 0 || (argc == 1 && args[0].is_number()))) {
             const double n = argc ? args[0].as_number() : 0.0;
             if (n >= 0 && n < 4294967296.0 && n == std::floor(n)) {
                 std::unique_ptr<Object> arr = ObjectFactory::create_array();
@@ -7176,6 +7222,17 @@ inline QUANTA_JIT_ABI uint64_t helper_call_fn(VM::Frame* f, uint64_t fn_bits, ui
         n_args = more + argc;
         receiver = b->this_value;
         fn = b->target;
+    }
+    // `Function.prototype.call.bind(g)(t, ...)` (an obfuscator's way to call a method): the bound target is a realm's own Function.prototype.call, which does
+    // nothing but call its receiver with the first argument as the receiver, so g is called so, directly (several such layers at once).
+    while (fn->is_native() && receiver.is_function() && receiver.as_function()->get_type() == Object::ObjectType::Function && !(meta & 0x20) &&
+           config().unwrap_bound_call) {
+        const Context* home = fn->get_closure_context();
+        const Realm* realm = home ? home->realm() : nullptr;
+        if (!realm || realm->pristine_call != fn) break;
+        fn = receiver.as_function();
+        receiver = n_args ? args[0] : Value();
+        if (n_args) { args++; n_args--; }
     }
     try {
         const bool direct_ok = g_config_storage.direct && (fn->fast_callable() || (g_config_storage.env_direct && fn->fast_env_callable() && env_direct_allowed(fn))) && unit_call_direct(*f, fn, receiver, args, n_args, r);
@@ -7320,7 +7377,7 @@ inline QUANTA_JIT_ABI uint64_t helper_str_equal(uint64_t l, uint64_t r, uint64_t
     const String* a = std::bit_cast<Value>(l).as_string();
     const String* b = std::bit_cast<Value>(r).as_string();
     // (Two atoms are the same text only as the same cell: string literals are atoms.)
-    const bool eq = a == b || (!(a->interned() && b->interned() && !Engine::multi_engine()) && a->str() == b->str());
+    const bool eq = a == b || (!(a->interned() && b->interned() && !Engine::multi_heap()) && a->str() == b->str());
     return std::bit_cast<uint64_t>(Value(eq == (want != 0)));
 }
 // Two strings joined, asked straight from the unit: 0 when the result would be too long (the generic path throws the RangeError).
@@ -7874,7 +7931,8 @@ inline QUANTA_JIT_ABI uint64_t helper_new_call_env(uint64_t fn_bits, VM::Frame* 
 inline QUANTA_JIT_ABI uint64_t helper_new_closure(VM::Frame* f, uint64_t env_bits, uint64_t this_bits, const ClosureTemplate* tpl) noexcept {
     Context& ctx = *f->ctx;
     Environment* env = reinterpret_cast<Environment*>(env_bits);
-    if (Function* fn = Function::make_plain_closure(ctx, *tpl, env, true)) return std::bit_cast<uint64_t>(Value(fn));
+    const Value inlined_this = std::bit_cast<Value>(this_bits);
+    if (Function* fn = Function::make_plain_closure(ctx, *tpl, env, true, &inlined_this)) return std::bit_cast<uint64_t>(Value(fn));
     Environment* saved_lex = ctx.get_lexical_environment();
     Environment* saved_var = ctx.get_variable_environment();
     const Value saved_this = ctx.get_this_value();
@@ -12169,6 +12227,20 @@ inline void Emitter::emit_node(int32_t id) {
         a_.cmp32_imm(RCX, 0x7FF1); a_.jcc(CC_E, is_false);
         a_.cmp32_imm(RCX, 0x7FF7); a_.jcc(CC_E, is_true);
         a_.cmp32_imm(RCX, 0x7FF9); a_.jcc(CC_E, is_true);
+        // A flat string: true when it has bytes (String::empty), read here; a rope is the helper's.
+        static const String::JitLayout* const tlay = [] { static String::JitLayout l; return String::jit_layout(l) ? &l : nullptr; }();
+        if (tlay && config().inline_truthy_str) {
+            a_.cmp32_imm(RCX, kTopString);
+            a_.jcc(CC_NE, generic);
+            a_.mov(RCX, s);
+            a_.shl_imm(RCX, 16);
+            a_.shr_imm(RCX, 16);
+            a_.test8_mem_imm(mem(RCX, static_cast<int32_t>(tlay->cons_off)), tlay->cons_mask);
+            a_.jcc(CC_NE, generic);
+            a_.cmp_mem_imm(mem(RCX, static_cast<int32_t>(tlay->data_size_off)), 0);
+            a_.jcc(CC_E, is_false);
+            a_.jmp(is_true);
+        }
         a_.jmp(generic);
         a_.bind(finite);
         a_.mov(RCX, s);
@@ -14028,7 +14100,7 @@ struct CompileJob {
 
 inline void Graph::capture_thread() {
     tv.realm = &g_current_realm;
-    tv.live_engines = &Engine::live_engines_;
+    tv.live_engines = &Engine::live_heaps_;     // (each site that reads it checks the realm too: only another heap is a reason to leave)
     tv.desc_epoch = JitObjectLayout::descriptor_epoch_addr();
     tv.proto_epoch = JitObjectLayout::proto_epoch_addr();
     tv.const_epoch = Object::const_epoch_addr();

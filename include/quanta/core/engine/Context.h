@@ -804,6 +804,12 @@ public:
         std::unique_ptr<OverflowHolder> overflow;
 
         BindingSlot* find(const std::string& name) {
+            // A large scope is asked by its interned key, which its index answers: every key here comes from Shape::intern, so a name the pool
+            // has never seen is bound nowhere in it. (A scan compared the text of thousands of names, one memcmp each, to find one.)
+            if (ext_capacity >= kIndexMin) {
+                const std::string* key = Shape::intern_existing(name);
+                return key ? find_interned(key) : nullptr;
+            }
             for (auto& e : inline_entries) {
                 if (e.key && *e.key == name) return &e.slot;
             }

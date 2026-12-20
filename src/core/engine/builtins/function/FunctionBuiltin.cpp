@@ -303,6 +303,10 @@ void register_function_builtins(Context& ctx) {
         [](Context& ctx, std::span<const Value> args, Value receiver) -> Value {
             Object* function_obj = receiver.as_object_or_null();
             Value this_arg = args.size() > 0 ? args[0] : Value();
+            // A function is handed the rest of the arguments where they lie (no copy into a vector of their own).
+            if (function_obj && function_obj->get_type() == Object::ObjectType::Function) {
+                return static_cast<Function*>(function_obj)->call_register_args(ctx, args.size() > 1 ? args.subspan(1) : std::span<const Value>(), this_arg);
+            }
             std::vector<Value> call_args;
             if (args.size() > 1) {
                 call_args.reserve(args.size() - 1);

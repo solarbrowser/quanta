@@ -241,7 +241,7 @@ inline int strict_equal_quick(const Value& a, const Value& b) {
     // Infinity against NaN -- all false.
     if (a.is_string() && b.is_string()) {
         // (Two atoms -- string literals among them -- are the same text only as the same cell, and these bits differ.)
-        return a.as_string()->interned() && b.as_string()->interned() && !Engine::multi_engine() ? 0 : 2;
+        return a.as_string()->interned() && b.as_string()->interned() && !Engine::multi_heap() ? 0 : 2;
     }
     if ((a.is_bigint() && b.is_bigint()) || (a.is_symbol() && b.is_symbol())) return 2;
     return 0;
@@ -334,7 +334,7 @@ inline bool add_strings_fast(const Value& l, const Value& r, Value& out) {
         if (!l.is_string() || !r.is_string()) return false;
         const String* ls = l.as_string();
         const String* rs = r.as_string();
-        const bool equal = ls == rs || (!(ls->interned() && rs->interned() && !Engine::multi_engine()) && ls->str() == rs->str());
+        const bool equal = ls == rs || (!(ls->interned() && rs->interned() && !Engine::multi_heap()) && ls->str() == rs->str());
         out = Value(equal == (op == BinOp::STRICT_EQUAL || op == BinOp::EQUAL));
         return true;
     }
@@ -11284,7 +11284,7 @@ QUANTA_HANDLER Value h_CreateObjectT(HANDLER_PARAMS);
     }
     obj->adopt_literal_shape(t.shape, t.count);
     Engine::fixup_new_object_realm(obj, ctx);
-    if (t.count <= 16 && !Engine::multi_engine() && obj->butterfly_is_inline()) {
+    if (t.count <= 16 && !Engine::multi_heap() && obj->butterfly_is_inline()) {
         const size_t bytes = sizeof(Object) + Object::inline_butterfly_bytes((t.count + 1u) & ~1u);
         if (bytes % 8 == 0) {
             t.image.assign(reinterpret_cast<const uint64_t*>(obj), reinterpret_cast<const uint64_t*>(obj) + bytes / 8);
@@ -11296,7 +11296,7 @@ QUANTA_HANDLER Value h_CreateObjectT(HANDLER_PARAMS);
     return obj;
 }
 inline Object* new_literal_object(const BytecodeChunk::IcFeedback::LiteralTemplate& t, Context* ctx) {
-    if (LIKELY(t.image_shape == t.shape && t.image_count == t.count && t.shape && !Engine::multi_engine() &&
+    if (LIKELY(t.image_shape == t.shape && t.image_count == t.count && t.shape && !Engine::multi_heap() &&
                t.image_proto == ObjectFactory::get_object_prototype())) {
         const size_t words = t.image.size();
         void* cell = Object::operator new(sizeof(Object), words * 8 - sizeof(Object), Object::PureTag{});

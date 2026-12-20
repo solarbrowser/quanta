@@ -4746,7 +4746,7 @@ Object* new_array_literal(uint32_t n) {
         ArrayLiteralImage& im = g_array_literal_images[n];
         const uint32_t cap = n ? n : 4;
         const size_t bytes = sizeof(Object) + Object::inline_array_bytes(cap);
-        if (im.words * 8 == bytes && !Engine::multi_engine() && im.proto == get_array_prototype()) {
+        if (im.words * 8 == bytes && !Engine::multi_heap() && im.proto == get_array_prototype()) {
             void* cell = Object::operator new(sizeof(Object), bytes - sizeof(Object), Object::PureTag{});
             std::memcpy(cell, im.image, bytes);
             Object* copy = static_cast<Object*>(cell);
@@ -4758,7 +4758,7 @@ Object* new_array_literal(uint32_t n) {
             arr->set_length(n);
             arr->reserve_elements(n);
         }
-        if (bytes % 8 == 0 && bytes / 8 <= kArrayLiteralImageWords && !Engine::multi_engine() && arr->butterfly_is_inline() &&
+        if (bytes % 8 == 0 && bytes / 8 <= kArrayLiteralImageWords && !Engine::multi_heap() && arr->butterfly_is_inline() &&
             arr->get_prototype() == get_array_prototype() && arr->get_prototype()) {
             std::memcpy(im.image, arr, bytes);
             im.proto = arr->get_prototype();

@@ -180,6 +180,10 @@ public:
     // and every array creation.
     static bool multi_engine() { return live_engines_ > 1; }
     static constinit thread_local size_t live_engines_;
+    // More than one heap on this thread (Isolates of their own). Realms that share an Isolate, as a browser's frames do, share its heap and its atoms:
+    // what only another heap can make wrong (two atoms of the same text, an image copied out of another heap's cells) asks this, not multi_engine().
+    static bool multi_heap() { return live_heaps_ > 1; }
+    static constinit thread_local size_t live_heaps_;
     // What the engine caches per thread about the realm it built (the iterator,
     // generator, Map/Set and primitive prototypes, %ThrowTypeError%, the job
     // queue, ...) is a pointer into that realm's cells. Run when the last engine
@@ -261,16 +265,22 @@ public:
     // prototype%/%Array.prototype%. Repoints it in place when needed; a
     // no-op single vector-size check otherwise. `ctx` is the running
     // context at the literal's creation site (e.g. VM::run's own Frame::ctx).
+    // (A page of Solar makes every array and plain object in a process with several realms: the realm's intrinsic is taken from its cache, with no
+    // name made and compared, and an object that already has it -- the one made in the realm that last set up, nearly always -- is left as it is.)
+    static Object* realm_intrinsic_fast(Context* ctx, int kind, const char* name) {
+        if (Object* cached = ctx->cached_intrinsic_prototype(kind)) return cached;
+        return get_realm_intrinsic_prototype(ctx, name);
+    }
     static void fixup_new_object_realm(Object* obj, Context* ctx) {
         if (!obj || !ctx || !multi_engine()) return;
-        if (Object* realm_proto = get_realm_intrinsic_prototype(ctx, "Object")) {
-            obj->initialize_prototype_of_new(realm_proto);
+        if (Object* realm_proto = realm_intrinsic_fast(ctx, 1, "Object")) {
+            if (obj->get_prototype_raw() != realm_proto) obj->initialize_prototype_of_new(realm_proto);
         }
     }
     static void fixup_new_array_realm(Object* obj, Context* ctx) {
         if (!obj || !ctx || !multi_engine()) return;
-        if (Object* realm_proto = get_realm_intrinsic_prototype(ctx, "Array")) {
-            obj->initialize_prototype_of_new(realm_proto);
+        if (Object* realm_proto = realm_intrinsic_fast(ctx, 0, "Array")) {
+            if (obj->get_prototype_raw() != realm_proto) obj->initialize_prototype_of_new(realm_proto);
         }
     }
     // Same idea, for ObjectFactory::create_native_function's own %Function.

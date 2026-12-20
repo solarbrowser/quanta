@@ -2031,8 +2031,12 @@ public:
     static constexpr size_t kClosureImageWords = 11;
     static void jit_closure_bits(size_t& strict_byte, uint8_t& strict_mask, size_t& empty_byte, uint8_t& empty_mask);
     static const bool* jit_private_brands_addr() { return &any_private_brands_; }
+    // `inlined_this`: the closure is made by a callee the optimizing tier inlined, called plainly with this receiver, which the context does not hold.
     static Function* make_plain_closure(class Context& ctx, const struct ClosureTemplate& tpl, class Environment* env,
-                                        bool ctx_is_borrowed);
+                                        bool ctx_is_borrowed, const Value* inlined_this = nullptr);
+    static bool maker_has_private_brands();
+    static Function* make_plain_arrow(class Context& ctx, const struct ClosureTemplate& tpl, class Environment* env, bool ctx_is_borrowed,
+                                      const Value* inlined_this);
     // Whether any function has been given private names: until one has, no closure can inherit them from its maker.
     static bool any_private_brands() { return any_private_brands_; }
 private:
