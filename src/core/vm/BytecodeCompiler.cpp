@@ -5184,6 +5184,28 @@ struct ShadowRenamer {
         for (const auto& n : names) capture(n);
     }
 
+    // A node a tape embeds: a function is a closure like any other, but any
+    // other node (`b?.x`) is plain code that Apply never edits, so every name it
+    // mentions keeps its declaration's name.
+    void capture_embedded(const ASTNode* node) {
+        if (mode != Mode::Collect) return;
+        switch (node->get_type()) {
+            case ASTNode::Type::FUNCTION_EXPRESSION:
+            case ASTNode::Type::ARROW_FUNCTION_EXPRESSION:
+            case ASTNode::Type::FUNCTION_DECLARATION:
+            case ASTNode::Type::CLASS_DECLARATION:
+                capture_closure(node);
+                return;
+            default:
+                break;
+        }
+        IdNameSet names;
+        ScanOpacity op;
+        collect_closure_names(node, /*inside_closure=*/true, names, op);
+        if (op.opaque()) { abort = true; return; }
+        for (const auto& n : names) capture(n);
+    }
+
     // Apply: the id a reference to `n` resolves to, or 0 for "unchanged".
     uint32_t resolve(const std::string& n) const {
         for (size_t i = frames.size(); i-- > 0;) {
@@ -5399,7 +5421,7 @@ struct ShadowRenamer {
                     }
                 }
                 if (!tp->embedded().empty()) risky = true;
-                for (const auto& fn : tp->embedded()) capture_closure(fn.get());
+                for (const auto& fn : tp->embedded()) capture_embedded(fn.get());
                 for (size_t i = 0; i < tape.size(); i++) {
                     const TapeEntry& e = tape[i];
                     if (e.tag != TapeTag::Identifier && e.tag != TapeTag::Assign) continue;

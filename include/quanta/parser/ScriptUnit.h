@@ -299,7 +299,7 @@ public:
     // ScriptUnit instance would provide.
     static std::unique_ptr<ASTNode> parse_expression_from_source(
         std::shared_ptr<const std::string> source, const Position& start,
-        uint32_t end_offset, bool strict);
+        uint32_t end_offset, bool strict, bool in_derived_constructor = false);
 
     // Where a function literal's executable is remembered. It used to live on
     // the literal's own node, which made the node's ADDRESS the key -- and a

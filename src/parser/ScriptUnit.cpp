@@ -44,7 +44,7 @@ std::unique_ptr<ASTNode> ScriptUnit::parse_body_from_source(const Position& star
 
 std::unique_ptr<ASTNode> ScriptUnit::parse_expression_from_source(
     std::shared_ptr<const std::string> source, const Position& start,
-    uint32_t end_offset, bool strict) {
+    uint32_t end_offset, bool strict, bool in_derived_constructor) {
     if (!source || end_offset <= start.offset || end_offset > source->size()) return nullptr;
     Lexer::LexerOptions opts;
     opts.strict_mode = strict;
@@ -57,7 +57,7 @@ std::unique_ptr<ASTNode> ScriptUnit::parse_expression_from_source(
     if (toks.lexed_count() == 0 && toks.size() != SIZE_MAX) return nullptr;
     Parser parser(std::move(toks));
     parser.set_source(std::move(source));
-    return parser.parse_expression_at(0, strict);
+    return parser.parse_expression_at(0, strict, in_derived_constructor);
 }
 
 

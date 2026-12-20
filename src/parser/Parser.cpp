@@ -259,11 +259,16 @@ std::unique_ptr<ASTNode> Parser::parse_concise_body_at(size_t tok_index, bool st
     return expr;
 }
 
-std::unique_ptr<ASTNode> Parser::parse_expression_at(size_t tok_index, bool strict) {
+std::unique_ptr<ASTNode> Parser::parse_expression_at(size_t tok_index, bool strict, bool in_derived_constructor) {
     if (tok_index >= tokens_.size()) return nullptr;
     current_token_index_ = tok_index;
     errors_.clear();
     options_.strict_mode = strict;
+    if (in_derived_constructor) {
+        options_.in_constructor = true;
+        options_.class_has_heritage = true;
+        options_.in_class_method = true;
+    }
     auto expr = parse_expression();
     if (has_errors()) return nullptr;
     return expr;

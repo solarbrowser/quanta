@@ -866,6 +866,48 @@ static std::unique_ptr<ASTNode> wrap_field_value_with_name(
                                       std::make_unique<StringLiteral>(name, pos, pos), pos);
 }
 
+static bool is_super_call_expression(const ASTNode* expr) {
+    if (!expr || expr->get_type() != ASTNode::Type::CALL_EXPRESSION) return false;
+    const auto* call = static_cast<const CallExpression*>(expr);
+    return call->get_callee()->get_type() == ASTNode::Type::IDENTIFIER &&
+           static_cast<const Identifier*>(call->get_callee())->get_name() == "super";
+}
+
+// `a, b, c` as its operands in source order.
+static void flatten_comma_operands(const ASTNode* expr, std::vector<const ASTNode*>& out) {
+    if (expr && expr->get_type() == ASTNode::Type::BINARY_EXPRESSION) {
+        const auto* bin = static_cast<const BinaryExpression*>(expr);
+        if (bin->get_operator() == BinaryExpression::Operator::COMMA) {
+            flatten_comma_operands(bin->get_left(), out);
+            flatten_comma_operands(bin->get_right(), out);
+            return;
+        }
+    }
+    out.push_back(expr);
+}
+
+// A statement `x, super(...), y`: the position of the super call among its comma operands, or -1.
+// A comma sequence the parser kept as a tape is read back from its source as a tree (held in `rebuilt`). Only clones
+// of its operands are used afterwards, so the tree can go once the caller is done.
+static int super_call_in_comma_statement(const ASTNode* stmt, std::vector<const ASTNode*>& operands,
+                                         std::unique_ptr<ASTNode>& rebuilt) {
+    if (!stmt || stmt->get_type() != ASTNode::Type::EXPRESSION_STATEMENT) return -1;
+    const ASTNode* expr = static_cast<const ExpressionStatement*>(stmt)->get_expression();
+    if (expr && expr->get_type() == ASTNode::Type::TAPED_EXPRESSION) {
+        const auto* tp = static_cast<const TapedExpression*>(expr);
+        rebuilt = ScriptUnit::parse_expression_from_source(tp->source(), tp->get_start(), tp->get_end().offset,
+                                                           tp->is_strict(), /*in_derived_constructor=*/true);
+        expr = rebuilt.get();
+    }
+    if (!expr || expr->get_type() != ASTNode::Type::BINARY_EXPRESSION) return -1;
+    flatten_comma_operands(expr, operands);
+    if (operands.size() < 2) return -1;
+    for (size_t i = 0; i < operands.size(); i++) {
+        if (is_super_call_expression(operands[i])) return static_cast<int>(i);
+    }
+    return -1;
+}
+
 static bool is_direct_super_call_statement(const ASTNode* stmt) {
     if (!stmt || stmt->get_type() != ASTNode::Type::EXPRESSION_STATEMENT) return false;
     const ASTNode* expr = static_cast<const ExpressionStatement*>(stmt)->get_expression();
@@ -1215,7 +1257,19 @@ Value ClassDeclaration::define_class(Context& ctx) {
 
     if (build_ctor_body) {
         if (ctor_func_expr) {
-            constructor_body = ctor_func_expr->get_body()->clone();
+            if (ctor_func_expr->get_body()) {
+                constructor_body = ctor_func_expr->get_body()->clone();
+            } else {
+                // A body let go when it was parsed is read back from its range.
+                auto reader = make_executable_ref();
+                install_literal_body(reader.get(), ctor_func_expr);
+                const ASTNode* read = reader->ensure_body();
+                if (!read) {
+                    ctx.throw_exception(Value(std::string("constructor body could not be read back")));
+                    return Value();
+                }
+                constructor_body = read->clone();
+            }
             const auto& ctor_ps = ctor_func_expr->get_params();
             constructor_params.reserve(ctor_ps.size());
             for (const auto& param : ctor_ps) {
@@ -1357,8 +1411,21 @@ Value ClassDeclaration::define_class(Context& ctx) {
             // (currently sitting in new_statements) in right after it.
             bool found_super = false;
             size_t super_stmt_index = 0;
+            // `super(), x` as one statement: its operands are split into statements of their own so the
+            // field initializers can go between the super call and what follows it.
+            std::vector<const ASTNode*> comma_operands;
+            std::unique_ptr<ASTNode> comma_tree;
+            int super_operand = -1;
             for (size_t i = 0; i < orig_statements.size(); i++) {
                 if (is_direct_super_call_statement(orig_statements[i].get())) {
+                    super_stmt_index = i;
+                    found_super = true;
+                    break;
+                }
+                comma_operands.clear();
+                comma_tree.reset();
+                super_operand = super_call_in_comma_statement(orig_statements[i].get(), comma_operands, comma_tree);
+                if (super_operand >= 0) {
                     super_stmt_index = i;
                     found_super = true;
                     break;
@@ -1368,11 +1435,24 @@ Value ClassDeclaration::define_class(Context& ctx) {
             new_statements.clear();
             if (found_super) {
                 size_t i = 0;
-                for (; i <= super_stmt_index; i++) {
+                for (; i < super_stmt_index; i++) {
+                    new_statements.push_back(orig_statements[i]->clone());
+                }
+                auto as_statement = [&](const ASTNode* operand) {
+                    return std::make_unique<ExpressionStatement>(operand->clone(), operand->get_start(), operand->get_end());
+                };
+                if (super_operand >= 0) {
+                    for (int k = 0; k <= super_operand; k++) new_statements.push_back(as_statement(comma_operands[k]));
+                } else {
                     new_statements.push_back(orig_statements[i]->clone());
                 }
                 for (auto& s : field_init_stmts) new_statements.push_back(std::move(s));
-                for (; i < orig_statements.size(); i++) {
+                if (super_operand >= 0) {
+                    for (size_t k = static_cast<size_t>(super_operand) + 1; k < comma_operands.size(); k++) {
+                        new_statements.push_back(as_statement(comma_operands[k]));
+                    }
+                }
+                for (i = super_stmt_index + 1; i < orig_statements.size(); i++) {
                     new_statements.push_back(orig_statements[i]->clone());
                 }
             } else {

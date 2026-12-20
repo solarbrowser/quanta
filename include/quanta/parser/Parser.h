@@ -761,7 +761,7 @@ public:
     // compile_tape_expr turns out not to support it. Always safe to call with
     // no context, because a tape-eligible range can never contain anything
     // (closure/await/yield/super/private field) that would have needed any.
-    std::unique_ptr<ASTNode> parse_expression_at(size_t tok_index, bool strict);
+    std::unique_ptr<ASTNode> parse_expression_at(size_t tok_index, bool strict, bool in_derived_constructor = false);
     // Hands the token stream to whoever will keep the tree, so a body recorded
     // as a range can be parsed back later. The parser is finished with it by
     // then -- parse_program_unit does the same thing at the end of a parse.
