@@ -319,6 +319,10 @@ public:
         eval_param_names_ = std::make_unique<std::unordered_set<std::string>>(std::move(names));
     }
     bool is_in_class_field_init() const { return in_class_field_init_; }
+    // Where the optimizing tier reads the call state and the class-field flag (Opt.inc's inline call environment): the byte and the bit of that flag.
+    static size_t jit_call_offset();
+    static void jit_class_field_init_bit(size_t& byte, uint8_t& mask);
+    static void jit_param_eval_bit(size_t& byte, uint8_t& mask);
     void set_in_class_field_init(bool v) { in_class_field_init_ = v; }
     Value get_import_meta();
     void set_import_meta(const Value& v) { import_meta_ = v; }
@@ -702,7 +706,8 @@ public:
         // inline entries address it directly, which is what lets a binding
         // that would otherwise only ever be reachable by name be reached by
         // index instead.
-        static constexpr size_t kMaxReservedSlots = 32;
+        // (A function with more names than registers keeps hundreds of them here -- asm.js code does -- so the bound is what a one-byte slot operand can name.)
+        static constexpr size_t kMaxReservedSlots = 256;
         // Owned (delete[]d) when it came from reserve(); borrowed when the environment is a heap cell that carries its extra entries after itself (adopt_trailing).
         InlineEntry* ext = nullptr;
         uint16_t ext_capacity = 0;
@@ -724,7 +729,8 @@ public:
         // outlives every cached pointer into it, so the inline entries stay
         // where they are and this only ever appends storage after them.
         void reserve(size_t total) {
-            if (ext || total <= kInlineCapacity || total > kMaxReservedSlots) return;
+            if (ext || total <= kInlineCapacity) return;
+            if (total > kMaxReservedSlots) total = kMaxReservedSlots;     // the first ones by index, the rest by name
             ext_capacity = static_cast<uint16_t>(total - kInlineCapacity);
             ext = new InlineEntry[ext_capacity];
             ext_owned = true;
@@ -914,6 +920,10 @@ public:
 
 private:
     Type type_;
+    // The seed plan this environment was laid out by (a call environment filled by index: Environment::register_layout's id), 0 for any other. Its entries
+    // never move and the seeded ones are never deleted, so the id says which key every planned entry holds for as long as the environment lives: the
+    // optimizing tier reads a variable of an enclosing scope after one test of it, not a test of the entry's key at every read. (In the padding after type_.)
+    uint32_t layout_id_ = 0;
     Environment* outer_environment_;
     SlotMap slots_;
     // Lazy, bundled: only the specific Environment hosting a let/const/
@@ -1148,7 +1158,8 @@ public:
     // already have resolved past. Only the lookup caches read it; see
     // BytecodeChunk::LookupCacheEntry::shadow_epoch.
     static uint32_t binding_shadow_epoch() { return s_binding_shadow_epoch; }
-    static void bump_binding_shadow_epoch() { ++s_binding_shadow_epoch; }
+    // (The optimizing tier's checks of it compiled to no-ops are patched by the hook: see Object::epoch_moved_hook_.)
+    static void bump_binding_shadow_epoch() { ++s_binding_shadow_epoch; if (Object::epoch_moved_hook_) Object::epoch_moved_hook_(); }
 
     Value* stable_binding_slot(const std::string& name, bool* writable = nullptr);
     static uint32_t s_binding_shadow_epoch;
@@ -1185,6 +1196,23 @@ public:
     void reserve_slots(size_t total) { slots_.reserve(total); }
     // Whether this is a declarative environment that has nothing bound yet and room for `n`
     // bindings in its entries, so that seed_binding can lay them down by index.
+    // The optimizing tier makes a call environment in place (Opt.inc, K::NewEnv): a copy of an image of a fresh one, seeded, with its outer patched in.
+    // build_image lays that image out the way create() and seed() would (outer null, the trailing entries' pointer as an offset from the cell); the
+    // offsets are the fields the copy then writes.
+    static bool build_image(size_t total_slots, size_t seeds, void (*seed)(Environment*, const void*), const void* arg, std::vector<uint64_t>& out);
+    static size_t jit_outer_offset();
+    static size_t jit_layout_id_offset();
+    uint32_t layout_id() const { return layout_id_; }
+    void stamp_layout(uint32_t id) { layout_id_ = id; }
+    // A seed plan's keys and, per entry, what never changes about its binding (bit 0: initialized from the start, a parameter's or a var's; bit 1: mutable):
+    // registered once per plan, kept for the life of the process (an environment can outlive its chunk), and named by an id no other plan ever gets.
+    struct LayoutRecord { std::vector<const std::string*> keys; std::vector<uint8_t> flags; };
+    static uint32_t register_layout(std::vector<const std::string*> keys, std::vector<uint8_t> flags);
+    static const LayoutRecord* layout_record(uint32_t id);
+    static size_t jit_ext_offset();
+    static size_t jit_escaped_offset();
+    static size_t jit_referenced_offset();
+    static size_t jit_inner_count_offset();
     bool fresh_with_room(size_t n) const {
         return type_ != Type::Object && !slots_.overflow && !slots_.inline_entries[0].key &&
                n <= SlotMap::kInlineCapacity + slots_.ext_capacity;

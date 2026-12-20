@@ -315,8 +315,8 @@ private:
             method_super_valid = true;
             method_references_super = references;
         }
-        void record_free(const std::vector<std::string>& names, bool unknown, bool saw_eval, bool saw_class) {
-            for (const auto& n : names) free_names.insert(NamePool::intern(n));
+        void record_free(const std::vector<uint32_t>& names, bool unknown, bool saw_eval, bool saw_class) {
+            for (uint32_t n : names) free_names.insert(n);
             free_valid = true;
             free_unknown = unknown;
             free_saw_eval = saw_eval;
@@ -501,6 +501,9 @@ public:
     // With a cache of an earlier parse of the same text, the function bodies it knows are stepped over instead of
     // read (see ScriptCache); null parses everything.
     ExecutableRef<ScriptUnit> parse_program_unit(const class ScriptCache* cache = nullptr);
+    // For a parse whose unit has been given an earlier parse's record of the same text (ScriptCache): the function bodies
+    // nested deeper than `base_depth` that the record knows are stepped over instead of read.
+    void step_over_recorded_bodies(int base_depth) { lazy_inner_bodies_ = true; lazy_base_depth_ = base_depth; }
     std::unique_ptr<ASTNode> parse_statement();
     std::unique_ptr<ASTNode> parse_expression();
     

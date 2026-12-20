@@ -381,6 +381,27 @@ static bool regexp_has_shortcut_override(Object* r) {
     return false;
 }
 
+// ToString(Get(rx, "flags")) for a pattern whose flags getter and every flag accessor it calls are still the engine's (the protector, the prototype and
+// no own shadowing of any of them): the same string, in the getter's own order, read off the impl without the nine named lookups and eight calls the
+// getter makes. False when the receiver is not such a pattern; the caller then reads the property as before.
+static bool regexp_fast_flags(Object* r, std::string& out) {
+    if (!Object::regexp_proto_protector_intact() || r->get_prototype() != Object::watched_regexp_prototype() || regexp_has_shortcut_override(r)) return false;
+    RegExpObject* reo = RegExpObject::from(r);
+    if (!reo || !reo->impl()) return false;
+    const RegExp& re = *reo->impl();
+    out.clear();
+    // (Each letter exactly as its getter answers it: hasIndices reads the flags, and a v-mode pattern is not `unicode`.)
+    if (re.get_flags().find('d') != std::string::npos) out += 'd';
+    if (re.get_global()) out += 'g';
+    if (re.get_ignore_case()) out += 'i';
+    if (re.get_multiline()) out += 'm';
+    if (re.get_dotall()) out += 's';
+    if (re.get_unicode() && !re.get_unicode_sets()) out += 'u';
+    if (re.get_unicode_sets()) out += 'v';
+    if (re.get_sticky()) out += 'y';
+    return true;
+}
+
 // `obj[Symbol.<name>]` as a String method reads it: for a pattern whose prototype is the engine's, with none of the watched entries shadowed anywhere reachable, the
 // method is the one the prototype was armed with (no lookup by name); anything else is read as before. `which`: 0 match, 1 matchAll, 2 replace, 3 search, 4 split.
 Value regexp_symbol_method(Object* obj, int which, const std::string& key) {
@@ -949,10 +970,12 @@ void register_regexp_builtins(Context& ctx) {
                 }
             }
             // Spec step 4: Let flags = ToString(Get(rx, "flags"))
-            Value flags_v = this_obj->get_property("flags");
-            if (ctx.has_exception()) return Value();
             std::string flags_str;
-            if (flags_v.is_object() || flags_v.is_function()) {
+            const bool fast_flags = regexp_fast_flags(this_obj, flags_str);
+            Value flags_v = fast_flags ? Value() : this_obj->get_property("flags");
+            if (ctx.has_exception()) return Value();
+            if (fast_flags) {
+            } else if (flags_v.is_object() || flags_v.is_function()) {
                 // ToPrimitive(flags, "string")
                 Object* fobj = flags_v.is_object() ? flags_v.as_object() : static_cast<Object*>(flags_v.as_function());
                 Value tp = fobj->get_property(Symbol::TO_PRIMITIVE);
@@ -1089,7 +1112,7 @@ void register_regexp_builtins(Context& ctx) {
                         return Value();
                     }
                     std::string replaced;
-                    if (reo->impl()->replace_all_literal(str, replace_str, replaced)) {
+                    if (reo->impl()->replace_all_literal(str, replace_str, replaced, subject_cell)) {
                         return Value(replaced);
                     }
                 }
@@ -1530,17 +1553,25 @@ void register_regexp_builtins(Context& ctx) {
                         auto result_fast = ObjectFactory::create_array();
                         Engine::fixup_new_array_realm(result_fast.get(), regexp_realm_hint(this_obj));
                         uint32_t n = 0;
-                        for (const RegExp::SplitPiece& piece : pieces) result_fast->set_element(n++, piece.undefined ? Value() : Value(piece.text));
+                        // Appended to room made up front: set_element looked "length" up by name for each piece.
+                        result_fast->reserve_elements(static_cast<uint32_t>(pieces.size()));
+                        for (const RegExp::SplitPiece& piece : pieces) {
+                            const Value v = piece.undefined ? Value() : Value(piece.text);
+                            if (!result_fast->store_dense_element(n, v)) result_fast->set_element(n, v);
+                            n++;
+                        }
                         result_fast->set_length(n);
                         return Value(result_fast.release());
                     }
                 }
             }
             // Step 5: flags = ToString(Get(rx, "flags"))
-            Value flags_v = this_obj->get_property("flags");
-            if (ctx.has_exception()) return Value();
             std::string flags;
-            if (flags_v.is_symbol()) { ctx.throw_type_error("Cannot convert Symbol to string"); return Value(); }
+            const bool fast_flags = regexp_fast_flags(this_obj, flags);
+            Value flags_v = fast_flags ? Value() : this_obj->get_property("flags");
+            if (ctx.has_exception()) return Value();
+            if (fast_flags) {
+            } else if (flags_v.is_symbol()) { ctx.throw_type_error("Cannot convert Symbol to string"); return Value(); }
             else if (flags_v.is_object() || flags_v.is_function()) {
                 flags = flags_v.to_property_key();
                 if (ctx.has_exception()) return Value();
@@ -1819,10 +1850,12 @@ void register_regexp_builtins(Context& ctx) {
                     }
                 }
                 // Step 4: flags = ToString(Get(rx, "flags"))
-                Value flags_v = this_obj->get_property("flags");
-                if (ctx.has_exception()) return Value();
                 std::string flags;
-                if (flags_v.is_object() || flags_v.is_function()) {
+                const bool fast_flags = regexp_fast_flags(this_obj, flags);
+                Value flags_v = fast_flags ? Value() : this_obj->get_property("flags");
+                if (ctx.has_exception()) return Value();
+                if (fast_flags) {
+                } else if (flags_v.is_object() || flags_v.is_function()) {
                     flags = flags_v.to_property_key();
                     if (ctx.has_exception()) return Value();
                 } else {

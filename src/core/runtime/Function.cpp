@@ -24,6 +24,7 @@
 #include <chrono>
 #include <unordered_set>
 #include <cstdio>
+#include <cstring>
 #include <cstdlib>
 
 #define UNLIKELY_NATIVE(x) (__builtin_expect(!!(x), 0))
@@ -42,6 +43,27 @@ const std::string kBoundTargetKey = "__bound_target__";
 #endif
 
 namespace Quanta {
+
+namespace {
+// std::optional for the scopes a call sets up only sometimes, with its storage zeroed. A disengaged std::optional leaves
+// its bytes as the stack held them, and a frame that calls into script stays on the stack for as long as that script
+// runs: the stack scan, which is conservative, then reads whatever pointer last lay there as a root for the whole time
+// -- in Octane's Splay a node unlinked long ago, which held on to a growing heap of older ones (see GcEntry in
+// Collector.cpp).
+template <class T>
+class ZeroedOptional {
+public:
+    ZeroedOptional() = default;
+    ZeroedOptional(const ZeroedOptional&) = delete;
+    ZeroedOptional& operator=(const ZeroedOptional&) = delete;
+    ~ZeroedOptional() { if (on_) reinterpret_cast<T*>(buf_)->~T(); }
+    template <class... A> void emplace(A&&... a) { new (buf_) T(std::forward<A>(a)...); on_ = true; }
+private:
+    alignas(T) unsigned char buf_[sizeof(T)] = {};
+    bool on_ = false;
+};
+}
+
 
 // IsAnonymousFunctionDefinition, for the NamedEvaluation a default parameter
 // performs on its initializer.
@@ -253,6 +275,87 @@ Function::Function(const std::string& name,
     }
 }
 
+void Function::jit_closure_bits(size_t& strict_byte, uint8_t& strict_mask, size_t& empty_byte, uint8_t& empty_mask) {
+    // A bit-field has no offset to take: the flag is set on a zeroed copy of the layout, and the byte that changed is it (Context::jit_class_field_init_bit).
+    auto find = [](auto set, size_t& byte, uint8_t& mask) {
+        alignas(Function) unsigned char a[sizeof(Function)] = {}, b[sizeof(Function)] = {};
+        set(reinterpret_cast<Function*>(b));
+        byte = 0; mask = 0;
+        for (size_t i = 0; i < sizeof(Function); i++) if (a[i] != b[i]) { byte = i; mask = static_cast<uint8_t>(a[i] ^ b[i]); break; }
+    };
+    find([](Function* f) { f->is_strict_ = true; }, strict_byte, strict_mask);
+    find([](Function* f) { f->name_is_empty_ = true; }, empty_byte, empty_mask);
+}
+
+Function* Function::make_plain_closure(Context& ctx, const ClosureTemplate& tpl, Environment* env,
+                                       bool ctx_is_borrowed) {
+    if (tpl.plain_closure_state != 1) {
+        if (tpl.plain_closure_state == 2) return nullptr;
+        // QUANTA_PLAIN_CLOSURE=0: every closure is made by instantiate_closure.
+        static const bool enabled = [] { const char* e = std::getenv("QUANTA_PLAIN_CLOSURE"); return !e || e[0] != '0'; }();
+        if (!enabled) { tpl.plain_closure_state = 2; return nullptr; }
+        const bool plain = tpl.executable && !tpl.is_async && !tpl.is_generator && !tpl.is_arrow &&
+                           !tpl.needs_self_binding && !tpl.has_direct_eval && !tpl.is_class_element &&
+                           (tpl.form == ClosureTemplate::Form::FunctionExpr ||
+                            tpl.form == ClosureTemplate::Form::Declaration);
+        tpl.plain_closure_state = plain ? 1 : 2;
+        if (!plain) return nullptr;
+    }
+    // (What instantiate_closure leaves to the general path: the private names a closure takes from its maker, and the
+    // flag a function expression in a parameter default carries.)
+    if (any_private_brands_ || !env) return nullptr;
+    if (tpl.form == ClosureTemplate::Form::FunctionExpr && ctx.is_in_param_eval()) return nullptr;
+    FunctionExecutable* exe = tpl.executable.get();
+    // The name: assign_decl_site_name's two cases that keep no per-instance override.
+    bool name_empty = tpl.name.empty();
+    if (!name_empty) {
+        if (exe->name.empty()) exe->name = tpl.name;
+        else if (exe->name != tpl.name) return nullptr;
+    }
+    if (exe->outer_scope_chain != tpl.outer_scope_chain) exe->outer_scope_chain = tpl.outer_scope_chain;
+    exe->needs_self_binding = false;
+    exe->declared_length = tpl.declared_length;
+    const bool context_free = tpl.capture_free || (ctx_is_borrowed && !tpl.needs_own_context());
+    Context* cc = capture_closure_context(&ctx, context_free);
+    Environment* ce = env;
+    if (tpl.capture_free) {
+        while (ce->get_outer()) ce = ce->get_outer();
+    }
+    ce->mark_referenced();
+    Function* fn = new Function(PlainClosureTag{}, ExecutableRef<const FunctionExecutable>(tpl.executable), cc, ce,
+                                !tpl.is_method_shorthand);
+    fn->name_is_empty_ = name_empty;
+    if (tpl.needs_outer_env) ce->mark_escaped();
+    // The optimizing tier's image of this closure (ClosureTemplate::jit_image): taken from the first one, before anything else can touch it, where the next
+    // ones differ from it only in the scope they capture and the strictness of the code that makes them.
+    // (Taken whoever made this one: the context word is the one a closure made from generated code has, the realm's own context, the code's context being one
+    // it borrows -- helper_new_closure's case.)
+    if (!tpl.jit_image && !tpl.needs_own_context() && !tpl.capture_free && ctx.realm() && ctx.realm() == g_current_realm && ctx.realm()->global_ctx) {
+        static_assert(sizeof(Function) % 8 == 0 && sizeof(Function) / 8 + 1 == kClosureImageWords, "the image is the function's words and its realm");
+        auto img = std::make_unique<uint64_t[]>(kClosureImageWords);
+        std::memcpy(img.get(), static_cast<const void*>(fn), sizeof(Function));
+        size_t sb, eb;
+        uint8_t sm, em;
+        jit_closure_bits(sb, sm, eb, em);
+        reinterpret_cast<unsigned char*>(img.get())[sb] &= static_cast<uint8_t>(~sm);
+        img[offsetof(Function, closure_context_) / 8] = reinterpret_cast<uint64_t>(ctx.realm()->global_ctx);
+        img[kClosureImageWords - 1] = reinterpret_cast<uint64_t>(ctx.realm());
+        tpl.jit_image = std::move(img);
+    }
+    if (ctx.is_strict_mode() || tpl.body_is_strict) fn->is_strict_ = true;
+    return fn;
+}
+
+Function::Function(PlainClosureTag, ExecutableRef<const FunctionExecutable> executable, Context* closure_context,
+                   Environment* closure_environment, bool create_prototype)
+    : Object(ObjectType::Function), executable_(std::move(executable)), closure_context_(closure_context),
+      closure_environment_(closure_environment), prototype_(nullptr), is_native_(false),
+      is_constructor_(create_prototype), is_arrow_(false), is_class_constructor_(false), is_strict_(false),
+      is_param_default_(false) {
+    prototype_pending_ = create_prototype;
+    if (Object* func_proto = ObjectFactory::get_function_prototype()) initialize_prototype_of_new(func_proto);
+}
+
 Function::Function(const std::string& name,
                    std::function<Value(Context&, std::span<const Value>, Value)> native_fn,
                    bool create_prototype)
@@ -412,7 +515,9 @@ std::unique_ptr<Object> Function::build_arguments_object(Context& fn_ctx, std::s
     const FunctionExecutable* exe = executable_.get();
     static const ParamNames kNoNames;
     const ParamNames& param_names = exe ? exe->parameters : kNoNames;
-    auto arguments_obj = ObjectFactory::create_array(args.size());
+    // Room for every argument in the cell up front: they are all about to be written.
+    auto arguments_obj = ObjectFactory::create_array_with_room(static_cast<uint32_t>(args.size()));
+    if (!args.empty()) arguments_obj->set_length(static_cast<uint32_t>(args.size()));
     // Elements for non-mapped indices; mapped ones get accessor descriptors below.
     // Only skip elements for simple param lists (no defaults/rest/destructuring).
     bool has_non_simple_params = false;
@@ -425,11 +530,19 @@ std::unique_ptr<Object> Function::build_arguments_object(Context& fn_ctx, std::s
     }
     bool pre_simple = !fn_ctx.is_strict_mode() && !param_names.empty() && !has_non_simple_params;
     size_t map_count_pre = pre_simple ? std::min(args.size(), param_names.size()) : 0;
-    for (size_t i = 0; i < args.size(); i++) {
-        if (!plain_elements && i < map_count_pre && param_gets_mapped_accessor(param_names, i)) continue; // will be set via accessor
-        arguments_obj->set_element(i, args[i]);
+    const bool all_plain = plain_elements || map_count_pre == 0;
+    if (all_plain && args.size() <= 0xFFFFFFFFu) {
+        arguments_obj->fill_fresh_elements(args.data(), static_cast<uint32_t>(args.size()));
+    } else {
+        for (size_t i = 0; i < args.size(); i++) {
+            if (!plain_elements && i < map_count_pre && param_gets_mapped_accessor(param_names, i)) continue; // will be set via accessor
+            arguments_obj->set_element(i, args[i]);
+        }
     }
-    {
+    if (all_plain && !arguments_obj->has_own_descriptors_or_order()) {
+        // Nothing was ever recorded under "length" on a fresh array (its length lives in the header): there is nothing to remove.
+        arguments_obj->set_type(Object::ObjectType::Arguments);
+    } else {
         // Stop being an Array first: an array's length is virtual and reads as
         // non-configurable, so installing the configurable one Arguments needs
         // would be rejected as an attempt to relax it.
@@ -655,12 +768,12 @@ Value Function::call_default_impl(Context& ctx, std::span<const Value> args, Val
     // A vector's storage is malloc'd and invisible to the stack scan, so it
     // has to be rooted for the whole call. Register-resident arguments are
     // already covered by the caller's own frame and need nothing.
-    std::optional<ValueVectorRoot> args_root;
+    ZeroedOptional<ValueVectorRoot> args_root;
     if (args_vec) args_root.emplace(args_vec);
     // Consumed immediately so a nested call triggered from inside this invocation
     // (e.g. a native function calling another function) doesn't inherit it.
     bool is_construct_invocation = ctx.consume_pending_construct_call();
-    std::optional<CallStateScope> no_new_target;      // (as in call_fast_gate)
+    ZeroedOptional<CallStateScope> no_new_target;      // (as in call_fast_gate)
     if (!is_construct_invocation && !own_context && !is_native_ && !ctx.call_state().new_target.is_undefined()) {
         no_new_target.emplace(ctx);
         ctx.set_new_target(Value());
@@ -1710,7 +1823,7 @@ Object* Function::new_construct_object(Object* pending_proto) {
     const uint32_t construct_slot_hint = get_construct_slot_hint();
     std::unique_ptr<Object> new_object;
     if (construct_slot_hint <= 12) {
-        new_object = ObjectFactory::create_object_with_slots((construct_slot_hint + 1) & ~1u);
+        new_object = ObjectFactory::create_object_with_slots(construct_room(construct_slot_hint));
     } else {
         new_object = ObjectFactory::create_object();
         new_object->reserve_property_slots(construct_slot_hint);
@@ -1729,7 +1842,7 @@ bool Function::construct_plain(Context& ctx, std::span<const Value> args, Value&
     const uint32_t construct_slot_hint = get_construct_slot_hint();
     std::unique_ptr<Object> new_object;
     if (construct_slot_hint <= 12) {
-        new_object = ObjectFactory::create_object_with_slots((construct_slot_hint + 1) & ~1u);
+        new_object = ObjectFactory::create_object_with_slots(construct_room(construct_slot_hint));
     } else {
         new_object = ObjectFactory::create_object();
         new_object->reserve_property_slots(construct_slot_hint);
@@ -1863,7 +1976,7 @@ bool Function::has_empty_default_body() const {
         // the size-class math (this hint is adaptive, learned from the
         // previous construction, so it undershoots even less often than a
         // literal's static count does).
-        new_object = ObjectFactory::create_object_with_slots((construct_slot_hint + 1) & ~1u);
+        new_object = ObjectFactory::create_object_with_slots(construct_room(construct_slot_hint));
     } else {
         new_object = ObjectFactory::create_object();
         new_object->reserve_property_slots(construct_slot_hint);
@@ -2065,6 +2178,13 @@ void Function::learn_construct_slot_hint(const Object* built) {
     if (!shape) return;
     const uint32_t slots = shape->slot_count();
     if (slots > get_construct_slot_hint()) set_construct_slot_hint(slots);
+    if (executable_ && shape->grew_after()) executable_->construct_grows = true;
+}
+
+uint32_t Function::construct_room(uint32_t hint) const {
+    static const uint32_t slack = [] { const char* e = std::getenv("QUANTA_CTOR_SLACK"); return e ? static_cast<uint32_t>(std::atoi(e)) : 2u; }();
+    const bool grows = executable_ && executable_->construct_grows;
+    return (hint + (hint && grows ? slack : 0) + 1) & ~1u;
 }
 
 // Whether `name` can stand in the text of a NativeFunction: nothing, a bracketed computed name, or an IdentifierName,

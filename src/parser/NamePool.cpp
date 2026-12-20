@@ -148,6 +148,27 @@ uint32_t NamePool::intern(std::string_view text) {
     return id;
 }
 
+bool NamePool::find(std::string_view text, uint32_t& id) {
+    if (text.empty()) { id = 0; return true; }
+    Pool& p = pool();
+    const uint64_t h = hash_name(text);
+    const uint32_t tag = static_cast<uint32_t>(h >> 32);
+    size_t at = static_cast<size_t>(h) & p.mask;
+    while (p.slots[at].id_plus_one != 0) {
+        const Pool::Slot& slot = p.slots[at];
+        if (slot.tag == tag) {
+            const std::string& candidate = *p.by_id[slot.id_plus_one - 1];
+            if (candidate.size() == text.size() &&
+                same_bytes(candidate.data(), text.data(), text.size())) {
+                id = slot.id_plus_one - 1;
+                return true;
+            }
+        }
+        at = (at + 1) & p.mask;
+    }
+    return false;
+}
+
 const std::string& NamePool::text(uint32_t id) {
     Pool& p = pool();
     if (id >= p.by_id.size()) return *p.by_id.front();

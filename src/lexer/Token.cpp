@@ -416,29 +416,36 @@ bool TokenSequence::skip_source_to(size_t brace) {
 // filtering matches what a full tokenize does, so the two produce the same
 // sequence for the same source.
 void TokenSequence::pump_to(size_t index) {
+    Lexer* const lexer = lexer_.get();
+    // A sequence is moved on its way into the parser, so the lexer is
+    // pointed back at the live one here rather than once at the start.
+    lexer->set_tokens_so_far(this);
+    // A rewritten value (an escape in a string or a name) lives beside the
+    // tokens rather than in the source, and the lexer only ever appends.
+    const std::vector<std::string>& owned = lexer->owned_values();
+    const std::vector<double>& numerics = lexer->numeric_values();
+    const bool skip_whitespace = lexer->options().skip_whitespace;
+    const bool skip_comments = lexer->options().skip_comments;
     while (count_ <= index && !eof_seen_) {
-        // A sequence is moved on its way into the parser, so the lexer is
-        // pointed back at the live one here rather than once at the start.
-        lexer_->set_tokens_so_far(this);
-        Token token = lexer_->next_token();
-        // A rewritten value (an escape in a string or a name) lives beside the
-        // tokens rather than in the source, and the lexer only ever appends.
-        const std::vector<std::string>& owned = lexer_->owned_values();
-        for (size_t i = owned_values_.size(); i < owned.size(); i++) {
-            owned_values_.push_back(owned[i]);
+        Token token = lexer->next_token();
+        if (owned.size() != owned_values_.size()) {
+            for (size_t i = owned_values_.size(); i < owned.size(); i++) {
+                owned_values_.push_back(owned[i]);
+            }
         }
-        const std::vector<double>& numerics = lexer_->numeric_values();
-        for (size_t i = numeric_values_.size(); i < numerics.size(); i++) {
-            numeric_values_.push_back(numerics[i]);
+        if (numerics.size() != numeric_values_.size()) {
+            for (size_t i = numeric_values_.size(); i < numerics.size(); i++) {
+                numeric_values_.push_back(numerics[i]);
+            }
         }
         const TokenType type = token.get_type();
         if (type != TokenType::WHITESPACE && type != TokenType::COMMENT &&
             type != TokenType::NEWLINE) {
-            lexer_->set_last_token_type(type);
+            lexer->set_last_token_type(type);
         }
-        if ((lexer_->options().skip_whitespace && type == TokenType::WHITESPACE) ||
-            (lexer_->options().skip_comments && type == TokenType::COMMENT)) {
-            if (lexer_->at_end()) break;
+        if ((skip_whitespace && type == TokenType::WHITESPACE) ||
+            (skip_comments && type == TokenType::COMMENT)) {
+            if (lexer->at_end()) break;
             continue;
         }
         // The directive prologue is read as it goes past: a leading
@@ -522,13 +529,16 @@ const Token& TokenSequence::at_slow(size_t index) const {
     return blocks_[block][slot];
 }
 
-void TokenSequence::push_back(const Token& token) {
+void TokenSequence::push_back_slow(const Token& token) {
     size_t block, slot;
     locate(count_, block, slot);
     if (block == blocks_.size()) {
         blocks_.push_back(std::make_unique<Token[]>(block_capacity(block)));
     }
-    blocks_[block][slot] = token;
+    tail_block_ = blocks_[block].get();
+    tail_first_ = count_ - slot;
+    tail_cap_ = block_capacity(block);
+    tail_block_[slot] = token;
     ++count_;
 }
 

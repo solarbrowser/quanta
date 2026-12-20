@@ -3,6 +3,7 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/.
  */
+#include "quanta/core/vm/ProfPhase.h"
 #include "quanta/core/engine/builtins/FunctionBuiltin.h"
 #include <span>
 #include "quanta/core/engine/builtins/ArrayBuiltin.h"
@@ -12,6 +13,7 @@
 #include "quanta/core/engine/Engine.h"
 #include "quanta/lexer/Lexer.h"
 #include "quanta/parser/Parser.h"
+#include "quanta/parser/ScriptCache.h"
 #include "quanta/parser/AST.h"
 #include "quanta/parser/ScriptUnit.h"
 #include "quanta/core/runtime/Object.h"
@@ -147,10 +149,25 @@ void register_function_builtins(Context& ctx) {
                 // which is what keeps them from copying themselves later.
                 auto unit = ScriptUnit::create(nullptr);
                 std::unique_ptr<ASTNode> expr;
+                // An earlier run's record of this same text (ScriptCache::load_file): the functions inside the body are stepped over, the body
+                // itself is read (the function made below takes it from this tree).
+                ScriptCache recorded;
+                const bool from_cache = ScriptCache::load_file(*func_code, recorded);
                 {
                     ScriptUnit::BuildScope scope(unit.get());
+                    prof_phase::Scope phase_scope(prof_phase::kParse);
+                    if (from_cache) {
+                        for (const ScriptCache::Entry& e : recorded.entries) unit->set_scope_info_at(e.open, e.info);
+                        parser.step_over_recorded_bodies(1);
+                    }
                     expr = parser.parse_expression();
+                    // What the parse just worked out for the body it read saw only the names of the functions it stepped over that a
+                    // stepped-over function records for itself, not what they need from this body: the record of the full parse stands.
+                    if (from_cache)
+                        for (const ScriptCache::Entry& e : recorded.entries) unit->set_scope_info_at(e.open, e.info);
                 }
+                if (!from_cache && !parser.has_errors() && expr && expr->get_type() == ASTNode::Type::FUNCTION_EXPRESSION)
+                    ScriptCache::save_file(*unit, *func_code);
                 AstArena::trim_pool();
 
                 // Check for parser errors (e.g. invalid syntax in body)

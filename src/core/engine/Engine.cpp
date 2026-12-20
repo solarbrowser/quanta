@@ -26,6 +26,7 @@
 #include "quanta/parser/AST.h"
 #include "quanta/parser/Parser.h"
 #include "quanta/parser/ScriptUnit.h"
+#include "quanta/parser/ScriptCache.h"
 #include "quanta/lexer/Lexer.h"
 #include "quanta/core/engine/CallStack.h"
 #include <fstream>
@@ -169,6 +170,8 @@ Engine::Engine(Isolate& isolate, const Config& config)
 }
 
 Engine::~Engine() {
+    // A build of the optimizing tier still running on its thread reads this engine's chunks and functions: it ends first.
+    if (Collector::quiesce_hook_) Collector::quiesce_hook_();
     auto& reg = engine_registry();
     for (size_t i = 0; i < reg.size(); i++) {
         if (reg[i] == this) { reg[i] = reg.back(); reg.pop_back(); live_engines_--; break; }
@@ -696,6 +699,10 @@ Engine::Result Engine::parse_script_unit(std::shared_ptr<const std::string> shar
     // peaked at. Nothing reads `tokens` after this.
     Parser parser(std::move(tokens));
     parser.set_source(shared_source);
+    // An earlier run's record of this same text, when one is kept on disk (ScriptCache::load_file): the bodies it knows are stepped over.
+    ScriptCache from_file;
+    const bool asked_with_cache = cache != nullptr;
+    if (!cache && ScriptCache::load_file(source, from_file)) cache = &from_file;
     // The tree is owned by a unit, so the function literals inside it lend
     // their bodies to their executables instead of each taking a copy. The
     // unit outlives this call whenever a closure escaped it.
@@ -754,6 +761,7 @@ Engine::Result Engine::parse_script_unit(std::shared_ptr<const std::string> shar
     
     unit_out = std::move(program_unit);
     if (!program) return Result("Parse error in " + filename);
+    if (!cache && !asked_with_cache) ScriptCache::save_file(*unit_out, source);
     return Result(Value());
 }
 

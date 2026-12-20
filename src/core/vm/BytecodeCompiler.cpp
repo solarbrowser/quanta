@@ -4,6 +4,8 @@
  * file, You can obtain one at http://mozilla.org/MPL/2.0/.
  */
 
+#include "quanta/core/runtime/AtomTable.h"
+#include "quanta/core/vm/ProfPhase.h"
 #include <cstdio>
 #include <cstdlib>
 #include "quanta/core/vm/BytecodeCompiler.h"
@@ -446,6 +448,53 @@ void collect_pattern_target_names(const ASTNode* pattern, std::vector<std::strin
 // overwritten in silence -- every candidate still being asked about is
 // conservatively marked found, the same guarantee a per-name version would
 // give by returning true for whichever single name it was asked about.
+void collect_assigned_identifiers(const ASTNode* node,
+                                  const std::unordered_set<std::string>& candidates,
+                                  std::unordered_set<std::string>& out);
+
+// `function f() { var r = null; var a = arguments; ... a.length ... a[i] ... }`: the name a body gives its arguments
+// object in its first statements, before anything else has run that could mention it. Only `var` declarations whose
+// initializers are literals (or absent) may come before; the name must be declared nowhere else, be no parameter, and
+// never be assigned. Whether every later mention is a plain `.length` or `[i]` read is decided while compiling, the
+// same way it is for `arguments` itself. Empty when the body has no such alias.
+// QUANTA_ARGS_ALIAS=0: an alias of `arguments` builds the object, as before.
+const bool g_arguments_alias = [] { const char* e = std::getenv("QUANTA_ARGS_ALIAS"); return !(e && e[0] == '0'); }();
+
+std::string find_arguments_alias(const ASTNode* body, const std::vector<std::string>& param_names) {
+    if (!body || body->get_type() != ASTNode::Type::BLOCK_STATEMENT) return {};
+    auto simple_init = [](const ASTNode* init) {
+        if (!init) return true;
+        switch (init->get_type()) {
+        case ASTNode::Type::NUMBER_LITERAL: case ASTNode::Type::STRING_LITERAL: case ASTNode::Type::BOOLEAN_LITERAL:
+        case ASTNode::Type::NULL_LITERAL: case ASTNode::Type::UNDEFINED_LITERAL:
+            return true;
+        default: return false;
+        }
+    };
+    std::string alias;
+    for (const auto& stmt : static_cast<const BlockStatement*>(body)->get_statements()) {
+        if (!stmt || stmt->get_type() != ASTNode::Type::VARIABLE_DECLARATION) return {};
+        const auto* decl = static_cast<const VariableDeclaration*>(stmt.get());
+        if (decl->get_kind() != VariableDeclarator::Kind::VAR) return {};
+        for (const auto& d : decl->get_declarations()) {
+            const ASTNode* init = d->get_init();
+            if (d->get_id() && init && init->get_type() == ASTNode::Type::IDENTIFIER &&
+                static_cast<const Identifier*>(init)->get_name() == "arguments") {
+                alias = d->get_id()->get_name();
+                break;
+            }
+            if (!d->get_id() || d->get_id()->get_name().empty() || !simple_init(init)) return {};
+        }
+        if (!alias.empty()) break;
+    }
+    if (alias.empty() || alias == "arguments" || alias == "eval") return {};
+    for (const auto& p : param_names) if (p == alias) return {};
+    std::unordered_set<std::string> cand{alias}, written;
+    collect_assigned_identifiers(body, cand, written);
+    if (written.count(alias)) return {};
+    return alias;
+}
+
 void collect_assigned_identifiers(const ASTNode* node,
                                   const std::unordered_set<std::string>& candidates,
                                   std::unordered_set<std::string>& out) {
@@ -2003,7 +2052,7 @@ struct ScanOpacity {
 //    here yet.
 //  - unknown: an AST node type outside this switch.
 void collect_closure_names(const ASTNode* node, bool inside_closure,
-                           std::unordered_set<std::string>& out,
+                           IdNameSet& out,
                            ScanOpacity& op,
                            bool suspendable = false, bool* super_only = nullptr) {
     // `super_only` turns the name set off: the caller that asks for a whole
@@ -2013,6 +2062,11 @@ void collect_closure_names(const ASTNode* node, bool inside_closure,
     auto add_name = [&](const std::string& n) {
         if (super_only) { if (n == "super") *super_only = true; return; }
         out.insert(n);
+    };
+    // The same, for a name that comes with its pool id: no hashing of the text.
+    auto add_name_id = [&](uint32_t id) {
+        if (super_only) { if (NamePool::text(id) == "super") *super_only = true; return; }
+        out.insert_id(id);
     };
     // A body stepped over is one this walk cannot see through directly, but
     // the parse already answered this exact question once, while the body
@@ -2033,7 +2087,7 @@ void collect_closure_names(const ASTNode* node, bool inside_closure,
             // for, since collect_closure_names just walked in from outside
             // it. A direct `return i;` is exactly that case: nothing nested
             // in this function captures `i`, but the function itself does.
-            for (uint32_t name_id : info->all_names) out.insert(NamePool::text(name_id));
+            for (uint32_t name_id : info->all_names) out.insert_id(name_id);
         }
         if (info->eval_anywhere) op.saw_eval = true;
         if (info->class_expression) op.saw_class = true;
@@ -2065,9 +2119,10 @@ void collect_closure_names(const ASTNode* node, bool inside_closure,
             return;
         case ASTNode::Type::IDENTIFIER: {
             if (!inside_closure) return;
-            const std::string& n = static_cast<const Identifier*>(node)->get_name();
+            const Identifier* id = static_cast<const Identifier*>(node);
+            const std::string& n = id->get_name();
             if (n == "eval") op.saw_eval = true;
-            add_name(n);
+            add_name_id(id->get_name_id());
             return;
         }
         // None of the 7 tags a tape can hold can ever be a closure, so this
@@ -2084,7 +2139,7 @@ void collect_closure_names(const ASTNode* node, bool inside_closure,
                     if (e.tag != TapeTag::Identifier && e.tag != TapeTag::Assign) continue;
                     const std::string& n = NamePool::text(e.name_id);
                     if (n == "eval") op.saw_eval = true;
-                    add_name(n);
+                    add_name_id(e.name_id);
                 }
             }
             for (const auto& fn : static_cast<const TapedExpression*>(node)->embedded()) {
@@ -2423,19 +2478,19 @@ void collect_closure_names(const ASTNode* node, bool inside_closure,
 // into `out` -- used to push exactly one lexical scope frame per block,
 // mirroring collect_direct_lexical_decls' scope boundary (a name declared in
 // a nested block must NOT be visible to a sibling block or the outer body).
-void collect_direct_lexical_names(const BlockStatement* block, std::unordered_set<std::string>& out) {
+void collect_direct_lexical_names(const BlockStatement* block, IdNameSet& out) {
     for (const auto& stmt : block->get_statements()) {
         if (stmt->get_type() == ASTNode::Type::CLASS_DECLARATION) {
             const auto* cd = static_cast<const ClassDeclaration*>(stmt.get());
             if (!cd->is_expression() && cd->get_id() && !cd->get_id()->get_name().empty()) {
-                out.insert(cd->get_id()->get_name());
+                out.insert_id(cd->get_id()->get_name_id());
             }
         } else if (stmt->get_type() == ASTNode::Type::VARIABLE_DECLARATION) {
             const auto* decl = static_cast<const VariableDeclaration*>(stmt.get());
             if (decl->get_kind() == VariableDeclarator::Kind::VAR) continue;
             for (const auto& d : decl->get_declarations()) {
                 if (d->get_id() && !d->get_id()->get_name().empty()) {
-                    out.insert(d->get_id()->get_name());
+                    out.insert_id(d->get_id()->get_name_id());
                 } else if (d->get_init() && d->get_init()->get_type() == ASTNode::Type::DESTRUCTURING_ASSIGNMENT) {
                     // Same empty-name marker as everywhere else in this file --
                     // the declarator's real names live in its DestructuringAssignment
@@ -2473,14 +2528,14 @@ void collect_direct_lexical_names(const BlockStatement* block, std::unordered_se
 // philosophy as collect_closure_names, applied more eagerly since this
 // scanner's answer has no runtime fallback if wrong.
 void collect_free_names(const ASTNode* node,
-                         std::vector<std::unordered_set<std::string>>& scope_stack,
+                         std::vector<IdNameSet>& scope_stack,
                          bool in_arrow,
-                         std::unordered_set<std::string>& free_out,
+                         IdNameSet& free_out,
                          ScanOpacity& op) {
     if (!node || op.unknown) return;
-    auto is_bound = [&](const std::string& name) {
+    auto is_bound_id = [&](uint32_t id) {
         for (const auto& frame : scope_stack) {
-            if (frame.count(name)) return true;
+            if (frame.count_id(id)) return true;
         }
         return false;
     };
@@ -2515,7 +2570,7 @@ void collect_free_names(const ASTNode* node,
         }
         std::vector<DeclInfo> declared;
         if (!prescan_declarations(body, declared)) { op.unknown = true; return; }
-        std::unordered_set<std::string> frame;
+        IdNameSet frame;
         for (const auto& p : params) {
             if (!p) continue;
             if (p->has_destructuring()) {
@@ -2550,9 +2605,9 @@ void collect_free_names(const ASTNode* node,
         for (uint32_t name_id : info->free_names) {
             const std::string& n = NamePool::text(name_id);
             if (n == "this" || n == "arguments" || n == "super" || n == "new.target") {
-                free_out.insert(n);
-            } else if (!is_bound(n)) {
-                free_out.insert(n);
+                free_out.insert_id(name_id);
+            } else if (!is_bound_id(name_id)) {
+                free_out.insert_id(name_id);
             }
         }
         if (info->free_unknown) op.unknown = true;
@@ -2575,13 +2630,14 @@ void collect_free_names(const ASTNode* node,
         case ASTNode::Type::CONTINUE_STATEMENT:
             return;
         case ASTNode::Type::IDENTIFIER: {
-            const std::string& n = static_cast<const Identifier*>(node)->get_name();
+            const uint32_t id = static_cast<const Identifier*>(node)->get_name_id();
+            const std::string& n = NamePool::text(id);
             if (n == "eval") { op.saw_eval = true; return; }
             if (n == "this" || n == "arguments" || n == "super" || n == "new.target") {
-                if (in_arrow) free_out.insert(n);  // must reach the defining scope's own binding
+                if (in_arrow) free_out.insert_id(id);  // must reach the defining scope's own binding
                 return;  // ordinary function/method: own per-call binding, no environment needed
             }
-            if (!is_bound(n)) free_out.insert(n);
+            if (!is_bound_id(id)) free_out.insert_id(id);
             return;
         }
         // Each Identifier entry and each Assign entry's own target gets
@@ -2598,10 +2654,10 @@ void collect_free_names(const ASTNode* node,
                 const std::string& n = NamePool::text(e.name_id);
                 if (n == "eval") { op.saw_eval = true; return; }
                 if (n == "arguments" || n == "this") {
-                    if (in_arrow) free_out.insert(n);
+                    if (in_arrow) free_out.insert_id(e.name_id);
                     continue;
                 }
-                if (!is_bound(n)) free_out.insert(n);
+                if (!is_bound_id(e.name_id)) free_out.insert_id(e.name_id);
             }
             for (const auto& fn : static_cast<const TapedExpression*>(node)->embedded()) {
                 collect_free_names(fn.get(), scope_stack, in_arrow, free_out, op);
@@ -2635,7 +2691,7 @@ void collect_free_names(const ASTNode* node,
             return;
         case ASTNode::Type::BLOCK_STATEMENT: {
             const auto* n = static_cast<const BlockStatement*>(node);
-            std::unordered_set<std::string> frame;
+            IdNameSet frame;
             collect_direct_lexical_names(n, frame);
             scope_stack.push_back(std::move(frame));
             for (const auto& stmt : n->get_statements())
@@ -2664,7 +2720,7 @@ void collect_free_names(const ASTNode* node,
         }
         case ASTNode::Type::FOR_STATEMENT: {
             const auto* n = static_cast<const ForStatement*>(node);
-            std::unordered_set<std::string> frame;
+            IdNameSet frame;
             bool has_frame = false;
             if (n->get_init() && n->get_init()->get_type() == ASTNode::Type::VARIABLE_DECLARATION) {
                 const auto* vd = static_cast<const VariableDeclaration*>(n->get_init());
@@ -2694,7 +2750,7 @@ void collect_free_names(const ASTNode* node,
             const ASTNode* body = node->get_type() == ASTNode::Type::FOR_OF_STATEMENT
                 ? static_cast<const ForOfStatement*>(node)->get_body()
                 : static_cast<const ForInStatement*>(node)->get_body();
-            std::unordered_set<std::string> frame;
+            IdNameSet frame;
             bool has_frame = false;
             if (left->get_type() == ASTNode::Type::VARIABLE_DECLARATION) {
                 const auto* vd = static_cast<const VariableDeclaration*>(left);
@@ -2747,7 +2803,7 @@ void collect_free_names(const ASTNode* node,
             if (const ASTNode* cc = n->get_catch_clause()) {
                 const auto* clause = static_cast<const CatchClause*>(cc);
                 if (clause->get_destructuring_pattern()) { op.unknown = true; return; }
-                std::unordered_set<std::string> frame;
+                IdNameSet frame;
                 if (!clause->get_parameter_name().empty()) frame.insert(clause->get_parameter_name());
                 scope_stack.push_back(std::move(frame));
                 collect_free_names(clause->get_body(), scope_stack, in_arrow, free_out, op);
@@ -2759,7 +2815,7 @@ void collect_free_names(const ASTNode* node,
         case ASTNode::Type::SWITCH_STATEMENT: {
             const auto* n = static_cast<const SwitchStatement*>(node);
             collect_free_names(n->get_discriminant(), scope_stack, in_arrow, free_out, op);
-            std::unordered_set<std::string> frame;
+            IdNameSet frame;
             for (const auto& c : n->get_cases()) {
                 for (const auto& st : static_cast<const CaseClause*>(c.get())->get_consequent()) {
                     if (st->get_type() == ASTNode::Type::VARIABLE_DECLARATION) {
@@ -2933,7 +2989,7 @@ void collect_free_names(const ASTNode* node,
 bool loop_vars_may_be_captured(const std::vector<const ASTNode*>& roots,
                                 const std::vector<BytecodeChunk::LoopEnvVar>& vars) {
     if (vars.empty()) return false;
-    std::unordered_set<std::string> refs;
+    IdNameSet refs;
     ScanOpacity op;
     // A suspension is not a capture: `for (let i...) yield i;` hands the value
     // out and comes back to the same binding, and nothing outside can hold two
@@ -3240,7 +3296,7 @@ bool references_outside(const ASTNode* node, const std::unordered_set<const ASTN
 }
 
 bool BytecodeCompiler::references_identifier(const ASTNode* node, const std::string& name) {
-    std::unordered_set<std::string> names;
+    IdNameSet names;
     ScanOpacity op;
     collect_closure_names(node, /*inside_closure=*/true, names, op);
     return op.opaque() || names.count(name) > 0;
@@ -3256,9 +3312,9 @@ bool BytecodeCompiler::references_identifier(const ASTNode* node, const std::str
 FreeNameSummary summarize_free_names(const ParamList& params,
                                      const ASTNode* body, bool is_arrow) {
     FreeNameSummary summary;
-    std::vector<std::unordered_set<std::string>> scope_stack;
+    std::vector<IdNameSet> scope_stack;
     ScanOpacity op;
-    std::unordered_set<std::string> free_names;
+    IdNameSet free_names;
     for (size_t pidx = 0; pidx < params.size(); pidx++) {
         if (params.has_pattern(pidx)) {
             const ASTNode* pat = params.pattern(pidx);
@@ -3275,7 +3331,7 @@ FreeNameSummary summarize_free_names(const ParamList& params,
     if (op.unknown) { summary.unknown = true; return summary; }
     std::vector<DeclInfo> declared;
     if (!prescan_declarations(body, declared)) { summary.unknown = true; return summary; }
-    std::unordered_set<std::string> frame;
+    IdNameSet frame;
     for (size_t pidx = 0; pidx < params.size(); pidx++) {
         if (params.has_pattern(pidx)) {
             std::vector<std::string> bound;
@@ -3295,7 +3351,8 @@ FreeNameSummary summarize_free_names(const ParamList& params,
     summary.unknown = op.unknown;
     summary.saw_eval = op.saw_eval;
     summary.saw_class = op.saw_class;
-    summary.names.assign(free_names.begin(), free_names.end());
+    summary.names.reserve(free_names.size());
+    for (auto it = free_names.begin(); it != free_names.end(); ++it) summary.names.push_back(it.id());
     return summary;
 }
 
@@ -3306,7 +3363,7 @@ bool closure_needs_outer_environment(const ParamList& params,
 
 bool method_body_references_super(const ASTNode* body) {
     if (!body) return true;
-    std::unordered_set<std::string> names;
+    IdNameSet names;
     ScanOpacity op;
     collect_closure_names(body, /*inside_closure=*/true, names, op, /*suspendable=*/false);
     // A direct eval's text can name `super`, and a shape the scan could not
@@ -5025,6 +5082,7 @@ std::unique_ptr<BytecodeChunk> BytecodeCompiler::compile(
     const std::vector<std::string>* env_bound, bool outer_with, bool allow_arguments,
     const BodyScopeInfo* scope_info, std::shared_ptr<const ClosureScopeChain> ancestor_chain,
     bool needs_self_binding, const EnvSlotHazards* env_slot_hazards) {
+    prof_phase::Scope phase_scope(prof_phase::kBytecode);
     auto run = [&](bool elide, bool* attempted) {
         return compile_attempt(body, params, suspendable, is_arrow, is_strict, env_bound, outer_with,
                                allow_arguments, scope_info, ancestor_chain, needs_self_binding,
@@ -5119,7 +5177,7 @@ struct ShadowRenamer {
     }
     void capture_closure(const ASTNode* fn) {
         if (mode != Mode::Collect) return;
-        std::unordered_set<std::string> names;
+        IdNameSet names;
         ScanOpacity op;
         collect_closure_names(fn, /*inside_closure=*/false, names, op);
         if (op.opaque()) { abort = true; return; }
@@ -5597,7 +5655,7 @@ static int rename_shadowed_lexicals(const BlockStatement* body, const std::vecto
     if (off || !body) return 0;
     // Closures resolve by name at run time: what they mention keeps its name
     // (ShadowRenamer::capture_closure); this rules out eval and friends.
-    std::unordered_set<std::string> closure_names;
+    IdNameSet closure_names;
     ScanOpacity op;
     collect_closure_names(body, /*inside_closure=*/false, closure_names, op);
     if (op.opaque() || contains_with(body)) return 0;
@@ -5836,7 +5894,7 @@ std::unique_ptr<BytecodeChunk> BytecodeCompiler::compile_attempt(
     // regardless of full_env, the same way any other arrow capture is.
     // an_op is still worth computing here: opaque() (eval/class/unknown)
     // still forces full env_mode, unrelated to super.
-    std::unordered_set<std::string> all_names;
+    IdNameSet all_names;
     ScanOpacity an_op;
     collect_closure_names(body, /*inside_closure=*/true, all_names, an_op, suspendable);
     // A direct eval can name `arguments` from inside its own source, which no
@@ -5862,7 +5920,7 @@ std::unique_ptr<BytecodeChunk> BytecodeCompiler::compile_attempt(
         const ASTNode* pe = params.has_default(pidx) ? params.default_value(pidx)
                           : params.has_pattern(pidx) ? params.pattern(pidx) : nullptr;
         if (!pe) continue;
-        std::unordered_set<std::string> pn;
+        IdNameSet pn;
         ScanOpacity pe_op;
         collect_closure_names(pe, /*inside_closure=*/true, pn, pe_op);
         if (pe_op.saw_eval) param_eval = true;
@@ -5950,7 +6008,9 @@ std::unique_ptr<BytecodeChunk> BytecodeCompiler::compile_attempt(
         std::unordered_set<std::string> candidates(param_names.begin(), param_names.end());
         std::unordered_set<std::string> written;
         collect_assigned_identifiers(body, candidates, written);
-        params_never_written = written.empty();
+        // (`written` also holds names that are no candidate: only a parameter's own write matters here.)
+        params_never_written = true;
+        for (const auto& w : written) if (candidates.count(w)) params_never_written = false;
         for (const auto& info : declared) {
             if (!info.is_lexical && candidates.count(info.name)) params_never_written = false;
         }
@@ -5963,6 +6023,20 @@ std::unique_ptr<BytecodeChunk> BytecodeCompiler::compile_attempt(
     if (elide_this_body) {
         needs_arguments = false;
         if (attempted_elision) *attempted_elision = true;
+    }
+    // `var a = arguments;` opening the body: `a` is read like `arguments` and never becomes a binding.
+    std::string args_alias;
+    if (elide_this_body && g_arguments_alias) {
+        args_alias = find_arguments_alias(body, param_names);
+        if (!args_alias.empty()) {
+            int count = 0;
+            for (const auto& info : declared) {
+                if (info.name != args_alias) continue;
+                count++;
+                if (info.is_lexical || info.is_catch_param || info.is_annexb_fn || info.is_class) count = 99;
+            }
+            if (count != 1) args_alias.clear();
+        }
     }
     // An `arguments` object that cannot alias a parameter (strict code, or no parameters) is an ordinary value: it goes in a register, made on entry, and the
     // body needs no environment for it.
@@ -5979,7 +6053,7 @@ std::unique_ptr<BytecodeChunk> BytecodeCompiler::compile_attempt(
     // Environment-resident; every other local gets a register. Any
     // opacity -- eval inside a closure, class bodies, an AST form the
     // scanner doesn't know -- falls back to full env_mode.
-    std::unordered_set<std::string> env_resident;
+    IdNameSet env_resident;
     // Hoisted out of the selective block: the declaration pass below needs it
     // too, to know that a repeat declaration is a disjoint sibling reusing a
     // register rather than a shadow it must refuse.
@@ -6007,7 +6081,7 @@ std::unique_ptr<BytecodeChunk> BytecodeCompiler::compile_attempt(
         // QUANTA_SCOPE_CHECK reports where the two disagree.
         const bool use_parse = scope_info != nullptr;
         if (use_parse) {
-            for (uint32_t name_id : scope_info->captured) env_resident.insert(NamePool::text(name_id));
+            for (uint32_t name_id : scope_info->captured) env_resident.insert_id(name_id);
             if (scope_info->eval_in_nested) op.saw_eval = true;
             if (scope_info->class_expression) op.saw_class = true;
         } else {
@@ -6294,14 +6368,14 @@ std::unique_ptr<BytecodeChunk> BytecodeCompiler::compile_attempt(
             }
             return !std::isdigit(static_cast<unsigned char>(n[0]));
         };
-        for (auto it = env_resident.begin(); it != env_resident.end();) {
+        std::vector<uint32_t> outer_names;
+        for (auto it = env_resident.begin(); it != env_resident.end(); ++it) {
             // (`this` and `super` are no names of an outer scope: an arrow made here reads them from this call, which keeps them in its context.)
             if (!own.count(*it) && *it != "arguments" && *it != "this" && *it != "super" && plain_identifier(*it)) {
-                it = env_resident.erase(it);
-            } else {
-                ++it;
+                outer_names.push_back(it.id());
             }
         }
+        for (uint32_t id : outer_names) env_resident.erase(NamePool::text(id));
     }
     const bool env_mode = full_env || has_hoisted_decl || !env_resident.empty() ||
                           suspendable || has_delegated_expr;
@@ -6332,6 +6406,9 @@ std::unique_ptr<BytecodeChunk> BytecodeCompiler::compile_attempt(
     if (compiler.failed_) return nullptr;
     compiler.allow_arguments_ = needs_arguments || allow_arguments || arguments_in_register;
     compiler.elide_arguments_ = elide_this_body;
+    // (Only for a body whose names all live in registers: an environment would look the alias up by a slot of its own.)
+    if (!args_alias.empty() && env_mode) return nullptr;
+    compiler.arguments_alias_ = args_alias;
     compiler.eval_in_body_ = an_op.saw_eval;
     // A direct eval anywhere in this body can introduce a sloppy-mode `var`
     // this compiler never saw -- is_local's static answer would stay "not
@@ -6355,7 +6432,17 @@ std::unique_ptr<BytecodeChunk> BytecodeCompiler::compile_attempt(
     // fact that Environment::find_binding_env's chain walk (the path being
     // bypassed) is itself function-wide, not per-scope.
     if (env_mode) {
-        for (const auto& info : declared) compiler.global_decl_count_[info.name]++;
+        // `var x` where x is a parameter of a simple parameter list is the parameter's own binding (see aliases_param below), not a second
+        // declaration: counted as one, the parameter keeps its predicted slot, and a closure reads it by slot instead of by name.
+        bool simple_params = true;
+        for (size_t pidx = 0; pidx < params.size(); pidx++)
+            if (params.is_rest(pidx) || params.has_default(pidx) || params.has_pattern(pidx)) simple_params = false;
+        static const bool alias_off = std::getenv("QUANTA_NO_PARAM_VAR_ALIAS") != nullptr;
+        for (const auto& info : declared) {
+            if (simple_params && !alias_off && !info.is_lexical && !info.is_catch_param && !info.is_annexb_fn && !info.is_class && info.name != "arguments" &&
+                std::find(param_names.begin(), param_names.end(), info.name) != param_names.end()) continue;
+            compiler.global_decl_count_[info.name]++;
+        }
         for (const auto& p : param_names) compiler.global_decl_count_[p]++;
         if (has_rest) compiler.global_decl_count_[rest_name]++;
         // A destructuring parameter's own bound names never appear as `p`
@@ -6409,7 +6496,7 @@ std::unique_ptr<BytecodeChunk> BytecodeCompiler::compile_attempt(
     // the split for the same reason.
     if (arguments_is_lexical && param_expressions) split_param_scope = true;
 
-    constexpr size_t kEnvSlotPredictMax = 32;
+    constexpr size_t kEnvSlotPredictMax = 256;      // (a slot operand is one byte)
     size_t flat_slot_counter = 0;
     std::vector<std::string> late_bound_params;
     if (env_mode) {
@@ -6542,6 +6629,7 @@ std::unique_ptr<BytecodeChunk> BytecodeCompiler::compile_attempt(
     };
 
     for (const auto& info : declared) {
+        if (!args_alias.empty() && info.name == args_alias) continue;
         if (info.name == "arguments") {
             // The var form names the object rather than introducing a binding
             // -- except where the scopes are split, since then the body has one
@@ -6737,6 +6825,7 @@ std::unique_ptr<BytecodeChunk> BytecodeCompiler::compile_attempt(
         // them); seed the env binding every read/write will resolve to.
         for (size_t i = 0; i < param_names.size(); i++) {
             if (!env_resident.count(param_names[i])) continue;
+            compiler.chunk_->ensure_env().env_late_params.emplace_back(param_names[i], static_cast<uint16_t>(i));
             compiler.emit(Op::Ldar);
             compiler.emit_u8(static_cast<uint8_t>(i));
             compiler.emit_write_local(param_names[i], /*is_declaration=*/true);
@@ -6944,6 +7033,7 @@ std::unique_ptr<BytecodeChunk> BytecodeCompiler::compile_attempt(
         if (compiler.chunk_->uses_lookup_cache) {
             compiler.chunk_->lookup_cache = FixedArray<BytecodeChunk::LookupCacheEntry>::filled(
                 static_cast<uint32_t>(compiler.names_.size()), BytecodeChunk::LookupCacheEntry{});
+            compiler.share_lookups_if_static();
         }
         compiler.fuse_store_pairs();
         compiler.chunk_->positions = compiler.encode_positions();
@@ -6964,6 +7054,33 @@ std::unique_ptr<BytecodeChunk> BytecodeCompiler::compile_attempt(
     // so a plain delegation before the body gives `g(); function g() {}` the
     // right order. Block-nested declarations (Annex B territory) still bail
     // in compile_statement.
+    // A top-level function declaration binds its name in this function's own
+    // environment, after everything the entry sequence seeded, in statement
+    // order. A name declared nowhere else here gets the next slot, so reads of
+    // it -- here and in closures created inside, which is where they matter
+    // (a callback reading a helper declared beside it) -- take the guarded
+    // slot path instead of a per-closure lookup cache. The slot read checks the
+    // binding's key, so a wrong guess only costs the name walk.
+    if (env_mode && !split_param_scope && !lex_scope_split) {
+        std::unordered_map<std::string, int> fn_decl_count;
+        for (const auto& stmt : block->get_statements()) {
+            const FunctionDeclaration* fn = top_level_function(stmt.get());
+            if (!fn || !fn->get_id()) continue;
+            fn_decl_count[fn->get_id()->get_name()]++;
+        }
+        for (const auto& stmt : block->get_statements()) {
+            const FunctionDeclaration* fn = top_level_function(stmt.get());
+            if (!fn || !fn->get_id()) continue;
+            const std::string& n = fn->get_id()->get_name();
+            if (n == "arguments" || fn_decl_count[n] != 1) continue;
+            if (compiler.global_decl_count_.count(n) || env_bound_set.count(n) || compiler.env_names_.count(n)) continue;
+            if (flat_slot_counter >= kEnvSlotPredictMax) break;
+            compiler.global_decl_count_[n] = 1;
+            compiler.env_slot_info_[n] = {static_cast<uint8_t>(flat_slot_counter), 0};
+            compiler.env_names_.insert(n);
+            flat_slot_counter++;
+        }
+    }
     for (const auto& stmt : block->get_statements()) {
         const FunctionDeclaration* fn = top_level_function(stmt.get());
         if (!fn) continue;
@@ -7038,6 +7155,7 @@ std::unique_ptr<BytecodeChunk> BytecodeCompiler::compile_attempt(
     if (compiler.chunk_->uses_lookup_cache) {
         compiler.chunk_->lookup_cache = FixedArray<BytecodeChunk::LookupCacheEntry>::filled(
             static_cast<uint32_t>(compiler.names_.size()), BytecodeChunk::LookupCacheEntry{});
+        compiler.share_lookups_if_static();
     }
     compiler.fuse_store_pairs();
     compiler.chunk_->positions = compiler.encode_positions();
@@ -7070,6 +7188,7 @@ std::unique_ptr<BytecodeChunk> BytecodeCompiler::compile_module_body(
 std::unique_ptr<BytecodeChunk> BytecodeCompiler::compile_script(
     const std::vector<std::unique_ptr<ASTNode>>& statements, bool outer_with,
     bool track_completion, bool suspendable) {
+    prof_phase::Scope phase_scope(prof_phase::kBytecode);
     g_jump_range_failed = false;
     auto chunk = compile_script_attempt(statements, outer_with, track_completion, suspendable);
     if (!chunk && g_jump_range_failed) {
@@ -7088,7 +7207,7 @@ std::unique_ptr<BytecodeChunk> BytecodeCompiler::compile_script_attempt(
     // scanners tree-walk; class definitions and closure-side eval only
     // disable the nested-register refinement (top-level names are outer
     // bindings either way, so correctness doesn't depend on the scan).
-    std::unordered_set<std::string> closure_names;
+    IdNameSet closure_names;
     ScanOpacity op;
     for (const auto& st : statements) {
 
@@ -7183,7 +7302,7 @@ std::unique_ptr<BytecodeChunk> BytecodeCompiler::compile_script_attempt(
             collect_lexical_regions_multi(r, nullptr, regions_multi, parent_multi);
         }
     }
-    std::unordered_set<std::string> env_resident;
+    IdNameSet env_resident;
     for (const auto& info : declared) {
         if (!info.is_lexical && !info.is_catch_param) continue;  // nested var: global
         bool sibling_ok = refine && !info.is_catch_param && !closure_names.count(info.name) &&
@@ -7287,7 +7406,7 @@ std::unique_ptr<BytecodeChunk> BytecodeCompiler::compile_script_attempt(
     // eval needs, but its assignments still have to resolve ahead of the right
     // side (see Op::ResolveBindingEnv).
     {
-        std::unordered_set<std::string> names;
+        IdNameSet names;
         ScanOpacity top_op;
         for (const auto& st : statements) {
             collect_closure_names(st.get(), /*inside_closure=*/true, names, top_op);
@@ -7455,7 +7574,7 @@ std::unique_ptr<BytecodeChunk> BytecodeCompiler::compile_pattern_binder(const AS
 }
 
 BytecodeCompiler::BytecodeCompiler(const std::vector<std::string>& param_names, bool env_mode,
-                                   const std::unordered_set<std::string>* env_resident)
+                                   const IdNameSet* env_resident)
     : chunk_(std::make_unique<BytecodeChunk>()), env_mode_(env_mode) {
     if (env_resident) {
         full_env_ = false;
@@ -7560,6 +7679,17 @@ const ClosureNameTable::Entry* ClosureNameTable::Find(std::string_view name) con
     return &*it;
 }
 
+// A function's lookups that no `with` and no eval of its own stand between it and the global object find, for every closure of it, the same
+// binding (an eval that declares a name moves the shadow epoch, which retires every entry): its closures share the chunk's cache. A lookup that
+// finds a binding of an enclosing call's scope (different for each closure) is not cached there, and turns the chunk back to a cache per closure.
+void BytecodeCompiler::share_lookups_if_static() {
+    static const bool off = std::getenv("QUANTA_NO_SHARED_LOOKUPS") != nullptr;
+    chunk_->dynamic_scope = outer_with_ || eval_in_body_ || saw_with_ || (ancestor_chain_ && ancestor_chain_->dynamic);
+    if (off || chunk_->dynamic_scope || !ancestor_chain_) return;
+    chunk_->shared_lookups = true;
+    chunk_->uses_lookup_cache = false;
+}
+
 void BytecodeCompiler::finalize_ancestor_chains() {
     if (pending_ancestor_chain_sites_.empty()) return;
     auto names = std::make_shared<ClosureNameTable>();
@@ -7599,6 +7729,8 @@ void BytecodeCompiler::finalize_ancestor_chains() {
         layer->names = names;
         layer->entry_hop = 1 + creation_depth;
         layer->child_has_self_name_wrapper = closures[index].needs_self_binding;
+        layer->owner_has_env = env_mode_;
+        layer->dynamic = eval_in_body_ || outer_with_ || saw_with_ || (ancestor_chain_ && ancestor_chain_->dynamic);
         closures[index].outer_scope_chain = std::move(layer);
     }
     pending_ancestor_chain_sites_.clear();
@@ -7634,7 +7766,7 @@ bool BytecodeCompiler::find_ancestor_slot(const std::string& name, int& hops, ui
     // describes either.
     if (class_decl_names_.count(name)) return false;
     // An enclosing function's binding of this name is not this body's `arguments`.
-    if (elide_arguments_ && name == "arguments") return false;
+    if (elide_arguments_ && (name == "arguments" || (!arguments_alias_.empty() && name == arguments_alias_))) return false;
     // Starts from env_depth_, not 0: entry_hop measures each layer's
     // distance from a CHILD's own entry_env (the point a fresh closure
     // starts at), but the read site itself may already be env_depth_ hops
@@ -7643,6 +7775,7 @@ bool BytecodeCompiler::find_ancestor_slot(const std::string& name, int& hops, ui
     // target_depth subtracts from env_depth_ rather than from 0.
     int total = env_depth_;
     bool first_layer = true;
+    bool prev_owner_has_env = true;
     for (const ClosureScopeChain* node = ancestor_chain_.get(); node; node = node->outer.get()) {
         int hop = node->entry_hop;
         if (first_layer) {
@@ -7670,12 +7803,18 @@ bool BytecodeCompiler::find_ancestor_slot(const std::string& name, int& hops, ui
             // way.
             if (has_self_name_wrapper_) hop += 1;
             first_layer = false;
-        } else if (node->child_has_self_name_wrapper) {
-            // Leaving the scope of the function this layer was built for: if it
-            // is a named function expression, the wrapper around its scope is a
-            // hop the layer's entry_hop does not count.
-            hop += 1;
+        } else {
+            if (node->child_has_self_name_wrapper) {
+                // Leaving the scope of the function this layer was built for: if it
+                // is a named function expression, the wrapper around its scope is a
+                // hop the layer's entry_hop does not count.
+                hop += 1;
+            }
+            // The function between the previous layer and this one has no entry
+            // environment of its own to cross (see ClosureScopeChain::owner_has_env).
+            if (!prev_owner_has_env) hop -= 1;
         }
+        prev_owner_has_env = node->owner_has_env;
         total += hop;
         const ClosureNameTable::Entry* found = node->names->Find(name);
         if (found && found->exposed) {
@@ -8585,6 +8724,15 @@ void BytecodeCompiler::emit_u16(uint16_t v) {
     code_.push_back(static_cast<uint8_t>(v >> 8));
 }
 
+// A string literal's constant: the atom of its text when it is short (two equal literals anywhere are one cell, and two atoms that are different cells are
+// different texts, which lets `===` between them answer without comparing bytes), a plain string otherwise. (One character is the shared cell already.)
+Value BytecodeCompiler::literal_string(const std::string& text) {
+    static const bool off = std::getenv("QUANTA_NO_LITERAL_ATOMS") != nullptr;
+    if (!off && text.size() >= 2 && text.size() <= 128)
+        if (String* atom = AtomTable::intern(text)) return Value(atom);
+    return Value(text);
+}
+
 uint32_t BytecodeCompiler::add_constant(const Value& v) {
     // A chunk that needs more than 4 billion constants is not one this
     // compiler could hold anyway; the narrow operand's limit is not the pool's.
@@ -8614,6 +8762,8 @@ void BytecodeCompiler::emit_u32(uint32_t v) {
 }
 
 uint32_t BytecodeCompiler::intern_name(const std::string& name) {
+    // Any name-based reference to the alias of an elided `arguments` (a lookup, a property of that name) refuses the elision.
+    if (!arguments_alias_.empty() && elide_arguments_ && name == arguments_alias_) arguments_elision_refused_ = true;
     auto it = name_index_.find(name);
     if (it != name_index_.end()) return it->second;
     if (names_.size() >= 0xFFFFFFFEu) { failed_ = true; return 0; }
@@ -8638,7 +8788,7 @@ uint16_t BytecodeCompiler::add_name(const std::string& name) {
     // which is what makes this the place to notice one aimed at `arguments`. A
     // property that happens to share the name refuses too, which only costs the
     // body its shortcut.
-    if (elide_arguments_ && name == "arguments") arguments_elision_refused_ = true;
+    if (elide_arguments_ && (name == "arguments" || (!arguments_alias_.empty() && name == arguments_alias_))) arguments_elision_refused_ = true;
     uint32_t idx = intern_name(name);
     if (idx > 0xFFFFu) { failed_ = true; return 0; }
     return static_cast<uint16_t>(idx);
@@ -10565,6 +10715,7 @@ bool BytecodeCompiler::compile_statement(const ASTNode* node) {
 
             size_t body_start = code_.size();
             with_depth_++;
+            saw_with_ = true;
             bool body_ok = compile_statement(stmt->get_body());
             with_depth_--;
             size_t body_end = code_.size();
@@ -10717,6 +10868,12 @@ bool BytecodeCompiler::compile_statement(const ASTNode* node) {
             bool is_const = decl->get_kind() == VariableDeclarator::Kind::CONST;
             for (const auto& d : decl->get_declarations()) {
                 const std::string& name = d->get_id()->get_name();
+                // `var a = arguments;`, the alias find_arguments_alias found: nothing to store, its reads go to the frame.
+                if (!arguments_alias_.empty() && name == arguments_alias_ && d->get_init() &&
+                    d->get_init()->get_type() == ASTNode::Type::IDENTIFIER &&
+                    static_cast<const Identifier*>(d->get_init())->get_name() == "arguments") {
+                    continue;
+                }
 
                 // A `var` inside a `with` resolves its binding before the
                 // initializer runs, and the with object can own that name --
@@ -11413,8 +11570,16 @@ bool BytecodeCompiler::compile_statement(const ASTNode* node) {
             if (fast_kind != SwitchFastKind::None) {
                 emit(Op::Ldar);
                 emit_u8(static_cast<uint8_t>(disc_reg));
+                // Every case an int32 (and not a negative zero, which only a number test keeps apart from 0 for the optimizing tier's integer compare):
+                // a number that is not a whole int32 matches none of them, so it goes where a non-number goes.
+                bool all_int32 = fast_kind == SwitchFastKind::Number;
+                if (all_int32)
+                    for (const auto& c : sorted_literals) {
+                        const double d = c.num_value;
+                        if (!(d >= -2147483648.0 && d <= 2147483647.0 && d == static_cast<double>(static_cast<int32_t>(d)) && !(d == 0 && std::signbit(d)))) { all_int32 = false; break; }
+                    }
                 const size_t guard_jump = emit_jump(fast_kind == SwitchFastKind::Number
-                                                    ? Op::JumpIfNotNumber : Op::JumpIfNotString);
+                                                    ? (all_int32 ? Op::JumpIfNotInt32 : Op::JumpIfNotNumber) : Op::JumpIfNotString);
                 if (!emit_switch_binary_search(sorted_literals, 0, sorted_literals.size() - 1,
                                                disc_reg, test_jumps)) return false;
                 if (!patch_jump(guard_jump)) return false;
@@ -12184,7 +12349,7 @@ bool BytecodeCompiler::compile_expression(const ASTNode* node, bool discard) {
             return !failed_;
         }
         case ASTNode::Type::STRING_LITERAL: {
-            emit_load_const(Value(static_cast<const StringLiteral*>(node)->get_value()));
+            emit_load_const(literal_string(static_cast<const StringLiteral*>(node)->get_value()));
             return !failed_;
         }
         case ASTNode::Type::META_PROPERTY: {
@@ -12360,7 +12525,8 @@ bool BytecodeCompiler::compile_expression(const ASTNode* node, bool discard) {
             // arguments object: read straight off the frame's argument list.
             if (elide_arguments_ && !priv &&
                 mem->get_object()->get_type() == ASTNode::Type::IDENTIFIER &&
-                static_cast<const Identifier*>(mem->get_object())->get_name() == "arguments") {
+                (static_cast<const Identifier*>(mem->get_object())->get_name() == "arguments" ||
+                 (!arguments_alias_.empty() && static_cast<const Identifier*>(mem->get_object())->get_name() == arguments_alias_))) {
                 if (!mem->is_computed()) {
                     if (mem->get_property()->get_type() != ASTNode::Type::IDENTIFIER ||
                         static_cast<const Identifier*>(mem->get_property())->get_name() != "length") {
@@ -13643,7 +13809,8 @@ bool BytecodeCompiler::compile_expression(const ASTNode* node, bool discard) {
                             // real one and builds the object only for anything else.
                             if (elide_arguments_ && arg_no == 1 &&
                                 arg->get_type() == ASTNode::Type::IDENTIFIER &&
-                                static_cast<const Identifier*>(arg.get())->get_name() == "arguments") {
+                                (static_cast<const Identifier*>(arg.get())->get_name() == "arguments" ||
+                                 (!arguments_alias_.empty() && static_cast<const Identifier*>(arg.get())->get_name() == arguments_alias_))) {
                                 emit(Op::LdaFrameArgsMarker);
                             } else if (!compile_expression(arg.get())) {
                                 return false;
@@ -14290,7 +14457,7 @@ bool BytecodeCompiler::compile_expression(const ASTNode* node, bool discard) {
                     for (const auto& el : elems) {
                         switch (el->get_type()) {
                             case ASTNode::Type::NUMBER_LITERAL: add_constant(Value(static_cast<const NumberLiteral*>(el.get())->get_value())); break;
-                            case ASTNode::Type::STRING_LITERAL: add_constant(Value(static_cast<const StringLiteral*>(el.get())->get_value())); break;
+                            case ASTNode::Type::STRING_LITERAL: add_constant(literal_string(static_cast<const StringLiteral*>(el.get())->get_value())); break;
                             case ASTNode::Type::BOOLEAN_LITERAL: add_constant(Value(static_cast<const BooleanLiteral*>(el.get())->get_value())); break;
                             default: add_constant(Value::null()); break;
                         }
@@ -14384,6 +14551,8 @@ bool BytecodeCompiler::compile_expression(const ASTNode* node, bool discard) {
                 if (done != 0) return !failed_;
             }
             if (failed_) return false;
+            // (A tape refused over the alias of an elided `arguments` with a function inside: the retry builds the object.)
+            if (!tp->embedded().empty() && elide_arguments_ && !arguments_alias_.empty()) arguments_elision_refused_ = true;
             // A tape that embeds a function has nothing to fall back to: a
             // reparsed tree would be freed once compiled while the closures
             // made from its functions outlive it, and every reason the tape
@@ -14461,6 +14630,8 @@ bool BytecodeCompiler::tape_compilable(TapeView tape) {
                 const std::string& name = NamePool::text(e.name_id);
                 if (is_local(name) && !lexical_out_of_scope(name)) break;
                 if ((name == "arguments" && !allow_arguments_) || name == "super" || name == "new") return false;
+                // The alias of an elided `arguments` is no binding: only the tree case reads it off the frame.
+                if (elide_arguments_ && !arguments_alias_.empty() && name == arguments_alias_) return false;
                 break;
             }
             case TapeTag::Call:

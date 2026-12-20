@@ -8,9 +8,20 @@
 #include "quanta/parser/NamePool.h"
 
 #include <algorithm>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <system_error>
+#include <vector>
 #include <string>
 #include <unordered_map>
+#if defined(__unix__) || defined(__APPLE__)
+#include <sys/stat.h>
+#if defined(__unix__) || defined(__APPLE__)
+#include <unistd.h>
+#endif
+#endif
 
 namespace Quanta {
 
@@ -214,6 +225,139 @@ bool ScriptCache::deserialize(const uint8_t* bytes, size_t size, std::string_vie
         return false;
     }
     return true;
+}
+
+
+namespace {
+
+// QUANTA_PARSE_CACHE=dir puts the files there; =0, =off or set empty turns the cache off. Unset, they go in the user's
+// cache directory: $XDG_CACHE_HOME/quanta or ~/.cache/quanta, %LOCALAPPDATA%\quanta\cache on Windows. Empty when
+// there is nowhere to put them.
+const std::string& cache_dir() {
+    static const std::string dir = []() -> std::string {
+        if (const char* e = std::getenv("QUANTA_PARSE_CACHE")) {
+            const std::string v(e);
+            if (v.empty() || v == "0" || v == "off") return {};
+            return v;
+        }
+#if defined(_WIN32)
+        if (const char* l = std::getenv("LOCALAPPDATA"); l && l[0]) return std::string(l) + "\\quanta\\cache";
+        return {};
+#else
+        if (const char* x = std::getenv("XDG_CACHE_HOME"); x && x[0] == '/') return std::string(x) + "/quanta";
+        if (const char* h = std::getenv("HOME"); h && h[0] == '/') return std::string(h) + "/.cache/quanta";
+        return {};
+#endif
+    }();
+    return dir;
+}
+
+// Every rebuild of the engine names its files apart (engine_tag), so the files of older builds stay behind: past
+// kMaxFiles in the directory, the ones used longest ago go.
+constexpr size_t kMaxFiles = 64;
+
+void prune_cache_dir() {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    std::vector<std::pair<fs::file_time_type, fs::path>> files;
+    for (fs::directory_iterator it(cache_dir(), ec), end; !ec && it != end; it.increment(ec)) {
+        const fs::path& p = it->path();
+        if (p.extension() != ".qsc") continue;
+        std::error_code tec;
+        const auto t = fs::last_write_time(p, tec);
+        if (!tec) files.emplace_back(t, p);
+    }
+    // (Room for the one about to be written.)
+    if (files.size() < kMaxFiles) return;
+    std::sort(files.begin(), files.end());
+    for (size_t i = 0; i + kMaxFiles - 1 < files.size(); i++) fs::remove(files[i].second, ec);
+}
+
+size_t cache_min_bytes() {
+    static const size_t min = [] {
+        const char* e = std::getenv("QUANTA_PARSE_CACHE_MIN");
+        return e && e[0] ? static_cast<size_t>(std::strtoull(e, nullptr, 10)) : static_cast<size_t>(64 * 1024);
+    }();
+    return min;
+}
+
+// Which engine wrote a file: the binary's size and modification time where they can be read, the time this file
+// was compiled otherwise. A cache records what one build of the parser concluded about a body, and another build
+// may conclude something else.
+uint64_t engine_tag() {
+    static const uint64_t tag = [] {
+        uint64_t h = fnv1a(__DATE__ " " __TIME__, sizeof(__DATE__ " " __TIME__));
+        h = fnv1a(&kFormat, sizeof kFormat, h);
+#if defined(__linux__)
+        struct stat st;
+        if (::stat("/proc/self/exe", &st) == 0) {
+            const uint64_t parts[3] = {static_cast<uint64_t>(st.st_size), static_cast<uint64_t>(st.st_mtime), static_cast<uint64_t>(st.st_ino)};
+            h = fnv1a(parts, sizeof parts, h);
+        }
+#endif
+        return h;
+    }();
+    return tag;
+}
+
+std::string cache_path(std::string_view source) {
+    char name[96];
+    std::snprintf(name, sizeof name, "/%016llx-%zu-%016llx.qsc", static_cast<unsigned long long>(fnv1a(source.data(), source.size())), source.size(),
+                  static_cast<unsigned long long>(engine_tag()));
+    return cache_dir() + name;
+}
+
+}  // namespace
+
+bool ScriptCache::file_cache_wanted(size_t source_size) {
+    return !cache_dir().empty() && source_size >= cache_min_bytes() && source_size < 0xFFFFFFFFu;
+}
+
+bool ScriptCache::load_file(std::string_view source, ScriptCache& out) {
+    if (!file_cache_wanted(source.size())) return false;
+    const std::string path = cache_path(source);
+    FILE* f = std::fopen(path.c_str(), "rb");
+    if (!f) return false;
+    std::vector<uint8_t> bytes;
+    if (std::fseek(f, 0, SEEK_END) == 0) {
+        const long n = std::ftell(f);
+        if (n > 0 && std::fseek(f, 0, SEEK_SET) == 0) {
+            bytes.resize(static_cast<size_t>(n));
+            if (std::fread(bytes.data(), 1, bytes.size(), f) != bytes.size()) bytes.clear();
+        }
+    }
+    std::fclose(f);
+    if (bytes.empty() || !deserialize(bytes.data(), bytes.size(), source, out)) return false;
+    // Used now: the pruning keeps the files used last.
+    std::error_code ec;
+    std::filesystem::last_write_time(path, std::filesystem::file_time_type::clock::now(), ec);
+    return true;
+}
+
+void ScriptCache::save_file(const ScriptUnit& unit, std::string_view source) {
+    if (!file_cache_wanted(source.size())) return;
+    const std::string path = cache_path(source);
+#if defined(__unix__) || defined(__APPLE__)
+    if (::access(path.c_str(), F_OK) == 0) return;
+#endif
+    const std::vector<uint8_t> bytes = serialize(unit, source);
+    // Written beside it and renamed into place, so a reader never sees half a file (the checksum would refuse it, but
+    // the file would have to be written again).
+    const std::string tmp = path + ".tmp" + std::to_string(static_cast<unsigned long>(
+#if defined(__unix__) || defined(__APPLE__)
+        ::getpid()
+#else
+        0
+#endif
+    ));
+    std::error_code ec;
+    std::filesystem::create_directories(cache_dir(), ec);
+    prune_cache_dir();
+    FILE* f = std::fopen(tmp.c_str(), "wb");
+    if (!f) return;
+    const bool ok = std::fwrite(bytes.data(), 1, bytes.size(), f) == bytes.size();
+    if (std::fclose(f) != 0 || !ok) { std::remove(tmp.c_str()); return; }
+    if (std::rename(tmp.c_str(), path.c_str()) != 0) std::remove(tmp.c_str());
 }
 
 }

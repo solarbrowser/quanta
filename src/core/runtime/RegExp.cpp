@@ -5,6 +5,7 @@
  */
 
 #define PCRE2_CODE_UNIT_WIDTH 16
+#include "quanta/core/vm/ProfPhase.h"
 #if defined(__SSE2__)
 #include <emmintrin.h>
 #endif
@@ -2481,6 +2482,7 @@ static void validate_js_modifiers(const std::string& pat) {
 }
 
 void RegExp::do_compile() {
+    prof_phase::Scope phase_scope(prof_phase::kRegExp);
     // Whatever code_ ends up as below, any match_data_ sized for the old one
     // (if this is a recompile, not a fresh construction) no longer fits.
     if (match_data_) {
@@ -2940,8 +2942,43 @@ bool RegExp::test(const std::string& str, const String* cell) {
     return found;
 }
 
+// Where a code-unit offset of a subject falls in its WTF-8 bytes, walked forward only, the way the pieces between matches are cut in order. A piece whose two ends it
+// finds is the bytes between them -- what re-encoding its units would give back, one append and no conversion. It gives up for good on anything that would not
+// round-trip byte for byte (a surrogate's 3-byte form, which may pair with its neighbour, a sequence cut short, a byte that leads nothing) and on an offset inside a
+// 4-byte sequence (half of a pair); the caller then encodes the units, as before.
+namespace {
+struct UnitByteCursor {
+    const unsigned char* bytes;
+    size_t size;
+    size_t unit = 0, byte = 0;
+    bool ok = true;
+    bool seek(size_t target, size_t& at) {
+        if (!ok || target < unit) return ok = false;
+        while (unit < target) {
+            if (byte >= size) return ok = false;
+            const unsigned char c = bytes[byte];
+            if (c < 0x80) { unit++; byte++; continue; }
+            auto cont = [&](size_t k) { return byte + k < size && (bytes[byte + k] & 0xC0) == 0x80; };
+            if (c >= 0xC2 && c <= 0xDF) { if (!cont(1)) return ok = false; unit++; byte += 2; continue; }
+            if (c >= 0xE0 && c <= 0xEF && c != 0xED) {
+                if (!cont(1) || !cont(2) || (c == 0xE0 && bytes[byte + 1] < 0xA0)) return ok = false;
+                unit++; byte += 3; continue;
+            }
+            if (c >= 0xF0 && c <= 0xF4) {
+                if (!cont(1) || !cont(2) || !cont(3) || (c == 0xF0 && bytes[byte + 1] < 0x90) || (c == 0xF4 && bytes[byte + 1] > 0x8F) || unit + 1 == target)
+                    return ok = false;
+                unit += 2; byte += 4; continue;
+            }
+            return ok = false;
+        }
+        at = byte;
+        return true;
+    }
+};
+}  // namespace
+
 bool RegExp::replace_all_literal(const std::string& str, const std::string& replacement,
-                                 std::string& out) {
+                                 std::string& out, const String* cell) {
     if (!global_ || sticky_) return false;
     if (backtrack_engine_) return false;   // PCRE2 path only; the fallback keeps exec's
     if (!code_) return false;
@@ -2950,17 +2987,20 @@ bool RegExp::replace_all_literal(const std::string& str, const std::string& repl
     SubjectBuffer decode_buffer;
     std::u16string& decode_scratch = decode_buffer.get();
     uint64_t subject_id = 0;
-    std::u16string_view orig = decode_subject(str, decode_scratch, &subject_id);
+    std::u16string_view orig = decode_subject(str, decode_scratch, &subject_id, cell);
     std::u16string sanitized;
     if (unicode_ && has_lone_surrogate(orig)) {
         sanitized = std::u16string(orig);
         sanitize_utf16_surrogates(sanitized);
     }
     std::u16string_view subject = sanitized.empty() ? orig : std::u16string_view(sanitized);
-    // One byte to a unit (an ASCII subject): the pieces between the matches are copied from the bytes, not through UTF-16.
+    // One byte to a unit (an ASCII subject): the pieces between the matches are copied from the bytes, not through UTF-16. Otherwise the cursor finds each piece's bytes.
     const bool bytes_are_units = sanitized.empty() && str.size() == orig.size();
+    UnitByteCursor cursor{reinterpret_cast<const unsigned char*>(str.data()), str.size()};
     auto append_piece = [&](size_t from, size_t to) {
-        if (bytes_are_units) out.append(str, from, to - from);
+        if (bytes_are_units) { out.append(str, from, to - from); return; }
+        size_t bf = 0, bt = 0;
+        if (cursor.seek(from, bf) && cursor.seek(to, bt)) out.append(str, bf, bt - bf);
         else out += utf16_to_wtf8(orig.data() + from, to - from);
     };
 
@@ -3099,7 +3139,13 @@ bool RegExp::split_all(const std::string& str, uint32_t lim, std::vector<SplitPi
     }
     std::u16string_view subject = sanitized.empty() ? orig : std::u16string_view(sanitized);
     const bool bytes_are_units = sanitized.empty() && str.size() == orig.size();      // (an ASCII subject: the pieces are cut from the bytes)
-    auto cut = [&](size_t from, size_t to) -> std::string { return bytes_are_units ? str.substr(from, to - from) : utf16_to_wtf8(orig.data() + from, to - from); };
+    UnitByteCursor cursor{reinterpret_cast<const unsigned char*>(str.data()), str.size()};
+    auto cut = [&](size_t from, size_t to) -> std::string {
+        if (bytes_are_units) return str.substr(from, to - from);
+        size_t bf = 0, bt = 0;
+        if (cursor.seek(from, bf) && cursor.seek(to, bt)) return str.substr(bf, bt - bf);
+        return utf16_to_wtf8(orig.data() + from, to - from);
+    };
     const size_t size = subject.size();
     if (size == 0) return false;
     pcre2_code* re = static_cast<pcre2_code*>(code_);

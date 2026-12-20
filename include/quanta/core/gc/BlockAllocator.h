@@ -19,7 +19,7 @@ namespace Quanta {
 // into ANY heap's block space (as opposed to malloc/large-object memory).
 class BlockAllocator {
 public:
-    static constexpr size_t kChunkSize      = 1024 * 1024;
+    static constexpr size_t kChunkSize      = 4 * 1024 * 1024;
     static constexpr size_t kBlocksPerChunk = kChunkSize / HeapBlock::kBlockSize;
 
     BlockAllocator() = default;

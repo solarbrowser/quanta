@@ -163,6 +163,9 @@ Value BinaryExpression::apply_operator(Context& ctx, Operator op, const Value& l
     if (op == Operator::ADD && left_value.is_string() && right_value.is_string()) {
         return Value(String::make_concat(left_value.as_string(), right_value.as_string()));
     }
+    // A string and a number: the number's text is made in place and joined (ToPrimitive and ToString of a number observe nothing).
+    if (op == Operator::ADD && left_value.is_string() && right_value.is_number()) return Value(String::concat_number(left_value.as_string(), right_value.as_number(), false));
+    if (op == Operator::ADD && left_value.is_number() && right_value.is_string()) return Value(String::concat_number(right_value.as_string(), left_value.as_number(), true));
     if (LIKELY(left_value.is_number() && right_value.is_number())) {
         double left_num = left_value.as_number();
         double right_num = right_value.as_number();

@@ -128,15 +128,24 @@ struct JitRt {
     uint64_t* inl_scratch = nullptr;
     double one = 1.0;                  // Inc/Dec add +-one from memory instead of building it in a register
     double minus_one = -1.0;
+    // The least tagged value as a signed integer (undefined, 0x7FF0...: a value at or above it is not a double; a negative double is below it), for the
+    // optimizing tier's number check: one compare with memory.
+    int64_t tag_floor = 0x7FF0000000000000ll;
+    uint32_t last_origin = 0;          // 1 + the index in the unit's guard_origins of the instruction the failed guard checks for (0: not known)
 };
 static_assert(sizeof(JitIC) == 64, "generated code scales an IC index by 64");
 
 // The cache of one call site of generated code (K::CallFn): the callee it last found a native entry for (the Value's bits) and that entry. Filled by helper_call_fn.
 struct JitCallIC {
     static constexpr int kWays = 8;
-    uint64_t fn_bits[kWays] = {};     // the callees it has found a native entry for (the Values' bits; 0 for none)
-    void* entry[kWays] = {};
+    // Ways kWays and on name a callee by its code (its FunctionExecutable's address) instead of its identity: the closures a function makes at every call share
+    // one entry when the entry stands on the code alone (helper_call_fn's thunk key is the executable). The cold side of a call compares them.
+    static constexpr int kCodeWays = 4;
+    uint64_t fn_bits[kWays + kCodeWays] = {};     // the callees it has found a native entry for (the Values' bits; 0 for none), then the code ways' executables
+    void* entry[kWays + kCodeWays] = {};
+    const void* code_chunk[kCodeWays] = {};       // a code way's bytecode chunk (jit::forget_code_ways empties the ways of a chunk whose entry comes to need the closure)
     uint32_t any = 0;                 // nonzero once a way is bound: a site that never found a native entry skips the compares
+    uint32_t code_any = 0;            // nonzero once a code way is bound
 };
 
 struct JitCode {
@@ -197,6 +206,8 @@ struct JitCode {
             Function* body = nullptr; // (a forwarding constructor) the method whose body this frame runs
             bool env = false;         // an environment-mode callee: the environment it runs in was made by the unit, and sits (as the bits of its address) in the variable after the function's
             bool cur_env = false;     // it runs with block scopes the unit made: the environment open at a deoptimization is in the variable after the environment's
+            int32_t args_var = -1;    // a body that passes its arguments on (`f.apply(this, arguments)`): the first of argc variables holding the arguments it was called with
+            uint32_t argc = 0;
         };
         // What an inlined `new` allocates (helper_new_object): the object takes its final shape at once.
         struct NewDesc {
@@ -206,6 +217,7 @@ struct JitCode {
             uint64_t proto_bits = 0;      // the constructor's `prototype` value the copy is valid for
             bool plain = false;           // a constructor of no plan: the object is the bare one `new` makes (copied while the constructor's slot hint is `hint`)
             uint32_t hint = 0;
+            uint32_t guess_bytes = 0;     // the template's size the unit was built expecting (from the constructor's slot hint then): what an inline `new` allocates
             uint64_t tmpl[(24 + 8 + 12 * 8) / 8] = {};
         };
         std::vector<std::unique_ptr<NewDesc>> descs;
@@ -220,11 +232,25 @@ struct JitCode {
             const std::string* flags = nullptr;      // (a regular expression literal: name is its pattern)
             // The property-adding store this site did last (helper_rt_setnamed): the shape it started from and ended in, the prototype and the epoch it was valid under.
             Shape* t_from = nullptr; Shape* t_to = nullptr; Object* t_proto = nullptr; uint64_t t_epoch = 0; uint8_t t_type = 0;
+            // A keyed read's own data properties the generated code reads without a call (helper_rt_getkeyed fills it): a table of kKeyWays entries, made when
+            // the site first learns one and placed by keyed_way_index, each an ordinary object's shape word, the key's bytes (1 to 16 of them, as their count and
+            // two words that between them hold every byte: keyed_key_words) and the slot. Shape word 0: an empty entry. The bytes, not the string: a key made
+            // afresh each time (a decoded op name) is still the same key, and nothing here has to keep a string alive.
+            struct KeyWay { uint64_t shape; uint64_t q1; uint64_t q2; uint32_t len; uint32_t slot; };
+            static constexpr uint32_t kKeyWays = 16;          // and one more after them: the first pair the site learned, compared before the table
+            KeyWay* kh = nullptr;
+            uint32_t kh_fills = 0;
+            uint32_t misses = 0;                       // (a polymorphic read's miss path, helper_poly_miss) the receivers of other shapes it has served
+            RtDesc() = default;
+            RtDesc(const RtDesc&) = delete;
+            RtDesc& operator=(const RtDesc&) = delete;
+            ~RtDesc() { delete[] kh; }
         };
         std::vector<std::unique_ptr<RtDesc>> rtdescs;
         uint64_t seen_runs = 0;                 // runs (and native runs) when the reclaim pass last looked
         uint8_t idle = 0;                       // reclaim passes it has gone through without running
         std::vector<InlFrame> inl;
+        std::vector<Object*> obj_keep;          // objects the code holds as constants (Builder::const_kept): jit_trace keeps them alive
         std::vector<Function*> inl_keep;        // the functions inlined here (and the bodies of forwarding constructors): the unit's code was made for their chunks, jit_trace keeps them alive
         struct InlState { int32_t func = 0; uint32_t pc = 0; std::vector<uint32_t> vars; };   // vars: global variable numbers
         std::vector<InlState> inl_states;       // by deopt state id; func 0 for a state of the root
@@ -234,6 +260,7 @@ struct JitCode {
         bool inl_strict = false;                // the strictness the inlined callees were checked against
         uint64_t runs = 0, exits = 0;
         uint32_t first_pc = 0;
+        std::vector<std::pair<int32_t, uint32_t>> guard_origins;   // (function, pc) of the instruction a guard checks for: a state is shared by every guard emitted until the next side effect, so its pc can be an earlier instruction's
         std::vector<std::tuple<uint32_t, const char*, int32_t>> guards;   // deopt state id -> (pc, kind of the guard, phi variable or -1)
     };
     std::vector<OptUnit> opt_units;
@@ -297,7 +324,9 @@ struct JitObjectLayout {
         return f;
     }
     static size_t function_closure_environment() { return offsetof(Function, closure_environment_); }
-    static size_t function_executable() { return offsetof(Function, executable_); }   // FunctionExecutable* (the ref holds only it)
+    static size_t function_closure_context() { return offsetof(Function, closure_context_); }
+    static size_t function_executable() { return offsetof(Function, executable_); }
+    static size_t function_prototype() { return offsetof(Function, prototype_); }       // Object*: the `prototype` object, null while it is pending or not an object   // FunctionExecutable* (the ref holds only it)
     // The instance's name caches, as compiled_call_lookup finds them: instance_data_ (a NonNativeInstanceData* for a function with bytecode, or null), then the
     // lookup_cache vector in it (begin, end, capacity).
     static size_t function_instance_data() { return offsetof(Function, instance_data_); }
@@ -313,6 +342,7 @@ struct JitObjectLayout {
     // word is shape_capacity with three flag bits on top.
     static constexpr uint32_t kShapeCapacityMask = ~Object::kButterflyFlagBits;
     static constexpr uint32_t kDenseVerifiedBit = Object::kDenseVerifiedBit;
+    static constexpr uint32_t kDensePrefixBit = Object::kDensePrefixBit;
     static constexpr uint32_t kExtrasBit = Object::kButterflyExtrasBit;
     // element i lives at butterfly_[-kElementBase - i]; the extras (elements_length
     // first) sit at byte offset -kExtrasBack from butterfly_.

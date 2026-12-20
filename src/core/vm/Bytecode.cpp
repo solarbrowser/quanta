@@ -4,6 +4,7 @@
  * file, You can obtain one at http://mozilla.org/MPL/2.0/.
  */
 
+#include "quanta/core/gc/Collector.h"
 #include "quanta/core/vm/Bytecode.h"
 #include "JitLayout.h"
 #include "quanta/parser/AST.h"
@@ -29,7 +30,12 @@ static_assert(sizeof(BytecodeChunk) <= 192);
 #endif
 
 BytecodeChunk::BytecodeChunk() = default;
-BytecodeChunk::~BytecodeChunk() = default;
+// A build of the optimizing tier running on its own thread reads the chunks of the code it compiles (their bytecode, feedback and environment plans): one that
+// is going away -- a script's top-level code once it has run, an executable the collector frees, everything at the end -- waits for it to end. (Nothing to
+// wait for in the common case: an atomic load. The collector's own entry waits the same way, so a chunk freed by a sweep never waits here.)
+BytecodeChunk::~BytecodeChunk() {
+    if (Collector::quiesce_hook_) Collector::quiesce_hook_();
+}
 
 std::vector<ClosureTemplate>& BytecodeChunk::ensure_closures() {
     if (!closures) closures = std::make_unique<std::vector<ClosureTemplate>>();
@@ -121,6 +127,35 @@ size_t BytecodeChunk::approx_bytes(size_t parts[8]) const {
     return b + p_code + p_const + p_fb + p_ic + p_jit;
 }
 
+namespace {
+// Every Object* a feedback body's entries hold is a real cell (its Shape* fields are not: immortal, not a GC cell).
+void trace_feedback_body(const FeedbackBody& fb, Visitor& v) {
+    for (uint8_t i = 0; i < fb.proto_count; i++) {
+        v.visit_object(fb.proto_entries[i].holder);
+        v.visit_object(fb.proto_entries[i].prototype);
+        // A descriptor-backed entry caches the value itself rather than
+        // pointing at a shape slot, so it is a reference of its own.
+        v.visit(fb.proto_entries[i].cached_value);
+    }
+    for (uint8_t i = 0; i < fb.transition_count; i++) {
+        v.visit_object(fb.transitions[i].prototype);
+    }
+    // The primitive-prototype entry holds no Value, but its descriptor
+    // lives inside the prototype's own map, so the prototype has to stay
+    // alive for the pointer to mean anything.
+    v.visit_object(fb.prim_proto());
+    v.visit(fb.prim_value());
+    // The own-descriptor entry names the receiver it was learned from and
+    // caches the value out of that receiver's map, so both are references.
+    v.visit_object(fb.own_desc_receiver());
+    v.visit(fb.own_desc_value());
+    // The own-accessor and dictionary entries name their receiver (and the first its getter), which they hold as cells.
+    v.visit_object(fb.own_acc_receiver());
+    v.visit_object(fb.own_acc_getter());
+    v.visit_object(fb.dict_receiver());
+}
+}  // namespace
+
 void BytecodeChunk::trace(Visitor& v) const {
     for (const auto& c : constants) {
         v.visit(c);
@@ -131,32 +166,7 @@ void BytecodeChunk::trace(Visitor& v) const {
     for (const auto& slot : feedback) {
         // A site that never learned holds nothing to trace, which on a real
         // script is most of them.
-        const FeedbackBody* body = slot.peek();
-        if (!body) continue;
-        const FeedbackBody& fb = *body;
-        for (uint8_t i = 0; i < fb.proto_count; i++) {
-            v.visit_object(fb.proto_entries[i].holder);
-            v.visit_object(fb.proto_entries[i].prototype);
-            // A descriptor-backed entry caches the value itself rather than
-            // pointing at a shape slot, so it is a reference of its own.
-            v.visit(fb.proto_entries[i].cached_value);
-        }
-        for (uint8_t i = 0; i < fb.transition_count; i++) {
-            v.visit_object(fb.transitions[i].prototype);
-        }
-        // The primitive-prototype entry holds no Value, but its descriptor
-        // lives inside the prototype's own map, so the prototype has to stay
-        // alive for the pointer to mean anything.
-        v.visit_object(fb.prim_proto());
-        v.visit(fb.prim_value());
-        // The own-descriptor entry names the receiver it was learned from and
-        // caches the value out of that receiver's map, so both are references.
-        v.visit_object(fb.own_desc_receiver());
-        v.visit(fb.own_desc_value());
-        // The own-accessor and dictionary entries name their receiver (and the first its getter), which they hold as cells.
-        v.visit_object(fb.own_acc_receiver());
-        v.visit_object(fb.own_acc_getter());
-        v.visit_object(fb.dict_receiver());
+        if (const FeedbackBody* body = slot.peek()) trace_feedback_body(*body, v);
     }
     if (ic_feedback) {
         for (const auto& cs : ic_feedback->call_sites)
@@ -166,6 +176,8 @@ void BytecodeChunk::trace(Visitor& v) const {
             for (uint8_t i = 0; i < kfb->transition_count; i++) {
                 v.visit_object(kfb->transitions[i].prototype);
             }
+            for (const auto& r : kfb->named_reads)
+                if (const FeedbackBody* body = r->slot.peek()) trace_feedback_body(*body, v);
         }
     }
     // The baseline JIT's own inline caches keep their prototypes, holders and
@@ -278,7 +290,8 @@ const OpInfo& op_info(Op op) {
         {"LdaArgLength", 0, '-'}, {"LdaArgAt", 0, '-'}, {"LdaFrameArgsMarker", 0, '-'}, {"CreateArguments", 0, '-'}, {"TestArrayMethod", 3, '-'},
         {"CreateObjectT", 2, 'h'},
         {"JumpLong", 4, 'd'},
-        {"CreateArrayConst", 4, 't'}
+        {"CreateArrayConst", 4, 't'},
+        {"JumpIfNotInt32", 2, 'o'}
     };
     static_assert(sizeof(table) / sizeof(table[0]) == static_cast<size_t>(Op::kCount),
                   "op_info table out of sync with Op enum");

@@ -85,6 +85,17 @@ public:
     void clear_impure_if_empty()        { if (h_.impure && live_count() == 0) h_.impure = false; }
     // Frees every allocated cell that is not marked, looking at none of them; the number freed.
     uint32_t free_dead_bits();
+    // Allocation buffers (Heap::Lab): a run of free slots handed to a lane to bump through. carve_run finds one, of at most `max` slots, and changes nothing;
+    // commit_run makes the first slots of it allocated, as try_allocate would have one by one. Between the two the block's own state does not show the
+    // cells handed out of the run, which is why a block with a buffer open says so (lab_open) and every reader of that state closes it first.
+    bool carve_run(uint32_t max, uint32_t& s, uint32_t& e);
+    void commit_run(uint32_t s, uint32_t e);
+    char* cell_at(uint32_t idx) { return payload_start() + static_cast<size_t>(idx) * h_.cell_size; }
+    uint32_t index_at(const char* p) const { return static_cast<uint32_t>(slot_index(p)); }
+    bool lab_open() const { return h_.lab_open; }
+    // Closes the buffer open on this block (Heap::close_lab_of).
+    [[gnu::noinline, gnu::cold]] void close_open_lab();
+    void set_lab_open(bool v) { h_.lab_open = v; }
     bool        is_full() const     { return !h_.free_count && h_.bump_cursor == h_.capacity; }
 
     HeapBlock*  next() const           { return h_.next; }
@@ -109,6 +120,8 @@ public:
     }
 
     bool mark_if_unmarked(const void* p) {
+        // (Marked from the mutator, by the barrier of an open major: the cells of an open allocation buffer are made allocated first, or the mark would not take.)
+        if (__builtin_expect(h_.lab_open, 0)) close_open_lab();
         const size_t idx = slot_index(p);
         if (idx == SIZE_MAX) return false;
         const size_t word = idx / 64;
@@ -122,6 +135,8 @@ public:
     // The same, for several threads marking at once (the collector's helper threads, with the mutator stopped): the bit is set with one atomic or, and only the
     // thread whose or turned it on says it was unmarked. The allocated bits do not change while marking, so they are read as they are.
     bool mark_if_unmarked_atomic(const void* p) {
+        // (Marked from the mutator, by the barrier of an open major: the cells of an open allocation buffer are made allocated first, or the mark would not take.)
+        if (__builtin_expect(h_.lab_open, 0)) close_open_lab();
         const size_t idx = slot_index(p);
         if (idx == SIZE_MAX) return false;
         const size_t word = idx / 64;
@@ -233,6 +248,7 @@ private:
         // See set_pure_origin().
         bool       pure_origin;
         bool       impure;
+        bool       lab_open;
         uint64_t   remembered_bitmap[kBitmapWords];
         // The cells of a pure block that came to own something to destroy (mark_impure): their destructors are the sweep's work, nobody else's.
         uint64_t   impure_bitmap[kBitmapWords];

@@ -191,6 +191,8 @@ public:
     // Backs ExecutableRef<T> above -- intentionally not atomic, see that
     // template's own doc comment.
     void ref() const { ++ref_count_; }
+    // (Where generated code finds the count: the optimizing tier takes a reference for each closure it makes in place.)
+    static size_t jit_ref_count_offset() { return offsetof(FunctionExecutable, ref_count_); }
     void unref() const { if (--ref_count_ == 0) delete this; }
 
     // Field order below is deliberately grouped widest-first (pointers and
@@ -406,8 +408,9 @@ public:
     // declaration/expression (only ever set on a class constructor's own
     // executable; plain functions leave this at 0).
     mutable uint32_t construct_slot_hint = 0;
-
     mutable bool vm_incompatible = false;
+    // Objects this constructor made have been given properties after it returned, past the room they had (their shape at its end says so: Shape::grew_after).
+    mutable bool construct_grows = false;
     mutable bool suspendable_incompatible = false;
     // Set together with the token range below, describing the context the body
     // was originally parsed in -- a body's grammar depends on it, since yield
@@ -665,6 +668,17 @@ struct ClosureScopeChain {
     // function accounts for the wrapper itself; a reader further in has to cross
     // it on the way to any layer past this one.
     bool child_has_self_name_wrapper = false;
+    // The function that built this layer runs in an environment of its own. A
+    // register-mode one has none (its calls point the context at its closure
+    // environment), so the next layer out's entry_hop, whose "+1" crosses from
+    // that function's own entry environment into its closure environment,
+    // overcounts by one for it. A read that walked one hop too far could land on
+    // an unrelated environment that happens to hold the same name at the same
+    // slot -- every minified function's first parameter `e` sits in slot 0.
+    bool owner_has_env = true;
+    // This layer's function, or one further out, can have its scopes changed while it runs: a direct eval of its own (which can declare a name
+    // in its scope), or a `with`. A closure below it cannot take its lookups for ones every closure of it answers alike.
+    bool dynamic = false;
 };
 
 // Everything instantiating a function literal needs that is fixed by the
@@ -728,6 +742,12 @@ struct ClosureTemplate {
     // that Context, and a function with no file of its own reads the file it was
     // running from it (CallStackFrame::file).
     bool needs_own_context() const;
+    // Function::make_plain_closure's own answer to whether this is its kind: 0 not yet asked, 1 it is, 2 it is not.
+    mutable uint8_t plain_closure_state = 0;
+    // A copy of the first closure make_plain_closure made from this template, for the optimizing tier to make the next ones in place (Function::kClosureImageWords
+    // words: the function's own bytes with is_strict_ clear, then the realm it belongs to). Made once, on the thread that runs the code, and never changed: null
+    // until then, and for a template whose closures take the context that makes them or walk to the outermost scope.
+    mutable std::unique_ptr<uint64_t[]> jit_image;
 };
 
 }

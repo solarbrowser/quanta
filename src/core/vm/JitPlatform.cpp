@@ -21,8 +21,8 @@
 #else
 #  include <sys/mman.h>
 #  include <unistd.h>
+#  include <pthread.h>
 #  if defined(__APPLE__) && defined(__aarch64__)
-#    include <pthread.h>
 #    include <libkern/OSCacheControl.h>
 #  endif
 #endif
@@ -103,6 +103,38 @@ void unmap(void* mem, size_t size) {
     VirtualFree(mem, 0, MEM_RELEASE);
 #else
     munmap(mem, size);
+#endif
+}
+
+#if defined(_WIN32)
+namespace {
+struct ThreadStart { void* (*fn)(void*); };
+DWORD WINAPI thread_trampoline(LPVOID p) {
+    ThreadStart start = *static_cast<ThreadStart*>(p);
+    delete static_cast<ThreadStart*>(p);
+    start.fn(nullptr);
+    return 0;
+}
+}  // namespace
+#endif
+
+bool start_detached_thread(void* (*fn)(void*), size_t stack_bytes) {
+#if defined(_WIN32)
+    auto* start = new ThreadStart{fn};
+    HANDLE h = CreateThread(nullptr, stack_bytes, &thread_trampoline, start, STACK_SIZE_PARAM_IS_A_RESERVATION, nullptr);
+    if (!h) { delete start; return false; }
+    CloseHandle(h);
+    return true;
+#else
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setstacksize(&attr, stack_bytes);
+    pthread_t t;
+    const int rc = pthread_create(&t, &attr, fn, nullptr);
+    pthread_attr_destroy(&attr);
+    if (rc != 0) return false;
+    pthread_detach(t);
+    return true;
 #endif
 }
 

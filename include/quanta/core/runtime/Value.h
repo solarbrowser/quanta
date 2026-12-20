@@ -375,6 +375,9 @@ public:
     // NOT ToString: an object is described rather than asked (see
     // Object::describe), and this never throws.
     std::string to_string() const;
+    // Number::toString(10) of `num` into `out`, which has room for kNumberCharsMax bytes: the length. Allocates nothing.
+    static constexpr size_t kNumberCharsMax = 40;
+    static size_t number_to_chars(double num, char* out);
     // ToString as the spec defines it: an object goes through its own
     // @@toPrimitive, toString or valueOf, and a Symbol is a TypeError. Returns
     // false with an exception pending on `ctx` when the conversion is abrupt.
@@ -416,6 +419,9 @@ public:
     Value unary_minus() const;
     Value logical_not() const;
     Value typeof_op() const;
+    // typeof's eight answers, one cell each for the thread's life (undefined, object, function, boolean, number, string, symbol, bigint): what the optimizing
+    // tier's inline typeof reads its answer from.
+    static const Value* typeof_names();
     
     bool operator==(const Value& other) const { return strict_equals(other); }
     bool operator!=(const Value& other) const { return !strict_equals(other); }
