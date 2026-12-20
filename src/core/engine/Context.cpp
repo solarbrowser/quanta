@@ -541,6 +541,13 @@ void Context::throw_exception(const Value& exception, bool raw) {
             what = (n.is_string() ? n.to_string() : std::string("Error")) + ": " + (m.is_string() ? m.to_string() : std::string());
         }
         fprintf(stderr, "THROW %s\n", what.substr(0, 300).c_str());
+        // QUANTA_TRACE_THROW=2: the stack the error carries, too.
+        static const bool with_stack = std::getenv("QUANTA_TRACE_THROW")[0] == '2';
+        if (with_stack && exception.is_object()) {
+            Value st = exception.as_object()->get_property("stack");
+            if (has_exception()) clear_exception();
+            if (st.is_string()) fprintf(stderr, "%s\n", st.to_string().substr(0, 900).c_str());
+        }
     }
     if (exception.is_string() && !raw) {
         std::string error_msg = exception.to_string();
