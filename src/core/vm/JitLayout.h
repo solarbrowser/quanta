@@ -132,6 +132,7 @@ struct JitRt {
     // optimizing tier's number check: one compare with memory.
     int64_t tag_floor = 0x7FF0000000000000ll;
     uint32_t last_origin = 0;          // 1 + the index in the unit's guard_origins of the instruction the failed guard checks for (0: not known)
+    uint32_t bail_exit = 0;            // set by an exit into a block the unit left out (T::Bail), read and cleared by opt_unit_exit
 };
 static_assert(sizeof(JitIC) == 64, "generated code scales an IC index by 64");
 
@@ -197,6 +198,7 @@ struct JitCode {
         bool leaf = false;                                   // a unit that only reads (see DirectCall::leaf)
         uint8_t leaf_regs = 0;
         uint32_t deopts = 0;
+        uint32_t bails = 0;                                  // exits into blocks the unit left out (a loop's unit: frames that go on past the loop)
         // Inlined callees (index 0 is the root and unused): what rebuilding their interpreter frames needs.
         struct InlFrame {
             const BytecodeChunk* chunk = nullptr;

@@ -3697,6 +3697,28 @@ int opt_unit_exit(Frame& f, const BytecodeChunk& chunk, JitCode* jc, long ui, ui
     }
     rt->opt_exits++;
     if (opt::config().log) { auto& m = opt::exit_tally(); m[{&chunk, static_cast<uint32_t>(status), static_cast<uint32_t>(f.pc)}]++; }
+    if (status == opt::kStatusResume && rt->bail_exit) {
+        rt->bail_exit = 0;
+        // A loop's unit left at an exit: a frame that came in at the loop goes on in the interpreter. Past a few of those, the chunk's loop units are made
+        // again with the rest of the function in them.
+        if (target != 0 && opt::config().osr_rest == 1 && ui >= 0 && static_cast<size_t>(ui) < jc->opt_units.size() &&
+            ++jc->opt_units[ui].bails >= opt::config().osr_rest_after && !jc->opt_units[ui].entries.empty()) {
+            opt::Avoid& av = opt::deopt_feedback(chunk);
+            if (!av.osr_rest) {
+                av.osr_rest = true;
+                if (opt::config().log) std::fprintf(stderr, "[opt] the loop at pc %u of chunk %p is left at its exit: its units take in the rest of the function\n", target, static_cast<const void*>(&chunk));
+                for (size_t k = 0; k < jc->opt_units.size(); k++) {
+                    auto& u = jc->opt_units[k];
+                    if (u.entries.empty() || (u.entries.size() == 1 && u.entries[0].first == 0)) continue;     // (the function's own entry unit stays)
+                    u.entries.clear();
+                    if (chunk.direct && chunk.direct->ix == k) chunk.direct = nullptr;
+                }
+                for (auto it = refused.begin(); it != refused.end();) {       // (a loop entry refused before may be made now)
+                    if (it->first == &chunk && it->second != 0) it = refused.erase(it); else ++it;
+                }
+            }
+        }
+    }
     if (status == opt::kStatusDeopt) {
         ++jc->opt_deopts;
         auto& gs = jc->opt_units[ui].guards;
@@ -4601,6 +4623,84 @@ const void* compiled_call_entry() {
     if (UNLIKELY(!entry)) {
         if (!std::getenv("QUANTA_NO_CALL_STUB")) entry = build_compiled_call();
         if (!entry) entry = reinterpret_cast<const void*>(&opt::helper_call_fn);
+    }
+    return entry;
+}
+
+// The cold side of a unit's call whose callee is not its site cache's first way (K::CallFn), shared by every call of the thread's units instead of written out
+// at each: the cache's other ways (by code first, then by function), entered directly when one holds the callee; else the call goes to compiled_call_entry()
+// with the cache and the call's count, flags and pc in their slots. In: the call's arguments as the helper takes them (A0 the frame, A1 the callee's bits, A2 the
+// receiver, A3 the argument area), RAX the site's cache, R11 the call's count, flags and pc. Entered by a call: what it calls returns to the unit.
+static const void* build_call_scan() {
+    const void* generic = compiled_call_entry();
+    if (!generic) return nullptr;
+    Assembler a;
+    Label generic_l, fn_ways, enter;
+    Label chit[JitCallIC::kCodeWays], hit[JitCallIC::kWays];
+    const int32_t fn_bits = static_cast<int32_t>(offsetof(JitCallIC, fn_bits));
+    const int32_t entries = static_cast<int32_t>(offsetof(JitCallIC, entry));
+    a.cmp32_mem_imm(mem(RAX, static_cast<int32_t>(offsetof(JitCallIC, any))), 0);
+    a.jcc(CC_E, generic_l);
+    if (opt::config().code_ways) {
+        a.cmp32_mem_imm(mem(RAX, static_cast<int32_t>(offsetof(JitCallIC, code_any))), 0);
+        a.jcc(CC_E, fn_ways);
+        a.mov(R10, abi::A1);
+        a.shr_imm(R10, 48);
+        a.cmp32_imm(R10, 0x7FF9);
+        a.jcc(CC_NE, generic_l);
+        a.mov(R10, abi::A1);
+        a.shl_imm(R10, 16);
+        a.shr_imm(R10, 16);
+        a.mov_load(R10, mem(R10, static_cast<int32_t>(JitObjectLayout::function_executable())));
+        a.test(R10, R10);
+        a.jcc(CC_E, fn_ways);
+        for (int w = 0; w < JitCallIC::kCodeWays; w++) {
+            a.cmp_load(R10, mem(RAX, fn_bits + 8 * (JitCallIC::kWays + w)));
+            a.jcc(CC_E, chit[w]);
+        }
+    }
+    a.bind(fn_ways);
+    for (int w = 1; w < JitCallIC::kWays; w++) {
+        a.cmp_load(abi::A1, mem(RAX, fn_bits + 8 * w));
+        a.jcc(CC_E, hit[w]);
+    }
+    a.jmp(generic_l);
+    for (int w = 1; w < JitCallIC::kWays; w++) {
+        a.bind(hit[w]);
+        a.mov_load(RAX, mem(RAX, entries + 8 * w));
+        a.jmp(enter);
+    }
+    if (opt::config().code_ways)
+        for (int w = 0; w < JitCallIC::kCodeWays; w++) {
+            a.bind(chit[w]);
+            a.mov_load(RAX, mem(RAX, entries + 8 * (JitCallIC::kWays + w)));
+            a.jmp(enter);
+        }
+    a.bind(enter);
+    a.mov(R10, R11);
+    a.shr_imm(R10, 8);
+    a.mov_store32(mem(RBX, static_cast<int32_t>(opt::FrameOff::instr_pc)), R10);      // (where a stack trace names the call)
+    a.jmp_reg(RAX);
+    a.bind(generic_l);
+    a.mov_store(mem(abi::A3, static_cast<int32_t>(8 * opt::kCallFnIcSlot)), RAX);       // (the helper learns which cache it is for)
+    a.mov_store(mem(abi::A3, static_cast<int32_t>(8 * opt::kCallFnMetaSlot)), R11);     // (and the call's count of arguments, flags and pc)
+    a.mov_imm64(RAX, reinterpret_cast<uint64_t>(generic));
+    a.jmp_reg(RAX);
+    if (a.failed()) return nullptr;
+    static thread_local void* mem_block = nullptr;
+    static thread_local size_t mem_size = 0;
+    uint8_t* start = nullptr;
+    if (!alloc_exec(a.buf, mem_block, mem_size, start)) return nullptr;
+    perfmap::note(start, a.buf.size(), "stub", "call_scan", nullptr, 0);
+    return start;
+}
+
+const void* compiled_call_scan() {
+    static thread_local const void* entry = nullptr;
+    static thread_local bool tried = false;
+    if (UNLIKELY(!tried)) {
+        tried = true;
+        if (opt::config().shared_call_scan) entry = build_call_scan();
     }
     return entry;
 }

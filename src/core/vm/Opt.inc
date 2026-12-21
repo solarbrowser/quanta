@@ -10,6 +10,7 @@
 void note_unit_callee(const BytecodeChunk& chunk);
 // Defined in Jit.inc: the address a unit calls a function it has no inline code for.
 const void* compiled_call_entry();
+const void* compiled_call_scan();
 constexpr uint32_t kBoundCallMax = 32;
 bool compiled_construct(VM::Frame& caller, Function* fn, const Value* argv, uint32_t argc, Value& out);
 
@@ -338,6 +339,7 @@ struct Graph {
         const void* const_epoch = nullptr;      // Object::const_epoch_addr()
         const uint8_t* const_slots = nullptr;   // Object::const_slot_table()
         const void* call_entry = nullptr;       // compiled_call_entry()
+        const void* call_scan = nullptr;        // compiled_call_scan(): the shared cold side of a call (null: each call writes its own)
         const void* chain_head = nullptr;       // Object::chain_memo_addresses: proto_chain_has_no_indices()'s memo
         const void* chain_epoch = nullptr;
         const void* chain_answer = nullptr;
@@ -408,6 +410,9 @@ struct Avoid {
     // A chunk that has had units die waits a little longer for each before the next is made: `wait` offers are turned away (the interpreter goes on
     // and meets more of what the next build will guess at).
     uint32_t deaths = 0, wait = 0;
+    // A unit of one of the chunk's loops kept being left at the loop's exit (frames that came in at the loop and go on in the interpreter after it): the next
+    // loop units take in the rest of the function (Config::osr_rest).
+    bool osr_rest = false;
 };
 inline Avoid& deopt_feedback(const BytecodeChunk& chunk) {
     BytecodeChunk::IcFeedback& ic = const_cast<BytecodeChunk&>(chunk).ensure_ic_feedback();
@@ -499,6 +504,14 @@ struct Config {
     bool strict_any = true;            // QUANTA_OPT_STRICT_ANY=0: `===` assumes numbers unless one side is undefined, null or a boolean
     bool inline_charcode = true;       // QUANTA_OPT_CHARCODE=0: s.charCodeAt(i) always calls the helper
     bool inline_truthy_str = true;     // QUANTA_OPT_TRUTHY_STR=0: a string's truth is the helper's
+    uint32_t made_offers = 512;        // QUANTA_OPT_MADE_OFFERS: offers of one chunk, past the code-made allowance, before it grows by a step for it (0: never)
+    // QUANTA_OPT_OSR_REST: 0 a loop's unit is the loop alone, left at its exit (as before); 1 (the default) it takes in what the function does after the
+    // loop once a unit of the chunk's loops has been left at an exit osr_rest_after times; 2 always.
+    uint32_t osr_rest = 1;
+    uint32_t osr_rest_after = 16;      // QUANTA_OPT_OSR_REST_AFTER
+    uint32_t step_call_insns = 500;    // QUANTA_OPT_STEP_CALL_INSNS: a whole function's unit may keep one call as a step per this many instructions (0: none, as before)
+    bool shared_call_scan = true;      // QUANTA_OPT_CALL_SCAN=0: each call's cold side compares the site cache's other ways itself (as before)
+    bool cold_live = true;             // QUANTA_OPT_COLD_LIVE=0: a slow path that calls C++ keeps every register the unit uses (as before), not only those live at its node
     bool native_specials = true;       // QUANTA_OPT_NATIVE_SPECIALS=0: fromCharCode, String indexOf and isNaN always call the native
     bool unwrap_bound_call = true;     // QUANTA_OPT_UNWRAP_BOUND_CALL=0: a bound Function.prototype.call is called as the native
     bool keyed_more = true;            // QUANTA_OPT_KEYED_MORE=0: a keyed read of a string's length or method, a typed array's length or a function's own property is the slow path's
@@ -703,6 +716,12 @@ inline void config_init() {
         if (const char* e = std::getenv("QUANTA_OPT_THUNK_INSNS")) c.thunk_insns = static_cast<uint32_t>(std::atoi(e));
         if (const char* e = std::getenv("QUANTA_OPT_CHARCODE")) c.inline_charcode = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_TRUTHY_STR")) c.inline_truthy_str = std::atoi(e) != 0;
+        if (const char* e = std::getenv("QUANTA_OPT_COLD_LIVE")) c.cold_live = std::atoi(e) != 0;
+        if (const char* e = std::getenv("QUANTA_OPT_CALL_SCAN")) c.shared_call_scan = std::atoi(e) != 0;
+        if (const char* e = std::getenv("QUANTA_OPT_MADE_OFFERS")) c.made_offers = static_cast<uint32_t>(std::atoi(e));
+        if (const char* e = std::getenv("QUANTA_OPT_OSR_REST")) c.osr_rest = static_cast<uint32_t>(std::atoi(e));
+        if (const char* e = std::getenv("QUANTA_OPT_OSR_REST_AFTER")) c.osr_rest_after = static_cast<uint32_t>(std::atoi(e));
+        if (const char* e = std::getenv("QUANTA_OPT_STEP_CALL_INSNS")) c.step_call_insns = static_cast<uint32_t>(std::atoi(e));
         if (const char* e = std::getenv("QUANTA_OPT_NATIVE_SPECIALS")) c.native_specials = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_UNWRAP_BOUND_CALL")) c.unwrap_bound_call = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_KEYED_MORE")) c.keyed_more = std::atoi(e) != 0;
@@ -3587,7 +3606,7 @@ inline bool Builder::call_fn_ok(int32_t fi, const Insn& in) const {
 }
 
 inline bool Builder::call_fn(const Insn& in) {
-    if (!config().callfn || F().no_light) { if (config().log && cf_ != 0) std::fprintf(stderr, "[opt] call_fn refused: callfn=%u no_light=%d\n", config().callfn, (int)F().no_light); return false; }
+    if (!config().callfn || F().no_light) { if (config().log) std::fprintf(stderr, "[opt] call_fn refused: callfn=%u no_light=%d\n", config().callfn, (int)F().no_light); return false; }
     if (config().callfn == 2) {
         // Only a call the profile has seen reach plain JS functions (not a native, not a site of many callees).
         bool known = false;
@@ -3606,7 +3625,7 @@ inline bool Builder::call_fn(const Insn& in) {
     const uint32_t this_r = resolved ? F().var_base + code[in.pc + 2] : 0;
     const uint32_t start = F().var_base + code[in.pc + (resolved ? 3 : 2)];
     const uint32_t argc = code[in.pc + (resolved ? 4 : 3)];
-    if (argc > kCallFnMaxArgs || (construct && argc > 4) || callee_r >= F().acc_var || (resolved && this_r >= F().acc_var) || start + argc > F().acc_var) { if (config().log && cf_ != 0) std::fprintf(stderr, "[opt] call_fn refused: argc=%u construct=%d callee_r=%u acc_var=%u start=%u\n", argc, (int)construct, callee_r, F().acc_var, start); return false; }
+    if (argc > kCallFnMaxArgs || (construct && argc > 4) || callee_r >= F().acc_var || (resolved && this_r >= F().acc_var) || start + argc > F().acc_var) { if (config().log) std::fprintf(stderr, "[opt] call_fn refused at pc %u: argc=%u construct=%d callee_r=%u acc_var=%u start=%u\n", in.pc, argc, (int)construct, callee_r, F().acc_var, start); return false; }
     // The pc recorded for stack traces is the root's: a callee's own instructions have no frame to name.
     uint32_t root_pc = in.pc;
     for (int32_t k = cf_; k > 0; k = g_.funcs[k].parent) root_pc = g_.funcs[k].call_pc;
@@ -4275,7 +4294,9 @@ inline bool Builder::poly_dispatch(int32_t site, int32_t t, bool& ended) {
     const bool resolved = static_cast<Op>(ps.call.op) == Op::CallResolved;
     const uint32_t callee_r = F().var_base + code[ps.call.pc + 1];
     if (callee_r >= F().acc_var) return false;
-    if (t == 0) ps.fv = tagged(value(callee_r));
+    // (The callee is read at the first test, which is normally built first; a later test built before it, or in a build whose first test was not made, reads it
+    // itself: the register holds the same callee on every way through the tests. Left at -1, the test's node had no operand.)
+    if (t == 0 || ps.fv < 0) ps.fv = tagged(value(callee_r));
     (void)resolved;
     const Func& C = g_.funcs[ps.callees[t]];
     const int32_t cond = emit(K::IsFn, Rep::Bool, ps.fv, -1, C.by_identity ? 1 : 0,
@@ -4610,6 +4631,9 @@ inline bool Builder::build(const std::vector<uint32_t>& entry_pcs, size_t max_in
             if (!in[H]) continue;
             for (size_t i = 0; i < nb0; i++) if (in[i]) reach[i] = 1;
         }
+        // What the function does after the loop, too: a frame that came into the unit at the loop goes on in compiled code to its return, instead of leaving
+        // to the interpreter at the loop's exit (a function called once that loops and then does much more, or one whose entry unit was never made).
+        if (config().osr_rest == 2 || (config().osr_rest == 1 && avoid_ && avoid_->osr_rest)) for (size_t i = 0; i < nb0; i++) if (fwd[i]) reach[i] = 1;
     }
     // (A function's entry unit has that one entry: a way into a loop from the side would keep everything the loop does not change in it. A frame the
     // interpreter has in a loop goes in through a unit compiled for that loop.)
@@ -4823,13 +4847,17 @@ inline void Builder::finalize() {
     // A call the unit has to leave to a step runs on the native stack and through the slow call path, which costs
     // more than the interpreter's own stackless call. A loop pays for that with the iterations around it; a whole
     // function that is called often does not.
+    // A large function with a few such calls is another matter: refused, the whole of it is interpreted at every call (a bytecode VM's dispatch function of
+    // thousands of instructions with one call of sixteen arguments), which costs far more than its few slow calls do.
     if (g_.fn_entry && !g_.why && !config().allow_calls) {
+        size_t step_calls = 0;
         for (int32_t blk : g_.rpo)
             for (int32_t id : g_.b[blk].nodes) {
                 if (g_.n[id].op != K::Step) continue;
                 const Op op = static_cast<Op>(F().chunk->code[g_.n[id].aux]);
-                if (op == Op::Call || op == Op::CallResolved || op == Op::Construct || op == Op::CallViaFunctionCall || op == Op::CallViaFunctionApply) { fail("calls remain"); return; }
+                if (op == Op::Call || op == Op::CallResolved || op == Op::Construct || op == Op::CallViaFunctionCall || op == Op::CallViaFunctionApply) step_calls++;
             }
+        if (step_calls && (!config().step_call_insns || step_calls * config().step_call_insns > insns)) { fail("calls remain"); return; }
     }
 }
 
@@ -8437,7 +8465,26 @@ private:
     std::vector<Label*> blk_label_;
     std::vector<Label*> state_label_;
     Label epilogue_, step_exit_;
-    std::vector<std::function<void()>> cold_;
+    // The code a unit keeps out of line, each piece with the op whose emission asked for it (what the code map names it after).
+    struct ColdList {
+        std::vector<std::function<void()>> fns;
+        std::vector<K> ops;
+        const K* cur = nullptr;
+        // The registers live at the node a piece is for (Emitter::node_cold_mask): what its calls into C++ keep. Bit 63 says the mask is known.
+        std::vector<uint64_t> masks;
+        const uint64_t* curmask = nullptr;
+        template <typename F> void push_back(F&& f) { fns.emplace_back(std::forward<F>(f)); ops.push_back(cur ? *cur : K::Trap); masks.push_back(curmask ? *curmask : 0); }
+        size_t size() const { return fns.size(); }
+        std::function<void()>& operator[](size_t i) { return fns[i]; }
+        bool empty() const { return fns.empty(); }
+        void clear() { fns.clear(); ops.clear(); masks.clear(); }
+    } cold_{ {}, {}, &cur_op_, {}, &cold_mask_ };
+    uint64_t cold_mask_ = 0;           // (see ColdList::masks) the mask of the node being emitted, or of the piece being flushed
+    bool in_cold_flush_ = false;
+    std::vector<uint32_t> act_;        // node_cold_mask's sweep: the in_regs_ intervals open at act_pos_
+    size_t act_next_ = 0;
+    int32_t act_pos_ = -1;
+    uint64_t node_cold_mask(int32_t id);
     int32_t frame_bytes_ = 0;
     const char* cur_kind_ = "?";
     K cur_op_ = K::Trap;
@@ -8480,6 +8527,17 @@ private:
     Label* fault_label_ = nullptr;
     void compute_fault_pairs();
     void mark(const char* kind) { code_map_.push_back({static_cast<uint32_t>(a_.size()), kind}); }
+    // (only when the code is dumped with its map: QUANTA_OPT_BIN)
+    const bool code_map_on_ = std::getenv("QUANTA_OPT_BIN") != nullptr || std::getenv("QUANTA_OPT_LOG") != nullptr;
+    static const char* cold_kname(K k) {
+        static const std::vector<std::string> names = [] {
+            std::vector<std::string> v;
+            for (int i = 0; i <= static_cast<int>(K::CheckEnvLayout); i++) v.push_back(std::string("cold:") + kname(static_cast<K>(i)));
+            return v;
+        }();
+        const int i = static_cast<int>(k);
+        return i < static_cast<int>(names.size()) ? names[i].c_str() : "cold:?";
+    }
 public:
     const std::vector<std::pair<uint32_t, const char*>>& code_map() const { return code_map_; }
     std::vector<std::pair<uint32_t, int32_t>> code_fmap_;     // (QUANTA_OPT_BIN: where each block starts, and the function it is of)
@@ -9386,6 +9444,12 @@ inline bool Emitter::allocate() {
 }
 
 inline Reg Emitter::use_g(int32_t id, Reg scratch) {
+    // (A node with an operand that is missing: the unit is not made, rather than reading what lies before the node array.)
+    if (__builtin_expect(id < 0 || static_cast<size_t>(id) >= g_.n.size(), 0)) {
+        if (config().log) std::fprintf(stderr, "[opt] missing operand %d of a %s node\n", id, kname(cur_op_));
+        if (!why_) why_ = "a node's operand is missing";
+        return scratch;
+    }
     const Node& n = g_.n[id];
     switch (n.op) {
     case K::ConstTagged: case K::ConstBool: case K::ConstI32:
@@ -9407,6 +9471,11 @@ inline Reg Emitter::use_g(int32_t id, Reg scratch) {
 }
 
 inline Xmm Emitter::use_x(int32_t id, Xmm scratch) {
+    if (__builtin_expect(id < 0 || static_cast<size_t>(id) >= g_.n.size(), 0)) {
+        if (config().log) std::fprintf(stderr, "[opt] missing operand %d of a %s node\n", id, kname(cur_op_));
+        if (!why_) why_ = "a node's operand is missing";
+        return scratch;
+    }
     const Node& n = g_.n[id];
     if (n.op == K::ConstF64) {
         a_.mov_imm64(RDX, n.imm);
@@ -9983,6 +10052,36 @@ inline void Emitter::emit_deopt_routine() {
 }
 
 // Saves the registers the allocator uses that a C call would clobber, onto the stack, keeping it 16-aligned.
+// The registers a slow path of node `id` keeps across its calls into C++: the values in registers that live on past the node (an interval open over it),
+// the node's operands (a slow path may go back and run the node's code again), and what a deoptimization of the node reads. Found by a sweep over in_regs_
+// (sorted by start) that follows the emission order, in which positions grow.
+inline uint64_t Emitter::node_cold_mask(int32_t id) {
+    const int32_t p = pos_[id];
+    if (p < act_pos_) { act_.clear(); act_next_ = 0; }
+    act_pos_ = p;
+    while (act_next_ < in_regs_.size() && in_regs_[act_next_].start < p) act_.push_back(static_cast<uint32_t>(act_next_++));
+    uint32_t gm = 0, xm = 0;
+    size_t w = 0;
+    for (uint32_t k : act_) {
+        const InReg& r = in_regs_[k];
+        if (r.end < p) continue;
+        act_[w++] = k;
+        if (r.id != id && r.end > p) { gm |= r.gm; xm |= r.xm; }
+    }
+    act_.resize(w);
+    auto add = [&](int32_t v) {
+        if (v < 0 || v >= static_cast<int32_t>(loc_.size())) return;
+        const Loc& l = loc_[v];
+        if (l.kind == kGpr) { for (size_t i = 0; i < sizeof(kGprPool) / sizeof(kGprPool[0]); i++) if (kGprPool[i] == l.reg) { gm |= 1u << i; break; } }
+        else if (l.kind == kXmm) xm |= 1u << l.reg;
+    };
+    const Node& n = g_.n[id];
+    add(n.a); add(n.b); add(n.c);
+    for (int32_t o : n.ins) add(o);
+    if (n.state >= 0) for (auto& [var, d] : g_.states[n.state].defs) add(d);
+    return (1ull << 63) | (static_cast<uint64_t>(xm & 0xFFFFu) << 32) | gm;
+}
+
 inline Emitter::LiveSet Emitter::live_across(int32_t id) const {
     LiveSet ls;
     ls.valid = true;
@@ -10006,6 +10105,8 @@ inline Emitter::LiveSet Emitter::live_across(int32_t id) const {
 }
 
 inline void Emitter::save_live(int32_t& bytes, const LiveSet* ls) {
+    LiveSet cold_ls;
+    if (!ls && in_cold_flush_ && (cold_mask_ >> 63)) { cold_ls.valid = true; cold_ls.gm = static_cast<uint32_t>(cold_mask_); cold_ls.xm = static_cast<uint32_t>(cold_mask_ >> 32) & 0xFFFFu; ls = &cold_ls; }
     uint32_t gm = 0, xm = used_xmm_;
     for (size_t i = 0; i < sizeof(kGprPool) / sizeof(kGprPool[0]); i++) {
         const Reg r = kGprPool[i];
@@ -10024,6 +10125,8 @@ inline void Emitter::save_live(int32_t& bytes, const LiveSet* ls) {
 }
 
 inline void Emitter::restore_live(int32_t bytes, const LiveSet* ls) {
+    LiveSet cold_ls;
+    if (!ls && in_cold_flush_ && (cold_mask_ >> 63)) { cold_ls.valid = true; cold_ls.gm = static_cast<uint32_t>(cold_mask_); cold_ls.xm = static_cast<uint32_t>(cold_mask_ >> 32) & 0xFFFFu; ls = &cold_ls; }
     uint32_t gm = 0, xm = used_xmm_;
     for (size_t i = 0; i < sizeof(kGprPool) / sizeof(kGprPool[0]); i++) {
         const Reg r = kGprPool[i];
@@ -11572,7 +11675,17 @@ inline void Emitter::emit_node(int32_t id) {
             a_.jcc(CC_NE, rest);
             direct(0);
             a_.bind(after);
-            cold_.push_back([this, &rest, &after, ic, direct, aux = n.aux, slot_ic = bytes + area + 8 * kCallFnIcSlot, slot_meta = bytes + area + 8 * kCallFnMetaSlot]() {
+            if (const void* scan = g_.tv.call_scan) cold_.push_back([this, &rest, &after, scan, aux = n.aux]() {
+                // (the thread's shared cold side: RAX the cache, R11 the call's count, flags and pc)
+                a_.bind(rest);
+                a_.mov_imm64(R11, static_cast<uint64_t>(aux));
+                a_.mov_imm64(R10, reinterpret_cast<uint64_t>(scan));
+                if (abi::kShadow) a_.sub_imm(RSP, abi::kShadow);
+                a_.call_reg(R10);
+                if (abi::kShadow) a_.add_imm(RSP, abi::kShadow);
+                a_.jmp(after);
+            });
+            else cold_.push_back([this, &rest, &after, ic, direct, aux = n.aux, slot_ic = bytes + area + 8 * kCallFnIcSlot, slot_meta = bytes + area + 8 * kCallFnMetaSlot]() {
                 Label& generic = new_label();
                 a_.bind(rest);
                 // (a site that has found nothing: one test, not the other compares)
@@ -13742,6 +13855,7 @@ inline void Emitter::emit_term(int32_t blk, size_t layout_index) {
         return;
     case T::Bail:
         a_.mov_store32_imm(mem(RBX, static_cast<int32_t>(kOffPc)), t.tpc);
+        a_.mov_store32_imm(mem(R14, static_cast<int32_t>(offsetof(JitRt, bail_exit))), 1);
         a_.mov_imm32(RAX, 2);
         a_.jmp(epilogue_);
         return;
@@ -13915,7 +14029,9 @@ inline bool Emitter::emit(std::vector<uint8_t>& out, std::vector<std::pair<uint3
             }
             mark(kname(g_.n[id].op));
             cur_pos_ = pos_[id];
+            cold_mask_ = config().cold_live ? node_cold_mask(id) : 0;
             emit_node(id);
+            cold_mask_ = 0;      // (what is emitted outside a node's own code keeps every register)
             if (why_) break;
             if (id < static_cast<int32_t>(split_slot_.size()) && split_slot_[id] >= 0) {
                 // (A split value is kept in its slot as well, for the frame states that need it after its register is given to another.)
@@ -13956,7 +14072,16 @@ inline bool Emitter::emit(std::vector<uint8_t>& out, std::vector<std::pair<uint3
     }
     mark("cold:slow paths+guard exits");
     cur_pos_ = INT32_MAX;      // (a split value is read from its slot here)
-    for (size_t i = 0; i < cold_.size(); i++) cold_[i]();   // may append more
+    in_cold_flush_ = true;
+    for (size_t i = 0; i < cold_.size(); i++) {
+        if (code_map_on_) mark(cold_kname(cold_.ops[i]));
+        // (copied out: the piece may append more, which can move the list's storage)
+        std::function<void()> piece = cold_[i];
+        cold_mask_ = cold_.masks[i];
+        piece();
+    }
+    in_cold_flush_ = false;
+    cold_mask_ = 0;
     mark("cold:deopt stubs");
     for (size_t s = 0; s < state_label_.size(); s++) {
         if (!state_label_[s]) continue;
@@ -14143,6 +14268,7 @@ inline void Graph::capture_thread() {
     tv.const_epoch = Object::const_epoch_addr();
     tv.const_slots = Object::const_slot_table();
     tv.call_entry = compiled_call_entry();
+    tv.call_scan = compiled_call_scan();
     Object::chain_memo_addresses(tv.chain_head, tv.chain_epoch, tv.chain_answer);
     Heap::jit_alloc_base(tv.alloc);
     max_helper_calls = config().max_helper_calls;
@@ -14169,7 +14295,19 @@ inline bool compile_admit(const BytecodeChunk& chunk, uint32_t pc, bool native) 
     {
         const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - g_first_compile).count();
         const size_t allowed = config().code_budget + (secs > config().code_grace ? static_cast<size_t>((secs - config().code_grace) * static_cast<double>(config().code_rate)) : 0);
-        if (g_cfg.opt_made_bytes >= allowed) { if (config().log) std::fprintf(stderr, "[opt] refused (code made): %zu bytes made, %zu allowed, chunk %p pc %u\n", g_cfg.opt_made_bytes, allowed, static_cast<const void*>(&chunk), pc); g_budget_pending = true; return false; }   // (the allowance grows with time: not a verdict on the chunk)
+        // A chunk that keeps being offered once the allowance is spent is hot now (a function whose unit died, which the program goes on calling): after
+        // made_offers offers the allowance grows by a step for it, up to code_extra_max in all, instead of leaving it to the interpreter until time grows it.
+        static thread_local size_t g_made_extra = 0;
+        static thread_local std::unordered_map<const BytecodeChunk*, uint32_t> g_made_offers;
+        if (g_cfg.opt_made_bytes >= allowed + g_made_extra && config().made_offers) {
+            uint32_t& offers = g_made_offers[&chunk];
+            if (++offers >= config().made_offers && g_made_extra + config().code_step <= config().code_extra_max) {
+                offers = 0;
+                g_made_extra = g_cfg.opt_made_bytes - allowed + config().code_step;
+                if (config().log) std::fprintf(stderr, "[opt] code made grows to %zu bytes (chunk %p is hot)\n", allowed + g_made_extra, static_cast<const void*>(&chunk));
+            }
+        }
+        if (g_cfg.opt_made_bytes >= allowed + g_made_extra) { if (config().log) std::fprintf(stderr, "[opt] refused (code made): %zu bytes made, %zu allowed, chunk %p pc %u\n", g_cfg.opt_made_bytes, allowed + g_made_extra, static_cast<const void*>(&chunk), pc); g_budget_pending = true; return false; }   // (the allowance grows with time: not a verdict on the chunk)
     }
     static thread_local size_t g_budget_extra = 0;
     static thread_local std::unordered_map<const BytecodeChunk*, uint32_t> g_budget_offers;
