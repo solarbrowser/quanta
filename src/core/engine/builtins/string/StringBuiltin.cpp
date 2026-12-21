@@ -2199,6 +2199,7 @@ void register_string_builtins(Context& ctx) {
             }
             return Value(result);
         }, 1);
+    fromCharCode_fn->set_intrinsic(4);      // (one code unit from a number: answered by the JIT's call helper without the call)
     string_constructor->set_property("fromCharCode", Value(fromCharCode_fn.release()), PropertyAttributes::BuiltinFunction);
 
     auto fromCodePoint_fn = ObjectFactory::create_native_function("fromCodePoint",

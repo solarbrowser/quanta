@@ -7312,6 +7312,41 @@ inline QUANTA_JIT_ABI uint64_t helper_call_fn(VM::Frame* f, uint64_t fn_bits, ui
     const Value fv = std::bit_cast<Value>(fn_bits);
     if (!fv.is_function()) return kNotFn;
     uint64_t meta = argv[kCallFnMetaSlot];
+    // `Function.prototype.call.bind(native)(t, ...)` and `call.call(native, t, ...)` (an obfuscator's ways to call a method) of the two natives that answer
+    // without a call (s.charCodeAt(i), String.fromCharCode(c)) for a string and a number: the answer, before any of the call's own work.
+    if (__builtin_expect(!(meta & 0x30), 1) && config().bound_natives && (meta & 0x0F) >= 2) {
+        Function* target = fv.as_function();
+        Value recv = std::bit_cast<Value>(this_bits);
+        const uint64_t* rest = argv;
+        uint32_t left = static_cast<uint32_t>(meta & 0x0F);
+        Function* const pristine = ObjectFactory::get_pristine_function_call();
+        for (int layer = 0; layer < 4 && left >= 1; layer++) {
+            if (const BoundInfo* b = target->bound()) {
+                if (!b->args.empty() || !b->target || !b->target->is_native() || !b->this_value.is_function()) break;
+                const Context* home = b->target->get_closure_context();
+                const Realm* realm = home ? home->realm() : nullptr;
+                if (!realm || realm->pristine_call != b->target) break;
+                target = b->this_value.as_function();
+            } else if (target == pristine && recv.is_function()) {
+                target = recv.as_function();
+            } else {
+                break;
+            }
+            recv = std::bit_cast<Value>(rest[0]);
+            rest++;
+            left--;
+        }
+        if (left == 1 && target != fv.as_function()) {
+            const Value a = std::bit_cast<Value>(rest[0]);
+            const uint8_t ik = target->intrinsic();
+            if (ik == 1 && recv.is_string() && a.is_number()) return std::bit_cast<uint64_t>(Value(recv.as_string()->char_code_at_number(a.as_number())));
+            if (ik == 4 && a.is_number()) {
+                const double c = a.as_number();
+                if (c >= 0 && c < 65536.0 && c == static_cast<double>(static_cast<int>(c)))
+                    if (String* one = String::single_unit(static_cast<uint32_t>(c))) return std::bit_cast<uint64_t>(Value(one));
+            }
+        }
+    }
     // `f.call(t, ...)` called as a value (`(0, f.call)(...)`, `Function.prototype.call.call(f, t, ...)`): the realm's own Function.prototype.call does
     // nothing but call its receiver with the first argument as the receiver and the rest as the arguments, so the call is made to its receiver directly
     // (several such layers at once), with the arguments one place along. Not a receiver that cannot be called: the native throws for that.
