@@ -525,6 +525,8 @@ struct Config {
     bool bool_phis = true;             // QUANTA_OPT_BOOLPHIS=0: a phi of booleans stays tagged (boxed on the way in, tested generically after)
     bool poly_fallback = false;       // QUANTA_OPT_POLY_FALLBACK=1: a polymorphic call is built with the call through the runtime from the start
     bool inline_typeof = true;        // QUANTA_OPT_INLINE_TYPEOF=0: typeof in the unit always calls helper_rt_typeof
+    bool strict_const = true;         // QUANTA_OPT_STRICT_CONST=0: `x === 5` and `x === "lit"` take the comparison of any two values
+    bool inline_str_bytes = true;     // QUANTA_OPT_STR_BYTES=0: two strings of up to 16 bytes compared by a call (or by leaving), not in the unit
     bool inline_atom_eq = true;       // QUANTA_OPT_ATOM_EQ=0: string equality in the unit always saves the registers and asks the helper first
     bool spill_cache = true;          // QUANTA_OPT_SPILL_CACHE=0: a spilled value is always read back from its slot
     bool env_hops = true;             // QUANTA_OPT_ENV_HOPS=0: an outer scope's variable is reached by a walk made inside its read or write
@@ -750,6 +752,8 @@ inline void config_init() {
         if (const char* e = std::getenv("QUANTA_OPT_HOIST_FIELDS")) c.hoist_fields = e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_SPILL_CACHE")) c.spill_cache = e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_ATOM_EQ")) c.inline_atom_eq = e[0] != '0';
+        if (const char* e = std::getenv("QUANTA_OPT_STR_BYTES")) c.inline_str_bytes = e[0] != '0';
+        if (const char* e = std::getenv("QUANTA_OPT_STRICT_CONST")) c.strict_const = e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_INLINE_TYPEOF")) c.inline_typeof = e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_FRESH_ENV_EXT")) c.fresh_env_ext = e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_FN_ENV_NODES")) c.fn_env_nodes = e[0] != '0';
@@ -2002,6 +2006,42 @@ inline bool Builder::translate_fast(const Insn& in, bool& ended) {
         // Numbers are assumed only where one side is one already: the interpreter does not say what it compared (its quick path takes anything but two strings),
         // and an object or `undefined` met where a number was assumed would cost the unit. Otherwise the comparison takes any two values, and leaves only for two strings.
         auto known_num = [&](int32_t x) { const Node& nd = g_.n[resolve(x)]; return nd.rep == Rep::F64 || nd.rep == Rep::I32; };
+        if (config().strict_const) {
+            // A number constant other than 0 and NaN (and the infinities, which a box need not have made canonical): equal only to the same bits, whatever
+            // the other side is. An atom (a string literal): the same cell, or a string of the same bytes.
+            auto num_const = [&](int32_t x, uint64_t& bits) {
+                const Node& nd = g_.n[resolve(x)];
+                double d;
+                if (nd.op == K::ConstF64) std::memcpy(&d, &nd.imm, 8);
+                else if (nd.op == K::ConstI32) d = static_cast<double>(static_cast<int32_t>(nd.imm));
+                else if (nd.op == K::ConstTagged) { Value v; std::memcpy(&v, &nd.imm, 8); if (!v.is_number()) return false; d = v.as_number(); }
+                else return false;
+                if (d != d || d == 0 || std::isinf(d)) return false;
+                const Value v(d);
+                std::memcpy(&bits, &v, 8);
+                return true;
+            };
+            auto atom_const = [&](int32_t x) {
+                const Node& nd = g_.n[resolve(x)];
+                if (nd.op != K::ConstTagged) return false;
+                Value v;
+                std::memcpy(&v, &nd.imm, 8);
+                return v.is_string() && v.as_string()->interned();
+            };
+            uint64_t cb;
+            for (int side = 0; side < 2; side++) {
+                const int32_t c = side ? l : rr, o = side ? rr : l;
+                if (known_num(o)) continue;
+                if (num_const(c, cb)) {
+                    set(acc(), emit(eq ? K::EqTag : K::NeTag, Rep::Bool, tagged(o), emit(K::ConstTagged, Rep::Tagged, -1, -1, 0, cb)));
+                    return true;
+                }
+                if (atom_const(c)) {
+                    set(acc(), guarded(eq ? K::EqTag : K::NeTag, Rep::Bool, tagged(o), tagged(c), 4));
+                    return true;
+                }
+            }
+        }
         if (config().strict_any && !known_num(l) && !known_num(rr)) {
             set(acc(), guarded(eq ? K::EqTag : K::NeTag, Rep::Bool, tagged(l), tagged(rr), 1));
             return true;
@@ -9119,6 +9159,7 @@ private:
     struct InReg { int32_t start, end, id; uint32_t gm, xm; };
     std::vector<InReg> in_regs_;      // the values that have a register, by where they start
     void save_live(int32_t& bytes, const LiveSet* ls = nullptr);
+    void str_bytes_eq(Reg a, Reg b, Reg s1, Reg s2, Label& yes, Label& no, Label& slow);
     void restore_live(int32_t bytes, const LiveSet* ls = nullptr);
     void emit_prologue_epilogue();
     // A call into C++: the target in RAX, and the shadow space the Microsoft convention wants below the arguments.
@@ -10138,6 +10179,76 @@ inline Emitter::LiveSet Emitter::live_across(int32_t id) const {
     return ls;
 }
 
+// Two strings (a and b, other cells) compared by their bytes, with no call: flat strings of other byte counts are not equal, and ones of up to 16 bytes are
+// compared as two words each, the first and the last (they overlap below twice the word), which read nothing past the text. A rope, a slice or a longer text
+// goes to slow. a and b are kept; s1 and s2 are scratch, and the first word waits in JitRt::cmp_scratch while the other string's is read.
+inline void Emitter::str_bytes_eq(Reg a, Reg b, Reg s1, Reg s2, Label& yes, Label& no, Label& slow) {
+    const KeyIcLayout& kl = keyic_layout();
+    if (!kl.on || !config().inline_str_bytes) { a_.jmp(slow); return; }
+    const Mem scratch = mem(R14, static_cast<int32_t>(offsetof(JitRt, cmp_scratch)));
+    auto cell = [&](Reg d, Reg v) { a_.mov(d, v); a_.shl_imm(d, 16); a_.shr_imm(d, 16); };
+    cell(s1, a);
+    a_.test8_mem_imm(mem(s1, static_cast<int32_t>(kl.flags_offset)), kl.cons_bit);
+    a_.jcc(CC_NE, slow);
+    cell(s2, b);
+    a_.test8_mem_imm(mem(s2, static_cast<int32_t>(kl.flags_offset)), kl.cons_bit);
+    a_.jcc(CC_NE, slow);
+    a_.mov_load(s2, mem(s2, 8));
+    a_.mov_load(s1, mem(s1, 8));
+    a_.cmp(s1, s2);
+    a_.jcc(CC_NE, no);                                     // other byte counts
+    a_.test(s1, s1);
+    a_.jcc(CC_E, yes);                                     // two empty strings
+    a_.cmp_imm(s1, 16);
+    a_.jcc(CC_A, slow);
+    Label& w4 = new_label();
+    Label& w2 = new_label();
+    Label& w1 = new_label();
+    // One width: the first word of each, then the last.
+    auto words = [&](int w) {
+        auto load = [&](Reg d, Mem m) {
+            if (w == 8) a_.mov_load(d, m); else if (w == 4) a_.mov_load32(d, m); else if (w == 2) a_.movzx16_load(d, m); else a_.movzx8_load(d, m);
+        };
+        cell(s1, a);
+        a_.mov_load(s1, mem(s1, 0));
+        load(s1, mem(s1, 0));
+        a_.mov_store(scratch, s1);
+        cell(s1, b);
+        a_.mov_load(s1, mem(s1, 0));
+        load(s1, mem(s1, 0));
+        a_.cmp_load(s1, scratch);
+        a_.jcc(CC_NE, no);
+        if (w == 1) { a_.jmp(yes); return; }
+        cell(s1, a);
+        a_.mov_load(s2, mem(s1, 8));
+        a_.mov_load(s1, mem(s1, 0));
+        a_.add(s1, s2);
+        load(s1, mem(s1, -w));
+        a_.mov_store(scratch, s1);
+        cell(s1, b);
+        a_.mov_load(s2, mem(s1, 8));
+        a_.mov_load(s1, mem(s1, 0));
+        a_.add(s1, s2);
+        load(s1, mem(s1, -w));
+        a_.cmp_load(s1, scratch);
+        a_.jcc(CC_NE, no);
+        a_.jmp(yes);
+    };
+    a_.cmp_imm(s1, 8);
+    a_.jcc(CC_B, w4);
+    words(8);
+    a_.bind(w4);
+    a_.cmp_imm(s1, 4);
+    a_.jcc(CC_B, w2);
+    words(4);
+    a_.bind(w2);
+    a_.cmp_imm(s1, 2);
+    a_.jcc(CC_B, w1);
+    words(2);
+    a_.bind(w1);
+    words(1);
+}
+
 inline void Emitter::save_live(int32_t& bytes, const LiveSet* ls) {
     LiveSet cold_ls;
     if (!ls && in_cold_flush_ && (cold_mask_ >> 63)) { cold_ls.valid = true; cold_ls.gm = static_cast<uint32_t>(cold_mask_); cold_ls.xm = static_cast<uint32_t>(cold_mask_ >> 32) & 0xFFFFu; ls = &cold_ls; }
@@ -10721,6 +10832,45 @@ inline void Emitter::emit_node(int32_t id) {
             commit_g(id, d);
             return;
         }
+        if (n.aux & 4) {
+            // `===` of anything and an atom (b, a string literal): the same cell is equal; anything but a string is not; another atom is not, with one engine;
+            // another string is compared by its bytes when it has few, and leaves otherwise.
+            const uint32_t want = n.op == K::EqTag ? 1u : 0u;
+            static const auto ib = [] { size_t bb; uint8_t m; String::jit_interned_bit(bb, m); return std::pair<size_t, uint8_t>(bb, m); }();
+            Label& yes = new_label();
+            Label& no = new_label();
+            Label& done = new_label();
+            Label& bytes = new_label();
+            a_.cmp(a, b);
+            a_.jcc(CC_E, yes);
+            a_.mov(R11, a);
+            a_.shr_imm(R11, 48);
+            a_.cmp32_imm(R11, kTopString);
+            a_.jcc(CC_NE, no);
+            if (config().inline_atom_eq && ib.second) {
+                a_.mov_imm64(R11, reinterpret_cast<uint64_t>(g_.tv.live_engines));
+                a_.cmp_mem_imm(mem(R11, 0), 1);
+                a_.jcc(CC_A, bytes);
+                a_.mov(R11, a);
+                a_.shl_imm(R11, 16);
+                a_.shr_imm(R11, 16);
+                a_.test8_mem_imm(mem(R11, static_cast<int32_t>(ib.first)), ib.second);
+                a_.jcc(CC_NE, no);
+            }
+            a_.bind(bytes);
+            Reg sc[2]; int k = 0;
+            for (Reg r : {R11, RDX, RAX, RCX}) if (k < 2 && r != a && r != b) sc[k++] = r;
+            str_bytes_eq(a, b, sc[0], sc[1], yes, no, deopt_label(n.state));
+            a_.bind(no);
+            a_.mov_imm32(RAX, 1u - want);
+            a_.jmp(done);
+            a_.bind(yes);
+            a_.mov_imm32(RAX, want);
+            a_.bind(done);
+            if (d != RAX) a_.mov32(d, RAX);
+            commit_g(id, d);
+            return;
+        }
         if (n.aux & 1) {
             // `===` of two values of any kind: the same bits are equal (but NaN), +0 and -0 are, two strings (or BigInts) with other cells leave for the interpreter
             // (the speculation was that none come here), anything else is not.
@@ -10761,20 +10911,26 @@ inline void Emitter::emit_node(int32_t id) {
                 a_.cmp32_imm(R11, kTopString);
                 a_.jcc(CC_NE, not_str);
                 if (ib.second) {
+                    // (Two strings that are not both atoms: their bytes, when they are few; the unit leaves for the rest.)
+                    Label& bytes = new_label();
                     a_.mov(R11, a);
                     a_.shl_imm(R11, 16);
                     a_.shr_imm(R11, 16);
                     a_.test8_mem_imm(mem(R11, static_cast<int32_t>(ib.first)), ib.second);
-                    a_.jcc(CC_E, deopt_label(n.state));
+                    a_.jcc(CC_E, bytes);
                     a_.mov(R11, b);
                     a_.shl_imm(R11, 16);
                     a_.shr_imm(R11, 16);
                     a_.test8_mem_imm(mem(R11, static_cast<int32_t>(ib.first)), ib.second);
-                    a_.jcc(CC_E, deopt_label(n.state));
+                    a_.jcc(CC_E, bytes);
                     a_.mov_imm64(R11, reinterpret_cast<uint64_t>(g_.tv.live_engines));
                     a_.cmp_mem_imm(mem(R11, 0), 1);
-                    a_.jcc(CC_A, deopt_label(n.state));
+                    a_.jcc(CC_A, bytes);
                     a_.jmp(no);
+                    a_.bind(bytes);
+                    Reg sc[2]; int k = 0;
+                    for (Reg r : {R11, RDX, RAX, RCX}) if (k < 2 && r != a && r != b) sc[k++] = r;
+                    str_bytes_eq(a, b, sc[0], sc[1], yes, no, deopt_label(n.state));
                 } else {
                     a_.jmp(deopt_label(n.state));
                 }
@@ -11383,18 +11539,24 @@ inline void Emitter::emit_node(int32_t id) {
                 a_.mov(RCX, l);
                 a_.shl_imm(RCX, 16);
                 a_.shr_imm(RCX, 16);
+                Label& bytes = new_label();
+                Label& diff = new_label();
                 a_.test8_mem_imm(mem(RCX, static_cast<int32_t>(ib.first)), ib.second);
-                a_.jcc(CC_E, slow);
+                a_.jcc(CC_E, bytes);
                 a_.mov(RCX, r);
                 a_.shl_imm(RCX, 16);
                 a_.shr_imm(RCX, 16);
                 a_.test8_mem_imm(mem(RCX, static_cast<int32_t>(ib.first)), ib.second);
-                a_.jcc(CC_E, slow);
+                a_.jcc(CC_E, bytes);
                 a_.mov_imm64(R11, reinterpret_cast<uint64_t>(g_.tv.live_engines));
                 a_.cmp_mem_imm(mem(R11, 0), 1);
-                a_.jcc(CC_A, slow);
+                a_.jcc(CC_A, bytes);
+                a_.bind(diff);
                 if (n.rep == Rep::Bool) a_.mov_imm32(RAX, want ? 0 : 1); else a_.mov_imm64(RAX, want ? kFalseBits : kTrueBits);
                 a_.jmp(*fast_done);
+                a_.bind(bytes);
+                // (Not both atoms: few bytes compared here, before anything is saved.)
+                str_bytes_eq(l, r, RCX, R11, same, diff, slow);
                 a_.bind(same);
                 if (n.rep == Rep::Bool) a_.mov_imm32(RAX, want ? 1 : 0); else a_.mov_imm64(RAX, want ? kTrueBits : kFalseBits);
                 a_.jmp(*fast_done);
@@ -14061,11 +14223,19 @@ inline bool Emitter::emit(std::vector<uint8_t>& out, std::vector<std::pair<uint3
                 cur_ls_ = LiveSet();
                 break;
             }
-            if (code_map_on_ && g_.n[id].op == K::Rt) {
-                // (The generic operation's kind and operator in the map: QUANTA_OPT_BIN, QUANTA_OPT_LOG.)
+            if (code_map_on_ && (g_.n[id].op == K::Rt || g_.n[id].op == K::LoadEnv || g_.n[id].op == K::StoreEnv || g_.n[id].op == K::EqTag || g_.n[id].op == K::NeTag)) {
+                // (The generic operation's kind and operator in the map: QUANTA_OPT_BIN, QUANTA_OPT_LOG. An environment access says where its scope comes from
+                // (r the frame's, f a function's or a scope node's), its hops and what knows the key; a tagged comparison its kind.)
                 static std::set<std::string> rt_names;
-                char nm[48];
-                std::snprintf(nm, sizeof nm, "Rt:%u:%u", static_cast<unsigned>(g_.n[id].aux), static_cast<unsigned>(g_.n[id].imm & 0xFF));
+                char nm[64];
+                const Node& nn = g_.n[id];
+                if (nn.op == K::Rt) std::snprintf(nm, sizeof nm, "Rt:%u:%u", static_cast<unsigned>(nn.aux), static_cast<unsigned>(nn.imm & 0xFF));
+                else if (nn.op == K::EqTag || nn.op == K::NeTag) std::snprintf(nm, sizeof nm, "%s:%u", kname(nn.op), static_cast<unsigned>(nn.aux));
+                else {
+                    const int32_t eo = nn.op == K::StoreEnv ? nn.b : nn.a;
+                    std::snprintf(nm, sizeof nm, "%s:%s:%u:%s%s", kname(nn.op), eo >= 0 ? "f" : "r", static_cast<unsigned>((nn.aux >> 8) & 0xFF),
+                                  eo >= 0 ? kname(g_.n[eo].op) : "-", (nn.aux & 0x40000) ? ":lay" : "");
+                }
                 static std::mutex rt_names_mu;
                 std::lock_guard<std::mutex> lock(rt_names_mu);
                 mark(rt_names.insert(nm).first->c_str());
