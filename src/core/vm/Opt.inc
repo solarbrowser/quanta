@@ -530,6 +530,8 @@ struct Config {
     bool bool_phis = true;             // QUANTA_OPT_BOOLPHIS=0: a phi of booleans stays tagged (boxed on the way in, tested generically after)
     bool poly_fallback = false;       // QUANTA_OPT_POLY_FALLBACK=1: a polymorphic call is built with the call through the runtime from the start
     bool inline_typeof = true;        // QUANTA_OPT_INLINE_TYPEOF=0: typeof in the unit always calls helper_rt_typeof
+    bool truthy_bits = true;          // QUANTA_OPT_TRUTHY_BITS=0: a branch on a tagged value's truth compares its tag with each kind in turn
+    bool str_eq4 = true;              // QUANTA_OPT_STR_EQ4=0: two short strings' bytes are compared with two registers and memory
     bool rt_key_early = true;         // QUANTA_OPT_RT_KEY_EARLY=0: a generic keyed read's machine-code cache is read only after the registers are saved
     bool rt_const_key = true;         // QUANTA_OPT_RT_CONST_KEY=0: a generic keyed read of a known short key takes the general road
     bool rt_dense_index = true;       // QUANTA_OPT_RT_DENSE_INDEX=0: a generic keyed read always calls its helper
@@ -780,6 +782,8 @@ inline void config_init() {
         if (const char* e = std::getenv("QUANTA_OPT_RT_DENSE_INDEX")) c.rt_dense_index = e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_RT_CONST_KEY")) c.rt_const_key = e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_RT_KEY_EARLY")) c.rt_key_early = e[0] != '0';
+        if (const char* e = std::getenv("QUANTA_OPT_STR_EQ4")) c.str_eq4 = e[0] != '0';
+        if (const char* e = std::getenv("QUANTA_OPT_TRUTHY_BITS")) c.truthy_bits = e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_INLINE_TYPEOF")) c.inline_typeof = e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_FRESH_ENV_EXT")) c.fresh_env_ext = e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_FN_ENV_NODES")) c.fn_env_nodes = e[0] != '0';
@@ -9340,6 +9344,16 @@ private:
     std::vector<InReg> in_regs_;      // the values that have a register, by where they start
     void save_live(int32_t& bytes, const LiveSet* ls = nullptr);
     void str_bytes_eq(Reg a, Reg b, Reg s1, Reg s2, Label& yes, Label& no, Label& slow);
+    // The same with four registers to spare, so nothing is kept in memory on the way: the byte counts, then the words of two strings of 4 to 16 bytes
+    // compared in place (shorter ones, and the rest, as str_bytes_eq does).
+    void str_bytes_eq4(Reg a, Reg b, Reg s1, Reg s2, Reg s3, Reg s4, Label& yes, Label& no, Label& slow);
+    // str_bytes_eq4 when two more of RAX, RCX, RDX and R11 than the two given are free of a and b, else str_bytes_eq.
+    void str_bytes_eq_any(Reg a, Reg b, Label& yes, Label& no, Label& slow) {
+        Reg sc[4]; int k = 0;
+        for (Reg r : {R11, RCX, RDX, RAX}) if (r != a && r != b && k < 4) sc[k++] = r;
+        if (k == 4 && config().str_eq4) str_bytes_eq4(a, b, sc[0], sc[1], sc[2], sc[3], yes, no, slow);
+        else str_bytes_eq(a, b, sc[0], sc[1], yes, no, slow);
+    }
     void restore_live(int32_t bytes, const LiveSet* ls = nullptr);
     void emit_prologue_epilogue();
     // A call into C++: the target in RAX, and the shadow space the Microsoft convention wants below the arguments.
@@ -10457,6 +10471,52 @@ inline void Emitter::str_bytes_eq(Reg a, Reg b, Reg s1, Reg s2, Label& yes, Labe
     words(8);
 }
 
+inline void Emitter::str_bytes_eq4(Reg a, Reg b, Reg s1, Reg s2, Reg s3, Reg s4, Label& yes, Label& no, Label& slow) {
+    const KeyIcLayout& kl = keyic_layout();
+    if (!kl.on || !config().inline_str_bytes) { a_.jmp(slow); return; }
+    Label& small = new_label();
+    Label& w8 = new_label();
+    auto cell = [&](Reg d, Reg v) { a_.mov(d, v); a_.shl_imm(d, 16); a_.shr_imm(d, 16); };
+    cell(s1, a);
+    a_.test8_mem_imm(mem(s1, static_cast<int32_t>(kl.flags_offset)), kl.cons_bit);
+    a_.jcc(CC_NE, slow);
+    cell(s2, b);
+    a_.test8_mem_imm(mem(s2, static_cast<int32_t>(kl.flags_offset)), kl.cons_bit);
+    a_.jcc(CC_NE, slow);
+    a_.mov_load(s3, mem(s1, 8));
+    a_.cmp_load(s3, mem(s2, 8));
+    a_.jcc(CC_NE, no);                                     // other byte counts
+    a_.cmp_imm(s3, 4);
+    a_.jcc(CC_B, small);
+    a_.cmp_imm(s3, 16);
+    a_.jcc(CC_A, small);                                   // (longer: str_bytes_eq's answer for two atoms, or the slow road)
+    a_.mov_load(s1, mem(s1, 0));                           // the bytes
+    a_.mov_load(s2, mem(s2, 0));
+    a_.cmp_imm(s3, 8);
+    a_.jcc(CC_AE, w8);
+    a_.mov_load32(s4, mem(s1, 0));
+    a_.cmp32_load(s4, mem(s2, 0));
+    a_.jcc(CC_NE, no);
+    a_.add(s1, s3);
+    a_.add(s2, s3);
+    a_.mov_load32(s4, mem(s1, -4));
+    a_.cmp32_load(s4, mem(s2, -4));
+    a_.jcc(CC_NE, no);
+    a_.jmp(yes);
+    a_.bind(w8);
+    a_.mov_load(s4, mem(s1, 0));
+    a_.cmp_load(s4, mem(s2, 0));
+    a_.jcc(CC_NE, no);
+    a_.add(s1, s3);
+    a_.add(s2, s3);
+    a_.mov_load(s4, mem(s1, -8));
+    a_.cmp_load(s4, mem(s2, -8));
+    a_.jcc(CC_NE, no);
+    a_.jmp(yes);
+    a_.bind(small);
+    str_bytes_eq(a, b, s1, s2, yes, no, slow);
+}
+
 inline void Emitter::save_live(int32_t& bytes, const LiveSet* ls) {
     LiveSet cold_ls;
     if (!ls && in_cold_flush_ && (cold_mask_ >> 63)) { cold_ls.valid = true; cold_ls.gm = static_cast<uint32_t>(cold_mask_); cold_ls.xm = static_cast<uint32_t>(cold_mask_ >> 32) & 0xFFFFu; ls = &cold_ls; }
@@ -11066,9 +11126,7 @@ inline void Emitter::emit_node(int32_t id) {
                 a_.jcc(CC_NE, no);
             }
             a_.bind(bytes);
-            Reg sc[2]; int k = 0;
-            for (Reg r : {R11, RDX, RAX, RCX}) if (k < 2 && r != a && r != b) sc[k++] = r;
-            str_bytes_eq(a, b, sc[0], sc[1], yes, no, deopt_label(n.state));
+            str_bytes_eq_any(a, b, yes, no, deopt_label(n.state));
             a_.bind(no);
             a_.mov_imm32(RAX, 1u - want);
             a_.jmp(done);
@@ -11120,9 +11178,7 @@ inline void Emitter::emit_node(int32_t id) {
                 a_.jcc(CC_NE, not_str);
                 if (ib.second) {
                     // (Two strings: their bytes, when they are few, or two atoms; the unit leaves for the rest.)
-                    Reg sc[2]; int k = 0;
-                    for (Reg r : {R11, RDX, RAX, RCX}) if (k < 2 && r != a && r != b) sc[k++] = r;
-                    str_bytes_eq(a, b, sc[0], sc[1], yes, no, deopt_label(n.state));
+                    str_bytes_eq_any(a, b, yes, no, deopt_label(n.state));
                 } else {
                     a_.jmp(deopt_label(n.state));
                 }
@@ -12045,7 +12101,7 @@ inline void Emitter::emit_node(int32_t id) {
                 a_.jcc(CC_E, same);
                 Label& diff = new_label();
                 // (Few bytes, or two atoms, answered here, before anything is saved.)
-                str_bytes_eq(l, r, RCX, R11, same, diff, slow);
+                str_bytes_eq_any(l, r, same, diff, slow);
                 a_.bind(diff);
                 if (n.rep == Rep::Bool) a_.mov_imm32(RAX, want ? 0 : 1); else a_.mov_imm64(RAX, want ? kFalseBits : kTrueBits);
                 a_.jmp(*fast_done);
@@ -14497,12 +14553,24 @@ inline void Emitter::emit_term(int32_t blk, size_t layout_index) {
                 a_.jcc(CC_NE, finite);
                 a_.mov(RCX, s);
                 a_.shr_imm(RCX, 48);
-                a_.cmp32_imm(RCX, 0x7FF7); a_.jcc(CC_E, yes);
-                a_.cmp32_imm(RCX, 0x7FF0); a_.jcc(CC_E, no);
-                a_.cmp32_imm(RCX, 0x7FF3); a_.jcc(CC_E, yes);
-                a_.cmp32_imm(RCX, 0x7FF2); a_.jcc(CC_E, no);
-                a_.cmp32_imm(RCX, 0x7FF1); a_.jcc(CC_E, no);
-                a_.cmp32_imm(RCX, 0x7FF9); a_.jcc(CC_E, yes);
+                if (config().truthy_bits) {
+                    // (The tag as a bit: objects, true and functions are true, undefined, null and false are false, by one test each.)
+                    a_.sub32_imm(RCX, 0x7FF0);
+                    a_.mov_imm32(R11, (1u << (0x7FF7 - 0x7FF0)) | (1u << (0x7FF3 - 0x7FF0)) | (1u << (0x7FF9 - 0x7FF0)));
+                    a_.bt(R11, RCX);
+                    a_.jcc(CC_B, yes);
+                    a_.mov_imm32(R11, (1u << 0) | (1u << (0x7FF1 - 0x7FF0)) | (1u << (0x7FF2 - 0x7FF0)));
+                    a_.bt(R11, RCX);
+                    a_.jcc(CC_B, no);
+                    a_.add32_imm(RCX, 0x7FF0);
+                } else {
+                    a_.cmp32_imm(RCX, 0x7FF7); a_.jcc(CC_E, yes);
+                    a_.cmp32_imm(RCX, 0x7FF0); a_.jcc(CC_E, no);
+                    a_.cmp32_imm(RCX, 0x7FF3); a_.jcc(CC_E, yes);
+                    a_.cmp32_imm(RCX, 0x7FF2); a_.jcc(CC_E, no);
+                    a_.cmp32_imm(RCX, 0x7FF1); a_.jcc(CC_E, no);
+                    a_.cmp32_imm(RCX, 0x7FF9); a_.jcc(CC_E, yes);
+                }
                 static const String::JitLayout* const tlay = [] { static String::JitLayout l; return String::jit_layout(l) ? &l : nullptr; }();
                 if (tlay && config().inline_truthy_str) {
                     a_.cmp32_imm(RCX, kTopString);
