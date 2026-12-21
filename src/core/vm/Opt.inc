@@ -341,6 +341,7 @@ struct Graph {
         const uint8_t* const_slots = nullptr;   // Object::const_slot_table()
         const void* call_entry = nullptr;       // compiled_call_entry()
         const void* call_scan = nullptr;        // compiled_call_scan(): the shared cold side of a call (null: each call writes its own)
+        const void* sweep_gen = nullptr;        // &Collector::sweep_generation_
         const void* chain_head = nullptr;       // Object::chain_memo_addresses: proto_chain_has_no_indices()'s memo
         const void* chain_epoch = nullptr;
         const void* chain_answer = nullptr;
@@ -527,6 +528,8 @@ struct Config {
     bool bool_phis = true;             // QUANTA_OPT_BOOLPHIS=0: a phi of booleans stays tagged (boxed on the way in, tested generically after)
     bool poly_fallback = false;       // QUANTA_OPT_POLY_FALLBACK=1: a polymorphic call is built with the call through the runtime from the start
     bool inline_typeof = true;        // QUANTA_OPT_INLINE_TYPEOF=0: typeof in the unit always calls helper_rt_typeof
+    bool root_closures = true;        // QUANTA_OPT_ROOT_CLOSURES=0: the root's closures are made by the interpreter's handler (K::FrameOp)
+    bool indexof_table = true;        // QUANTA_OPT_INDEXOF_TABLE=0: s.indexOf(c) of one character always asks the helper
     bool root_env = true;             // QUANTA_OPT_ROOT_ENV=0: each of the root's reads of a scope variable finds the frame's scope (and walks out) itself
     bool strict_const = true;         // QUANTA_OPT_STRICT_CONST=0: `x === 5` and `x === "lit"` take the comparison of any two values
     bool inline_str_bytes = true;     // QUANTA_OPT_STR_BYTES=0: two strings of up to 16 bytes compared by a call (or by leaving), not in the unit
@@ -759,6 +762,8 @@ inline void config_init() {
         if (const char* e = std::getenv("QUANTA_OPT_STR_BYTES")) c.inline_str_bytes = e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_STRICT_CONST")) c.strict_const = e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_ROOT_ENV")) c.root_env = e[0] != '0';
+        if (const char* e = std::getenv("QUANTA_OPT_INDEXOF_TABLE")) c.indexof_table = e[0] != '0';
+        if (const char* e = std::getenv("QUANTA_OPT_ROOT_CLOSURES")) c.root_closures = e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_INLINE_TYPEOF")) c.inline_typeof = e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_FRESH_ENV_EXT")) c.fresh_env_ext = e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_FN_ENV_NODES")) c.fn_env_nodes = e[0] != '0';
@@ -3078,7 +3083,19 @@ inline bool Builder::translate_fast(const Insn& in, bool& ended) {
         const uint32_t idx = u16(pc + 1);
         if (idx >= F().chunk->closures->size()) return false;
         if (cf_ == 0) {
-            set(acc(), guarded(K::FrameOp, Rep::Tagged, -1, -1, static_cast<uint32_t>(op), idx));
+            // A plain function (no arrow: it would take the frame's `this` and new.target) the root makes in the scope its frame runs in: made as an
+            // inlined callee's are, from the template's image, with that scope as a node of its own.
+            const ClosureTemplate& rtpl = (*F().chunk->closures)[idx];
+            const int32_t re = config().root_closures && rtpl.plain_closure_state == 1 && rtpl.jit_image ? root_env(0) : -1;
+            if (re < 0) {
+                set(acc(), guarded(K::FrameOp, Rep::Tagged, -1, -1, static_cast<uint32_t>(op), idx));
+                return true;
+            }
+            // (aux: the template's index, for a frame with no call info of its own, whose closures capture its own context: the handler's way, K::FrameOp's
+            // helper. imm2 bit 0 says so.)
+            const int32_t id = guarded(K::NewClosure, Rep::Tagged, re, const_of(Value()), idx, reinterpret_cast<uint64_t>(&rtpl));
+            g_.n[id].imm2 = (config().inline_closure ? reinterpret_cast<uint64_t>(rtpl.jit_image.get()) : 0) | 1;
+            set(acc(), id);
             return true;
         }
         if (F().ctor || F().gctor || F().this_var < 0) return false;   // (an arrow made in a construction captures its new.target)
@@ -3471,7 +3488,7 @@ inline bool Builder::generic_op(const Insn& in) {
             // A closure this unit makes in place, of a template with no name of its own whose executable already holds this one (a function expression bound to
             // a variable, made again): taking the name is clearing its name_is_empty_ bit, which the closure's own code does (K::NewClosure, aux: the desc + 1).
             const int32_t cv = value(acc());
-            if (config().inline_closure && cv >= 0 && g_.n[cv].op == K::NewClosure && g_.n[cv].imm2 && g_.n[cv].aux == 0) {
+            if (config().inline_closure && cv >= 0 && g_.n[cv].op == K::NewClosure && g_.n[cv].imm2 && !(g_.n[cv].imm2 & 1) && g_.n[cv].aux == 0) {
                 const auto* ctpl = reinterpret_cast<const ClosureTemplate*>(g_.n[cv].imm);
                 if (ctpl->name.empty() && ctpl->executable && !ctpl->executable->name.empty() && ctpl->executable->name == *dp->name) {
                     g_.n[cv].aux = static_cast<uint32_t>(g_.rtdescs.size());
@@ -7006,6 +7023,19 @@ inline QUANTA_JIT_ABI uint64_t helper_call_native(VM::Frame* f, const JitCode::O
         // The same answer String.prototype.indexOf gives when both strings are single-byte: a byte offset is then a code-unit offset.
         String* self = th.as_string();
         String* needle = args[0].as_string();
+        if (d->argc == 1 && config().indexof_table && self->is_ascii() && !self->is_link() && self->byte_size() < 0xFFFF && needle->byte_size() == 1 &&
+            (d->idx_hay != this_bits || d->idx_gen != Collector::sweep_generation())) {
+            // (One byte looked for in the same string over and over, an alphabet's decoder: the answer for each byte, kept for the unit's own code to read.)
+            const std::string& hay = self->str();
+            auto* md = const_cast<JitCode::OptUnit::NativeDesc*>(d);
+            std::memset(md->idx_table, 0, sizeof md->idx_table);
+            for (size_t i = hay.size(); i-- > 0;) {
+                const unsigned char ch = static_cast<unsigned char>(hay[i]);
+                if (ch < 128) md->idx_table[ch] = static_cast<uint16_t>(i + 1);
+            }
+            md->idx_hay = this_bits;
+            md->idx_gen = Collector::sweep_generation();
+        }
         if (self->is_ascii() && needle->is_ascii()) {
             const std::string& hay = self->str();
             const double len = static_cast<double>(hay.size());
@@ -8989,7 +9019,7 @@ private:
     // have to walk further than one scope for. The scope is at [RSP + kPushBytes]. RAX holds the boxed function at the end; false when nothing was emitted.
     bool emit_inline_closure(const Node& n, Label& slow) {
         static const bool off = std::getenv("QUANTA_NO_INLINE_ALLOC") != nullptr;
-        const auto* img = reinterpret_cast<const uint64_t*>(n.imm2);
+        const auto* img = reinterpret_cast<const uint64_t*>(n.imm2 & ~uint64_t{1});
         const auto* tpl = reinterpret_cast<const ClosureTemplate*>(n.imm);
         if (off || !img || !tpl || !config().inline_closure) return false;
         Heap::JitAlloc ja;
@@ -9054,7 +9084,7 @@ private:
         emit_copy_words(sizeof(Function) / 8);
         a_.mov_load(R11, mem(RSP, D(kPushBytes)));
         a_.mov_store(mem(RAX, D(JitObjectLayout::function_closure_environment())), R11);
-        if (n.aux) {
+        if (n.aux && !(n.imm2 & 1)) {
             // (The name SetFunctionNameIfUnnamed gives it, which its executable already holds: see the builder.)
             a_.movzx8_load(RCX, mem(RAX, D(bits.eb)));
             a_.and32_imm(RCX, static_cast<int32_t>(static_cast<uint8_t>(~bits.em)));
@@ -11193,6 +11223,42 @@ inline void Emitter::emit_node(int32_t id) {
             a_.movq_from_xmm(RAX, XMM15);
             a_.jmp(*merge);
             a_.bind(*slow);
+        } else if (ndesc->special == 8 && ndesc->argc == 1 && n.a >= 0 && n.b >= 0 && config().indexof_table && keyic_layout().on && g_.tv.sweep_gen) {
+            // s.indexOf(c) for the string the site learned (the same cell, no sweep since) and a flat one-byte c below 128: the answer the table keeps.
+            using ND = JitCode::OptUnit::NativeDesc;
+            const KeyIcLayout& kl = keyic_layout();
+            merge = &new_label();
+            slow = &new_label();
+            a_.mov_imm64(RCX, reinterpret_cast<uint64_t>(ndesc));
+            const Reg h = use_g(n.a, RAX);
+            a_.cmp_load(h, mem(RCX, static_cast<int32_t>(offsetof(ND, idx_hay))));
+            a_.jcc(CC_NE, *slow);
+            a_.mov_imm64(R11, reinterpret_cast<uint64_t>(g_.tv.sweep_gen));
+            a_.mov_load(R11, mem(R11, 0));
+            a_.cmp_load(R11, mem(RCX, static_cast<int32_t>(offsetof(ND, idx_gen))));
+            a_.jcc(CC_NE, *slow);
+            const Reg c = use_g(n.b, RDX);
+            a_.mov(R11, c);
+            a_.shr_imm(R11, 48);
+            a_.cmp32_imm(R11, kTopString);
+            a_.jcc(CC_NE, *slow);
+            a_.mov(R11, c);
+            a_.shl_imm(R11, 16);
+            a_.shr_imm(R11, 16);
+            a_.test8_mem_imm(mem(R11, static_cast<int32_t>(kl.flags_offset)), kl.cons_bit);
+            a_.jcc(CC_NE, *slow);
+            a_.cmp_mem_imm(mem(R11, 8), 1);
+            a_.jcc(CC_NE, *slow);
+            a_.mov_load(R11, mem(R11, 0));
+            a_.movzx8_load(R11, mem(R11, 0));
+            a_.cmp32_imm(R11, 128);
+            a_.jcc(CC_AE, *slow);
+            a_.movzx16_load(RCX, mem_idx(RCX, R11, 2, static_cast<int32_t>(offsetof(ND, idx_table))));
+            a_.sub32_imm(RCX, 1);
+            a_.cvtsi2sd32(XMM15, RCX);
+            a_.movq_from_xmm(RAX, XMM15);
+            a_.jmp(*merge);
+            a_.bind(*slow);
         } else if (ndesc->special == 5 && ndesc->argc == 1 && n.b >= 0 && config().inline_charcode) {
             // Array.isArray(x): true for an array, false for anything that is no object; a proxy (and a function, which could be one) is the helper's.
             merge = &new_label();
@@ -12402,6 +12468,28 @@ inline void Emitter::emit_node(int32_t id) {
     }
     case K::NewClosure: {
         Label& dl = deopt_label(n.state);
+        // A root's closure (imm2 bit 0): only from a frame with call info, whose context it borrows; otherwise the handler's way (aux: the template's index).
+        const bool root = (n.imm2 & 1) != 0;
+        Label* root_slow = root ? &new_label() : nullptr;
+        Label* root_join = root ? &new_label() : nullptr;
+        if (root) {
+            a_.cmp_mem_imm(mem(RBX, static_cast<int32_t>(kOffCallInfo)), 0);
+            a_.jcc(CC_E, *root_slow);
+            cold_.push_back([this, root_slow, root_join, dl_ = &dl, idx = n.aux]() {
+                a_.bind(*root_slow);
+                int32_t bytes;
+                save_live(bytes);
+                a_.mov(abi::A0, RBX);
+                a_.mov_imm64(abi::A1, static_cast<uint64_t>(Op::CreateClosure));
+                a_.mov_imm64(abi::A2, idx);
+                call_c(reinterpret_cast<const void*>(&helper_frame_op));
+                restore_live(bytes);
+                a_.test(RAX, RAX);
+                a_.jcc(CC_E, *dl_);
+                a_.jmp(*root_join);
+            });
+        }
+        const uint32_t name_desc = root ? 0 : n.aux;
         const Reg ev = use_g(n.a, RAX);
         const Reg tv = use_g(n.b, RCX);
         a_.push(ev);
@@ -12421,13 +12509,13 @@ inline void Emitter::emit_node(int32_t id) {
         a_.mov_load(abi::A2, mem(RSP, bytes));
         a_.mov_imm64(abi::A3, n.imm);
         call_c(reinterpret_cast<const void*>(&helper_new_closure));
-        if (n.aux) {
+        if (name_desc) {
             // The name the unit folded into the closure (see the builder), given here to the one the helper made.
             a_.test(RAX, RAX);
             Label& none = new_label();
             a_.jcc(CC_E, none);
             a_.mov(abi::A0, RAX);
-            a_.mov_imm64(abi::A1, reinterpret_cast<uint64_t>(g_.rtdescs[n.aux - 1].get()));
+            a_.mov_imm64(abi::A1, reinterpret_cast<uint64_t>(g_.rtdescs[name_desc - 1].get()));
             call_c(reinterpret_cast<const void*>(&helper_closure_take_name));
             a_.bind(none);
         }
@@ -12437,6 +12525,7 @@ inline void Emitter::emit_node(int32_t id) {
         a_.test(RAX, RAX);
         a_.jcc(CC_E, dl);
         if (inline_fn) a_.bind(made);
+        if (root) a_.bind(*root_join);
         const Reg d = def_g(id, RAX);
         if (d != RAX) a_.mov(d, RAX);
         commit_g(id, d);
@@ -14586,6 +14675,7 @@ inline void Graph::capture_thread() {
     tv.const_slots = Object::const_slot_table();
     tv.call_entry = compiled_call_entry();
     tv.call_scan = compiled_call_scan();
+    tv.sweep_gen = &Collector::sweep_generation_;
     Object::chain_memo_addresses(tv.chain_head, tv.chain_epoch, tv.chain_answer);
     Heap::jit_alloc_base(tv.alloc);
     max_helper_calls = config().max_helper_calls;
