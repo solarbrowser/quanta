@@ -196,6 +196,7 @@ public:
     void call_reg(Reg r) { if (r >> 3) byte(0x41); byte(0xFF); modrm_rr(static_cast<Reg>(2), r); }
     void call_abs(const void* fn) { mov_imm64(RAX, reinterpret_cast<uint64_t>(fn)); call_reg(RAX); }
     void ret() { byte(0xC3); }
+    void call(Label& l) { byte(0xE8); rel32(l); }
     void clc() { byte(0xF8); }
     void stc() { byte(0xF9); }
     void call_mem(Mem m) { rex_rm(false, RAX, m); byte(0xFF); modrm_mem(static_cast<Reg>(2), m); }

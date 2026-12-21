@@ -1439,19 +1439,33 @@ public:
     void copy_inline(const HybridDescriptorMap& from) {
         for (uint8_t i = 0; i < from.inline_count_; i++) inline_[i] = from.inline_[i];
         inline_count_ = from.inline_count_;
-        key_bits_ = from.key_bits_;
+        for (int i = 0; i < 2; i++) key_bits_[i] = from.key_bits_[i];
     }
     PropertyDescriptor& inline_at(size_t i) { return inline_[i].desc; }
-    static uint64_t key_bit(const std::string& key) {
+    // Two bits of 128 from the length and three of the bytes (the ends and the middle): a map of a prototype or a global, with dozens of keys, had all
+    // 64 bits of a one-bit summary set, and every miss on it hashed the whole key.
+    static uint32_t key_mix(const std::string& key) {
         const size_t n = key.size();
-        if (n == 0) return 1ull;
-        const unsigned char a = static_cast<unsigned char>(key[0]);
-        const unsigned char b = static_cast<unsigned char>(key[n - 1]);
-        return 1ull << ((n * 31u + a * 7u + b) & 63u);
+        if (n == 0) return 0;
+        const uint32_t a = static_cast<unsigned char>(key[0]), b = static_cast<unsigned char>(key[n - 1]), m = static_cast<unsigned char>(key[n >> 1]);
+        uint32_t h = static_cast<uint32_t>(n) * 0x9E3779B1u ^ a * 0x85EBCA77u ^ b * 0xC2B2AE3Du ^ m * 0x27D4EB2Fu;
+        h ^= h >> 15;
+        h *= 0x2C1B3C6Du;
+        h ^= h >> 12;
+        return h;
+    }
+    bool may_hold(const std::string& key) const {
+        const uint32_t h = key_mix(key), b1 = h & 127u, b2 = (h >> 8) & 127u;
+        return (key_bits_[b1 >> 6] >> (b1 & 63u) & 1u) && (key_bits_[b2 >> 6] >> (b2 & 63u) & 1u);
+    }
+    void note_key(const std::string& key) {
+        const uint32_t h = key_mix(key), b1 = h & 127u, b2 = (h >> 8) & 127u;
+        key_bits_[b1 >> 6] |= 1ull << (b1 & 63u);
+        key_bits_[b2 >> 6] |= 1ull << (b2 & 63u);
     }
 
     PropertyDescriptor* find(const std::string& key) {
-        if (!(key_bits_ & key_bit(key))) return nullptr;
+        if (!may_hold(key)) return nullptr;
         for (size_t i = 0; i < inline_count_; i++) {
             if (inline_[i].key->str() == key) return &inline_[i].desc;
         }
@@ -1483,7 +1497,7 @@ public:
 
     PropertyDescriptor& operator[](const std::string& key) {
         if (PropertyDescriptor* existing = find(key)) return *existing;
-        key_bits_ |= key_bit(key);
+        note_key(key);
         if (!overflow_ && inline_count_ < kInlineCapacity) {
             inline_[inline_count_].key = AtomTable::intern(key);
             return inline_[inline_count_++].desc;
@@ -1576,10 +1590,10 @@ private:
     std::array<Entry, kInlineCapacity> inline_;
     uint8_t inline_count_ = 0;
     std::unique_ptr<OverflowMap> overflow_;
-    uint64_t key_bits_ = 0;
+    uint64_t key_bits_[2] = {};
 };
 static_assert(sizeof(PropertyDescriptor) == 24, "a property descriptor is 24 bytes");
-static_assert(sizeof(HybridDescriptorMap) == 152, "an object's descriptor map is 152 bytes (the 160 size class)");
+static_assert(sizeof(HybridDescriptorMap) == 160, "an object's descriptor map is 160 bytes (the 160 size class)");
 
 // Internal engine slots parked on an object outside the property table (see
 // Object::set_internal_slot): Date's own [[DateValue]], a class's private-

@@ -536,6 +536,9 @@ struct Config {
     bool rt_key_early = true;         // QUANTA_OPT_RT_KEY_EARLY=0: a generic keyed read's machine-code cache is read only after the registers are saved
     bool rt_const_key = true;         // QUANTA_OPT_RT_CONST_KEY=0: a generic keyed read of a known short key takes the general road
     bool soft_stores = false;         // QUANTA_OPT_SOFT_STORES=1: a cautious unit's element stores take the generic keyed store too
+    bool rt_keyic_once = true;        // QUANTA_OPT_RT_KEYIC_ONCE=0: a generic keyed read whose cache was read before saving reads it again after
+    bool num_stub = true;             // QUANTA_OPT_NUM_STUB=0: each CheckNum tells NaN and the infinities apart in a slow side of its own
+    bool shared_exits = true;         // QUANTA_OPT_SHARED_EXITS=0: each call that can throw has exits of its own
     bool rt_dense_store = true;       // QUANTA_OPT_RT_DENSE_STORE=0: a generic keyed store always calls its helper
     bool rt_dense_index = true;       // QUANTA_OPT_RT_DENSE_INDEX=0: a generic keyed read always calls its helper
     bool root_brands = true;          // QUANTA_OPT_ROOT_BRANDS=0: once any class has private names, no root closure is made from an image
@@ -784,6 +787,9 @@ inline void config_init() {
         if (const char* e = std::getenv("QUANTA_OPT_ROOT_BRANDS")) c.root_brands = e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_RT_DENSE_INDEX")) c.rt_dense_index = e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_RT_DENSE_STORE")) c.rt_dense_store = e[0] != '0';
+        if (const char* e = std::getenv("QUANTA_OPT_SHARED_EXITS")) c.shared_exits = e[0] != '0';
+        if (const char* e = std::getenv("QUANTA_OPT_NUM_STUB")) c.num_stub = e[0] != '0';
+        if (const char* e = std::getenv("QUANTA_OPT_RT_KEYIC_ONCE")) c.rt_keyic_once = e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_SOFT_STORES")) c.soft_stores = e[0] == '1';
         if (const char* e = std::getenv("QUANTA_OPT_RT_CONST_KEY")) c.rt_const_key = e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_RT_KEY_EARLY")) c.rt_key_early = e[0] != '0';
@@ -9335,6 +9341,73 @@ private:
     void emit_env_barrier_check(int32_t val_node, Reg v, bool fresh = false);
     void emit_deopt_stub(int32_t state);
     void emit_deopt_routine();
+    // CheckNum's slow side shared by the unit (x86): the tagged value in RCX; NaN or an infinity comes back as its double in XMM15 with ZF set, anything else with ZF clear.
+    // A call that threw (the helper's -1: kStepFinished with the exception pending) or asks for a rethrow (-2) in a unit with nothing to put back
+    // first: one exit of each for the unit, not one per call.
+    Label* threw_exit_ = nullptr;
+    Label* rethrow_exit_ = nullptr;
+    bool shared_exits_done_ = false;
+    Label& threw_exit() { if (!threw_exit_) { threw_exit_ = &new_label(); if (shared_exits_done_) why_ = "an exit asked for after the shared exits"; } return *threw_exit_; }
+    Label& rethrow_exit() { if (!rethrow_exit_) { rethrow_exit_ = &new_label(); if (shared_exits_done_) why_ = "an exit asked for after the shared exits"; } return *rethrow_exit_; }
+    void emit_shared_exits() {
+        shared_exits_done_ = true;
+        if (threw_exit_) { a_.bind(*threw_exit_); a_.mov_imm32(RAX, static_cast<uint32_t>(kStepFinished)); a_.jmp(step_exit_); }
+        if (rethrow_exit_) { a_.bind(*rethrow_exit_); a_.mov_imm32(RAX, static_cast<uint32_t>(kStepRethrow)); a_.jmp(step_exit_); }
+    }
+    Label* num_stub_ = nullptr;
+    // ToI32's slow side shared by the unit (x86): the double in XMM15. A number from 2^31 up to 2^63 wraps (its low 32 bits), NaN and the infinities are 0
+    // (ECX, ZF set); a finite number past 2^63 comes back with ZF clear.
+    Label* i32_stub_ = nullptr;
+    void emit_i32_stub() {
+#ifndef QUANTA_JIT_ARCH_A64
+        Label& wide = new_label();
+        Label& zero = new_label();
+        a_.bind(*i32_stub_);
+        a_.cvttsd2si64(RCX, XMM15);
+        a_.mov_imm64(RDX, 0x8000000000000000ull);
+        a_.cmp(RCX, RDX);
+        a_.jcc(CC_E, wide);
+        a_.cmp(RCX, RCX);
+        a_.ret();
+        a_.bind(wide);
+        a_.movapd(XMM14, XMM15);
+        a_.subsd(XMM14, XMM15);          // NaN for NaN and the infinities, 0 for the finite out-of-range
+        a_.ucomisd(XMM14, XMM14);
+        a_.jcc(CC_P, zero);
+        a_.test(RDX, RDX);               // (RDX is not 0: ZF clear)
+        a_.ret();
+        a_.bind(zero);
+        a_.xor32(RCX, RCX);              // (ZF set)
+        a_.ret();
+#endif
+    }
+    void emit_num_stub() {
+#ifndef QUANTA_JIT_ARCH_A64
+        Label& nan = new_label();
+        Label& ninf = new_label();
+        Label& pinf = new_label();
+        a_.bind(*num_stub_);
+        a_.mov(RDX, RCX);
+        a_.shr_imm(RDX, 48);
+        a_.cmp32_imm(RDX, 0x7FF8);
+        a_.jcc(CC_E, nan);
+        a_.cmp32_imm(RDX, 0x7FFA);
+        a_.jcc(CC_E, ninf);
+        a_.cmp32_imm(RDX, 0x7FFB);
+        a_.jcc(CC_E, pinf);
+        a_.ret();                                     // (ZF clear: the last compare was unequal)
+        auto give = [&](Label& l, uint64_t bits) {
+            a_.bind(l);
+            a_.mov_imm64(RDX, bits);
+            a_.movq_to_xmm(XMM15, RDX);
+            a_.cmp(RDX, RDX);
+            a_.ret();
+        };
+        give(nan, 0x7FF8000000000000ull);
+        give(ninf, 0xFFF0000000000000ull);
+        give(pinf, 0x7FF0000000000000ull);
+#endif
+    }
     std::unique_ptr<DeoptTable> deopt_table_ = std::make_unique<DeoptTable>();
     Label deopt_routine_;
 public:
@@ -10250,6 +10323,14 @@ inline void Emitter::emit_state_flush(const State& st) {
 // The exits of a K::Rt call whose result says it threw (all ones) or that a C++ exception is pending (all ones minus one). With a state (a chunk with try
 // regions) the registers go back to the frame first, and the handler of the region the call is in is found here.
 inline void Emitter::emit_rt_exits(int32_t state) {
+    if (!(g_.root_handlers && state >= 0) && config().shared_exits) {
+        // (Nothing of the state to put back: the unit's own two exits, emit_shared_exits.)
+        a_.cmp_imm(RAX, -1);
+        a_.jcc(CC_E, threw_exit());
+        a_.cmp_imm(RAX, -2);
+        a_.jcc(CC_E, rethrow_exit());
+        return;
+    }
     Label& threw = new_label();
     Label& rethrow = new_label();
     a_.cmp_imm(RAX, -1);
@@ -10724,6 +10805,22 @@ inline void Emitter::emit_node(int32_t id) {
         a_.bind(back);
         commit_x(id, d);
         Label* dl = &deopt_label(n.state);
+#ifndef QUANTA_JIT_ARCH_A64
+        if (config().num_stub) {
+            // (The tags of NaN and the infinities told apart by the unit's one routine for it, emit_num_stub: the double in XMM15 and ZF set, or ZF clear for
+            // anything else.)
+            if (!num_stub_) num_stub_ = &new_label();
+            cold_.push_back([this, s, d, &cold, &back, dl]() {
+                a_.bind(cold);
+                if (s != RCX) a_.mov(RCX, s);
+                a_.call(*num_stub_);
+                a_.jcc(CC_NE, *dl);
+                a_.movapd(d, XMM15);
+                a_.jmp(back);
+            });
+            return;
+        }
+#endif
         cold_.push_back([this, s, d, &cold, &back, dl]() {
             Label& nan = new_label();
             Label& ninf = new_label();
@@ -10797,6 +10894,21 @@ inline void Emitter::emit_node(int32_t id) {
         a_.bind(back);
         commit_g(id, d);
         Label* dl = &deopt_label(n.state);
+#ifndef QUANTA_JIT_ARCH_A64
+        if (config().num_stub) {
+            // (The unit's one routine for the rest, emit_i32_stub: the double in XMM15; its int32 in ECX with ZF set, or ZF clear where the unit must leave.)
+            if (!i32_stub_) i32_stub_ = &new_label();
+            cold_.push_back([this, s, d, &cold, &back, dl]() {
+                a_.bind(cold);
+                a_.movapd(XMM15, s);
+                a_.call(*i32_stub_);
+                a_.jcc(CC_NE, *dl);
+                a_.mov32(d, RCX);
+                a_.jmp(back);
+            });
+            return;
+        }
+#endif
         cold_.push_back([this, s, d, &cold, &back, dl]() {
             Label& zero = new_label();
             a_.bind(cold);
@@ -11819,6 +11931,7 @@ inline void Emitter::emit_node(int32_t id) {
         // `obj[k]` with k a short string the unit knows (a name the code computed, folded): the site's machine-code cache read for that key alone, with
         // the key's words and its entry in the table known here, and nothing saved. A miss goes on to the general read below.
         bool const_key = false;
+        bool keyic_before = false;      // (the site's cache was read above, before saving: the general road below does not read it again)
         if (n.aux == kRtGetKeyed && n.a >= 0 && n.b >= 0 && g_.n[n.b].op == K::ConstTagged) {
             const Value kv = std::bit_cast<Value>(g_.n[n.b].imm);
             const_key = !kv.is_number();
@@ -11827,6 +11940,7 @@ inline void Emitter::emit_node(int32_t id) {
             if (ks && !ks->is_link() && config().rt_const_key && keyic_layout().on && !array_index_key(kv, idx_unused)) {
                 const std::string& kstr = ks->str();
                 if (!kstr.empty() && kstr.size() <= 16) {
+                    keyic_before = true;
                     using JD = JitCode::OptUnit::RtDesc;
                     uint64_t q1, q2;
                     keyed_key_words(kstr.data(), kstr.size(), q1, q2);
@@ -11975,6 +12089,7 @@ inline void Emitter::emit_node(int32_t id) {
         // `obj[key]` of an ordinary object without descriptors and a short flat string key, a pair the site's machine-code cache holds: the slot, read with
         // two registers borrowed on the stack and nothing else saved (the cache as the general road below reads it, after saving everything).
         if (n.aux == kRtGetKeyed && n.a >= 0 && n.b >= 0 && !const_key && config().rt_key_early && keyic_layout().on) {
+            keyic_before = true;
             using JD = JitCode::OptUnit::RtDesc;
             const KeyIcLayout& kl = keyic_layout();
             Label& slow = new_label();
@@ -12274,7 +12389,7 @@ inline void Emitter::emit_node(int32_t id) {
             a_.jmp(*rt_done);
             a_.bind(generic);
         }
-        if (n.aux == kRtGetKeyed && n.a >= 0 && n.b >= 0 && keyic_layout().on) {
+        if (n.aux == kRtGetKeyed && n.a >= 0 && n.b >= 0 && keyic_layout().on && !(keyic_before && config().rt_keyic_once)) {
             // `obj[key]` of an ordinary object without descriptors, whose shape word and key bytes a way of the site's cache names: the slot, read here.
             using JD = JitCode::OptUnit::RtDesc;
             const KeyIcLayout& kl = keyic_layout();
@@ -12556,6 +12671,16 @@ inline void Emitter::emit_node(int32_t id) {
             Label& special = new_label();
             a_.cmp_imm(RAX, -3);
             a_.jcc(CC_AE, special);
+            if (!(g_.root_handlers && n.state >= 0) && config().shared_exits) {
+                cold_.push_back([this, &special, dl = &dl]() {
+                    a_.bind(special);
+                    a_.cmp_imm(RAX, -1);
+                    a_.jcc(CC_E, threw_exit());
+                    a_.cmp_imm(RAX, -2);
+                    a_.jcc(CC_E, rethrow_exit());
+                    a_.jmp(*dl);
+                });
+            } else
             cold_.push_back([this, &special, dl = &dl, state = n.state, root_pc = n.aux >> 8]() {
                 Label& threw = new_label();
                 Label& rethrow = new_label();
@@ -15022,6 +15147,12 @@ inline bool Emitter::emit(std::vector<uint8_t>& out, std::vector<std::pair<uint3
     }
     in_cold_flush_ = false;
     cold_mask_ = 0;
+    mark("cold:shared exits");
+    emit_shared_exits();
+#ifndef QUANTA_JIT_ARCH_A64
+    if (num_stub_) { mark("cold:num stub"); emit_num_stub(); }
+    if (i32_stub_) { mark("cold:i32 stub"); emit_i32_stub(); }
+#endif
     mark("cold:deopt stubs");
     for (size_t s = 0; s < state_label_.size(); s++) {
         if (!state_label_[s]) continue;
