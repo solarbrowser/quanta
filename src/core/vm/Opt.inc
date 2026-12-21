@@ -540,6 +540,8 @@ struct Config {
     bool num_stub = true;             // QUANTA_OPT_NUM_STUB=0: each CheckNum tells NaN and the infinities apart in a slow side of its own
     bool shared_exits = true;         // QUANTA_OPT_SHARED_EXITS=0: each call that can throw has exits of its own
     bool rt_key_trim = true;          // QUANTA_OPT_RT_KEY_TRIM=0: a generic element read or store tests its key's exponent before converting it
+    bool snap_reuse = true;           // QUANTA_OPT_SNAP_REUSE=0: every guard works out its state again, even with nothing written since the last
+    bool truthy_str_first = true;     // QUANTA_OPT_TRUTHY_STR_FIRST=0: a branch on a tagged value's truth asks about a string after the other kinds
     bool rt_dense_store = true;       // QUANTA_OPT_RT_DENSE_STORE=0: a generic keyed store always calls its helper
     bool rt_dense_index = true;       // QUANTA_OPT_RT_DENSE_INDEX=0: a generic keyed read always calls its helper
     bool root_brands = true;          // QUANTA_OPT_ROOT_BRANDS=0: once any class has private names, no root closure is made from an image
@@ -788,6 +790,8 @@ inline void config_init() {
         if (const char* e = std::getenv("QUANTA_OPT_ROOT_BRANDS")) c.root_brands = e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_RT_DENSE_INDEX")) c.rt_dense_index = e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_RT_DENSE_STORE")) c.rt_dense_store = e[0] != '0';
+        if (const char* e = std::getenv("QUANTA_OPT_TRUTHY_STR_FIRST")) c.truthy_str_first = e[0] != '0';
+        if (const char* e = std::getenv("QUANTA_OPT_SNAP_REUSE")) c.snap_reuse = e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_RT_KEY_TRIM")) c.rt_key_trim = e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_SHARED_EXITS")) c.shared_exits = e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_NUM_STUB")) c.num_stub = e[0] != '0';
@@ -908,7 +912,10 @@ private:
     int32_t add_phi_operands(uint32_t v, int32_t phi);
     int32_t try_remove_trivial(int32_t phi);
     void seal(int32_t blk);
-    void write_var(uint32_t v, int32_t blk, int32_t def) { g_.b[blk].def[v] = def; }
+    void write_var(uint32_t v, int32_t blk, int32_t def) { g_.b[blk].def[v] = def; var_writes_++; }
+    // snapshot_at's last answer, good while no variable has been written since (the same block, function, pc and edge give the same state).
+    uint64_t var_writes_ = 0;
+    struct LastSnap { int32_t blk = -1, fi = -1, edge = 0, index = -1; uint32_t pc = 0; uint64_t writes = 0; } last_snap_;
     // A load of the variable from the register bank, made while the bank still held what it holds now: only then is
     // the variable's value "what is in memory". A light step rewrites the registers it produces, so a load made before
     // one (and copied into another variable since) says nothing about the bank any more -- hence the version.
@@ -1493,6 +1500,9 @@ inline void Builder::seal(int32_t blk) {
 inline int32_t Builder::snapshot_at(int32_t blk, int32_t fi, uint32_t pc, int32_t edge_var) {
     // A callee whose every guard can leave through the call itself (it has done nothing observable yet).
     if (g_.funcs[fi].leaf && g_.funcs[fi].entry_state >= 0) return g_.funcs[fi].entry_state;
+    if (config().snap_reuse && last_snap_.blk == blk && last_snap_.fi == fi && last_snap_.pc == pc && last_snap_.edge == edge_var && last_snap_.writes == var_writes_ &&
+        last_snap_.index >= 0 && last_snap_.index + 1 == static_cast<int32_t>(g_.states.size()))
+        return last_snap_.index;
     State s;
     s.func = fi;
     s.pc = pc;
@@ -1504,9 +1514,12 @@ inline int32_t Builder::snapshot_at(int32_t blk, int32_t fi, uint32_t pc, int32_
         if (d == kMem || is_own_load(v, d)) continue;
         s.defs.push_back({v, d});
     }
-    if (!g_.states.empty() && g_.states.back().func == s.func && g_.states.back().pc == s.pc && g_.states.back().edge_var == s.edge_var && g_.states.back().defs == s.defs)
+    if (!g_.states.empty() && g_.states.back().func == s.func && g_.states.back().pc == s.pc && g_.states.back().edge_var == s.edge_var && g_.states.back().defs == s.defs) {
+        last_snap_ = {blk, fi, edge_var, static_cast<int32_t>(g_.states.size() - 1), pc, var_writes_};
         return static_cast<int32_t>(g_.states.size() - 1);
+    }
     g_.states.push_back(std::move(s));
+    last_snap_ = {blk, fi, edge_var, static_cast<int32_t>(g_.states.size() - 1), pc, var_writes_};
     return static_cast<int32_t>(g_.states.size() - 1);
 }
 
@@ -14755,6 +14768,14 @@ inline void Emitter::emit_term(int32_t blk, size_t layout_index) {
                 a_.jcc(CC_NE, finite);
                 a_.mov(RCX, s);
                 a_.shr_imm(RCX, 48);
+                static const String::JitLayout* const tlay0 = [] { static String::JitLayout l; return String::jit_layout(l) ? &l : nullptr; }();
+                Label* str_first = nullptr;
+                if (config().truthy_bits && tlay0 && config().inline_truthy_str && config().truthy_str_first) {
+                    // (A string asked first: it is the kind whose truth takes the most to tell, and the one most of these branches meet.)
+                    str_first = &new_label();
+                    a_.cmp32_imm(RCX, kTopString);
+                    a_.jcc(CC_E, *str_first);
+                }
                 if (config().truthy_bits) {
                     // (The tag as a bit: objects, true and functions are true, undefined, null and false are false, by one test each.)
                     a_.sub32_imm(RCX, 0x7FF0);
@@ -14773,10 +14794,15 @@ inline void Emitter::emit_term(int32_t blk, size_t layout_index) {
                     a_.cmp32_imm(RCX, 0x7FF1); a_.jcc(CC_E, no);
                     a_.cmp32_imm(RCX, 0x7FF9); a_.jcc(CC_E, yes);
                 }
-                static const String::JitLayout* const tlay = [] { static String::JitLayout l; return String::jit_layout(l) ? &l : nullptr; }();
+                static const String::JitLayout* const tlay = tlay0;
                 if (tlay && config().inline_truthy_str) {
-                    a_.cmp32_imm(RCX, kTopString);
-                    a_.jcc(CC_NE, generic);
+                    if (str_first) {
+                        a_.jmp(generic);
+                        a_.bind(*str_first);
+                    } else {
+                        a_.cmp32_imm(RCX, kTopString);
+                        a_.jcc(CC_NE, generic);
+                    }
                     a_.mov(RCX, s);
                     a_.shl_imm(RCX, 16);
                     a_.shr_imm(RCX, 16);
