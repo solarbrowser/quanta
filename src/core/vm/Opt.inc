@@ -448,7 +448,7 @@ inline const KeyIcLayout& keyic_layout() noexcept {
     }();
     return l;
 }
-constexpr uint32_t kRtBinary = 0, kRtTypeof = 1, kRtGetNamed = 2, kRtSetNamed = 3, kRtGetSuper = 4, kRtGetKeyed = 5, kRtRegExp = 6, kRtNewObject = 7, kRtArgLength = 8, kRtIterClose = 9, kRtSetKeyed = 10, kRtUnary = 11, kRtDefineOwn = 12, kRtSetFnName = 13;
+constexpr uint32_t kRtBinary = 0, kRtTypeof = 1, kRtGetNamed = 2, kRtSetNamed = 3, kRtGetSuper = 4, kRtGetKeyed = 5, kRtRegExp = 6, kRtNewObject = 7, kRtArgLength = 8, kRtIterClose = 9, kRtSetKeyed = 10, kRtUnary = 11, kRtDefineOwn = 12, kRtSetFnName = 13, kRtFinComputed = 14, kRtNameComputed = 15;
 constexpr uint64_t kStatusFinished = 0, kStatusRethrow = 1, kStatusResume = 2, kStatusDeopt = 3;
 constexpr uint64_t kStatusThrew = 4;      // (a native unit) it finished with an exception pending in the context
 
@@ -545,6 +545,7 @@ struct Config {
     bool shared_exits = true;         // QUANTA_OPT_SHARED_EXITS=0: each call that can throw has exits of its own
     bool rt_key_trim = true;          // QUANTA_OPT_RT_KEY_TRIM=0: a generic element read or store tests its key's exponent before converting it
     bool snap_reuse = true;           // QUANTA_OPT_SNAP_REUSE=0: every guard works out its state again, even with nothing written since the last
+    bool rt_fincomputed = true;       // QUANTA_OPT_RT_FINCOMPUTED=0: an object literal's computed property steps the interpreter
     bool str_iter = true;             // QUANTA_OPT_STR_ITER=0: a for-of over a string steps the interpreter at each turn
     bool truthy_str_first = true;     // QUANTA_OPT_TRUTHY_STR_FIRST=0: a branch on a tagged value's truth asks about a string after the other kinds
     bool rt_dense_store = true;       // QUANTA_OPT_RT_DENSE_STORE=0: a generic keyed store always calls its helper
@@ -763,6 +764,7 @@ inline void config_init() {
         if (const char* e = std::getenv("QUANTA_OPT_UNWRAP_BOUND_CALL")) c.unwrap_bound_call = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_BOUND_NATIVES")) c.bound_natives = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_STR_ITER")) c.str_iter = std::atoi(e) != 0;
+        if (const char* e = std::getenv("QUANTA_OPT_RT_FINCOMPUTED")) c.rt_fincomputed = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_KEYED_MORE")) c.keyed_more = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_PUSHPOP")) c.inline_pushpop = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_ARRAY_CONST")) c.inline_array_const = std::atoi(e) != 0;
@@ -3578,6 +3580,28 @@ inline bool Builder::generic_op(const Insn& in) {
             }
         }
         set(acc(), runtime(tagged(value(acc())), -1, kRtSetFnName, reinterpret_cast<uint64_t>(dp)));
+        return true;
+    }
+    case Op::FinalizeComputedProperty: {
+        // An object literal's computed property (not a class member, not a method): made through the runtime, with no step.
+        const uint32_t objr = reg(pc + 1), keyr = reg(pc + 2);
+        const uint8_t raw_kind = code[pc + 4];
+        if (!config().rt_fincomputed || !ok_reg(objr) || !ok_reg(keyr) || (raw_kind & 0x8) || (raw_kind & 0x3) > 1) return false;
+        auto d = std::make_unique<JitCode::OptUnit::RtDesc>();
+        d->pc = root_pc;
+        d->t_type = raw_kind;
+        JitCode::OptUnit::RtDesc* dp = d.get();
+        g_.rtdescs.push_back(std::move(d));
+        const int32_t accv = tagged(value(acc())), keyv = tagged(value(keyr));
+        if ((raw_kind & 0x3) == 1) {
+            const uint32_t rawr = reg(pc + 3);
+            if (!ok_reg(rawr)) return false;
+            const int32_t rawv = tagged(value(rawr));
+            if (g_.root_handlers) guarded(K::Rt, Rep::Tagged, accv, rawv, kRtNameComputed, reinterpret_cast<uint64_t>(dp), keyv);
+            else emit(K::Rt, Rep::Tagged, accv, rawv, kRtNameComputed, reinterpret_cast<uint64_t>(dp), keyv);
+        }
+        if (g_.root_handlers) guarded(K::Rt, Rep::Tagged, tagged(value(objr)), keyv, kRtFinComputed, reinterpret_cast<uint64_t>(dp), accv);
+        else emit(K::Rt, Rep::Tagged, tagged(value(objr)), keyv, kRtFinComputed, reinterpret_cast<uint64_t>(dp), accv);
         return true;
     }
     case Op::DefineOwn: {
@@ -8217,13 +8241,33 @@ inline QUANTA_JIT_ABI uint64_t helper_rt_setkeyed(VM::Frame* f, uint64_t recv_bi
     }
     return helper_rt_setkeyed_slow(f, recv_bits, key_bits, desc);
 }
+// Op::FinalizeComputedProperty of an object literal (not a class member, not a method), as two runtime calls: the anonymous function's name (kind 1 only:
+// the value, the key as written and, as the third operand in the frame's accumulator, the property key), then the property (the object, the property key, the value).
+inline QUANTA_JIT_ABI uint64_t helper_rt_namecomputed(VM::Frame* f, uint64_t value_bits, uint64_t raw_bits, uint64_t desc) noexcept {
+    const auto* d = reinterpret_cast<const JitCode::OptUnit::RtDesc*>(desc);
+    const Value v = std::bit_cast<Value>(value_bits), raw = std::bit_cast<Value>(raw_bits);
+    const Value key = f->acc;
+    return rt_run(f, d->pc, [&](Context& ctx) -> Value {
+        VM::name_computed_literal(ctx, v, raw, key);
+        return Value();
+    });
+}
+inline QUANTA_JIT_ABI uint64_t helper_rt_fincomputed(VM::Frame* f, uint64_t obj_bits, uint64_t key_bits, uint64_t desc) noexcept {
+    const auto* d = reinterpret_cast<const JitCode::OptUnit::RtDesc*>(desc);
+    const Value objv = std::bit_cast<Value>(obj_bits), key = std::bit_cast<Value>(key_bits);
+    const Value v = f->acc;
+    return rt_run(f, d->pc, [&](Context& ctx) -> Value {
+        VM::define_computed_literal(ctx, objv, key, v);
+        return Value();
+    });
+}
 inline const void* const kRtHelpers[] = {reinterpret_cast<const void*>(&helper_rt_binary), reinterpret_cast<const void*>(&helper_rt_typeof),
                                          reinterpret_cast<const void*>(&helper_rt_getnamed), reinterpret_cast<const void*>(&helper_rt_setnamed),
                                          reinterpret_cast<const void*>(&helper_rt_getsuper), reinterpret_cast<const void*>(&helper_rt_getkeyed),
                                          reinterpret_cast<const void*>(&helper_rt_regexp), reinterpret_cast<const void*>(&helper_rt_newobject), reinterpret_cast<const void*>(&helper_rt_arglength),
                                          reinterpret_cast<const void*>(&helper_rt_iterclose), reinterpret_cast<const void*>(&helper_rt_setkeyed),
                                          reinterpret_cast<const void*>(&helper_rt_unary), reinterpret_cast<const void*>(&helper_rt_defineown),
-                                         reinterpret_cast<const void*>(&helper_rt_setfnname)};
+                                         reinterpret_cast<const void*>(&helper_rt_setfnname), reinterpret_cast<const void*>(&helper_rt_fincomputed), reinterpret_cast<const void*>(&helper_rt_namecomputed)};
 
 // An inlined `new`: the constructor's object, already of the shape its stores would give it. 0 when the constructor's
 // prototype or the fresh object's shape is not what the unit was built for (the caller deoptimizes to run the `new`).

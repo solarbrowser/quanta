@@ -10794,6 +10794,33 @@ QUANTA_HANDLER Value h_FinalizeStaticPropertyWide(HANDLER_PARAMS) {
     DISPATCH();
 }
 
+// An object literal's computed property (not a class member, not a method): an anonymous function (kind 1) takes the key as its name if it has none, `raw`
+// being the key as the literal wrote it and `key` the property key made of it; then the property is made on the object. False with an exception pending when
+// either step threw. (The optimizing tier makes the two steps as two runtime calls.)
+bool name_computed_literal(Context& ctx, const Value& value, const Value& raw, const Value& key) {
+    if (!value.is_function()) return true;
+    Function* fn = value.as_function();
+    if (!fn->get_name().empty() && fn->get_name() != "<arrow>") return true;
+    std::string func_name;
+    if (raw.is_symbol()) {
+        const std::string desc = raw.as_symbol()->get_description();
+        func_name = desc.empty() ? "" : "[" + desc + "]";
+    } else {
+        func_name = key.to_property_key();
+        if (ctx.has_exception()) return false;
+    }
+    fn->set_name(func_name);
+    return true;
+}
+bool define_computed_literal(Context& ctx, const Value& objv, const Value& key, const Value& value) {
+    Object* obj = as_object_like(objv);
+    if (!obj) return true;
+    const std::string k = key.to_property_key();
+    if (ctx.has_exception()) return false;
+    obj->create_own_data_property(k, value);
+    return !ctx.has_exception();
+}
+
 QUANTA_HANDLER Value h_gen_FinalizeComputedProperty(HANDLER_PARAMS) {
     const BytecodeChunk& chunk = *f.chunk;
     Context& ctx = *f.ctx;
@@ -10811,6 +10838,13 @@ QUANTA_HANDLER Value h_gen_FinalizeComputedProperty(HANDLER_PARAMS) {
                 bool super_free = (raw_kind & 0x4) != 0;
                 pc += 4;
                 Object* obj = as_object_like(regs[obj_reg]);
+                if ((raw_kind & 0x8) == 0 && kind <= 1) {
+                    // An object literal's value or anonymous function: the optimizing tier's way too.
+                    if (kind == 1 && !name_computed_literal(ctx, acc, regs[raw_key_reg], regs[key_reg])) { CHECK_EXC(); break; }
+                    define_computed_literal(ctx, regs[obj_reg], regs[key_reg], acc);
+                    CHECK_EXC();
+                    break;
+                }
                 if (kind != 0 && acc.is_function()) {
                     // ValueWithName (1) or Method (2): NamedEvaluation, computed
                     // at runtime since the key isn't known until now -- mirrors
