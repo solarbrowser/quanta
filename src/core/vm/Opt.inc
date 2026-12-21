@@ -994,6 +994,7 @@ private:
     bool ctor_plan(Function* fn, Graph::CtorPlan& plan, uint32_t& insns, bool make_desc);
     bool block_is_cold(int32_t fi, int32_t blk) const;
     bool native_call(const Insn& in);
+    bool native_by_rules(Function* fn, int32_t callee_node, Function* check_fn, int32_t this_node, uint32_t start, uint32_t argc, const std::function<void()>& pre);
     void map_scopes(Func& fx);
     int scope_slot(Func& fx, uint32_t pc, const std::string* key);
     int typed_kind(uint32_t fb_pc) const;
@@ -3733,6 +3734,14 @@ inline bool Builder::native_call(const Insn& in) {
         set(acc(), emit(K::MathF, Rep::F64, a, b, k));
         return true;
     }
+    const int32_t this_node = (resolved || this_from_arg) ? tagged(value(this_r)) : const_of(Value());
+    return native_by_rules(fn, tagged(value(callee_r)), callee_fn, this_node, start, argc, nullptr);
+}
+
+// The whitelisted natives (kNativeRules) as K::CallNative: `fn` is the native called, `callee_node` the value checked to be `check_fn` (the native itself,
+// or the bound function or the native whose call this is), `pre` any guard that must come before that check. False, with nothing emitted, for a native no rule takes.
+inline bool Builder::native_by_rules(Function* fn, int32_t callee_node, Function* check_fn, int32_t this_node, uint32_t start, uint32_t argc, const std::function<void()>& pre) {
+    const std::string& name = fn->get_name();
     for (const auto& rule : kNativeRules) {
         if (name != rule.name || argc > rule.max_args) continue;
         auto d = std::make_unique<JitCode::OptUnit::NativeDesc>();
@@ -3782,8 +3791,9 @@ inline bool Builder::native_call(const Insn& in) {
         }
         JitCode::OptUnit::NativeDesc* dp = d.get();
         g_.natives.push_back(std::move(d));
-        guarded(K::CheckFn, Rep::None, tagged(value(callee_r)), -1, 1, reinterpret_cast<uint64_t>(callee_fn));
-        const int32_t thisv = (resolved || this_from_arg) ? tagged(value(this_r)) : const_of(Value());
+        if (pre) pre();
+        guarded(K::CheckFn, Rep::None, callee_node, -1, 1, reinterpret_cast<uint64_t>(check_fn));
+        const int32_t thisv = this_node;
         const int32_t a0 = argc >= 1 ? tagged(value(start)) : -1;
         const int32_t a1 = argc >= 2 ? tagged(value(start + 1)) : -1;
         set(acc(), guarded(K::CallNative, Rep::Tagged, thisv, a0, 0, reinterpret_cast<uint64_t>(dp), a1));
@@ -3881,6 +3891,27 @@ inline bool Builder::call_fn(const Insn& in) {
 inline bool Builder::call_via(const Insn& in) {
     if (!config().callfn || F().no_light) return false;
     const uint8_t* code = F().chunk->code.data();
+    // `native.call(t, ...)` where the site has only ever called one whitelisted native that way: t.native(...) in place (K::CallNative), once the unit's own
+    // checks have seen that `call` is still the real one for it (the two epochs and the native's shape, as for an inlined callee below) and that it is that native.
+    if (static_cast<Op>(in.op) == Op::CallViaFunctionCall && config().bound_natives && g_.frame && !(avoid_ && avoid_->fallback.count({F().chunk, in.pc}))) {
+        Function* nat = nullptr;
+        if (const auto* fbk = F().chunk->ic_feedback.get())
+            for (const auto& cs : fbk->call_sites) if (cs.pc == in.pc && cs.n == 1 && !cs.mega) nat = cs.fns[0];
+        const uint32_t callee_r = F().var_base + code[in.pc + 1];
+        const uint32_t start = F().var_base + code[in.pc + 2];
+        const uint32_t total = code[in.pc + 3];
+        if (nat && nat->is_native() && !nat->bound() && total >= 1 && callee_r < F().acc_var && start + total <= F().acc_var &&
+            via_call_pristine_in(*F().chunk, in.pc, Value(nat))) {
+            const int32_t calleev = tagged(value(callee_r));
+            auto pre = [&]() {
+                epoch_guard(0, Object::proto_epoch());
+                epoch_guard(1, Object::descriptor_epoch());
+                const int32_t fobj = guarded(K::CheckObj, Rep::Ptr, calleev, -1, 3);
+                guarded(K::CheckShape, Rep::None, fobj, -1, 0, static_cast<Object*>(nat)->raw_shape_word());
+            };
+            if (native_by_rules(nat, calleev, nat, tagged(value(start)), start + 1, total - 1, pre)) return true;
+        }
+    }
     // In an inlined callee the helper cannot read the site's feedback (it knows the root's chunk): the checks are the unit's own, for the function the profile saw
     // (the two epochs and the function's shape), and the call that follows is an ordinary one.
     Function* seen = nullptr;
