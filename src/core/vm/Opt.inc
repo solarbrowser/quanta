@@ -1025,7 +1025,7 @@ private:
     // The root's scope `hops` steps out from the one its frame runs in, as nodes value numbering shares and a loop takes out (K::RootEnv, K::EnvHop), or -1
     // when the root's chunk has anything that changes which scope its frame runs in (a block or loop scope, a with, a direct eval, a try's saved scope).
     int root_env_ok_ = -1;
-    int32_t root_env(uint32_t hops) {
+    int32_t root_env(uint32_t hops, bool pinned_ok = false) {
         if (cf_ != 0 || !config().root_env || !config().env_hops) return -1;
         if (root_env_ok_ < 0) {
             root_env_ok_ = 1;
@@ -1041,7 +1041,11 @@ private:
                 if (!root_env_ok_) break;
             }
         }
-        if (!root_env_ok_) return -1;
+        if (!root_env_ok_) {
+            // (The scope the frame runs in at this instruction, read here and nowhere else, for a closure the root makes: aux 1, which no pass shares or moves.)
+            if (!pinned_ok || hops != 0) return -1;
+            return guarded(K::RootEnv, Rep::Tagged, -1, -1, 1, 0);
+        }
         int32_t env = guarded(K::RootEnv, Rep::Tagged, -1, -1, 0, 0);
         for (; hops > 0; hops--) env = guarded(K::EnvHop, Rep::Tagged, env, -1, 0, 0);
         return env;
@@ -3095,7 +3099,7 @@ inline bool Builder::translate_fast(const Insn& in, bool& ended) {
             // inlined callee's are, from the template's image, with that scope as a node of its own.
             const ClosureTemplate& rtpl = (*F().chunk->closures)[idx];
             const bool rarrow = rtpl.plain_closure_state == 3 && rtpl.jit_arrow_image && config().inline_arrows;
-            const int32_t re = config().root_closures && ((rtpl.plain_closure_state == 1 && rtpl.jit_image) || rarrow) ? root_env(0) : -1;
+            const int32_t re = config().root_closures && ((rtpl.plain_closure_state == 1 && rtpl.jit_image) || rarrow) ? root_env(0, true) : -1;
             if (re < 0) {
                 set(acc(), guarded(K::FrameOp, Rep::Tagged, -1, -1, static_cast<uint32_t>(op), idx));
                 return true;
@@ -5573,6 +5577,7 @@ inline void Builder::hoist_invariants() {
                 default: movable = false; break;
                 }
                 if (movable && !(config().hoist_mask & cls)) movable = false;
+                if (nd.op == K::RootEnv && (nd.aux & 1)) movable = false;      // (the frame's scope where it is read: the chunk changes it)
                 if (opaque) {
                     switch (nd.op) {
                     case K::CheckObj: case K::CheckNum: case K::CheckI32: case K::NonNegI32: case K::ToIndex: case K::ToI32:
@@ -6551,6 +6556,7 @@ inline void Builder::cse() {
         // property -- by a store to a named slot, by an assignment to a name, by what runs script -- so it has an epoch of its own (5) that those move, and not the
         // stores to elements (of an array or a typed array) a loop over globals is full of, which never reach a named property.
         if (op == K::LoadLookup) return (nd.aux & 3) == 0 ? 3 : 5;
+        if (op == K::RootEnv && (nd.aux & 1)) return 0;      // (read where it stands: the chunk changes the frame's scope)
         // The prototype and descriptor epochs move only when a property is added to, removed from or redefined on an object used as a prototype, when a
         // prototype is set, or when a descriptor appears anywhere: what runs script, or a store of this tier that adds -- not one that writes a slot or an
         // element that is there.
