@@ -530,6 +530,7 @@ struct Config {
     bool bool_phis = true;             // QUANTA_OPT_BOOLPHIS=0: a phi of booleans stays tagged (boxed on the way in, tested generically after)
     bool poly_fallback = false;       // QUANTA_OPT_POLY_FALLBACK=1: a polymorphic call is built with the call through the runtime from the start
     bool inline_typeof = true;        // QUANTA_OPT_INLINE_TYPEOF=0: typeof in the unit always calls helper_rt_typeof
+    bool root_brands = true;          // QUANTA_OPT_ROOT_BRANDS=0: once any class has private names, no root closure is made from an image
     bool inline_arrows = true;        // QUANTA_OPT_INLINE_ARROWS=0: an arrow is made by the helper (or the root's handler), never from an image
     bool keyed_own = true;            // QUANTA_OPT_KEYED_OWN=0: arr["length"], fn["name of a static"] and a read past a dense array's end go the long way
     bool inline_fromcharcode = true;  // QUANTA_OPT_INLINE_FROMCHARCODE=0: String.fromCharCode(c) always asks the helper
@@ -772,6 +773,7 @@ inline void config_init() {
         if (const char* e = std::getenv("QUANTA_OPT_INLINE_FROMCHARCODE")) c.inline_fromcharcode = e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_KEYED_OWN")) c.keyed_own = e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_INLINE_ARROWS")) c.inline_arrows = e[0] != '0';
+        if (const char* e = std::getenv("QUANTA_OPT_ROOT_BRANDS")) c.root_brands = e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_INLINE_TYPEOF")) c.inline_typeof = e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_FRESH_ENV_EXT")) c.fresh_env_ext = e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_FN_ENV_NODES")) c.fn_env_nodes = e[0] != '0';
@@ -9073,7 +9075,27 @@ private:
         // No class has given out private names yet (make_plain_closure's any_private_brands_), and a function expression is not made in a parameter's default.
         a_.mov_imm64(R11, reinterpret_cast<uint64_t>(Function::jit_private_brands_addr()));
         a_.cmp8_mem_imm(mem(R11), 0);
-        a_.jcc(CC_NE, slow);
+        if (root && config().root_brands) {
+            // (Once one has: a root's closure is made by the frame's own function, which the copy can ask. Without private names of its own, it has none to
+            // hand the closure, as the general path would find.)
+            static const auto pb = [] { size_t d, s, b; Function::jit_private_brands_path(d, s, b); return std::array<size_t, 3>{d, s, b}; }();
+            Label& none = new_label();
+            a_.jcc(CC_E, none);
+            a_.mov_load(RAX, mem(RBX, D(offsetof(VM::Frame, owner))));
+            a_.test(RAX, RAX);
+            a_.jcc(CC_E, slow);
+            a_.mov_load(RAX, mem(RAX, D(pb[0])));
+            a_.test(RAX, RAX);
+            a_.jcc(CC_E, none);
+            a_.mov_load(RAX, mem(RAX, D(pb[1])));
+            a_.test(RAX, RAX);
+            a_.jcc(CC_E, none);
+            a_.cmp_mem_imm(mem(RAX, D(pb[2])), 0);
+            a_.jcc(CC_NE, slow);
+            a_.bind(none);
+        } else {
+            a_.jcc(CC_NE, slow);
+        }
         if (tpl->form == ClosureTemplate::Form::FunctionExpr) {
             a_.mov_load(RAX, mem(RBX, D(offsetof(VM::Frame, ctx))));
             a_.test8_mem_imm(mem(RAX, D(bits.pb)), bits.pm);

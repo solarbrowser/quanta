@@ -298,6 +298,13 @@ void Function::jit_closure_bits(size_t& strict_byte, uint8_t& strict_mask, size_
 
 // Whether the closure about to be made takes private names from its maker: instantiate_closure's own test (the function on top of the call stack, which
 // has some). Once any class has handed out private names, a closure made by code that has none is still a plain one.
+void Function::jit_private_brands_path(size_t& data_off, size_t& slots_off, size_t& brands_off) {
+    static_assert(sizeof(std::unique_ptr<ClassSlots>) == sizeof(void*), "a unique pointer is the pointer");
+    data_off = offsetof(Function, instance_data_);
+    slots_off = offsetof(NonNativeInstanceData, class_slots);
+    brands_off = offsetof(ClassSlots, private_brands);
+}
+
 bool Function::maker_has_private_brands() {
     CallStack& cs = CallStack::instance();
     if (cs.depth() == 0) return false;

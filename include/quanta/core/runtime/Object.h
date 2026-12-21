@@ -2036,6 +2036,9 @@ public:
     // Where an arrow keeps the `this` of the code that made it, for the optimizing tier's copy of an arrow image.
     static size_t jit_arrow_this_offset();
     static const bool* jit_private_brands_addr() { return &any_private_brands_; }
+    // Where a function's own private names are, for generated code: its instance data, that data's class slots, and their private names (each a pointer,
+    // null when there is none).
+    static void jit_private_brands_path(size_t& data_off, size_t& slots_off, size_t& brands_off);
     // `inlined_this`: the closure is made by a callee the optimizing tier inlined, called plainly with this receiver, which the context does not hold.
     static Function* make_plain_closure(class Context& ctx, const struct ClosureTemplate& tpl, class Environment* env,
                                         bool ctx_is_borrowed, const Value* inlined_this = nullptr);
