@@ -1435,6 +1435,18 @@ bool Function::call_pure_native(Context& ctx, std::span<const Value> args, const
             if (executable_->bytecode_chunk->needs_arguments && !is_arrow_) {
                 create_arguments_object(function_context, args);
             }
+            // A body compiled in register mode keeps nothing in the scope the general path made for the call: while that scope is still empty (no
+            // `arguments`, no binding of the function's own name), it runs in the scope its function closed over, as every other way into such a body
+            // runs it. Its reads of outer names were compiled for that chain: through the empty scope each one missed its slot and walked by name.
+            static const bool keep_empty_scope = std::getenv("QUANTA_KEEP_CALL_SCOPE") != nullptr;
+            if (!keep_empty_scope && !executable_->bytecode_chunk->env_mode && !is_class_constructor_ && get_function_kind() == FunctionKind::Plain) {
+                Environment* le = function_context.get_lexical_environment();
+                if (le && le == function_context.get_variable_environment() && le->get_type() == Environment::Type::Function && le->get_outer() &&
+                    le->get_outer() == get_closure_environment() && le->has_no_bindings()) {
+                    function_context.set_lexical_environment(le->get_outer());
+                    function_context.set_variable_environment(le->get_outer());
+                }
+            }
             Context* prev_context = Object::current_context_;
             Object::current_context_ = &function_context;
             // Same condition vm_register_fast decided above, for the same

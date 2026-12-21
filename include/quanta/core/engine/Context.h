@@ -1062,6 +1062,13 @@ public:
     Type get_type() const { return type_; }
     Environment* get_outer() const { return outer_environment_; }
     Object* get_binding_object() const { return binding_object_; }
+    // Whether no binding has been made here (nor is there an object whose properties would be bindings).
+    bool has_no_bindings() const {
+        if (binding_object_ || slots_.overflow) return false;
+        for (const auto& e : slots_.inline_entries) if (e.key) return false;
+        for (uint16_t i = 0; i < slots_.ext_capacity; i++) if (slots_.ext[i].key) return false;
+        return true;
+    }
     bool is_with_environment() const { return is_with_environment_; }
     // has_own_binding followed by is_initialized_binding asks slots_ for the
     // same name twice, and the TDZ check on every uncached name read did
