@@ -9110,6 +9110,19 @@ private:
         a_.mov_load(R11, mem(RSP, D(kPushBytes)));
         a_.test(R11, R11);
         a_.jcc(CC_E, slow);
+        if (tpl->capture_free) {
+            // (A closure that captures nothing hangs from the outermost scope: walked to here, and kept where the scope operand was.)
+            Label& walk = new_label();
+            Label& top = new_label();
+            a_.bind(walk);
+            a_.mov_load(RAX, mem(R11, D(Environment::jit_outer_offset())));
+            a_.test(RAX, RAX);
+            a_.jcc(CC_E, top);
+            a_.mov(R11, RAX);
+            a_.jmp(walk);
+            a_.bind(top);
+            a_.mov_store(mem(RSP, D(kPushBytes)), R11);
+        }
         auto marked_or_next = [&](size_t flag_off) {
             Label& ok = new_label();
             a_.cmp8_mem_imm(mem(R11, D(flag_off)), 0);
@@ -9139,14 +9152,21 @@ private:
             }
             a_.mov_store(mem(RAX, D(Function::jit_arrow_this_offset())), RCX);
         }
-        if (tpl->needs_own_context()) {
-            // A template that takes the context of the code that makes it (one of a script with no name): that context, marked as reached by a closure.
+        if (!tpl->capture_free && (tpl->needs_own_context() || root)) {
+            // A template that takes the context of the code that makes it (one of a script with no name), or the root's closure made by a frame with no call
+            // info, whose context is its own and not borrowed: that context, marked as reached by a closure. (Otherwise the realm's, as the image has it.)
             static const auto xb = [] { size_t b; uint8_t m; Context::jit_exposed_bit(b, m); return std::pair<size_t, uint8_t>(b, m); }();
+            Label& keep = new_label();
+            if (!tpl->needs_own_context()) {
+                a_.cmp_mem_imm(mem(RBX, static_cast<int32_t>(kOffCallInfo)), 0);
+                a_.jcc(CC_NE, keep);
+            }
             a_.mov_load(RCX, mem(RBX, D(offsetof(VM::Frame, ctx))));
             a_.mov_store(mem(RAX, D(JitCallLayout::function_closure_context())), RCX);
             a_.movzx8_load(RDX, mem(RCX, D(xb.first)));
             a_.or32_imm(RDX, xb.second);
             a_.mov_store8(mem(RCX, D(xb.first)), RDX);
+            a_.bind(keep);
         }
         if (n.aux && !(n.imm2 & 1)) {
             // (The name SetFunctionNameIfUnnamed gives it, which its executable already holds: see the builder.)
@@ -12576,13 +12596,11 @@ inline void Emitter::emit_node(int32_t id) {
     }
     case K::NewClosure: {
         Label& dl = deopt_label(n.state);
-        // A root's closure (imm2 bit 0): only from a frame with call info, whose context it borrows; otherwise the handler's way (aux: the template's index).
+        // A root's closure (imm2 bit 0): when the copy cannot make it, the handler's way (aux: the template's index), which knows the frame's `this` and new.target.
         const bool root = (n.imm2 & 1) != 0;
         Label* root_slow = root ? &new_label() : nullptr;
         Label* root_join = root ? &new_label() : nullptr;
         if (root) {
-            a_.cmp_mem_imm(mem(RBX, static_cast<int32_t>(kOffCallInfo)), 0);
-            a_.jcc(CC_E, *root_slow);
             cold_.push_back([this, root_slow, root_join, dl_ = &dl, idx = n.aux]() {
                 a_.bind(*root_slow);
                 int32_t bytes;

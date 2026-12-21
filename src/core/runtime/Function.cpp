@@ -357,7 +357,7 @@ Function* Function::make_plain_closure(Context& ctx, const ClosureTemplate& tpl,
     // ones differ from it only in the scope they capture and the strictness of the code that makes them.
     // (Taken whoever made this one: the context word is the one a closure made from generated code has, the realm's own context, the code's context being one
     // it borrows -- helper_new_closure's case.)
-    if (!tpl.jit_image && !tpl.capture_free && ctx.realm() && ctx.realm() == g_current_realm && ctx.realm()->global_ctx) {
+    if (!tpl.jit_image && ctx.realm() && ctx.realm() == g_current_realm && ctx.realm()->global_ctx) {
         static_assert(sizeof(Function) % 8 == 0 && sizeof(Function) / 8 + 1 == kClosureImageWords, "the image is the function's words and its realm");
         auto img = std::make_unique<uint64_t[]>(kClosureImageWords);
         std::memcpy(img.get(), static_cast<const void*>(fn), sizeof(Function));
@@ -403,7 +403,7 @@ Function* Function::make_plain_arrow(Context& ctx, const ClosureTemplate& tpl, E
     fn->set_arrow_this(inlined_this ? *inlined_this : ctx.get_this_value());
     // The optimizing tier's image of this arrow (ClosureTemplate::jit_arrow_image): as make_plain_closure's, with its `this` and its context left to
     // the code that copies it (the context word is the realm's own, for a maker whose context is borrowed and a template that takes none of its own).
-    if (!tpl.jit_arrow_image && !tpl.capture_free && ctx.realm() && ctx.realm() == g_current_realm && ctx.realm()->global_ctx) {
+    if (!tpl.jit_arrow_image && ctx.realm() && ctx.realm() == g_current_realm && ctx.realm()->global_ctx) {
         static_assert(sizeof(Function) % 8 == 0 && sizeof(Function) / 8 + 1 == kClosureImageWords, "the image is the function's words and its realm");
         auto img = std::make_unique<uint64_t[]>(kClosureImageWords);
         std::memcpy(img.get(), static_cast<const void*>(fn), sizeof(Function));
