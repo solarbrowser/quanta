@@ -530,6 +530,7 @@ struct Config {
     bool bool_phis = true;             // QUANTA_OPT_BOOLPHIS=0: a phi of booleans stays tagged (boxed on the way in, tested generically after)
     bool poly_fallback = false;       // QUANTA_OPT_POLY_FALLBACK=1: a polymorphic call is built with the call through the runtime from the start
     bool inline_typeof = true;        // QUANTA_OPT_INLINE_TYPEOF=0: typeof in the unit always calls helper_rt_typeof
+    bool rt_const_key = true;         // QUANTA_OPT_RT_CONST_KEY=0: a generic keyed read of a known short key takes the general road
     bool rt_dense_index = true;       // QUANTA_OPT_RT_DENSE_INDEX=0: a generic keyed read always calls its helper
     bool root_brands = true;          // QUANTA_OPT_ROOT_BRANDS=0: once any class has private names, no root closure is made from an image
     bool inline_arrows = true;        // QUANTA_OPT_INLINE_ARROWS=0: an arrow is made by the helper (or the root's handler), never from an image
@@ -776,6 +777,7 @@ inline void config_init() {
         if (const char* e = std::getenv("QUANTA_OPT_INLINE_ARROWS")) c.inline_arrows = e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_ROOT_BRANDS")) c.root_brands = e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_RT_DENSE_INDEX")) c.rt_dense_index = e[0] != '0';
+        if (const char* e = std::getenv("QUANTA_OPT_RT_CONST_KEY")) c.rt_const_key = e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_INLINE_TYPEOF")) c.inline_typeof = e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_FRESH_ENV_EXT")) c.fresh_env_ext = e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_FN_ENV_NODES")) c.fn_env_nodes = e[0] != '0';
@@ -11745,7 +11747,73 @@ inline void Emitter::emit_node(int32_t id) {
         }
         // `arr[i]` of an array whose elements are all there (known dense), with i a whole number below their count: the element, with nothing saved. Anything else
         // (a hole somewhere, a key that is not such a number, another kind of object) goes on below.
-        if (n.aux == kRtGetKeyed && n.a >= 0 && n.b >= 0 && config().rt_dense_index) {
+        // `obj[k]` with k a short string the unit knows (a name the code computed, folded): the site's machine-code cache read for that key alone, with
+        // the key's words and its entry in the table known here, and nothing saved. A miss goes on to the general read below.
+        bool const_key = false;
+        if (n.aux == kRtGetKeyed && n.a >= 0 && n.b >= 0 && g_.n[n.b].op == K::ConstTagged) {
+            const Value kv = std::bit_cast<Value>(g_.n[n.b].imm);
+            const_key = !kv.is_number();
+            const String* ks = kv.is_string() ? kv.as_string() : nullptr;
+            uint32_t idx_unused;
+            if (ks && !ks->is_link() && config().rt_const_key && keyic_layout().on && !array_index_key(kv, idx_unused)) {
+                const std::string& kstr = ks->str();
+                if (!kstr.empty() && kstr.size() <= 16) {
+                    using JD = JitCode::OptUnit::RtDesc;
+                    uint64_t q1, q2;
+                    keyed_key_words(kstr.data(), kstr.size(), q1, q2);
+                    const uint32_t len = static_cast<uint32_t>(kstr.size());
+                    const int32_t way = static_cast<int32_t>(keyed_way_index(q1, q2, len) * sizeof(JD::KeyWay));
+                    const int32_t first = static_cast<int32_t>(JD::kKeyWays * sizeof(JD::KeyWay));
+                    Label& slow = new_label();
+                    Label& found = new_label();
+                    if (!fast_done) fast_done = &new_label();
+                    const Reg o = use_g(n.a, RAX);
+                    a_.mov(RDX, o);
+                    a_.shr_imm(RDX, 48);
+                    a_.cmp32_imm(RDX, kTopObject);
+                    a_.jcc(CC_NE, slow);
+                    a_.mov(RCX, o);
+                    a_.shl_imm(RCX, 16);
+                    a_.shr_imm(RCX, 16);
+                    a_.test8_mem_imm(mem(RCX, static_cast<int32_t>(JitObjectLayout::proto())), static_cast<uint8_t>(JitObjectLayout::kHasDescriptors));
+                    a_.jcc(CC_NE, slow);
+                    a_.mov_imm64(R11, n.imm);
+                    a_.mov_load(R11, mem(R11, static_cast<int32_t>(offsetof(JD, kh))));
+                    a_.test(R11, R11);
+                    a_.jcc(CC_E, slow);
+                    a_.mov_load(RDX, mem(RCX, static_cast<int32_t>(JitObjectLayout::shape())));
+                    for (int32_t at : {first, way}) {
+                        Label& miss = new_label();
+                        a_.cmp_load(RDX, mem(R11, at + static_cast<int32_t>(offsetof(JD::KeyWay, shape))));
+                        a_.jcc(CC_NE, miss);
+                        a_.cmp32_mem_imm(mem(R11, at + static_cast<int32_t>(offsetof(JD::KeyWay, len))), static_cast<int32_t>(len));
+                        a_.jcc(CC_NE, miss);
+                        a_.mov_imm64(RAX, q1);
+                        a_.cmp_load(RAX, mem(R11, at + static_cast<int32_t>(offsetof(JD::KeyWay, q1))));
+                        a_.jcc(CC_NE, miss);
+                        a_.mov_imm64(RAX, q2);
+                        a_.cmp_load(RAX, mem(R11, at + static_cast<int32_t>(offsetof(JD::KeyWay, q2))));
+                        a_.jcc(CC_NE, miss);
+                        a_.mov_load32(RAX, mem(R11, at + static_cast<int32_t>(offsetof(JD::KeyWay, slot))));
+                        a_.jmp(found);
+                        a_.bind(miss);
+                    }
+                    a_.jmp(slow);
+                    a_.bind(found);
+                    a_.mov_load(RCX, mem(RCX, static_cast<int32_t>(JitObjectLayout::butterfly())));
+                    a_.test(RCX, RCX);
+                    a_.jcc(CC_E, slow);
+                    a_.mov_load32(RDX, mem(RCX, -static_cast<int32_t>(sizeof(Value))));      // the core's capacity word
+                    a_.and32_imm(RDX, 0x1FFFFFFF);
+                    a_.cmp(RDX, RAX);
+                    a_.jcc(CC_BE, slow);
+                    a_.mov_load(RAX, mem_idx(RCX, RAX, 8, 0));
+                    a_.jmp(*fast_done);
+                    a_.bind(slow);
+                }
+            }
+        }
+        if (n.aux == kRtGetKeyed && n.a >= 0 && n.b >= 0 && config().rt_dense_index && !const_key) {
             Label& slow = new_label();
             if (!fast_done) fast_done = &new_label();
             const Reg o = use_g(n.a, RAX);
