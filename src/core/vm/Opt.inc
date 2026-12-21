@@ -448,7 +448,7 @@ inline const KeyIcLayout& keyic_layout() noexcept {
     }();
     return l;
 }
-constexpr uint32_t kRtBinary = 0, kRtTypeof = 1, kRtGetNamed = 2, kRtSetNamed = 3, kRtGetSuper = 4, kRtGetKeyed = 5, kRtRegExp = 6, kRtNewObject = 7, kRtArgLength = 8, kRtIterClose = 9, kRtSetKeyed = 10, kRtUnary = 11, kRtDefineOwn = 12, kRtSetFnName = 13, kRtFinComputed = 14, kRtNameComputed = 15;
+constexpr uint32_t kRtBinary = 0, kRtTypeof = 1, kRtGetNamed = 2, kRtSetNamed = 3, kRtGetSuper = 4, kRtGetKeyed = 5, kRtRegExp = 6, kRtNewObject = 7, kRtArgLength = 8, kRtIterClose = 9, kRtSetKeyed = 10, kRtUnary = 11, kRtDefineOwn = 12, kRtSetFnName = 13, kRtFinComputed = 14, kRtNameComputed = 15, kRtToPropKey = 16;
 constexpr uint64_t kStatusFinished = 0, kStatusRethrow = 1, kStatusResume = 2, kStatusDeopt = 3;
 constexpr uint64_t kStatusThrew = 4;      // (a native unit) it finished with an exception pending in the context
 
@@ -545,6 +545,8 @@ struct Config {
     bool shared_exits = true;         // QUANTA_OPT_SHARED_EXITS=0: each call that can throw has exits of its own
     bool rt_key_trim = true;          // QUANTA_OPT_RT_KEY_TRIM=0: a generic element read or store tests its key's exponent before converting it
     bool snap_reuse = true;           // QUANTA_OPT_SNAP_REUSE=0: every guard works out its state again, even with nothing written since the last
+    bool soft_generic_set = true;     // QUANTA_OPT_SOFT_GENERIC_SET=0: a cautious unit steps an element store whose key is not known to be a number
+    bool rt_propkey = true;           // QUANTA_OPT_RT_PROPKEY=0: ToPropertyKey of anything but a number, and ToPropertyKeyStrict, step the interpreter
     bool rt_fincomputed = true;       // QUANTA_OPT_RT_FINCOMPUTED=0: an object literal's computed property steps the interpreter
     bool str_iter = true;             // QUANTA_OPT_STR_ITER=0: a for-of over a string steps the interpreter at each turn
     bool truthy_str_first = true;     // QUANTA_OPT_TRUTHY_STR_FIRST=0: a branch on a tagged value's truth asks about a string after the other kinds
@@ -765,6 +767,8 @@ inline void config_init() {
         if (const char* e = std::getenv("QUANTA_OPT_BOUND_NATIVES")) c.bound_natives = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_STR_ITER")) c.str_iter = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_RT_FINCOMPUTED")) c.rt_fincomputed = std::atoi(e) != 0;
+        if (const char* e = std::getenv("QUANTA_OPT_RT_PROPKEY")) c.rt_propkey = std::atoi(e) != 0;
+        if (const char* e = std::getenv("QUANTA_OPT_SOFT_GENERIC_SET")) c.soft_generic_set = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_KEYED_MORE")) c.keyed_more = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_PUSHPOP")) c.inline_pushpop = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_ARRAY_CONST")) c.inline_array_const = std::atoi(e) != 0;
@@ -1901,7 +1905,13 @@ inline bool Builder::translate_fast(const Insn& in, bool& ended) {
         auto known = [&](uint32_t var) { return g_.n[resolve(value(var))].rep == Rep::F64; };
         switch (op) {
         case Op::GetKeyed: if (!known(F().acc_var)) return false; break;
-        case Op::SetKeyed: if (!generic_keyed_set && (!ok_reg(reg(pc + 2)) || !known(reg(pc + 2)))) return false; break;
+        case Op::SetKeyed:
+            // A key not known to be a number: the store goes through the runtime (helper_rt_setkeyed, which takes any receiver and key) rather than a step.
+            if (!generic_keyed_set && (!ok_reg(reg(pc + 2)) || !known(reg(pc + 2)))) {
+                if (can_generic_set && config().soft_generic_set) generic_keyed_set = true;
+                else return false;
+            }
+            break;
         default: break;
         }
     }
@@ -2865,10 +2875,22 @@ inline bool Builder::translate_fast(const Insn& in, bool& ended) {
         if (fused) set(dst, v);
         return true;
     }
-    case Op::ToPropertyKey: {
-        // A number is left alone (the keyed access that follows converts it); anything else is the interpreter's, and a guard says which this is.
-        if (!numeric_value(value(acc()))) return false;
-        set(acc(), num(value(acc())));
+    case Op::ToPropertyKey: case Op::ToPropertyKeyStrict: {
+        // A number is left alone (the keyed access that follows converts it) where the profile has seen only numbers; anything else goes through the runtime, which
+        // the unit skips for a string (and for ToPropertyKey a number), the key as it is.
+        if (op == Op::ToPropertyKey && numeric_value(value(acc())) && !F().chunk->saw_odd_operand(pc)) {
+            set(acc(), num(value(acc())));
+            return true;
+        }
+        if (!config().rt_propkey) return op == Op::ToPropertyKey && numeric_value(value(acc())) ? (set(acc(), num(value(acc()))), true) : false;
+        uint32_t key_root_pc = pc;
+        for (int32_t k = cf_; k > 0; k = g_.funcs[k].parent) key_root_pc = g_.funcs[k].call_pc;
+        auto d = std::make_unique<JitCode::OptUnit::RtDesc>();
+        d->pc = key_root_pc;
+        d->t_type = op == Op::ToPropertyKeyStrict ? 1 : 0;
+        JitCode::OptUnit::RtDesc* dp = d.get();
+        g_.rtdescs.push_back(std::move(d));
+        set(acc(), runtime(tagged(value(acc())), -1, kRtToPropKey, reinterpret_cast<uint64_t>(dp)));
         return true;
     }
     case Op::CheckObjectCoercible: {
@@ -8261,13 +8283,22 @@ inline QUANTA_JIT_ABI uint64_t helper_rt_fincomputed(VM::Frame* f, uint64_t obj_
         return Value();
     });
 }
+// Op::ToPropertyKey (desc t_type 0) and ToPropertyKeyStrict (1) of what is not already a key (the unit answers a string, and a number for the first, in line).
+inline QUANTA_JIT_ABI uint64_t helper_rt_topropkey(VM::Frame* f, uint64_t v_bits, uint64_t, uint64_t desc) noexcept {
+    const auto* d = reinterpret_cast<const JitCode::OptUnit::RtDesc*>(desc);
+    const Value v = std::bit_cast<Value>(v_bits);
+    return rt_run(f, d->pc, [&](Context& ctx) -> Value {
+        if (d->t_type == 0) return v.is_string() || v.is_number() ? v : Value(v.to_property_key());
+        return v.is_string() ? v : Value(v.to_property_key_strict(ctx));
+    });
+}
 inline const void* const kRtHelpers[] = {reinterpret_cast<const void*>(&helper_rt_binary), reinterpret_cast<const void*>(&helper_rt_typeof),
                                          reinterpret_cast<const void*>(&helper_rt_getnamed), reinterpret_cast<const void*>(&helper_rt_setnamed),
                                          reinterpret_cast<const void*>(&helper_rt_getsuper), reinterpret_cast<const void*>(&helper_rt_getkeyed),
                                          reinterpret_cast<const void*>(&helper_rt_regexp), reinterpret_cast<const void*>(&helper_rt_newobject), reinterpret_cast<const void*>(&helper_rt_arglength),
                                          reinterpret_cast<const void*>(&helper_rt_iterclose), reinterpret_cast<const void*>(&helper_rt_setkeyed),
                                          reinterpret_cast<const void*>(&helper_rt_unary), reinterpret_cast<const void*>(&helper_rt_defineown),
-                                         reinterpret_cast<const void*>(&helper_rt_setfnname), reinterpret_cast<const void*>(&helper_rt_fincomputed), reinterpret_cast<const void*>(&helper_rt_namecomputed)};
+                                         reinterpret_cast<const void*>(&helper_rt_setfnname), reinterpret_cast<const void*>(&helper_rt_fincomputed), reinterpret_cast<const void*>(&helper_rt_namecomputed), reinterpret_cast<const void*>(&helper_rt_topropkey)};
 
 // An inlined `new`: the constructor's object, already of the shape its stores would give it. 0 when the constructor's
 // prototype or the fresh object's shape is not what the unit was built for (the caller deoptimizes to run the `new`).
@@ -12067,6 +12098,38 @@ inline void Emitter::emit_node(int32_t id) {
         // up the chain of an object here, with no call and nothing saved; anything else (not an object, Symbol.hasInstance defined anywhere, no prototype
         // made yet, a proxy on the chain) goes the generic way below.
         Label* fast_done = nullptr;
+        if (n.aux == kRtToPropKey && n.a >= 0) {
+            // Already a key (a string, or for ToPropertyKey a number): itself, with no call.
+            const bool strict = reinterpret_cast<const JitCode::OptUnit::RtDesc*>(n.imm)->t_type != 0;
+            Label& slow = new_label();
+            Label& same = new_label();
+            fast_done = &new_label();
+            const Reg v = use_g(n.a, RAX);
+            a_.mov(RCX, v);
+            a_.shr_imm(RCX, 48);
+            a_.cmp32_imm(RCX, kTopString);
+            a_.jcc(CC_E, same);
+            if (!strict) {
+                // A number: a double's top bits (below 0x7FF0, or a negative one from 0x8000 to below 0xFFF0) or the boxed NaN and infinities.
+                a_.cmp32_imm(RCX, 0x7FF0);
+                a_.jcc(CC_B, same);
+                a_.cmp32_imm(RCX, 0x7FF8);
+                a_.jcc(CC_E, same);
+                a_.cmp32_imm(RCX, 0x7FFA);
+                a_.jcc(CC_E, same);
+                a_.cmp32_imm(RCX, 0x7FFB);
+                a_.jcc(CC_E, same);
+                a_.cmp32_imm(RCX, 0x8000);
+                a_.jcc(CC_B, slow);
+                a_.cmp32_imm(RCX, 0xFFF0);
+                a_.jcc(CC_B, same);
+            }
+            a_.jmp(slow);
+            a_.bind(same);
+            if (v != RAX) a_.mov(RAX, v);
+            a_.jmp(*fast_done);
+            a_.bind(slow);
+        }
         if (n.aux == kRtBinary && n.a >= 0 && n.b >= 0 && config().inline_instanceof && config().const_instanceof &&
             static_cast<BinaryExpression::Operator>(n.imm & 0xFF) == BinaryExpression::Operator::INSTANCEOF && g_.n[n.b].op == K::ConstTagged) {
             const Value fv = std::bit_cast<Value>(g_.n[n.b].imm);
