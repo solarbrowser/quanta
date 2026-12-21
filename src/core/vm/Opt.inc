@@ -530,6 +530,7 @@ struct Config {
     bool bool_phis = true;             // QUANTA_OPT_BOOLPHIS=0: a phi of booleans stays tagged (boxed on the way in, tested generically after)
     bool poly_fallback = false;       // QUANTA_OPT_POLY_FALLBACK=1: a polymorphic call is built with the call through the runtime from the start
     bool inline_typeof = true;        // QUANTA_OPT_INLINE_TYPEOF=0: typeof in the unit always calls helper_rt_typeof
+    bool soft_keyed = true;           // QUANTA_OPT_SOFT_KEYED=0: a cautious unit speculates its element reads are of dense arrays as any other unit does
     bool truthy_bits = true;          // QUANTA_OPT_TRUTHY_BITS=0: a branch on a tagged value's truth compares its tag with each kind in turn
     bool str_eq4 = true;              // QUANTA_OPT_STR_EQ4=0: two short strings' bytes are compared with two registers and memory
     bool rt_key_early = true;         // QUANTA_OPT_RT_KEY_EARLY=0: a generic keyed read's machine-code cache is read only after the registers are saved
@@ -784,6 +785,7 @@ inline void config_init() {
         if (const char* e = std::getenv("QUANTA_OPT_RT_KEY_EARLY")) c.rt_key_early = e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_STR_EQ4")) c.str_eq4 = e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_TRUTHY_BITS")) c.truthy_bits = e[0] != '0';
+        if (const char* e = std::getenv("QUANTA_OPT_SOFT_KEYED")) c.soft_keyed = e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_INLINE_TYPEOF")) c.inline_typeof = e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_FRESH_ENV_EXT")) c.fresh_env_ext = e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_FN_ENV_NODES")) c.fn_env_nodes = e[0] != '0';
@@ -2712,6 +2714,9 @@ inline bool Builder::translate_fast(const Insn& in, bool& ended) {
             else set(acc(), guarded(K::LoadTyped, Rep::F64, obj, idx, static_cast<uint32_t>(kind), 0, data));
             return true;
         }
+        // A cautious unit (a large chunk that keeps leaving its units) reads its own elements through the generic keyed read, which reads a dense array's
+        // element itself with no call: a site that has never run says "dense array" like one that has, and learning them one rebuild of a large unit at a time costs more.
+        if (cf_ == 0 && soft() && config().soft_keyed && config().rt_dense_index) return false;
         if (!dense_array_receiver(pc + 2) || (plain_site && (cf_ == 0 ? avoided(pc) : generic_here))) {
             // (What was a step: not a dense array just now, and the interpreter has met the plain-element road at this site.)
             if (plain_keyed(pc + 2) && object_value(value(rcv)) && numeric_value(value(acc()))) {
