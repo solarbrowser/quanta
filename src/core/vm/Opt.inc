@@ -539,6 +539,7 @@ struct Config {
     bool rt_keyic_once = true;        // QUANTA_OPT_RT_KEYIC_ONCE=0: a generic keyed read whose cache was read before saving reads it again after
     bool num_stub = true;             // QUANTA_OPT_NUM_STUB=0: each CheckNum tells NaN and the infinities apart in a slow side of its own
     bool shared_exits = true;         // QUANTA_OPT_SHARED_EXITS=0: each call that can throw has exits of its own
+    bool rt_key_trim = true;          // QUANTA_OPT_RT_KEY_TRIM=0: a generic element read or store tests its key's exponent before converting it
     bool rt_dense_store = true;       // QUANTA_OPT_RT_DENSE_STORE=0: a generic keyed store always calls its helper
     bool rt_dense_index = true;       // QUANTA_OPT_RT_DENSE_INDEX=0: a generic keyed read always calls its helper
     bool root_brands = true;          // QUANTA_OPT_ROOT_BRANDS=0: once any class has private names, no root closure is made from an image
@@ -787,6 +788,7 @@ inline void config_init() {
         if (const char* e = std::getenv("QUANTA_OPT_ROOT_BRANDS")) c.root_brands = e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_RT_DENSE_INDEX")) c.rt_dense_index = e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_RT_DENSE_STORE")) c.rt_dense_store = e[0] != '0';
+        if (const char* e = std::getenv("QUANTA_OPT_RT_KEY_TRIM")) c.rt_key_trim = e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_SHARED_EXITS")) c.shared_exits = e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_NUM_STUB")) c.num_stub = e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_RT_KEYIC_ONCE")) c.rt_keyic_once = e[0] != '0';
@@ -8681,6 +8683,9 @@ private:
     } cold_{ {}, {}, &cur_op_, {}, &cold_mask_ };
     uint64_t cold_mask_ = 0;           // (see ColdList::masks) the mask of the node being emitted, or of the piece being flushed
     bool in_cold_flush_ = false;
+    mutable std::vector<uint32_t> la_act_;     // live_across's sweep, the same way
+    mutable size_t la_next_ = 0;
+    mutable int32_t la_pos_ = -1;
     std::vector<uint32_t> act_;        // node_cold_mask's sweep: the in_regs_ intervals open at act_pos_
     size_t act_next_ = 0;
     int32_t act_pos_ = -1;
@@ -9769,6 +9774,7 @@ inline bool Emitter::allocate() {
     }
     auto gpr_index = [&](uint8_t reg) { for (size_t i = 0; i < sizeof(kGprPool) / sizeof(kGprPool[0]); i++) if (kGprPool[i] == reg) return static_cast<int>(i); return -1; };
     in_regs_.clear();
+    la_act_.clear(); la_next_ = 0; la_pos_ = -1;
     for (int32_t id : ids) {   // (sorted by start)
         const Loc& l = loc_[id];
         if (l.kind == kXmm) in_regs_.push_back({ivl_start_[id], ivl_end_[id], id, 0, 1u << l.reg});
@@ -10456,10 +10462,19 @@ inline Emitter::LiveSet Emitter::live_across(int32_t id) const {
                 if (kGprPool[i] == l.reg) { ls.gm |= 1u << i; break; }
         } else if (l.kind == kXmm) ls.xm |= 1u << l.reg;
     };
-    for (const InReg& r : in_regs_) {
-        if (r.start >= p) break;
-        if (r.end > p && r.id != id) { ls.gm |= r.gm; ls.xm |= r.xm; }
+    // (A sweep of in_regs_ as node_cold_mask's, with its own state: the calls are asked about in emission order, in which positions grow. Walking every
+    // interval from the first for each call was quadratic in a large unit.)
+    if (p < la_pos_) { la_act_.clear(); la_next_ = 0; }
+    la_pos_ = p;
+    while (la_next_ < in_regs_.size() && in_regs_[la_next_].start < p) la_act_.push_back(static_cast<uint32_t>(la_next_++));
+    size_t w = 0;
+    for (uint32_t k : la_act_) {
+        const InReg& r = in_regs_[k];
+        if (r.end <= p) continue;
+        la_act_[w++] = k;
+        if (r.id != id) { ls.gm |= r.gm; ls.xm |= r.xm; }
     }
+    la_act_.resize(w);
     const Node& n = g_.n[id];
     if (n.state >= 0) for (auto& [var, d] : g_.states[n.state].defs) add(d);      // (read by the deoptimization that follows a call that did not take)
     return ls;
@@ -12001,10 +12016,13 @@ inline void Emitter::emit_node(int32_t id) {
             if (!fast_done) fast_done = &new_label();
             const Reg o = use_g(n.a, RAX);
             const Reg k = use_g(n.b, RCX);
-            a_.mov(RDX, k);
-            a_.shr_imm(RDX, 52);
-            a_.cmp32_imm(RDX, 0x7FF);
-            a_.jcc(CC_AE, slow);                                                      // not a number, or a negative one
+            // (A key that is not a number is a NaN as a double, and a negative one converts to a negative int32: the round trip and the sign test below send both on.)
+            if (!config().rt_key_trim) {
+                a_.mov(RDX, k);
+                a_.shr_imm(RDX, 52);
+                a_.cmp32_imm(RDX, 0x7FF);
+                a_.jcc(CC_AE, slow);                                                  // not a number, or a negative one
+            }
             a_.movq_to_xmm(XMM15, k);
             a_.cvttsd2si32(R11, XMM15);
             a_.cvtsi2sd32(XMM14, R11);
@@ -12044,10 +12062,13 @@ inline void Emitter::emit_node(int32_t id) {
             Label& slow = new_label();
             if (!fast_done) fast_done = &new_label();
             const Reg k = use_g(n.b, RCX);
-            a_.mov(RDX, k);
-            a_.shr_imm(RDX, 52);
-            a_.cmp32_imm(RDX, 0x7FF);
-            a_.jcc(CC_AE, slow);                                                      // not a number, or a negative one
+            // (A key that is not a number is a NaN as a double, and a negative one converts to a negative int32: the round trip and the sign test below send both on.)
+            if (!config().rt_key_trim) {
+                a_.mov(RDX, k);
+                a_.shr_imm(RDX, 52);
+                a_.cmp32_imm(RDX, 0x7FF);
+                a_.jcc(CC_AE, slow);                                                  // not a number, or a negative one
+            }
             a_.movq_to_xmm(XMM15, k);
             a_.cvttsd2si32(R11, XMM15);
             a_.cvtsi2sd32(XMM14, R11);
