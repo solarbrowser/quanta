@@ -141,6 +141,8 @@ enum class K : uint8_t {
     EnvHop,               // Tagged a (an environment's bits) -> the environment it hangs from (never reassigned once made), deopt when there is none
     CheckEnvLayout,       // Tagged a (an environment's bits) -> a, after the test that a seed plan laid it out (imm: the layout id; imm2: the chunk's no_env_layout byte, set on a failure)
     RootEnv,              // -> the environment the root's frame runs in (only where nothing in the root's chunk changes it), deopt when there is none
+    StrLen,               // Ptr a (a string): its length in bytes, F64; deopt unless it is flat and single-byte (a for-of over it in the index form)
+    StrElem,              // Ptr a (a string), I32 b: the one-character string of byte b, Tagged; deopt unless it is flat, single-byte and b is in it, or the thread's cell is not there
 };
 
 struct Node {
@@ -357,7 +359,7 @@ struct Graph {
 
 inline const char* kname(K k) {
     static const char* names[] = {
-        "ConstTagged", "ConstF64", "ConstBool", "ConstI32", "LoadReg", "LoadAcc", "Phi", "ToNum", "ToTagged", "ToBool", "CheckNum", "BoxF64", "BoxBool", "ToI32", "I32ToF64", "U32ToF64", "AddF", "SubF", "MulF", "DivF", "NegF", "AndI", "OrI", "XorI", "ShlI", "SarI", "ShrI", "NotI", "LtF", "GtF", "LeF", "GeF", "EqF", "NeF", "EqTag", "NeTag", "NotBool", "Truthy", "TruthyF", "NotTdz", "StoreReg", "StoreAcc", "Step", "StepExit", "Poll", "CheckObj", "CheckShape", "LoadSlot", "StoreSlot", "CheckDense", "ToIndex", "LoadElem", "StoreElem", "ArrayLen", "ModF", "LoadThis", "LoadEnv", "StoreEnv", "NonNegI32", "CheckFn", "CheckProto", "CheckEpoch", "LoadHolder", "LoadPoly", "CheckNotNullish", "IsFn", "Trap", "CheckBits", "MathF", "CallNative", "NewLiteral", "NewObject", "IsNullish", "LoadLookup", "LoadTyped", "StoreTyped", "Rt", "CallFn", "AddI", "SubI", "MulI", "CheckI32", "CmpI", "NewArray", "LoadProtoPoly", "CheckDenseSt", "NewArrayConst", "DefineElem", "CheckLookupRes", "StoreLookup", "CheckPlainElems", "LoadElemPlain", "StoreElemPlain", "StoreTrans", "NewEnv", "NewClosure", "NewBlockEnv", "AdvanceEnv", "EnvOuter", "IterElem", "IsIterDone", "LoadEnvName", "InitEnvName", "StoreEnvName", "IsNum", "CheckIterArray", "FnEnv", "FrameOp", "CheckKey", "CheckTyped", "TypedData", "RawF64", "TruncKey", "StorePoly", "LoadBfly", "EnvHop", "CheckEnvLayout", "RootEnv"};
+        "ConstTagged", "ConstF64", "ConstBool", "ConstI32", "LoadReg", "LoadAcc", "Phi", "ToNum", "ToTagged", "ToBool", "CheckNum", "BoxF64", "BoxBool", "ToI32", "I32ToF64", "U32ToF64", "AddF", "SubF", "MulF", "DivF", "NegF", "AndI", "OrI", "XorI", "ShlI", "SarI", "ShrI", "NotI", "LtF", "GtF", "LeF", "GeF", "EqF", "NeF", "EqTag", "NeTag", "NotBool", "Truthy", "TruthyF", "NotTdz", "StoreReg", "StoreAcc", "Step", "StepExit", "Poll", "CheckObj", "CheckShape", "LoadSlot", "StoreSlot", "CheckDense", "ToIndex", "LoadElem", "StoreElem", "ArrayLen", "ModF", "LoadThis", "LoadEnv", "StoreEnv", "NonNegI32", "CheckFn", "CheckProto", "CheckEpoch", "LoadHolder", "LoadPoly", "CheckNotNullish", "IsFn", "Trap", "CheckBits", "MathF", "CallNative", "NewLiteral", "NewObject", "IsNullish", "LoadLookup", "LoadTyped", "StoreTyped", "Rt", "CallFn", "AddI", "SubI", "MulI", "CheckI32", "CmpI", "NewArray", "LoadProtoPoly", "CheckDenseSt", "NewArrayConst", "DefineElem", "CheckLookupRes", "StoreLookup", "CheckPlainElems", "LoadElemPlain", "StoreElemPlain", "StoreTrans", "NewEnv", "NewClosure", "NewBlockEnv", "AdvanceEnv", "EnvOuter", "IterElem", "IsIterDone", "LoadEnvName", "InitEnvName", "StoreEnvName", "IsNum", "CheckIterArray", "FnEnv", "FrameOp", "CheckKey", "CheckTyped", "TypedData", "RawF64", "TruncKey", "StorePoly", "LoadBfly", "EnvHop", "CheckEnvLayout", "RootEnv", "StrLen", "StrElem"};
     return names[static_cast<int>(k)];
 }
 inline const char* rname(Rep r) {
@@ -373,6 +375,7 @@ inline bool is_pure_removable(K k) {
     case K::ToIndex: case K::LoadElem: case K::LoadThis: case K::LoadEnv: case K::StoreEnv: case K::NonNegI32: case K::CheckFn: case K::CheckProto: case K::CheckEpoch: case K::Trap: case K::CheckNotNullish:
     case K::CallNative: case K::CheckBits: case K::CheckKey: case K::CallFn: case K::Rt: case K::LoadTyped: case K::StoreTyped: case K::CheckI32: case K::DefineElem: case K::CheckDenseSt: case K::CheckTyped:
     case K::CheckLookupRes: case K::StoreLookup: case K::CheckPlainElems: case K::LoadElemPlain: case K::StoreElemPlain: case K::StoreTrans: case K::StorePoly: case K::IterElem: case K::CheckIterArray: case K::LoadEnvName: case K::InitEnvName: case K::StoreEnvName: case K::FrameOp:
+    case K::StrLen: case K::StrElem:
         return false;
     default: return true;
     }
@@ -542,6 +545,7 @@ struct Config {
     bool shared_exits = true;         // QUANTA_OPT_SHARED_EXITS=0: each call that can throw has exits of its own
     bool rt_key_trim = true;          // QUANTA_OPT_RT_KEY_TRIM=0: a generic element read or store tests its key's exponent before converting it
     bool snap_reuse = true;           // QUANTA_OPT_SNAP_REUSE=0: every guard works out its state again, even with nothing written since the last
+    bool str_iter = true;             // QUANTA_OPT_STR_ITER=0: a for-of over a string steps the interpreter at each turn
     bool truthy_str_first = true;     // QUANTA_OPT_TRUTHY_STR_FIRST=0: a branch on a tagged value's truth asks about a string after the other kinds
     bool rt_dense_store = true;       // QUANTA_OPT_RT_DENSE_STORE=0: a generic keyed store always calls its helper
     bool rt_dense_index = true;       // QUANTA_OPT_RT_DENSE_INDEX=0: a generic keyed read always calls its helper
@@ -758,6 +762,7 @@ inline void config_init() {
         if (const char* e = std::getenv("QUANTA_OPT_NATIVE_SPECIALS")) c.native_specials = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_UNWRAP_BOUND_CALL")) c.unwrap_bound_call = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_BOUND_NATIVES")) c.bound_natives = std::atoi(e) != 0;
+        if (const char* e = std::getenv("QUANTA_OPT_STR_ITER")) c.str_iter = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_KEYED_MORE")) c.keyed_more = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_PUSHPOP")) c.inline_pushpop = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_ARRAY_CONST")) c.inline_array_const = std::atoi(e) != 0;
@@ -1039,7 +1044,7 @@ private:
         return static_cast<Op>(st.op) == Op::Star && static_cast<Op>(mk.op) == Op::LdaFrameArgsMarker && code[st.pc + 1] == static_cast<uint8_t>(code[in.pc + 2] + 1);
     }
     uint32_t inline_insns_ = 0, inline_vars_ = 0;
-    struct IterPending { int32_t arr, idx; uint32_t pc, next_r; };
+    struct IterPending { int32_t arr, idx; uint32_t pc, next_r; bool str = false; };
     std::unordered_map<int32_t, IterPending> iter_pending_;      // block -> what a for-of step before it leaves to be read when the loop goes on
     // The scope chain an inlined callee reads starts at its function's captured environment. A body that keeps no scope of
     // its own reads it directly; one that runs in an environment of its own with nothing bound in it has that empty scope
@@ -1881,7 +1886,8 @@ inline bool Builder::translate_fast(const Insn& in, bool& ended) {
     // Where the interpreter has met something that is not a number, a number is not assumed: the instruction is made through the generic operation from the start.
     static const bool use_types = !std::getenv("QUANTA_OPT_TYPES") || std::getenv("QUANTA_OPT_TYPES")[0] != '0';
     if (can_generic_set && use_types && F().chunk->saw_odd_operand(pc)) generic_keyed_set = true;
-    if (use_types && !generic_keyed_set && F().chunk->saw_odd_operand(pc)) {
+    // (At a for-of step, only bit 0: bit 1 alone says a single string walked in the index form, which the step's own case takes.)
+    if (use_types && !generic_keyed_set && F().chunk->saw_odd_operand(pc) && !(op == Op::IteratorNextOrJump && F().chunk->odd_bits(pc) == 2 && config().str_iter)) {
         switch (op) {
         case Op::Add: case Op::Sub: case Op::Mul: case Op::Div: case Op::Mod: case Op::BitAnd: case Op::BitOr: case Op::BitXor: case Op::Shl: case Op::Sar: case Op::Shr:
         case Op::TestLt: case Op::TestGt: case Op::TestLe: case Op::TestGe: case Op::TestStrictEq: case Op::TestStrictNe: case Op::Inc: case Op::Dec: case Op::GetKeyed: case Op::SetKeyed: case Op::GetIterator: case Op::IteratorNextOrJump: return false;
@@ -3102,6 +3108,19 @@ inline bool Builder::translate_fast(const Insn& in, bool& ended) {
         if (g_.b[B.succs[1]].preds.size() != 1) return false;   // (what is set where the loop goes on must be for this step alone)
         const int32_t idxn = num(value(next_r));
         if (idxn < 0) return false;
+        if (config().str_iter && F().chunk->odd_bits(pc) == 2) {
+            // A string in the index form (the interpreter noted one here): the number is a byte offset, and a single-byte string's bytes are its characters.
+            const int32_t str = guarded(K::CheckObj, Rep::Ptr, tagged(value(iter_r)), -1, 2);
+            const int32_t slen = guarded(K::StrLen, Rep::F64, str);
+            const int32_t sdone = emit(K::GeF, Rep::Bool, idxn, slen);
+            iter_pending_[B.succs[1]] = {str, idxn, pc, next_r, true};
+            B.term.kind = T::Branch;
+            B.term.cond = sdone;
+            B.term.t = B.succs[0];
+            B.term.f = B.succs[1];
+            ended = true;
+            return true;
+        }
         const int32_t arr = guarded(K::CheckObj, Rep::Ptr, tagged(value(iter_r)));
         guarded(K::CheckDense, Rep::None, arr);
         const int32_t len = emit(K::ArrayLen, Rep::F64, arr);
@@ -3263,7 +3282,7 @@ inline bool Builder::translate_block(int32_t blk) {
         const IterPending p = ip->second;
         begin_op(p.pc);
         const int32_t i32 = guarded(K::ToIndex, Rep::I32, p.idx);
-        const int32_t el = guarded(K::LoadElem, Rep::Tagged, p.arr, i32);
+        const int32_t el = guarded(p.str ? K::StrElem : K::LoadElem, Rep::Tagged, p.arr, i32);
         set(acc(), el);
         set(p.next_r, emit(K::AddF, Rep::F64, p.idx, const_of(Value(1.0))));
     }
@@ -10080,7 +10099,7 @@ inline void Emitter::compute_fresh_stores() {
             case K::NotTdz: case K::StoreReg: case K::StoreAcc: case K::CheckObj: case K::CheckShape: case K::LoadSlot: case K::ToIndex: case K::ArrayLen:
             case K::LoadThis: case K::NonNegI32: case K::CheckFn: case K::CheckProto: case K::CheckEpoch: case K::LoadHolder: case K::LoadPoly: case K::CheckNotNullish:
             case K::IsFn: case K::CheckBits: case K::IsNullish: case K::AddI: case K::SubI: case K::MulI: case K::CheckI32: case K::CmpI: case K::IsNum:
-            case K::RawF64: case K::TruncKey: case K::LoadBfly: case K::EnvHop: case K::FnEnv: case K::CheckEnvLayout: case K::RootEnv:
+            case K::RawF64: case K::TruncKey: case K::LoadBfly: case K::EnvHop: case K::FnEnv: case K::CheckEnvLayout: case K::RootEnv: case K::StrLen: case K::StrElem:
                 break;                                          // nothing that can collect
             default:
                 fresh.clear();
@@ -10127,7 +10146,7 @@ inline void Emitter::compute_proto_by_shape() {
             case K::NotTdz: case K::StoreReg: case K::StoreAcc: case K::CheckObj: case K::LoadSlot: case K::ToIndex: case K::ArrayLen:
             case K::LoadThis: case K::NonNegI32: case K::CheckFn: case K::CheckProto: case K::CheckEpoch: case K::LoadHolder: case K::LoadPoly: case K::CheckNotNullish:
             case K::IsFn: case K::CheckBits: case K::IsNullish: case K::AddI: case K::SubI: case K::MulI: case K::CheckI32: case K::CmpI: case K::IsNum:
-            case K::RawF64: case K::TruncKey: case K::LoadBfly: case K::EnvHop: case K::FnEnv: case K::CheckEnvLayout: case K::RootEnv: case K::LoadEnv:
+            case K::RawF64: case K::TruncKey: case K::LoadBfly: case K::EnvHop: case K::FnEnv: case K::CheckEnvLayout: case K::RootEnv: case K::LoadEnv: case K::StrLen: case K::StrElem:
                 break;                                          // nothing that runs script
             default:
                 seen.clear();
@@ -14724,6 +14743,48 @@ inline void Emitter::emit_node(int32_t id) {
             if (d != XMM0) a_.movapd(d, XMM0);
             a_.jmp(done);
         });
+        return;
+    }
+    case K::StrLen: case K::StrElem: {
+        static const String::JitLayout* const slay = [] { static String::JitLayout l; return String::jit_layout(l) ? &l : nullptr; }();
+        if (!slay) { why_ = "no string layout"; return; }
+        Label& dl = deopt_label(n.state);
+        const Reg o = use_g(n.a, RAX);
+        a_.movzx8_load(RCX, mem(o, static_cast<int32_t>(slay->cons_off)));
+        a_.and32_imm(RCX, slay->cons_mask);
+        a_.jcc(CC_NE, dl);
+        a_.movzx8_load(RCX, mem(o, static_cast<int32_t>(slay->ascii_off)));
+        a_.and32_imm(RCX, slay->ascii_mask);
+        a_.cmp32_imm(RCX, slay->ascii_one);
+        a_.jcc(CC_NE, dl);
+        if (n.op == K::StrLen) {
+            const Xmm d = def_x(id, XMM0);
+            a_.mov_load(RCX, mem(o, static_cast<int32_t>(slay->data_size_off)));
+            a_.cvtsi2sd64(d, RCX);
+            commit_x(id, d);
+            return;
+        }
+        const Reg i = use_g(n.b, RDX);
+        a_.mov32(RCX, i);                       // (zero-extended: a negative index fails the unsigned bound)
+        a_.cmp_load(RCX, mem(o, static_cast<int32_t>(slay->data_size_off)));
+        a_.jcc(CC_AE, dl);
+        a_.mov_load(RDX, mem(o, static_cast<int32_t>(slay->data_ptr_off)));
+        a_.movzx8_load(RCX, mem_idx(RDX, RCX, 1));
+        a_.cmp32_imm(RCX, 128);
+        a_.jcc(CC_AE, dl);
+        a_.mov_imm64(R11, reinterpret_cast<uint64_t>(g_.tv.heap_active));
+        a_.mov_load(R11, mem(R11, 0));
+        a_.mov_imm64(RDX, reinterpret_cast<uint64_t>(g_.tv.char_owner));
+        a_.cmp_load(R11, mem(RDX, 0));
+        a_.jcc(CC_NE, dl);
+        a_.mov_imm64(RDX, reinterpret_cast<uint64_t>(g_.tv.char_cells));
+        const Reg d = def_g(id, RAX);
+        a_.mov_load(d, mem_idx(RDX, RCX, 8, 0));
+        a_.test(d, d);
+        a_.jcc(CC_E, dl);
+        a_.mov_imm64(R11, static_cast<uint64_t>(kTopString) << 48);
+        a_.or_(d, R11);
+        commit_g(id, d);
         return;
     }
     case K::ArrayLen: {

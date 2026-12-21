@@ -1644,6 +1644,9 @@ void note_watched_write(const Object* target, const std::string& key) {
         if (target == realm->watched_array_iterator_proto && key == "next") {
             g_array_iterator_intact = false;
         }
+        if (realm->string_iter_intact && target == realm->string_iterator_proto && (key == "next" || key == "return")) {
+            realm->string_iter_intact = false;
+        }
         // RegExp.prototype's exec, its flags getter, and the eight accessors that
         // getter reads. A replace that skips building a match object reads none of
         // them and asks the pattern itself instead, so it may only be taken while
@@ -1731,9 +1734,8 @@ bool Object::array_iterator_protector_intact() { return g_array_iterator_intact;
 // iterator a custom @@iterator made, it is looked up on the array: Array.prototype, Object.prototype. Neither finds one
 // while none of the four has it and the chains are the ones they were made with, and the array has none of its own; the
 // four are looked at once, then watched for a write of that name.
-bool Object::array_close_is_noop(const Object* a) {
-    if (!g_iter_return_intact || a->get_type() != ObjectType::Array) return false;
-    Realm& realm = current_realm();
+// The realm's return_watch, found once: false while it cannot be (setup not finished) or once something on it has a `return`.
+static bool return_watch_ready(Realm& realm) {
     Object* aip = realm.watched_array_iterator_proto;
     if (!aip) return false;
     Object** w = realm.return_watch;
@@ -1743,11 +1745,35 @@ bool Object::array_close_is_noop(const Object* a) {
         Object* op = ObjectFactory::get_object_prototype();
         if (!ip || !arp || !op) return false;
         for (Object* o : {aip, ip, arp, op}) {
-            if (o->get_type() == ObjectType::Proxy || o->has_own_property("return")) { g_iter_return_intact = false; return false; }
+            if (o->get_type() == Object::ObjectType::Proxy || o->has_own_property("return")) { g_iter_return_intact = false; return false; }
         }
         w[0] = aip; w[1] = ip; w[2] = arp; w[3] = op;
         for (int i = 0; i < 4; i++) watch_filter_add(w[i]);
     }
+    return true;
+}
+
+bool Object::string_iteration_plain() {
+    if (!g_iter_return_intact) return false;
+    Realm& realm = current_realm();
+    if (!realm.string_iter_intact || !return_watch_ready(realm) || !g_iter_return_intact) return false;
+    Object** w = realm.return_watch;
+    const Object* sip = realm.string_iterator_proto;
+    return sip && sip->get_prototype() == w[1] && w[1]->get_prototype() == w[3] && w[3]->get_prototype() == nullptr;
+}
+
+void Object::watch_string_iterator_prototype(Object* proto) {
+    Realm& realm = current_realm();
+    realm.string_iter_intact = proto && proto == realm.string_iterator_proto && proto->get_type() != ObjectType::Proxy && !proto->has_own_property("return");
+    watch_filter_add(proto);
+}
+
+bool Object::array_close_is_noop(const Object* a) {
+    if (!g_iter_return_intact || a->get_type() != ObjectType::Array) return false;
+    Realm& realm = current_realm();
+    Object* aip = realm.watched_array_iterator_proto;
+    if (!return_watch_ready(realm)) return false;
+    Object** w = realm.return_watch;
     if (w[0] != aip || a->get_prototype() != w[2]) return false;
     if (aip->get_prototype() != w[1] || w[1]->get_prototype() != w[3] || w[2]->get_prototype() != w[3] || w[3]->get_prototype() != nullptr) return false;
     // has_own_property for an Array, without building the key each time: "return" is no index and no "length".

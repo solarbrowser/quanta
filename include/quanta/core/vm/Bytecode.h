@@ -1111,6 +1111,8 @@ struct BytecodeChunk {
     };
     IcFeedback& ensure_ic_feedback() { if (!ic_feedback) ic_feedback = std::make_unique<IcFeedback>(); return *ic_feedback; }
     bool saw_odd_operand(uint32_t pc) const { return ic_feedback && ic_feedback->odd_operands && pc < code.size() && ic_feedback->odd_operands[pc]; }
+    // The byte itself: bit 0 a value that is not a number, bit 1 (IteratorNextOrJump) a string walked in the index form.
+    uint8_t odd_bits(uint32_t pc) const { return ic_feedback && ic_feedback->odd_operands && pc < code.size() ? ic_feedback->odd_operands[pc] : 0; }
     // Per-name outer-variable cache for LdaLookup/StaLookup: a resolved
     // stable binding pointer is only valid for the one captured-environment
     // chain it was resolved against, so this chunk-level vector is only used

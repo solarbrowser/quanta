@@ -175,6 +175,11 @@ public:
     // Registered once per realm by Iterator's setup so a later write to its
     // %ArrayIteratorPrototype%.next can be recognised as invalidating.
     static void watch_array_iterator_prototype(Object* proto);
+    // Whether a string may be iterated by index: the running realm's %StringIteratorPrototype% still has the `next` it was made with and no `return`,
+    // its prototype is %IteratorPrototype%, and nothing on that chain has a `return` (so closing the iterator does nothing).
+    static bool string_iteration_plain();
+    // Registered once per realm by Iterator's setup, after it has installed `next`.
+    static void watch_string_iterator_prototype(Object* proto);
     // Same idea for RegExp.prototype's exec and flags: true while neither has
     // been redefined or deleted, which is what lets [Symbol.replace] answer
     // without running exec and building a match object per match. Armed once

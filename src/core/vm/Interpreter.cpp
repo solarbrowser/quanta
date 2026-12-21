@@ -3990,10 +3990,10 @@ QUANTA_HANDLER Value h_JumpIf(HANDLER_PARAMS) {
 // dispatching to a handler whose first act is to test the tag of a boolean
 // this one just built. The jump is still its own instruction -- another path
 // can land on it -- and is only skipped by the path that falls into it.
-[[gnu::noinline]] void note_odd_operand(const BytecodeChunk& chunk, uint32_t pc) {
+[[gnu::noinline]] void note_odd_operand(const BytecodeChunk& chunk, uint32_t pc, uint8_t bit = 1) {
     auto& ic = const_cast<BytecodeChunk&>(chunk).ensure_ic_feedback();
     if (!ic.odd_operands) ic.odd_operands = std::make_unique<uint8_t[]>(chunk.code.size());
-    ic.odd_operands[pc] = 1;
+    ic.odd_operands[pc] |= bit;
 }
 
 #define BRANCH_AFTER_COMPARE(truth)                                                   \
@@ -6561,7 +6561,9 @@ QUANTA_HANDLER Value h_gen_IteratorNextOrJump(HANDLER_PARAMS) {
                 pc += 4;
                 bool done = false;
                 Value value;
+                // (A string in the index form is noted too: the optimizing tier walks a single-byte one by bytes, and an array by elements.)
                 if (!regs[next_fn_reg].is_finite_double()) note_odd_operand(chunk, instr_pc);
+                else if (regs[iter_reg].is_string() && !(chunk.odd_bits(instr_pc) & 2)) note_odd_operand(chunk, instr_pc, 2);
                 if (!ForOfStatement::iterator_step(ctx, regs[iter_reg], regs[next_fn_reg], done, value)) {
                     CHECK_EXC();
                     break;
