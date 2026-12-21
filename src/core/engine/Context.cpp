@@ -241,6 +241,13 @@ void Context::jit_class_field_init_bit(size_t& byte, uint8_t& mask) {
     for (size_t i = 0; i < sizeof(Context); i++) if (a[i] != b[i]) { byte = i; mask = static_cast<uint8_t>(a[i] ^ b[i]); break; }
 }
 
+void Context::jit_exposed_bit(size_t& byte, uint8_t& mask) {
+    alignas(Context) unsigned char a[sizeof(Context)] = {}, b[sizeof(Context)] = {};
+    reinterpret_cast<Context*>(b)->exposed_to_escape_ = true;
+    byte = 0; mask = 0;
+    for (size_t i = 0; i < sizeof(Context); i++) if (a[i] != b[i]) { byte = i; mask = static_cast<uint8_t>(a[i] ^ b[i]); break; }
+}
+
 void Context::jit_param_eval_bit(size_t& byte, uint8_t& mask) {
     alignas(Context) unsigned char a[sizeof(Context)] = {}, b[sizeof(Context)] = {};
     reinterpret_cast<Context*>(b)->in_param_eval_ = true;

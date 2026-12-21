@@ -2033,6 +2033,8 @@ public:
     // ClosureTemplate::jit_image's length, and where the generated code finds the two bits of a closure it sets for itself (bit-fields have no offset).
     static constexpr size_t kClosureImageWords = 11;
     static void jit_closure_bits(size_t& strict_byte, uint8_t& strict_mask, size_t& empty_byte, uint8_t& empty_mask);
+    // Where an arrow keeps the `this` of the code that made it, for the optimizing tier's copy of an arrow image.
+    static size_t jit_arrow_this_offset();
     static const bool* jit_private_brands_addr() { return &any_private_brands_; }
     // `inlined_this`: the closure is made by a callee the optimizing tier inlined, called plainly with this receiver, which the context does not hold.
     static Function* make_plain_closure(class Context& ctx, const struct ClosureTemplate& tpl, class Environment* env,

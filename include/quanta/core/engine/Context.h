@@ -323,6 +323,8 @@ public:
     static size_t jit_call_offset();
     static void jit_class_field_init_bit(size_t& byte, uint8_t& mask);
     static void jit_param_eval_bit(size_t& byte, uint8_t& mask);
+    // Where exposed_to_escape_ lives (a closure that takes this context marks it): its byte and bit.
+    static void jit_exposed_bit(size_t& byte, uint8_t& mask);
     void set_in_class_field_init(bool v) { in_class_field_init_ = v; }
     Value get_import_meta();
     void set_import_meta(const Value& v) { import_meta_ = v; }

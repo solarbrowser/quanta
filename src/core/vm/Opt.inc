@@ -530,6 +530,7 @@ struct Config {
     bool bool_phis = true;             // QUANTA_OPT_BOOLPHIS=0: a phi of booleans stays tagged (boxed on the way in, tested generically after)
     bool poly_fallback = false;       // QUANTA_OPT_POLY_FALLBACK=1: a polymorphic call is built with the call through the runtime from the start
     bool inline_typeof = true;        // QUANTA_OPT_INLINE_TYPEOF=0: typeof in the unit always calls helper_rt_typeof
+    bool inline_arrows = true;        // QUANTA_OPT_INLINE_ARROWS=0: an arrow is made by the helper (or the root's handler), never from an image
     bool keyed_own = true;            // QUANTA_OPT_KEYED_OWN=0: arr["length"], fn["name of a static"] and a read past a dense array's end go the long way
     bool inline_fromcharcode = true;  // QUANTA_OPT_INLINE_FROMCHARCODE=0: String.fromCharCode(c) always asks the helper
     bool root_closures = true;        // QUANTA_OPT_ROOT_CLOSURES=0: the root's closures are made by the interpreter's handler (K::FrameOp)
@@ -770,6 +771,7 @@ inline void config_init() {
         if (const char* e = std::getenv("QUANTA_OPT_ROOT_CLOSURES")) c.root_closures = e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_INLINE_FROMCHARCODE")) c.inline_fromcharcode = e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_KEYED_OWN")) c.keyed_own = e[0] != '0';
+        if (const char* e = std::getenv("QUANTA_OPT_INLINE_ARROWS")) c.inline_arrows = e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_INLINE_TYPEOF")) c.inline_typeof = e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_FRESH_ENV_EXT")) c.fresh_env_ext = e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_FN_ENV_NODES")) c.fn_env_nodes = e[0] != '0';
@@ -3092,7 +3094,8 @@ inline bool Builder::translate_fast(const Insn& in, bool& ended) {
             // A plain function (no arrow: it would take the frame's `this` and new.target) the root makes in the scope its frame runs in: made as an
             // inlined callee's are, from the template's image, with that scope as a node of its own.
             const ClosureTemplate& rtpl = (*F().chunk->closures)[idx];
-            const int32_t re = config().root_closures && rtpl.plain_closure_state == 1 && rtpl.jit_image ? root_env(0) : -1;
+            const bool rarrow = rtpl.plain_closure_state == 3 && rtpl.jit_arrow_image && config().inline_arrows;
+            const int32_t re = config().root_closures && ((rtpl.plain_closure_state == 1 && rtpl.jit_image) || rarrow) ? root_env(0) : -1;
             if (re < 0) {
                 set(acc(), guarded(K::FrameOp, Rep::Tagged, -1, -1, static_cast<uint32_t>(op), idx));
                 return true;
@@ -3100,7 +3103,7 @@ inline bool Builder::translate_fast(const Insn& in, bool& ended) {
             // (aux: the template's index, for a frame with no call info of its own, whose closures capture its own context: the handler's way, K::FrameOp's
             // helper. imm2 bit 0 says so.)
             const int32_t id = guarded(K::NewClosure, Rep::Tagged, re, const_of(Value()), idx, reinterpret_cast<uint64_t>(&rtpl));
-            g_.n[id].imm2 = (config().inline_closure ? reinterpret_cast<uint64_t>(rtpl.jit_image.get()) : 0) | 1;
+            g_.n[id].imm2 = (config().inline_closure ? reinterpret_cast<uint64_t>(rarrow ? rtpl.jit_arrow_image.get() : rtpl.jit_image.get()) : 0) | 1 | (rarrow ? 2 : 0);
             set(acc(), id);
             return true;
         }
@@ -3115,6 +3118,8 @@ inline bool Builder::translate_fast(const Insn& in, bool& ended) {
                                    reinterpret_cast<uint64_t>(&ctpl));
         // (imm2: the template's image of a closure, read here: the emitter may run on the compile thread. Made once and never changed, it lives as long as the template.)
         if (config().inline_closure && ctpl.plain_closure_state == 1 && ctpl.jit_image) g_.n[id].imm2 = reinterpret_cast<uint64_t>(ctpl.jit_image.get());
+        else if (config().inline_closure && config().inline_arrows && ctpl.plain_closure_state == 3 && ctpl.jit_arrow_image)
+            g_.n[id].imm2 = reinterpret_cast<uint64_t>(ctpl.jit_arrow_image.get()) | 2;      // (bit 1: an arrow, whose `this` is the operand)
         set(acc(), id);
         return true;
     }
@@ -3494,7 +3499,7 @@ inline bool Builder::generic_op(const Insn& in) {
             // A closure this unit makes in place, of a template with no name of its own whose executable already holds this one (a function expression bound to
             // a variable, made again): taking the name is clearing its name_is_empty_ bit, which the closure's own code does (K::NewClosure, aux: the desc + 1).
             const int32_t cv = value(acc());
-            if (config().inline_closure && cv >= 0 && g_.n[cv].op == K::NewClosure && g_.n[cv].imm2 && !(g_.n[cv].imm2 & 1) && g_.n[cv].aux == 0) {
+            if (config().inline_closure && cv >= 0 && g_.n[cv].op == K::NewClosure && g_.n[cv].imm2 && !(g_.n[cv].imm2 & 3) && g_.n[cv].aux == 0) {
                 const auto* ctpl = reinterpret_cast<const ClosureTemplate*>(g_.n[cv].imm);
                 if (ctpl->name.empty() && ctpl->executable && !ctpl->executable->name.empty() && ctpl->executable->name == *dp->name) {
                     g_.n[cv].aux = static_cast<uint32_t>(g_.rtdescs.size());
@@ -9043,7 +9048,8 @@ private:
     // have to walk further than one scope for. The scope is at [RSP + kPushBytes]. RAX holds the boxed function at the end; false when nothing was emitted.
     bool emit_inline_closure(const Node& n, Label& slow) {
         static const bool off = std::getenv("QUANTA_NO_INLINE_ALLOC") != nullptr;
-        const auto* img = reinterpret_cast<const uint64_t*>(n.imm2 & ~uint64_t{1});
+        const auto* img = reinterpret_cast<const uint64_t*>(n.imm2 & ~uint64_t{3});
+        const bool arrow = (n.imm2 & 2) != 0, root = (n.imm2 & 1) != 0;
         const auto* tpl = reinterpret_cast<const ClosureTemplate*>(n.imm);
         if (off || !img || !tpl || !config().inline_closure) return false;
         Heap::JitAlloc ja;
@@ -9066,6 +9072,20 @@ private:
             a_.mov_load(RAX, mem(RBX, D(offsetof(VM::Frame, ctx))));
             a_.test8_mem_imm(mem(RAX, D(bits.pb)), bits.pm);
             a_.jcc(CC_NE, slow);
+        }
+        if (arrow) {
+            // (make_plain_arrow's own refusals: not in a class field's initializer; the root's arrow, whose `this` is the frame's, not in a construction.)
+            static const auto fb = [] { size_t b; uint8_t m; Context::jit_class_field_init_bit(b, m); return std::pair<size_t, uint8_t>(b, m); }();
+            if (fb.second == 0) return false;
+            a_.mov_load(RAX, mem(RBX, D(offsetof(VM::Frame, ctx))));
+            a_.test8_mem_imm(mem(RAX, D(fb.first)), fb.second);
+            a_.jcc(CC_NE, slow);
+            if (root) {
+                a_.mov_load(RAX, mem(RAX, D(Context::jit_call_offset())));
+                a_.mov_imm64(RCX, std::bit_cast<uint64_t>(Value()));
+                a_.cmp_load(RCX, mem(RAX, D(offsetof(CallState, new_target))));
+                a_.jcc(CC_NE, slow);
+            }
         }
         // The realm the image was taken in (its prototype and its context are in it), with one engine.
         a_.mov_imm64(RAX, reinterpret_cast<uint64_t>(g_.tv.realm));
@@ -9108,6 +9128,26 @@ private:
         emit_copy_words(sizeof(Function) / 8);
         a_.mov_load(R11, mem(RSP, D(kPushBytes)));
         a_.mov_store(mem(RAX, D(JitObjectLayout::function_closure_environment())), R11);
+        if (arrow) {
+            // Its `this`: the operand, or the root frame's own (its context's call state, as make_plain_arrow reads it).
+            if (root) {
+                a_.mov_load(RCX, mem(RBX, D(offsetof(VM::Frame, ctx))));
+                a_.mov_load(RCX, mem(RCX, D(Context::jit_call_offset())));
+                a_.mov_load(RCX, mem(RCX, D(offsetof(CallState, this_value))));
+            } else {
+                a_.mov_load(RCX, mem(RSP, 0));
+            }
+            a_.mov_store(mem(RAX, D(Function::jit_arrow_this_offset())), RCX);
+        }
+        if (tpl->needs_own_context()) {
+            // A template that takes the context of the code that makes it (one of a script with no name): that context, marked as reached by a closure.
+            static const auto xb = [] { size_t b; uint8_t m; Context::jit_exposed_bit(b, m); return std::pair<size_t, uint8_t>(b, m); }();
+            a_.mov_load(RCX, mem(RBX, D(offsetof(VM::Frame, ctx))));
+            a_.mov_store(mem(RAX, D(JitCallLayout::function_closure_context())), RCX);
+            a_.movzx8_load(RDX, mem(RCX, D(xb.first)));
+            a_.or32_imm(RDX, xb.second);
+            a_.mov_store8(mem(RCX, D(xb.first)), RDX);
+        }
         if (n.aux && !(n.imm2 & 1)) {
             // (The name SetFunctionNameIfUnnamed gives it, which its executable already holds: see the builder.)
             a_.movzx8_load(RCX, mem(RAX, D(bits.eb)));
@@ -12569,6 +12609,18 @@ inline void Emitter::emit_node(int32_t id) {
             a_.pop(RCX);
             a_.jmp(made);
             a_.bind(slow);
+        }
+        if (root) {
+            // (The root's closure the copy did not make: the handler's way, which knows the frame's `this` and new.target.)
+            a_.pop(RCX);
+            a_.pop(RCX);
+            a_.jmp(*root_slow);
+            if (inline_fn) a_.bind(made);
+            a_.bind(*root_join);
+            const Reg d = def_g(id, RAX);
+            if (d != RAX) a_.mov(d, RAX);
+            commit_g(id, d);
+            return;
         }
         int32_t bytes;
         save_live(bytes, &cur_ls_);
