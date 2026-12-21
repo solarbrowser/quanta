@@ -530,6 +530,7 @@ struct Config {
     bool bool_phis = true;             // QUANTA_OPT_BOOLPHIS=0: a phi of booleans stays tagged (boxed on the way in, tested generically after)
     bool poly_fallback = false;       // QUANTA_OPT_POLY_FALLBACK=1: a polymorphic call is built with the call through the runtime from the start
     bool inline_typeof = true;        // QUANTA_OPT_INLINE_TYPEOF=0: typeof in the unit always calls helper_rt_typeof
+    bool keyed_own = true;            // QUANTA_OPT_KEYED_OWN=0: arr["length"], fn["name of a static"] and a read past a dense array's end go the long way
     bool inline_fromcharcode = true;  // QUANTA_OPT_INLINE_FROMCHARCODE=0: String.fromCharCode(c) always asks the helper
     bool root_closures = true;        // QUANTA_OPT_ROOT_CLOSURES=0: the root's closures are made by the interpreter's handler (K::FrameOp)
     bool indexof_table = true;        // QUANTA_OPT_INDEXOF_TABLE=0: s.indexOf(c) of one character always asks the helper
@@ -768,6 +769,7 @@ inline void config_init() {
         if (const char* e = std::getenv("QUANTA_OPT_INDEXOF_TABLE")) c.indexof_table = e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_ROOT_CLOSURES")) c.root_closures = e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_INLINE_FROMCHARCODE")) c.inline_fromcharcode = e[0] != '0';
+        if (const char* e = std::getenv("QUANTA_OPT_KEYED_OWN")) c.keyed_own = e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_INLINE_TYPEOF")) c.inline_typeof = e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_FRESH_ENV_EXT")) c.fresh_env_ext = e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_FN_ENV_NODES")) c.fn_env_nodes = e[0] != '0';
@@ -7851,6 +7853,13 @@ inline QUANTA_JIT_ABI uint64_t helper_rt_getkeyed(VM::Frame* f, uint64_t recv_bi
     // (The plain element reads cannot throw or run script: answered without the runtime wrapper.)
     if (array_index_key(key, index)) {
         if (dense_element_slot(recv, index, dense) || plain_element_slot(recv, index, dense)) return std::bit_cast<uint64_t>(dense->get_element_unchecked(index));
+        // An index at or past the end of a dense array with a plain length, nothing of any index on its prototypes: undefined.
+        if (config().keyed_own && recv.is_object()) {
+            Object* arr = recv.as_object();
+            if (arr->get_type() == Object::ObjectType::Array && arr->has_only_dense_elements() && arr->has_plain_array_length() &&
+                index >= arr->element_count() && static_cast<double>(arr->get_length()) == static_cast<double>(arr->element_count()) && arr->proto_chain_has_no_indices())
+                return std::bit_cast<uint64_t>(Value());
+        }
         if (typed_element_slot(recv, index, typed)) return std::bit_cast<uint64_t>(typed->get_element_unchecked(index));
         if (recv.is_string() && recv.as_string()->is_ascii() && index < recv.as_string()->str().size())
             return std::bit_cast<uint64_t>(Value(String::single_char(static_cast<unsigned char>(recv.as_string()->str()[index]))));
@@ -7864,6 +7873,13 @@ inline QUANTA_JIT_ABI uint64_t helper_rt_getkeyed(VM::Frame* f, uint64_t recv_bi
         if (config().keyed_more) {
             if (obj->get_type() == Object::ObjectType::TypedArray && name.size() == 6 && name == "length" && typed_length_ok(obj))
                 return std::bit_cast<uint64_t>(Value(static_cast<double>(static_cast<TypedArrayBase*>(obj)->length())));
+            // An array's `length` (its own, always a plain data property), and a function's own data property kept in its shape.
+            if (config().keyed_own && obj->get_type() == Object::ObjectType::Array && name.size() == 6 && name == "length" && obj->has_plain_array_length())
+                return std::bit_cast<uint64_t>(Value(static_cast<double>(obj->get_length())));
+            if (config().keyed_own && obj->get_type() == Object::ObjectType::Function) {
+                Value v;
+                if (obj->try_read_function_own_data_slot(name, v)) return std::bit_cast<uint64_t>(v);
+            }
             if (obj->get_type() == Object::ObjectType::Function && !obj->has_any_descriptor_override() && obj->get_shape() && d->kf &&
                 !d->kf->named_reads.empty() && d->owner && (d->owner != f->owner || f->feedback_rooted) && function_proto_read_cacheable(name)) {
                 for (const auto& r : d->kf->named_reads) {
@@ -7921,6 +7937,10 @@ inline QUANTA_JIT_ABI uint64_t helper_rt_getkeyed(VM::Frame* f, uint64_t recv_bi
                 break;
             }
         }
+    } else if (key.is_symbol() && recv.is_object() && config().keyed_own && recv.as_object()->get_type() == Object::ObjectType::Ordinary) {
+        // An ordinary object's own data property under a symbol, kept in its shape as a string-keyed one is: read without the runtime wrapper.
+        Value v;
+        if (recv.as_object()->try_read_own_data_slot(key.as_symbol()->property_key(), v)) return std::bit_cast<uint64_t>(v);
     } else if (key.is_string() && recv.is_string() && config().keyed_more) {
         // A string's `length`, and a method of String.prototype the site's GetNamed cache for the key holds (get_primitive_named's own cache).
         const std::string& name = key.as_string()->str();

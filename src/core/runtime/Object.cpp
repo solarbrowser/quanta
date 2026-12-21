@@ -506,6 +506,21 @@ bool Object::try_read_own_data_slot(const std::string& key, Value& out) const {
     return true;
 }
 
+bool Object::try_read_function_own_data_slot(const std::string& key, Value& out) const {
+    if (!shape_ || get_type() != ObjectType::Function || key.empty()) return false;
+    if (key == "prototype" || key == "name" || key == "length" || key == "caller" || key == "arguments") return false;
+    const int32_t idx = shape_->find_data_slot(key);
+    if (idx < 0) return false;
+    if (HybridDescriptorMap* d = descriptors()) {
+        const PropertyDescriptor* pd = d->find(key);
+        if (pd && pd->is_accessor_descriptor()) return false;
+    }
+    const Value* slot = get_shape_slot_unchecked(static_cast<uint32_t>(idx));
+    if (!slot) return false;
+    out = *slot;
+    return true;
+}
+
 void Object::add_accessor_shape_property_cached(const std::string& key, const Value& getter,
                                                  const Value& setter, Shape* to_shape) {
     shape_ = to_shape;
