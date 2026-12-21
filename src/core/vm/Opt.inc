@@ -13644,15 +13644,12 @@ inline void Emitter::emit_node(int32_t id) {
                 call_c(reinterpret_cast<const void*>(&helper_env_load));
                 a_.mov_load(RDX, mem(RSP, 0));
                 a_.add_imm(RSP, 16);
-                a_.test32(RAX, RAX);       // (after the add: it sets the flags)
-                Label& fail = new_label();
-                a_.jcc(CC_E, fail);
+                a_.mov32(R11, RAX);        // (the answer kept where the registers put back leave it: one restore for both ways out)
                 restore_live(bytes);
+                a_.test32(R11, R11);
+                a_.jcc(CC_E, *dl_);
                 a_.mov(dd, RDX);
                 a_.jmp(done);
-                a_.bind(fail);
-                restore_live(bytes);
-                a_.jmp(*dl_);
             });
         }
         return;
