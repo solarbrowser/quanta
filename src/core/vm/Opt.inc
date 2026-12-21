@@ -342,6 +342,8 @@ struct Graph {
         const void* call_entry = nullptr;       // compiled_call_entry()
         const void* call_scan = nullptr;        // compiled_call_scan(): the shared cold side of a call (null: each call writes its own)
         const void* sweep_gen = nullptr;        // &Collector::sweep_generation_
+        const void* heap_active = nullptr;      // Heap::active_addr()
+        const void* char_owner = nullptr, *char_cells = nullptr, *unit_owner = nullptr, *unit_cells = nullptr;   // String::jit_single_cells
         const void* chain_head = nullptr;       // Object::chain_memo_addresses: proto_chain_has_no_indices()'s memo
         const void* chain_epoch = nullptr;
         const void* chain_answer = nullptr;
@@ -528,6 +530,7 @@ struct Config {
     bool bool_phis = true;             // QUANTA_OPT_BOOLPHIS=0: a phi of booleans stays tagged (boxed on the way in, tested generically after)
     bool poly_fallback = false;       // QUANTA_OPT_POLY_FALLBACK=1: a polymorphic call is built with the call through the runtime from the start
     bool inline_typeof = true;        // QUANTA_OPT_INLINE_TYPEOF=0: typeof in the unit always calls helper_rt_typeof
+    bool inline_fromcharcode = true;  // QUANTA_OPT_INLINE_FROMCHARCODE=0: String.fromCharCode(c) always asks the helper
     bool root_closures = true;        // QUANTA_OPT_ROOT_CLOSURES=0: the root's closures are made by the interpreter's handler (K::FrameOp)
     bool indexof_table = true;        // QUANTA_OPT_INDEXOF_TABLE=0: s.indexOf(c) of one character always asks the helper
     bool root_env = true;             // QUANTA_OPT_ROOT_ENV=0: each of the root's reads of a scope variable finds the frame's scope (and walks out) itself
@@ -764,6 +767,7 @@ inline void config_init() {
         if (const char* e = std::getenv("QUANTA_OPT_ROOT_ENV")) c.root_env = e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_INDEXOF_TABLE")) c.indexof_table = e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_ROOT_CLOSURES")) c.root_closures = e[0] != '0';
+        if (const char* e = std::getenv("QUANTA_OPT_INLINE_FROMCHARCODE")) c.inline_fromcharcode = e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_INLINE_TYPEOF")) c.inline_typeof = e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_FRESH_ENV_EXT")) c.fresh_env_ext = e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_FN_ENV_NODES")) c.fn_env_nodes = e[0] != '0';
@@ -11259,6 +11263,50 @@ inline void Emitter::emit_node(int32_t id) {
             a_.movq_from_xmm(RAX, XMM15);
             a_.jmp(*merge);
             a_.bind(*slow);
+        } else if (ndesc->special == 7 && ndesc->argc == 1 && n.b >= 0 && config().inline_fromcharcode && g_.tv.char_cells && config().native_specials) {
+            // String.fromCharCode(c) for an integer c in 0..65535 whose one-unit cell this thread's table has, for the heap that is active: that cell.
+            merge = &new_label();
+            slow = &new_label();
+            Label& high = new_label();
+            Label& have = new_label();
+            const Reg x = use_g(n.b, RAX);
+            a_.mov(RCX, x);
+            a_.shr_imm(RCX, 52);
+            a_.cmp32_imm(RCX, 0x7FF);
+            a_.jcc(CC_E, *slow);
+            a_.movq_to_xmm(XMM15, x);
+            a_.cvttsd2si64(RCX, XMM15);
+            a_.cmp_imm(RCX, 0xFFFF);
+            a_.jcc(CC_A, *slow);                    // (negative too)
+            a_.cvtsi2sd32(XMM14, RCX);
+            a_.movq_from_xmm(R11, XMM14);
+            a_.cmp(R11, x);
+            a_.jcc(CC_NE, *slow);                   // not an integer (or -0)
+            a_.mov_imm64(R11, reinterpret_cast<uint64_t>(g_.tv.heap_active));
+            a_.mov_load(R11, mem(R11, 0));
+            a_.cmp_imm(RCX, 128);
+            a_.jcc(CC_AE, high);
+            a_.mov_imm64(RDX, reinterpret_cast<uint64_t>(g_.tv.char_owner));
+            a_.cmp_load(R11, mem(RDX, 0));
+            a_.jcc(CC_NE, *slow);
+            a_.mov_imm64(RDX, reinterpret_cast<uint64_t>(g_.tv.char_cells));
+            a_.jmp(have);
+            a_.bind(high);
+            a_.mov_imm64(RDX, reinterpret_cast<uint64_t>(g_.tv.unit_owner));
+            a_.cmp_load(R11, mem(RDX, 0));
+            a_.jcc(CC_NE, *slow);
+            a_.mov_imm64(RDX, reinterpret_cast<uint64_t>(g_.tv.unit_cells));
+            a_.mov_load(RDX, mem(RDX, 0));
+            a_.test(RDX, RDX);
+            a_.jcc(CC_E, *slow);
+            a_.bind(have);
+            a_.mov_load(RAX, mem_idx(RDX, RCX, 8, 0));
+            a_.test(RAX, RAX);
+            a_.jcc(CC_E, *slow);
+            a_.mov_imm64(R11, static_cast<uint64_t>(kTopString) << 48);
+            a_.or_(RAX, R11);
+            a_.jmp(*merge);
+            a_.bind(*slow);
         } else if (ndesc->special == 5 && ndesc->argc == 1 && n.b >= 0 && config().inline_charcode) {
             // Array.isArray(x): true for an array, false for anything that is no object; a proxy (and a function, which could be one) is the helper's.
             merge = &new_label();
@@ -14676,6 +14724,8 @@ inline void Graph::capture_thread() {
     tv.call_entry = compiled_call_entry();
     tv.call_scan = compiled_call_scan();
     tv.sweep_gen = &Collector::sweep_generation_;
+    tv.heap_active = Heap::active_addr();
+    String::jit_single_cells(tv.char_owner, tv.char_cells, tv.unit_owner, tv.unit_cells);
     Object::chain_memo_addresses(tv.chain_head, tv.chain_epoch, tv.chain_answer);
     Heap::jit_alloc_base(tv.alloc);
     max_helper_calls = config().max_helper_calls;

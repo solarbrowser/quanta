@@ -124,9 +124,17 @@ thread_local SingleCharCache g_single_char;
 struct SingleUnitCache {
     Heap* owner = nullptr;
     std::unique_ptr<String*[]> cells;
+    String** raw = nullptr;           // cells.get(), where generated code reads it
 };
 thread_local SingleUnitCache g_single_unit;
 }  // namespace
+
+void String::jit_single_cells(const void*& char_owner, const void*& char_cells, const void*& unit_owner, const void*& unit_cells) {
+    char_owner = &g_single_char.owner;
+    char_cells = &g_single_char.cells[0];
+    unit_owner = &g_single_unit.owner;
+    unit_cells = &g_single_unit.raw;
+}
 
 String* String::single_unit(uint32_t unit) {
     if (unit < 0x80) return single_char(static_cast<unsigned char>(unit));
@@ -134,7 +142,7 @@ String* String::single_unit(uint32_t unit) {
     Heap* active = Heap::active_or_null();
     if (!active) return nullptr;
     if (g_single_unit.owner != active || !g_single_unit.cells) {
-        if (!g_single_unit.cells) g_single_unit.cells.reset(new String*[0x10000]());
+        if (!g_single_unit.cells) { g_single_unit.cells.reset(new String*[0x10000]()); g_single_unit.raw = g_single_unit.cells.get(); }
         else std::fill(g_single_unit.cells.get(), g_single_unit.cells.get() + 0x10000, nullptr);
         g_single_unit.owner = active;
     }

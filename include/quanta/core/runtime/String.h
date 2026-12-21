@@ -256,6 +256,9 @@ public:
     // The string of one UTF-16 code unit (String.fromCharCode(unit) for an integer unit below 0x10000), a cell shared the same way as single_char's: made
     // the first time a unit is asked for. Null when there is no active heap.
     static String* single_unit(uint32_t unit);
+    // Where this thread's one-unit cells are, for generated code that reads them: the heap the ASCII table is for and its 128 cells, and the heap the
+    // table of the units past ASCII is for and the pointer to its 65536 cells (null until one is asked for).
+    static void jit_single_cells(const void*& char_owner, const void*& char_cells, const void*& unit_owner, const void*& unit_cells);
     static void gc_trace_roots(class Visitor& v);
     // What JS calls .length: UTF-16 code units, not bytes. Cached -- see
     // utf16_len_. Prefer this over the free utf16_length(std::string) below

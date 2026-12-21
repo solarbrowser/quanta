@@ -52,6 +52,8 @@ public:
     // Active heap of this thread; set by Engine init (HeapScope), read by
     // the cell operator new hooks.
     static Heap* active_or_null() { return active_; }
+    // Where this thread's active heap is named, for generated code that compares it.
+    static Heap* const* active_addr() { return &active_; }
     // Inline: every cell allocation asks for it. (An engine installs a HeapScope before
     // any cell is created, so it is never null here.)
     static Heap& active() { return *active_; }
