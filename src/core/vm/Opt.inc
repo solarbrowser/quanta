@@ -535,6 +535,8 @@ struct Config {
     bool str_eq4 = true;              // QUANTA_OPT_STR_EQ4=0: two short strings' bytes are compared with two registers and memory
     bool rt_key_early = true;         // QUANTA_OPT_RT_KEY_EARLY=0: a generic keyed read's machine-code cache is read only after the registers are saved
     bool rt_const_key = true;         // QUANTA_OPT_RT_CONST_KEY=0: a generic keyed read of a known short key takes the general road
+    bool soft_stores = false;         // QUANTA_OPT_SOFT_STORES=1: a cautious unit's element stores take the generic keyed store too
+    bool rt_dense_store = true;       // QUANTA_OPT_RT_DENSE_STORE=0: a generic keyed store always calls its helper
     bool rt_dense_index = true;       // QUANTA_OPT_RT_DENSE_INDEX=0: a generic keyed read always calls its helper
     bool root_brands = true;          // QUANTA_OPT_ROOT_BRANDS=0: once any class has private names, no root closure is made from an image
     bool inline_arrows = true;        // QUANTA_OPT_INLINE_ARROWS=0: an arrow is made by the helper (or the root's handler), never from an image
@@ -781,6 +783,8 @@ inline void config_init() {
         if (const char* e = std::getenv("QUANTA_OPT_INLINE_ARROWS")) c.inline_arrows = e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_ROOT_BRANDS")) c.root_brands = e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_RT_DENSE_INDEX")) c.rt_dense_index = e[0] != '0';
+        if (const char* e = std::getenv("QUANTA_OPT_RT_DENSE_STORE")) c.rt_dense_store = e[0] != '0';
+        if (const char* e = std::getenv("QUANTA_OPT_SOFT_STORES")) c.soft_stores = e[0] == '1';
         if (const char* e = std::getenv("QUANTA_OPT_RT_CONST_KEY")) c.rt_const_key = e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_RT_KEY_EARLY")) c.rt_key_early = e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_STR_EQ4")) c.str_eq4 = e[0] != '0';
@@ -2781,6 +2785,8 @@ inline bool Builder::translate_fast(const Insn& in, bool& ended) {
             else guarded(K::StoreTyped, Rep::None, obj, idx, static_cast<uint32_t>(kind), 0, val);
             return true;
         }
+        // (A cautious unit's element stores too, as its reads: see GetKeyed.)
+        if (cf_ == 0 && soft() && config().soft_stores && config().rt_dense_store && generic_set()) return true;
         if (!dense_array_receiver(pc + 3) || (plain_site && (cf_ == 0 ? avoided(pc) : generic_here))) {
             if (config().log && !(plain_keyed(pc + 3) && object_value(value(rcv)) && numeric_value(value(kreg)))) std::fprintf(stderr, "[opt] SetKeyed pc %u: not dense; plain feedback %d, receiver object %d (node %s), key numeric %d\n", in.pc, int(plain_keyed(pc + 3)), int(object_value(value(rcv))), kname(g_.n[resolve(value(rcv))].op), int(numeric_value(value(kreg))));
             if (plain_keyed(pc + 3) && !F().mixed_strict && object_value(value(rcv)) && numeric_value(value(kreg))) {
@@ -11915,6 +11921,54 @@ inline void Emitter::emit_node(int32_t id) {
             a_.jcc(CC_AE, slow);
             a_.neg64(R11);
             a_.mov_load(RAX, mem_idx(RDX, R11, 8, -static_cast<int32_t>(JitObjectLayout::kElementBase * sizeof(Value))));
+            a_.jmp(*fast_done);
+            a_.bind(slow);
+        }
+        // `arr[i] = v` with i an index inside a verified dense array's elements: the store and its barrier here, before anything is saved (what the helper's
+        // dense_element_store_slot would do for it). Anything else, an append included, is the helper's.
+        if (n.aux == kRtSetKeyed && n.a >= 0 && n.b >= 0 && n.c >= 0 && config().rt_dense_store) {
+            Label& slow = new_label();
+            if (!fast_done) fast_done = &new_label();
+            const Reg k = use_g(n.b, RCX);
+            a_.mov(RDX, k);
+            a_.shr_imm(RDX, 52);
+            a_.cmp32_imm(RDX, 0x7FF);
+            a_.jcc(CC_AE, slow);                                                      // not a number, or a negative one
+            a_.movq_to_xmm(XMM15, k);
+            a_.cvttsd2si32(R11, XMM15);
+            a_.cvtsi2sd32(XMM14, R11);
+            a_.ucomisd(XMM15, XMM14);
+            a_.jcc(CC_P, slow);
+            a_.jcc(CC_NE, slow);
+            a_.test32(R11, R11);
+            a_.jcc(CC_S, slow);
+            const Reg o = use_g(n.a, RAX);
+            a_.mov(RDX, o);
+            a_.shr_imm(RDX, 48);
+            a_.cmp32_imm(RDX, kTopObject);
+            a_.jcc(CC_NE, slow);
+            a_.mov(RDX, o);
+            a_.shl_imm(RDX, 16);
+            a_.shr_imm(RDX, 16);
+            a_.mov_load32(RAX, mem(RDX, static_cast<int32_t>(JitObjectLayout::shape())));
+            a_.and32_imm(RAX, static_cast<int32_t>(JitObjectLayout::kShapeTypeMask));
+            a_.cmp32_imm(RAX, static_cast<int32_t>(JitObjectLayout::kArrayType));
+            a_.jcc(CC_NE, slow);
+            a_.mov_load(RCX, mem(RDX, static_cast<int32_t>(JitObjectLayout::butterfly())));
+            a_.test(RCX, RCX);
+            a_.jcc(CC_E, slow);
+            a_.mov_load32(RAX, mem(RCX, -static_cast<int32_t>(sizeof(Value))));
+            a_.and32_imm(RAX, static_cast<int32_t>(JitObjectLayout::kDenseVerifiedBit | JitObjectLayout::kExtrasBit));
+            a_.cmp32_imm(RAX, static_cast<int32_t>(JitObjectLayout::kDenseVerifiedBit | JitObjectLayout::kExtrasBit));
+            a_.jcc(CC_NE, slow);
+            a_.cmp32_load(R11, mem(RCX, -static_cast<int32_t>(JitObjectLayout::kExtrasBack) + static_cast<int32_t>(JitObjectLayout::kElementsLengthOff)));
+            a_.jcc(CC_AE, slow);
+            a_.neg64(R11);
+            // (The value in a register the barrier leaves alone: its own, or RAX, which the checks above are done with.)
+            const Reg v = use_g(n.c, RAX);
+            a_.mov_store(mem_idx(RCX, R11, 8, -static_cast<int32_t>(JitObjectLayout::kElementBase * sizeof(Value))), v);
+            emit_barrier_check(n.c, RDX, v);
+            a_.mov_imm64(RAX, std::bit_cast<uint64_t>(Value()));
             a_.jmp(*fast_done);
             a_.bind(slow);
         }

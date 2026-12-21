@@ -806,16 +806,22 @@ inline bool typed_length_getter(Function* getter, const Value& receiver, Value& 
 // Whether `length` read from this typed array is the original getter's answer: the array has nothing of its own that could
 // shadow it and the chain above it still resolves `length` to that getter. The second is worked out once per receiver
 // shape and prototype, and good while no prototype and no descriptor anywhere has changed.
+// (A few of them: a program that reads the lengths of typed arrays of more than one kind -- each kind its own prototype -- went round one entry.)
 struct TypedLengthCache { Shape* shape = nullptr; Object* proto = nullptr; uint64_t proto_epoch = 0, desc_epoch = 0; bool ok = false; };
-constinit thread_local TypedLengthCache g_typed_length;
+constexpr int kTypedLengthWays = 4;
+constinit thread_local TypedLengthCache g_typed_length[kTypedLengthWays];
+constinit thread_local uint32_t g_typed_length_next = 0;
 
 inline bool typed_length_ok(Object* obj) {
     if (obj->has_any_descriptor_override()) return false;
     Shape* shape = obj->get_shape();
     Object* proto = obj->get_prototype_raw();
-    TypedLengthCache& c = g_typed_length;
-    static thread_local const bool registered = ShapeCaches::on_forget([] { g_typed_length = TypedLengthCache{}; });
-    if (c.shape == shape && c.proto == proto && c.proto_epoch == Object::proto_epoch() && c.desc_epoch == Object::descriptor_epoch()) return c.ok;
+    static thread_local const bool registered = ShapeCaches::on_forget([] { for (auto& e : g_typed_length) e = TypedLengthCache{}; });
+    (void)registered;
+    const uint64_t pe = Object::proto_epoch(), de = Object::descriptor_epoch();
+    for (const TypedLengthCache& e : g_typed_length)
+        if (e.shape == shape && e.proto == proto && e.proto_epoch == pe && e.desc_epoch == de) return e.ok;
+    TypedLengthCache& c = g_typed_length[g_typed_length_next++ % kTypedLengthWays];
     bool ok = false;
     if (shape && shape->find_slot(std::string("length")) < 0) {
         for (Object* p = proto; p && p->get_type() == Object::ObjectType::Ordinary; p = p->get_prototype_raw()) {

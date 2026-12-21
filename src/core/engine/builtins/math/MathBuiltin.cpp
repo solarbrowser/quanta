@@ -4,6 +4,7 @@
  * file, You can obtain one at http://mozilla.org/MPL/2.0/.
  */
 
+#include <cstdlib>
 #include "quanta/core/engine/builtins/MathBuiltin.h"
 #include <span>
 #include "quanta/core/engine/Context.h"
@@ -91,7 +92,8 @@ void register_math_builtins(Context& ctx) {
         [](Context& ctx, std::span<const Value> args, Value receiver) -> Value {
             (void)ctx;
             (void)args;
-            static thread_local std::mt19937 gen{std::random_device{}()};
+            // (QUANTA_RANDOM_SEED: the same sequence every run, for measuring a program whose work depends on its random numbers.)
+            static thread_local std::mt19937 gen{[] { const char* e = std::getenv("QUANTA_RANDOM_SEED"); return e && *e ? static_cast<uint32_t>(std::strtoul(e, nullptr, 10)) : std::random_device{}(); }()};
             static thread_local std::uniform_real_distribution<double> dis(0.0, 1.0);
             return Value(dis(gen));
         }, 0);

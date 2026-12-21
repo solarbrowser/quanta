@@ -4,6 +4,7 @@
  * file, You can obtain one at http://mozilla.org/MPL/2.0/.
  */
 
+#include <cstdlib>
 #include "quanta/core/runtime/Math.h"
 #include <span>
 #include "quanta/core/engine/Context.h"
@@ -223,8 +224,7 @@ Value Math::random(Context& ctx, std::span<const Value> args, Value receiver) {
         initialize_random();
     }
     
-    static std::random_device rd;
-    static std::mt19937 gen(rd());
+    static std::mt19937 gen([] { const char* e = std::getenv("QUANTA_RANDOM_SEED"); return e && *e ? static_cast<uint32_t>(std::strtoul(e, nullptr, 10)) : std::random_device{}(); }());
     static std::uniform_real_distribution<double> dis(0.0, 1.0);
     
     return Value(dis(gen));
