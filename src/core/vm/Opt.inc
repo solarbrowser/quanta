@@ -530,6 +530,7 @@ struct Config {
     bool bool_phis = true;             // QUANTA_OPT_BOOLPHIS=0: a phi of booleans stays tagged (boxed on the way in, tested generically after)
     bool poly_fallback = false;       // QUANTA_OPT_POLY_FALLBACK=1: a polymorphic call is built with the call through the runtime from the start
     bool inline_typeof = true;        // QUANTA_OPT_INLINE_TYPEOF=0: typeof in the unit always calls helper_rt_typeof
+    bool rt_dense_index = true;       // QUANTA_OPT_RT_DENSE_INDEX=0: a generic keyed read always calls its helper
     bool root_brands = true;          // QUANTA_OPT_ROOT_BRANDS=0: once any class has private names, no root closure is made from an image
     bool inline_arrows = true;        // QUANTA_OPT_INLINE_ARROWS=0: an arrow is made by the helper (or the root's handler), never from an image
     bool keyed_own = true;            // QUANTA_OPT_KEYED_OWN=0: arr["length"], fn["name of a static"] and a read past a dense array's end go the long way
@@ -774,6 +775,7 @@ inline void config_init() {
         if (const char* e = std::getenv("QUANTA_OPT_KEYED_OWN")) c.keyed_own = e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_INLINE_ARROWS")) c.inline_arrows = e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_ROOT_BRANDS")) c.root_brands = e[0] != '0';
+        if (const char* e = std::getenv("QUANTA_OPT_RT_DENSE_INDEX")) c.rt_dense_index = e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_INLINE_TYPEOF")) c.inline_typeof = e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_FRESH_ENV_EXT")) c.fresh_env_ext = e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_FN_ENV_NODES")) c.fn_env_nodes = e[0] != '0';
@@ -11740,6 +11742,50 @@ inline void Emitter::emit_node(int32_t id) {
                 a_.jmp(*fast_done);
                 a_.bind(slow);
             }
+        }
+        // `arr[i]` of an array whose elements are all there (known dense), with i a whole number below their count: the element, with nothing saved. Anything else
+        // (a hole somewhere, a key that is not such a number, another kind of object) goes on below.
+        if (n.aux == kRtGetKeyed && n.a >= 0 && n.b >= 0 && config().rt_dense_index) {
+            Label& slow = new_label();
+            if (!fast_done) fast_done = &new_label();
+            const Reg o = use_g(n.a, RAX);
+            const Reg k = use_g(n.b, RCX);
+            a_.mov(RDX, k);
+            a_.shr_imm(RDX, 52);
+            a_.cmp32_imm(RDX, 0x7FF);
+            a_.jcc(CC_AE, slow);                                                      // not a number, or a negative one
+            a_.movq_to_xmm(XMM15, k);
+            a_.cvttsd2si32(R11, XMM15);
+            a_.cvtsi2sd32(XMM14, R11);
+            a_.ucomisd(XMM15, XMM14);
+            a_.jcc(CC_P, slow);
+            a_.jcc(CC_NE, slow);
+            a_.test32(R11, R11);
+            a_.jcc(CC_S, slow);
+            a_.mov(RDX, o);
+            a_.shr_imm(RDX, 48);
+            a_.cmp32_imm(RDX, kTopObject);
+            a_.jcc(CC_NE, slow);
+            a_.mov(RDX, o);
+            a_.shl_imm(RDX, 16);
+            a_.shr_imm(RDX, 16);
+            a_.mov_load32(RAX, mem(RDX, static_cast<int32_t>(JitObjectLayout::shape())));
+            a_.and32_imm(RAX, static_cast<int32_t>(JitObjectLayout::kShapeTypeMask));
+            a_.cmp32_imm(RAX, static_cast<int32_t>(JitObjectLayout::kArrayType));
+            a_.jcc(CC_NE, slow);
+            a_.mov_load(RDX, mem(RDX, static_cast<int32_t>(JitObjectLayout::butterfly())));
+            a_.test(RDX, RDX);
+            a_.jcc(CC_E, slow);
+            a_.mov_load32(RAX, mem(RDX, -static_cast<int32_t>(sizeof(Value))));
+            a_.and32_imm(RAX, static_cast<int32_t>(JitObjectLayout::kDenseVerifiedBit | JitObjectLayout::kExtrasBit));
+            a_.cmp32_imm(RAX, static_cast<int32_t>(JitObjectLayout::kDenseVerifiedBit | JitObjectLayout::kExtrasBit));
+            a_.jcc(CC_NE, slow);
+            a_.cmp32_load(R11, mem(RDX, -static_cast<int32_t>(JitObjectLayout::kExtrasBack) + static_cast<int32_t>(JitObjectLayout::kElementsLengthOff)));
+            a_.jcc(CC_AE, slow);
+            a_.neg64(R11);
+            a_.mov_load(RAX, mem_idx(RDX, R11, 8, -static_cast<int32_t>(JitObjectLayout::kElementBase * sizeof(Value))));
+            a_.jmp(*fast_done);
+            a_.bind(slow);
         }
         // typeof, from the tag: one of the thread's eight answers (Value::typeof_names), with nothing saved; a proxy (typeof asks whether its target was
         // callable) goes on below.
