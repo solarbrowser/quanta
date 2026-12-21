@@ -134,6 +134,8 @@ struct JitRt {
     uint32_t last_origin = 0;          // 1 + the index in the unit's guard_origins of the instruction the failed guard checks for (0: not known)
     uint32_t bail_exit = 0;            // set by an exit into a block the unit left out (T::Bail), read and cleared by opt_unit_exit
     uint64_t cmp_scratch = 0;          // optimizing tier: one word of a string compared inline (Emitter::str_bytes_eq), held while the other is read
+    uint64_t cmp_cell_a = 0;           // ... and the two strings' cells
+    uint64_t cmp_cell_b = 0;
 };
 static_assert(sizeof(JitIC) == 64, "generated code scales an IC index by 64");
 
