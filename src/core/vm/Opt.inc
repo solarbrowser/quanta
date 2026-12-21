@@ -530,6 +530,7 @@ struct Config {
     bool bool_phis = true;             // QUANTA_OPT_BOOLPHIS=0: a phi of booleans stays tagged (boxed on the way in, tested generically after)
     bool poly_fallback = false;       // QUANTA_OPT_POLY_FALLBACK=1: a polymorphic call is built with the call through the runtime from the start
     bool inline_typeof = true;        // QUANTA_OPT_INLINE_TYPEOF=0: typeof in the unit always calls helper_rt_typeof
+    bool rt_key_early = true;         // QUANTA_OPT_RT_KEY_EARLY=0: a generic keyed read's machine-code cache is read only after the registers are saved
     bool rt_const_key = true;         // QUANTA_OPT_RT_CONST_KEY=0: a generic keyed read of a known short key takes the general road
     bool rt_dense_index = true;       // QUANTA_OPT_RT_DENSE_INDEX=0: a generic keyed read always calls its helper
     bool root_brands = true;          // QUANTA_OPT_ROOT_BRANDS=0: once any class has private names, no root closure is made from an image
@@ -778,6 +779,7 @@ inline void config_init() {
         if (const char* e = std::getenv("QUANTA_OPT_ROOT_BRANDS")) c.root_brands = e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_RT_DENSE_INDEX")) c.rt_dense_index = e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_RT_CONST_KEY")) c.rt_const_key = e[0] != '0';
+        if (const char* e = std::getenv("QUANTA_OPT_RT_KEY_EARLY")) c.rt_key_early = e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_INLINE_TYPEOF")) c.inline_typeof = e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_FRESH_ENV_EXT")) c.fresh_env_ext = e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_FN_ENV_NODES")) c.fn_env_nodes = e[0] != '0';
@@ -11853,6 +11855,131 @@ inline void Emitter::emit_node(int32_t id) {
             a_.neg64(R11);
             a_.mov_load(RAX, mem_idx(RDX, R11, 8, -static_cast<int32_t>(JitObjectLayout::kElementBase * sizeof(Value))));
             a_.jmp(*fast_done);
+            a_.bind(slow);
+        }
+        // `obj[key]` of an ordinary object without descriptors and a short flat string key, a pair the site's machine-code cache holds: the slot, read with
+        // two registers borrowed on the stack and nothing else saved (the cache as the general road below reads it, after saving everything).
+        if (n.aux == kRtGetKeyed && n.a >= 0 && n.b >= 0 && !const_key && config().rt_key_early && keyic_layout().on) {
+            using JD = JitCode::OptUnit::RtDesc;
+            const KeyIcLayout& kl = keyic_layout();
+            Label& slow = new_label();
+            Label& out = new_label();
+            Label& found = new_label();
+            Label& four = new_label();
+            Label& one = new_label();
+            Label& words = new_label();
+            if (!fast_done) fast_done = &new_label();
+            const Reg o = use_g(n.a, RAX);
+            const Reg k = use_g(n.b, RCX);
+            a_.mov(R11, k);
+            a_.mov(RDX, o);
+            a_.mov(RAX, R11);
+            a_.shr_imm(RAX, 48);
+            a_.cmp32_imm(RAX, kTopString);
+            a_.jcc(CC_NE, slow);
+            a_.mov(RAX, RDX);
+            a_.shr_imm(RAX, 48);
+            a_.cmp32_imm(RAX, kTopObject);
+            a_.jcc(CC_NE, slow);
+            a_.mov_imm64(RAX, 0x0000FFFFFFFFFFFFull);
+            a_.mov(RCX, RDX);
+            a_.and_(RCX, RAX);                                                        // the object
+            a_.and_(R11, RAX);                                                        // the key's cell
+            a_.test8_mem_imm(mem(RCX, static_cast<int32_t>(JitObjectLayout::proto())), static_cast<uint8_t>(JitObjectLayout::kHasDescriptors));
+            a_.jcc(CC_NE, slow);
+            a_.test8_mem_imm(mem(R11, static_cast<int32_t>(kl.flags_offset)), kl.cons_bit);
+            a_.jcc(CC_NE, slow);
+            a_.mov_imm64(RAX, n.imm);
+            a_.cmp_mem_imm(mem(RAX, static_cast<int32_t>(offsetof(JD, kh))), 0);
+            a_.jcc(CC_E, slow);
+            a_.mov_load(RDX, mem(R11, 8));                                            // the byte count
+            a_.test(RDX, RDX);
+            a_.jcc(CC_E, slow);
+            a_.cmp_imm(RDX, 16);
+            a_.jcc(CC_A, slow);
+            a_.push(RSI);
+            a_.push(RDI);
+            a_.mov_load(RSI, mem(R11, 0));                                            // the bytes
+            a_.mov(R11, RDX);                                                         // R11: the count; RAX, RDX: the key's two words
+            a_.cmp_imm(R11, 8);
+            a_.jcc(CC_B, four);
+            a_.mov_load(RAX, mem(RSI, 0));
+            a_.mov_load(RDX, mem_idx(RSI, R11, 1, -8));
+            a_.jmp(words);
+            a_.bind(four);
+            a_.cmp_imm(R11, 4);
+            a_.jcc(CC_B, one);
+            a_.mov_load32(RAX, mem(RSI, 0));
+            a_.mov_load32(RDX, mem_idx(RSI, R11, 1, -4));
+            a_.jmp(words);
+            a_.bind(one);
+            a_.movzx8_load(RAX, mem(RSI, 0));
+            a_.mov(RDI, R11);
+            a_.shr_imm(RDI, 1);
+            a_.movzx8_load(RDI, mem_idx(RSI, RDI, 1, 0));
+            a_.shl_imm(RDI, 8);
+            a_.movzx8_load(RDX, mem_idx(RSI, R11, 1, -1));
+            a_.or_(RDX, RDI);
+            a_.bind(words);
+            a_.mov_imm64(RDI, n.imm);
+            a_.mov_load(RDI, mem(RDI, static_cast<int32_t>(offsetof(JD, kh))));         // the table
+            a_.mov_load(RSI, mem(RCX, static_cast<int32_t>(JitObjectLayout::shape())));   // the shape word
+            {
+                const int32_t m = static_cast<int32_t>(JD::kKeyWays * sizeof(JD::KeyWay));
+                Label& miss = new_label();
+                a_.cmp_load(RSI, mem(RDI, m + static_cast<int32_t>(offsetof(JD::KeyWay, shape))));
+                a_.jcc(CC_NE, miss);
+                a_.cmp32_load(R11, mem(RDI, m + static_cast<int32_t>(offsetof(JD::KeyWay, len))));
+                a_.jcc(CC_NE, miss);
+                a_.cmp_load(RAX, mem(RDI, m + static_cast<int32_t>(offsetof(JD::KeyWay, q1))));
+                a_.jcc(CC_NE, miss);
+                a_.cmp_load(RDX, mem(RDI, m + static_cast<int32_t>(offsetof(JD::KeyWay, q2))));
+                a_.jcc(CC_NE, miss);
+                a_.mov_load32(RAX, mem(RDI, m + static_cast<int32_t>(offsetof(JD::KeyWay, slot))));
+                a_.jmp(found);
+                a_.bind(miss);
+            }
+            // keyed_way_index, into RSI, with RDI for the folds (the table and the shape word are read again after it).
+            a_.mov(RSI, RDX);
+            a_.shr_imm(RSI, 3);
+            a_.xor_(RSI, RAX);
+            a_.add(RSI, R11);
+            for (uint8_t sh : {32, 16, 8}) {
+                a_.mov(RDI, RSI);
+                a_.shr_imm(RDI, sh);
+                a_.xor_(RSI, RDI);
+            }
+            a_.and32_imm(RSI, static_cast<int32_t>(JD::kKeyWays - 1));
+            static_assert(sizeof(JD::KeyWay) == 32);
+            a_.shl_imm(RSI, 5);
+            a_.mov_imm64(RDI, n.imm);
+            a_.mov_load(RDI, mem(RDI, static_cast<int32_t>(offsetof(JD, kh))));
+            a_.add(RDI, RSI);
+            a_.mov_load(RSI, mem(RCX, static_cast<int32_t>(JitObjectLayout::shape())));
+            a_.cmp_load(RSI, mem(RDI, static_cast<int32_t>(offsetof(JD::KeyWay, shape))));
+            a_.jcc(CC_NE, out);
+            a_.cmp32_load(R11, mem(RDI, static_cast<int32_t>(offsetof(JD::KeyWay, len))));
+            a_.jcc(CC_NE, out);
+            a_.cmp_load(RAX, mem(RDI, static_cast<int32_t>(offsetof(JD::KeyWay, q1))));
+            a_.jcc(CC_NE, out);
+            a_.cmp_load(RDX, mem(RDI, static_cast<int32_t>(offsetof(JD::KeyWay, q2))));
+            a_.jcc(CC_NE, out);
+            a_.mov_load32(RAX, mem(RDI, static_cast<int32_t>(offsetof(JD::KeyWay, slot))));
+            a_.bind(found);
+            a_.mov_load(RCX, mem(RCX, static_cast<int32_t>(JitObjectLayout::butterfly())));
+            a_.test(RCX, RCX);
+            a_.jcc(CC_E, out);
+            a_.mov_load32(RDX, mem(RCX, -static_cast<int32_t>(sizeof(Value))));      // the core's capacity word
+            a_.and32_imm(RDX, 0x1FFFFFFF);
+            a_.cmp(RDX, RAX);
+            a_.jcc(CC_BE, out);
+            a_.mov_load(RAX, mem_idx(RCX, RAX, 8, 0));
+            a_.pop(RDI);
+            a_.pop(RSI);
+            a_.jmp(*fast_done);
+            a_.bind(out);
+            a_.pop(RDI);
+            a_.pop(RSI);
             a_.bind(slow);
         }
         // typeof, from the tag: one of the thread's eight answers (Value::typeof_names), with nothing saved; a proxy (typeof asks whether its target was
