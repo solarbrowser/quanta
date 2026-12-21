@@ -520,6 +520,7 @@ struct Config {
     bool cold_live = true;             // QUANTA_OPT_COLD_LIVE=0: a slow path that calls C++ keeps every register the unit uses (as before), not only those live at its node
     bool native_specials = true;       // QUANTA_OPT_NATIVE_SPECIALS=0: fromCharCode, String indexOf and isNaN always call the native
     bool unwrap_bound_call = true;     // QUANTA_OPT_UNWRAP_BOUND_CALL=0: a bound Function.prototype.call is called as the native
+    bool bound_natives = true;         // QUANTA_OPT_BOUND_NATIVES=0: Function.prototype.call.bind(native)(t, ...) is not taken as t.native(...)
     bool keyed_more = true;            // QUANTA_OPT_KEYED_MORE=0: a keyed read of a string's length or method, a typed array's length or a function's own property is the slow path's
     bool inline_pushpop = true;        // QUANTA_OPT_PUSHPOP=0: a.push(x) and a.pop() always call the helper
     bool inline_array_const = true;    // QUANTA_OPT_ARRAY_CONST=0: an array literal of constants always calls helper_new_array_const
@@ -756,6 +757,7 @@ inline void config_init() {
         if (const char* e = std::getenv("QUANTA_OPT_STEP_CALL_INSNS")) c.step_call_insns = static_cast<uint32_t>(std::atoi(e));
         if (const char* e = std::getenv("QUANTA_OPT_NATIVE_SPECIALS")) c.native_specials = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_UNWRAP_BOUND_CALL")) c.unwrap_bound_call = std::atoi(e) != 0;
+        if (const char* e = std::getenv("QUANTA_OPT_BOUND_NATIVES")) c.bound_natives = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_KEYED_MORE")) c.keyed_more = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_PUSHPOP")) c.inline_pushpop = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_ARRAY_CONST")) c.inline_array_const = std::atoi(e) != 0;
@@ -3683,18 +3685,41 @@ inline bool Builder::native_call(const Insn& in) {
     if (!fbk) return false;
     Function* fn = nullptr;
     for (const auto& cs : fbk->call_sites) if (cs.pc == in.pc && !cs.mega && cs.n == 1) fn = cs.fns[0];
-    if (!fn || !fn->is_native()) return false;
+    if (!fn) return false;
+    // `Function.prototype.call.bind(native)` (an obfuscator's way to call a method): the bound function does nothing but call the native with its first
+    // argument as the receiver and the rest as the arguments, so the call is that native's, one place along. The identity check is on the bound function,
+    // whose target, receiver and arguments never change.
+    Function* const callee_fn = fn;
+    bool shifted = false;
+    if (const BoundInfo* b = fn->bound()) {
+        if (!config().bound_natives || !config().unwrap_bound_call || !b->args.empty() || !b->target || !b->this_value.is_function()) return false;
+        const Context* home = b->target->get_closure_context();
+        const Realm* realm = home ? home->realm() : nullptr;
+        if (!realm || realm->pristine_call != b->target) return false;
+        fn = b->this_value.as_function();
+        if (fn->bound()) return false;
+        shifted = true;
+    }
+    if (!fn->is_native()) return false;
     if (avoid_ && avoid_->fallback.count({F().chunk, in.pc})) return false;      // its identity check failed (the callee is not always that native): the call is made through the runtime
     const uint8_t* code = F().chunk->code.data();
     const bool resolved = static_cast<Op>(in.op) == Op::CallResolved;
     const uint32_t callee_r = F().var_base + code[in.pc + 1];
-    const uint32_t this_r = resolved ? F().var_base + code[in.pc + 2] : 0;
-    const uint32_t start = F().var_base + code[in.pc + (resolved ? 3 : 2)];
-    const uint32_t argc = code[in.pc + (resolved ? 4 : 3)];
+    uint32_t this_r = resolved ? F().var_base + code[in.pc + 2] : 0;
+    uint32_t start = F().var_base + code[in.pc + (resolved ? 3 : 2)];
+    uint32_t argc = code[in.pc + (resolved ? 4 : 3)];
     if (callee_r >= F().acc_var || (resolved && this_r >= F().acc_var) || start + argc > F().acc_var) return false;
+    bool this_from_arg = false;
+    if (shifted) {
+        if (argc == 0) return false;
+        this_r = start;
+        this_from_arg = true;
+        start++;
+        argc--;
+    }
     const std::string& name = fn->get_name();
     // Math functions are computed here, so the function must be the real one.
-    for (uint32_t k = 0; k < kMathCount; k++) {
+    for (uint32_t k = 0; k < kMathCount && !shifted; k++) {
         if (name != kMathNames[k].name || argc != kMathNames[k].arity) continue;
         Object* global = g_.frame->ctx->get_global_object();
         const Value m = global ? global->get_property("Math") : Value();
@@ -3757,8 +3782,8 @@ inline bool Builder::native_call(const Insn& in) {
         }
         JitCode::OptUnit::NativeDesc* dp = d.get();
         g_.natives.push_back(std::move(d));
-        guarded(K::CheckFn, Rep::None, tagged(value(callee_r)), -1, 1, reinterpret_cast<uint64_t>(fn));
-        const int32_t thisv = resolved ? tagged(value(this_r)) : const_of(Value());
+        guarded(K::CheckFn, Rep::None, tagged(value(callee_r)), -1, 1, reinterpret_cast<uint64_t>(callee_fn));
+        const int32_t thisv = (resolved || this_from_arg) ? tagged(value(this_r)) : const_of(Value());
         const int32_t a0 = argc >= 1 ? tagged(value(start)) : -1;
         const int32_t a1 = argc >= 2 ? tagged(value(start + 1)) : -1;
         set(acc(), guarded(K::CallNative, Rep::Tagged, thisv, a0, 0, reinterpret_cast<uint64_t>(dp), a1));
