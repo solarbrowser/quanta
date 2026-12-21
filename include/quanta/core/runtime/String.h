@@ -253,6 +253,9 @@ public:
     // handing one heap's cell to another. Traced as a root: nothing else
     // refers to an entry that is currently unused.
     static String* single_char(unsigned char c);
+    // The string of one UTF-16 code unit (String.fromCharCode(unit) for an integer unit below 0x10000), a cell shared the same way as single_char's: made
+    // the first time a unit is asked for. Null when there is no active heap.
+    static String* single_unit(uint32_t unit);
     static void gc_trace_roots(class Visitor& v);
     // What JS calls .length: UTF-16 code units, not bytes. Cached -- see
     // utf16_len_. Prefer this over the free utf16_length(std::string) below

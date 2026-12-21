@@ -504,6 +504,8 @@ struct Config {
     bool strict_any = true;            // QUANTA_OPT_STRICT_ANY=0: `===` assumes numbers unless one side is undefined, null or a boolean
     bool inline_charcode = true;       // QUANTA_OPT_CHARCODE=0: s.charCodeAt(i) always calls the helper
     bool inline_truthy_str = true;     // QUANTA_OPT_TRUTHY_STR=0: a string's truth is the helper's
+    bool callee_env_names = true;      // QUANTA_OPT_CALLEE_ENV_NAMES=0: an inlined callee's by-name read of its own scope asks the runtime each time (as before)
+    bool live_cache = true;            // QUANTA_OPT_LIVE_CACHE=0: each build works out the liveness of every chunk it reads again
     uint32_t made_offers = 512;        // QUANTA_OPT_MADE_OFFERS: offers of one chunk, past the code-made allowance, before it grows by a step for it (0: never)
     // QUANTA_OPT_OSR_REST: 0 a loop's unit is the loop alone, left at its exit (as before); 1 (the default) it takes in what the function does after the
     // loop once a unit of the chunk's loops has been left at an exit osr_rest_after times; 2 always.
@@ -718,6 +720,8 @@ inline void config_init() {
         if (const char* e = std::getenv("QUANTA_OPT_TRUTHY_STR")) c.inline_truthy_str = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_COLD_LIVE")) c.cold_live = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_CALL_SCAN")) c.shared_call_scan = std::atoi(e) != 0;
+        if (const char* e = std::getenv("QUANTA_OPT_CALLEE_ENV_NAMES")) c.callee_env_names = std::atoi(e) != 0;
+        if (const char* e = std::getenv("QUANTA_OPT_LIVE_CACHE")) c.live_cache = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_MADE_OFFERS")) c.made_offers = static_cast<uint32_t>(std::atoi(e));
         if (const char* e = std::getenv("QUANTA_OPT_OSR_REST")) c.osr_rest = static_cast<uint32_t>(std::atoi(e));
         if (const char* e = std::getenv("QUANTA_OPT_OSR_REST_AFTER")) c.osr_rest_after = static_cast<uint32_t>(std::atoi(e));
@@ -902,8 +906,18 @@ private:
     void state_vars(int32_t fi, uint32_t pc, std::vector<uint32_t>& out) const {
         for (;;) {
             const Func& fn = g_.funcs[fi];
-            for (uint32_t l = 0; l <= fn.nregs; l++)
-                if (live_at_f(fi, pc, fn.var_base + l)) out.push_back(fn.var_base + l);
+            // (The live set's bits, a word at a time: a large function has hundreds of registers and few of them live at a guard.)
+            const int32_t at = pc < fn.insn_at.size() ? fn.insn_at[pc] : -1;
+            if (at < 0) {
+                for (uint32_t l = 0; l <= fn.nregs; l++) out.push_back(fn.var_base + l);
+            } else {
+                const uint64_t* lw = &fn.live_before[static_cast<size_t>(at) * fn.live_words];
+                for (uint32_t w = 0; w < fn.live_words; w++)
+                    for (uint64_t bits = lw[w]; bits; bits &= bits - 1) {
+                        const uint32_t l = w * 64 + static_cast<uint32_t>(__builtin_ctzll(bits));
+                        if (l <= fn.nregs) out.push_back(fn.var_base + l);
+                    }
+            }
             if (fn.parent < 0) break;
             out.push_back(static_cast<uint32_t>(fn.this_var));
             out.push_back(static_cast<uint32_t>(fn.fn_var));
@@ -1238,6 +1252,7 @@ inline Effects op_effects(Op op, const uint8_t* code, uint32_t pc, uint32_t acc,
     return e;
 }
 
+inline std::mutex& live_cache_mutex() { static std::mutex m; return m; }
 inline void Builder::compute_liveness() {
     const BytecodeChunk& c = *F().chunk;
     const uint8_t* code = c.code.data();
@@ -1245,6 +1260,16 @@ inline void Builder::compute_liveness() {
     const uint32_t fvars = F().nregs + 1;
     const uint32_t words = (fvars + 63) / 64;
     F().live_words = words;
+    // What an earlier build of a unit that reads this chunk found (it depends on the bytecode alone): a chunk is built into many units (as a root, a loop's,
+    // an inlined callee of others) and a large one's fixed point is most of what reading it costs.
+    if (config().live_cache && c.ic_feedback) {
+        std::shared_ptr<const std::vector<uint64_t>> have;
+        {
+            std::lock_guard<std::mutex> lock(live_cache_mutex());
+            if (c.ic_feedback->live_cache_regs == F().nregs) have = c.ic_feedback->live_cache;
+        }
+        if (have && have->size() == n * words) { F().live_before = *have; return; }
+    }
     F().live_before.assign(n * words, 0);
     std::vector<Effects> eff(n);
     for (size_t i = 0; i < n; i++) eff[i] = op_effects(static_cast<Op>(F().insns[i].op), code, F().insns[i].pc, F().nregs, F().nregs);
@@ -1293,6 +1318,12 @@ inline void Builder::compute_liveness() {
             for (uint32_t w = 0; w < words; w++)
                 if (dst[w] != tmp[w]) { dst[w] = tmp[w]; changed = true; }
         }
+    }
+    if (config().live_cache && c.ic_feedback) {
+        auto made = std::make_shared<const std::vector<uint64_t>>(F().live_before);
+        std::lock_guard<std::mutex> lock(live_cache_mutex());
+        c.ic_feedback->live_cache = std::move(made);
+        c.ic_feedback->live_cache_regs = F().nregs;
     }
 }
 
@@ -2104,8 +2135,11 @@ inline bool Builder::translate_fast(const Insn& in, bool& ended) {
         if ((fused && !ok_reg(dst)) || nidx >= F().chunk->names.size()) return false;
         // The name's place in the innermost scope is where the compiler laid that scope's names out, whether or not it predicted a slot for the name (one bound
         // in several blocks gets none). The entry's key is compared, so a wrong place costs a lookup by name and nothing else; an outer scope is not guessed at.
-        const int slot = cf_ == 0 ? scope_slot(F(), pc, F().chunk->names[nidx]) : -1;
-        const int32_t v = guarded(slot >= 0 ? K::LoadEnv : K::LoadEnvName, Rep::Tagged, eo ? tagged(value(static_cast<uint32_t>(F().cur_env_var))) : -1, -1, slot >= 0 ? static_cast<uint32_t>(slot) : 0, reinterpret_cast<uint64_t>(F().chunk->names[nidx]));
+        // An inlined callee's scope is the one the unit holds (its own, or a block's it made): the same place, read from that scope, which the entry's key is
+        // tested in (a scope laid out another way leaves the unit, as a slot read of an inlined callee does).
+        const int slot = (cf_ == 0 || (eo && config().callee_env_names)) ? scope_slot(F(), pc, F().chunk->names[nidx]) : -1;
+        const int32_t v = guarded(slot >= 0 ? K::LoadEnv : K::LoadEnvName, Rep::Tagged, eo ? tagged(value(static_cast<uint32_t>(F().cur_env_var))) : -1, -1,
+                                  slot >= 0 ? static_cast<uint32_t>(slot) | (eo ? 0x10000u : 0u) : 0, reinterpret_cast<uint64_t>(F().chunk->names[nidx]));
         set(acc(), v);
         if (fused) set(dst, v);
         return true;
@@ -6892,8 +6926,8 @@ inline QUANTA_JIT_ABI uint64_t helper_call_native(VM::Frame* f, const JitCode::O
     }
     if (d->special == 7 && args[0].is_number() && config().native_specials) {
         const double c = args[0].as_number();
-        if (c >= 0 && c < 128 && c == static_cast<double>(static_cast<int>(c)))
-            if (String* one = String::single_char(static_cast<unsigned char>(static_cast<int>(c)))) return std::bit_cast<uint64_t>(Value(one));
+        if (c >= 0 && c < 65536.0 && c == static_cast<double>(static_cast<int>(c)))
+            if (String* one = String::single_unit(static_cast<uint32_t>(c))) return std::bit_cast<uint64_t>(Value(one));
     }
     if (d->special == 8 && th.is_string() && args[0].is_string() && (d->argc == 1 || args[1].is_number() || args[1].is_undefined()) &&
         config().native_specials) {
@@ -14027,7 +14061,15 @@ inline bool Emitter::emit(std::vector<uint8_t>& out, std::vector<std::pair<uint3
                 cur_ls_ = LiveSet();
                 break;
             }
-            mark(kname(g_.n[id].op));
+            if (code_map_on_ && g_.n[id].op == K::Rt) {
+                // (The generic operation's kind and operator in the map: QUANTA_OPT_BIN, QUANTA_OPT_LOG.)
+                static std::set<std::string> rt_names;
+                char nm[48];
+                std::snprintf(nm, sizeof nm, "Rt:%u:%u", static_cast<unsigned>(g_.n[id].aux), static_cast<unsigned>(g_.n[id].imm & 0xFF));
+                static std::mutex rt_names_mu;
+                std::lock_guard<std::mutex> lock(rt_names_mu);
+                mark(rt_names.insert(nm).first->c_str());
+            } else mark(kname(g_.n[id].op));
             cur_pos_ = pos_[id];
             cold_mask_ = config().cold_live ? node_cold_mask(id) : 0;
             emit_node(id);

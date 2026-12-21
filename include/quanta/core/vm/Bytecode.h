@@ -1087,6 +1087,10 @@ struct BytecodeChunk {
         std::unique_ptr<uint8_t[]> odd_operands;
         // What the optimizing tier's units of this chunk assumed and found not to hold (opt::Avoid); the next build reads it. Dies with the chunk.
         std::shared_ptr<void> deopt;
+        // The optimizing tier's liveness of the chunk's registers before each instruction (opt::Builder::compute_liveness), kept for the next build of a unit
+        // that reads the chunk: it depends on the bytecode alone. Read and written under opt's own lock (a build can run on the compile thread).
+        std::shared_ptr<const std::vector<uint64_t>> live_cache;
+        uint32_t live_cache_regs = 0;
         // The optimizing tier's function-entry hook: the chunk's bytes with the entry stop at the front, for the
         // frames that start through it.
         std::unique_ptr<uint8_t[]> entry_code;
