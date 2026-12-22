@@ -2222,6 +2222,13 @@ void Collector::write_barrier_value(const void* cell, const Value& value) {
     // young cell from the roots.
     Heap::ProbeResult p = Heap::exact_cell_base(cell);
     if (!p.cell || !Heap::test_mark(p)) return;
+    // A small old container is remembered at its first store of a cell, an old object's included: the next minor traces its few slots, and every store into
+    // it until then (the barrier's filter finds it remembered) asks nothing. Left unremembered for an old value, it was asked again at every such store.
+    static const bool few_first = [] { const char* e = std::getenv("QUANTA_GC_FEW_FIRST"); return !(e && e[0] == '0'); }();
+    if (few_first && p.kind == CellKind::Object && static_cast<const Object*>(p.cell)->holds_few()) {
+        write_barrier(p.cell);
+        return;
+    }
     // An old object stored into an old container (the nodes of a tree that is rearranged): a minor never traces a marked cell, so the edge is nothing it needs, and
     // recording it only grows the list the next minor walks. Not while a major is open: its marks are still being set.
     if (!Collector::major_in_progress_ && !Heap::any_large_cell().load(std::memory_order_relaxed)) {
