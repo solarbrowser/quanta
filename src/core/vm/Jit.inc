@@ -3849,8 +3849,25 @@ int opt_unit_exit(Frame& f, const BytecodeChunk& chunk, JitCode* jc, long ui, ui
         else if (inlined && trap && opt::config().warm_inlined && av.warm_in.insert({sc, site_in_sc}).second) learned = true;
         else if (inlined) learned = av.no_inline.insert({&chunk, site_pc}).second;
         else if (int_guard) learned = av.nonarrow.insert(gpc).second;
-        else if (evar >= 0) learned = av.phis.insert({gpc, static_cast<uint32_t>(evar)}).second;
-        else learned = av.pcs.insert(gpc).second;
+        else if (evar >= 0) {
+            learned = av.phis.insert({gpc, static_cast<uint32_t>(evar)}).second;
+            // A second variable of the same loop that was not a number (a dispatch loop whose registers hold anything): the next build takes none of that
+            // loop's variables for numbers, instead of a rebuild of the whole unit for each.
+            if (learned && opt::config().wide_phis) {
+                const auto first = av.phis.lower_bound({gpc, 0u});
+                if (first != av.phis.end() && first->first == gpc && std::next(first) != av.phis.end() && std::next(first)->first == gpc) av.phis_all.insert(gpc);
+            }
+        } else learned = av.pcs.insert(gpc).second;
+        // A product that left the int32 range is a function's hashing or mixing, and its other products are too: all of that function's multiplications
+        // are made doubles at once, instead of one rebuild of the whole unit for each of them.
+        if (learned && !std::strcmp(kind, "MulI") && opt::config().wide_mul) {
+            const BytecodeChunk* mc = inlined ? sc : &chunk;
+            for (uint32_t at = 0; at < mc->code.size(); at += 1 + static_cast<uint32_t>(op_operand_bytes(static_cast<Op>(mc->code[at])))) {
+                if (static_cast<Op>(mc->code[at]) != Op::Mul) continue;
+                if (inlined) av.nonarrow_in.insert({mc, at});
+                else av.nonarrow.insert(at);
+            }
+        }
         // A chunk that keeps being wrong about numbers is made cautious. (Only failures a cautious unit would not have had count: a shape or a callee that changed says nothing of numbers.)
         if (learned && (int_guard || !std::strcmp(kind, "CheckNum") || !std::strcmp(kind, "LoadLookup") || !std::strcmp(kind, "CheckDense")) &&
             ++av.soft_fails >= opt::config().soft_after && chunk.code.size() >= opt::config().soft_bytes) av.soft = true;

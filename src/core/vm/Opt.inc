@@ -398,6 +398,7 @@ struct Avoid {
     uint32_t soft_fails = 0;
     std::set<uint32_t> nonarrow;                      // pcs of arithmetic (and loop headers) whose int32 speculation failed: kept as doubles
     std::set<std::pair<uint32_t, uint32_t>> phis;     // (loop header pc, variable)
+    std::set<uint32_t> phis_all;                      // loop headers where a second variable was not the number it was taken for: none of their phis is one
     std::set<std::pair<const BytecodeChunk*, uint32_t>> phis_in;     // (inlined callee, loop header pc): a loop of a callee whose number phi failed its edge check keeps its phis tagged
     std::set<std::pair<const BytecodeChunk*, uint32_t>> no_inline;   // call sites (chunk, pc) that are not worth inlining
     std::set<std::pair<const BytecodeChunk*, uint32_t>> fallback;    // inlined call sites whose callee check failed: what matches none of the callees is called through the runtime
@@ -539,6 +540,9 @@ struct Config {
     bool str_eq4 = true;              // QUANTA_OPT_STR_EQ4=0: two short strings' bytes are compared with two registers and memory
     bool rt_key_early = true;         // QUANTA_OPT_RT_KEY_EARLY=0: a generic keyed read's machine-code cache is read only after the registers are saved
     bool rt_const_key = true;         // QUANTA_OPT_RT_CONST_KEY=0: a generic keyed read of a known short key takes the general road
+    bool eq_boxed = true;             // QUANTA_OPT_EQ_BOXED=0: a strict comparison of two boxed doubles stays the tagged comparison
+    bool wide_phis = true;            // QUANTA_OPT_WIDE_PHIS=0: a loop whose number variables were wrong twice still learns them one at a time
+    bool wide_mul = true;             // QUANTA_OPT_WIDE_MUL=0: a multiplication that left the int32 range makes only itself a double, not every one of its function
     bool const_key_shape = true;      // QUANTA_OPT_CONST_KEY_SHAPE=0: a keyed read of a known key stays the site's generic read, not GetNamed's shape check and slot load
     bool soft_stores = false;         // QUANTA_OPT_SOFT_STORES=1: a cautious unit's element stores take the generic keyed store too
     bool rt_keyic_once = true;        // QUANTA_OPT_RT_KEYIC_ONCE=0: a generic keyed read whose cache was read before saving reads it again after
@@ -813,6 +817,9 @@ inline void config_init() {
         if (const char* e = std::getenv("QUANTA_OPT_SOFT_STORES")) c.soft_stores = e[0] == '1';
         if (const char* e = std::getenv("QUANTA_OPT_RT_CONST_KEY")) c.rt_const_key = e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_CONST_KEY_SHAPE")) c.const_key_shape = e[0] != '0';
+        if (const char* e = std::getenv("QUANTA_OPT_WIDE_MUL")) c.wide_mul = e[0] != '0';
+        if (const char* e = std::getenv("QUANTA_OPT_WIDE_PHIS")) c.wide_phis = e[0] != '0';
+        if (const char* e = std::getenv("QUANTA_OPT_EQ_BOXED")) c.eq_boxed = e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_RT_KEY_EARLY")) c.rt_key_early = e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_STR_EQ4")) c.str_eq4 = e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_TRUTHY_BITS")) c.truthy_bits = e[0] != '0';
@@ -5379,7 +5386,7 @@ inline void Builder::select_representations() {
     };
     for (int32_t p : phis) {
         const Block& PB = g_.b[g_.n[p].blk];
-        if (PB.func == 0 ? (avoid_ && avoid_->phis.count({PB.start_pc, g_.n[p].aux})) : (avoid_ && avoid_->phis_in.count({g_.funcs[PB.func].chunk, PB.start_pc}))) { disq[p] = 1; continue; }
+        if (PB.func == 0 ? (avoid_ && (avoid_->phis.count({PB.start_pc, g_.n[p].aux}) || avoid_->phis_all.count(PB.start_pc))) : (avoid_ && avoid_->phis_in.count({g_.funcs[PB.func].chunk, PB.start_pc}))) { disq[p] = 1; continue; }
         for (size_t ii = 0; ii < g_.n[p].ins.size(); ii++) {
             const int32_t o = resolve(g_.n[p].ins[ii]);
             const Node& on = g_.n[o];
@@ -6722,6 +6729,18 @@ inline void Builder::fold() {
                 break;
             case K::BoxF64:
                 if (cf(nd.a, x)) { nd.op = K::ConstTagged; nd.rep = Rep::Tagged; nd.imm = boxed_bits(x); nd.a = -1; }
+                break;
+            case K::EqTag: case K::NeTag:
+                // Two values that turned out to be doubles (loop variables the translation met as tagged, made numbers later): `===` (and `==`) of two
+                // numbers is the double comparison, which needs neither the boxes nor the tagged comparison's checks.
+                if (config().eq_boxed && nd.a >= 0 && nd.b >= 0 && g_.n[nd.a].op == K::BoxF64 && g_.n[nd.b].op == K::BoxF64 && g_.n[nd.a].a >= 0 && g_.n[nd.b].a >= 0 &&
+                    (nd.aux == 0 || nd.aux == 1 || nd.aux == 2)) {
+                    nd.op = nd.op == K::EqTag ? K::EqF : K::NeF;
+                    nd.a = resolve(g_.n[nd.a].a);
+                    nd.b = resolve(g_.n[nd.b].a);
+                    nd.aux = 0;
+                    nd.state = -1;
+                }
                 break;
             case K::BoxBool:
                 if (g_.n[nd.a].op == K::ConstBool) {
