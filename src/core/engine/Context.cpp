@@ -475,7 +475,12 @@ void Context::create_binding_force(const std::string& name, const Value& value) 
 uint32_t Environment::s_binding_shadow_epoch = 1;
 
 void Context::create_lexical_binding_force(const std::string& name, const Value& value) {
-    Environment::bump_binding_shadow_epoch();
+    // A binding the scope already has in a slot of its own (a block's function declaration made again each time the block is entered) is
+    // written where it is: nothing is shadowed, so the name lookups cached across scopes (the shadow epoch's) still hold. A new binding, or
+    // one of an object environment, may hide an outer one.
+    const bool in_place = lexical_environment_ && lexical_environment_->get_type() != Environment::Type::Object &&
+                          lexical_environment_->has_own_binding(name);
+    if (!in_place) Environment::bump_binding_shadow_epoch();
     if (lexical_environment_) {
         lexical_environment_->force_set_binding(name, value);
     }
