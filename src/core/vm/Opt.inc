@@ -540,6 +540,7 @@ struct Config {
     bool str_eq4 = true;              // QUANTA_OPT_STR_EQ4=0: two short strings' bytes are compared with two registers and memory
     bool rt_key_early = true;         // QUANTA_OPT_RT_KEY_EARLY=0: a generic keyed read's machine-code cache is read only after the registers are saved
     bool rt_const_key = true;         // QUANTA_OPT_RT_CONST_KEY=0: a generic keyed read of a known short key takes the general road
+    bool str_prepare = true;          // QUANTA_OPT_STR_PREPARE=0: a unit walking a string made of pieces leaves instead of flattening it
     bool eq_boxed = true;             // QUANTA_OPT_EQ_BOXED=0: a strict comparison of two boxed doubles stays the tagged comparison
     bool wide_phis = true;            // QUANTA_OPT_WIDE_PHIS=0: a loop whose number variables were wrong twice still learns them one at a time
     bool wide_mul = true;             // QUANTA_OPT_WIDE_MUL=0: a multiplication that left the int32 range makes only itself a double, not every one of its function
@@ -820,6 +821,7 @@ inline void config_init() {
         if (const char* e = std::getenv("QUANTA_OPT_WIDE_MUL")) c.wide_mul = e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_WIDE_PHIS")) c.wide_phis = e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_EQ_BOXED")) c.eq_boxed = e[0] != '0';
+        if (const char* e = std::getenv("QUANTA_OPT_STR_PREPARE")) c.str_prepare = e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_RT_KEY_EARLY")) c.rt_key_early = e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_STR_EQ4")) c.str_eq4 = e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_TRUTHY_BITS")) c.truthy_bits = e[0] != '0';
@@ -7942,6 +7944,17 @@ inline QUANTA_JIT_ABI uint64_t helper_rt_defineown(VM::Frame* f, uint64_t obj_bi
         return Value();
     });
 }
+// A string a unit walks by byte (K::StrLen, K::StrElem) that is made of pieces, or whose bytes have not been looked at: flattened and looked at. 1 when
+// it is now flat and all single bytes. (Flattening writes the string's own buffer: nothing on the heap moves or is collected.)
+// The tagged one-character string of byte `c` (below 128), made if it has not been: 0 when it cannot be had.
+inline QUANTA_JIT_ABI uint64_t helper_single_char(uint64_t c) noexcept {
+    const String* s = String::single_char(static_cast<unsigned char>(c));
+    return s ? std::bit_cast<uint64_t>(Value(const_cast<String*>(s))) : 0;
+}
+inline QUANTA_JIT_ABI uint64_t helper_str_prepare(const String* s) noexcept {
+    (void)s->str();         // (flattens a string made of pieces, and only such a one)
+    return s->is_ascii() ? 1 : 0;
+}
 inline QUANTA_JIT_ABI uint64_t helper_rt_typeof(VM::Frame* f, uint64_t v, uint64_t, uint64_t) noexcept {
     (void)f;   // typeof cannot throw or run script
     return std::bit_cast<uint64_t>(std::bit_cast<Value>(v).typeof_op());
@@ -14968,13 +14981,31 @@ inline void Emitter::emit_node(int32_t id) {
         if (!slay) { why_ = "no string layout"; return; }
         Label& dl = deopt_label(n.state);
         const Reg o = use_g(n.a, RAX);
+        // A string made of pieces (`s.replace(...)`'s answer), or one whose bytes have not been asked about yet: made flat and asked, on the cold
+        // side, and checked again; one that is not all single bytes leaves.
+        Label& check = new_label();
+        Label& prep = new_label();
+        a_.bind(check);
         a_.movzx8_load(RCX, mem(o, static_cast<int32_t>(slay->cons_off)));
         a_.and32_imm(RCX, slay->cons_mask);
-        a_.jcc(CC_NE, dl);
+        a_.jcc(CC_NE, config().str_prepare ? prep : dl);
         a_.movzx8_load(RCX, mem(o, static_cast<int32_t>(slay->ascii_off)));
         a_.and32_imm(RCX, slay->ascii_mask);
         a_.cmp32_imm(RCX, slay->ascii_one);
-        a_.jcc(CC_NE, dl);
+        a_.jcc(CC_NE, config().str_prepare ? prep : dl);
+        if (config().str_prepare) {
+            cold_.push_back([this, &prep, &check, dl = &dl, o]() {
+                a_.bind(prep);
+                int32_t bytes;
+                save_live(bytes);
+                a_.mov(abi::A0, o);
+                call_c(reinterpret_cast<const void*>(&helper_str_prepare));
+                restore_live(bytes);
+                a_.test(RAX, RAX);
+                a_.jcc(CC_E, *dl);
+                a_.jmp(check);
+            });
+        }
         if (n.op == K::StrLen) {
             const Xmm d = def_x(id, XMM0);
             a_.mov_load(RCX, mem(o, static_cast<int32_t>(slay->data_size_off)));
@@ -14990,18 +15021,38 @@ inline void Emitter::emit_node(int32_t id) {
         a_.movzx8_load(RCX, mem_idx(RDX, RCX, 1));
         a_.cmp32_imm(RCX, 128);
         a_.jcc(CC_AE, dl);
+        // The thread's one-character cell for the byte; one not made yet (or of another heap) is made by the helper on the cold side, instead of
+        // leaving: a unit that left here walked every string by stepping from then on.
+        Label& cell_slow = new_label();
+        Label& cell_done = new_label();
+        const bool cell_help = config().str_prepare;
         a_.mov_imm64(R11, reinterpret_cast<uint64_t>(g_.tv.heap_active));
         a_.mov_load(R11, mem(R11, 0));
         a_.mov_imm64(RDX, reinterpret_cast<uint64_t>(g_.tv.char_owner));
         a_.cmp_load(R11, mem(RDX, 0));
-        a_.jcc(CC_NE, dl);
+        a_.jcc(CC_NE, cell_help ? cell_slow : dl);
         a_.mov_imm64(RDX, reinterpret_cast<uint64_t>(g_.tv.char_cells));
         const Reg d = def_g(id, RAX);
         a_.mov_load(d, mem_idx(RDX, RCX, 8, 0));
         a_.test(d, d);
-        a_.jcc(CC_E, dl);
+        a_.jcc(CC_E, cell_help ? cell_slow : dl);
         a_.mov_imm64(R11, static_cast<uint64_t>(kTopString) << 48);
         a_.or_(d, R11);
+        a_.bind(cell_done);
+        if (cell_help) {
+            cold_.push_back([this, &cell_slow, &cell_done, dl = &dl, d]() {
+                a_.bind(cell_slow);
+                int32_t bytes;
+                save_live(bytes);
+                a_.mov32(abi::A0, RCX);
+                call_c(reinterpret_cast<const void*>(&helper_single_char));
+                restore_live(bytes);
+                a_.test(RAX, RAX);
+                a_.jcc(CC_E, *dl);
+                a_.mov(d, RAX);
+                a_.jmp(cell_done);
+            });
+        }
         commit_g(id, d);
         return;
     }
