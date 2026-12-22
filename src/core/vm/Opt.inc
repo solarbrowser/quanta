@@ -550,6 +550,7 @@ struct Config {
     bool num_stub = true;             // QUANTA_OPT_NUM_STUB=0: each CheckNum tells NaN and the infinities apart in a slow side of its own
     bool shared_exits = true;         // QUANTA_OPT_SHARED_EXITS=0: each call that can throw has exits of its own
     bool rt_key_int = true;           // QUANTA_OPT_RT_KEY_INT=0: a generic element read whose key was made from an int32 converts the boxed double back
+    bool root_env_layout = true;      // QUANTA_OPT_ROOT_ENV_LAYOUT=0: a root's read of its own scopes tests each entry's key, not the scope's layout
     bool rt_key_trim = true;          // QUANTA_OPT_RT_KEY_TRIM=0: a generic element read or store tests its key's exponent before converting it
     bool snap_reuse = true;           // QUANTA_OPT_SNAP_REUSE=0: every guard works out its state again, even with nothing written since the last
     bool soft_generic_set = true;     // QUANTA_OPT_SOFT_GENERIC_SET=0: a cautious unit steps an element store whose key is not known to be a number
@@ -813,6 +814,7 @@ inline void config_init() {
         if (const char* e = std::getenv("QUANTA_OPT_TRUTHY_STR_FIRST")) c.truthy_str_first = e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_SNAP_REUSE")) c.snap_reuse = e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_RT_KEY_TRIM")) c.rt_key_trim = e[0] != '0';
+        if (const char* e = std::getenv("QUANTA_OPT_ROOT_ENV_LAYOUT")) c.root_env_layout = e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_RT_KEY_INT")) c.rt_key_int = e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_SHARED_EXITS")) c.shared_exits = e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_NUM_STUB")) c.num_stub = e[0] != '0';
@@ -1111,6 +1113,13 @@ private:
         return env;
     }
     // The scope `hops` steps out from the one the sample function closed over (F().fnp), or null.
+    // The root's scope `hops` steps out from the one the activation the compile was asked from runs in (what K::RootEnv and its hops read), or null.
+    const Environment* root_sample(uint32_t hops) const {
+        if (!config().root_env_layout || !g_.frame || g_.frame->chunk != g_.chunk) return nullptr;
+        const Environment* e = frame_lexical_env(const_cast<Frame&>(*g_.frame));
+        for (; e && hops > 0; hops--) e = e->get_outer();
+        return e;
+    }
     const Environment* sample_scope(uint32_t hops) const {
         const Environment* e = F().fnp ? F().fnp->get_closure_environment() : nullptr;
         for (; e && hops > 0; hops--) e = e->get_outer();
@@ -2279,7 +2288,7 @@ inline bool Builder::translate_fast(const Insn& in, bool& ended) {
             as_env = true;
             env0 = layout_tested(env0, sample_scope(0), slot, F().chunk->names[nidx], laux);
         }
-        if (cf_ == 0) if (const int32_t re = root_env(0); re >= 0) { env0 = re; as_env = true; laux |= 0x200000u; }
+        if (cf_ == 0) if (const int32_t re = root_env(0); re >= 0) { env0 = layout_tested(re, root_sample(0), slot, F().chunk->names[nidx], laux); as_env = true; laux |= 0x200000u; }
         const int32_t v = guarded(K::LoadEnv, Rep::Tagged, env0, -1, slot | laux | (as_env ? 0x10000u : 0u), reinterpret_cast<uint64_t>(F().chunk->names[nidx]));
         set(acc(), v);
         if (fused) set(dst, v);
@@ -2305,7 +2314,7 @@ inline bool Builder::translate_fast(const Insn& in, bool& ended) {
             for (; hops > 0; hops--) env = guarded(K::EnvHop, Rep::Tagged, env, -1, 0, 0);
             env = layout_tested(env, sample, slot, F().chunk->names[nidx], laux);
         }
-        if (cf_ == 0) if (const int32_t re = root_env(hops); re >= 0) { env = re; as_env = true; hops = 0; laux |= 0x200000u; }
+        if (cf_ == 0) if (const int32_t re = root_env(hops); re >= 0) { env = layout_tested(re, root_sample(hops), slot, F().chunk->names[nidx], laux); as_env = true; hops = 0; laux |= 0x200000u; }
         set(acc(), guarded(K::LoadEnv, Rep::Tagged, env, -1, slot | laux | (hops << 8) | (as_env ? 0x10000u : 0u), reinterpret_cast<uint64_t>(F().chunk->names[nidx])));
         return true;
     }
