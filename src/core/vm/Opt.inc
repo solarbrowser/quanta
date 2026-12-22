@@ -539,6 +539,7 @@ struct Config {
     bool str_eq4 = true;              // QUANTA_OPT_STR_EQ4=0: two short strings' bytes are compared with two registers and memory
     bool rt_key_early = true;         // QUANTA_OPT_RT_KEY_EARLY=0: a generic keyed read's machine-code cache is read only after the registers are saved
     bool rt_const_key = true;         // QUANTA_OPT_RT_CONST_KEY=0: a generic keyed read of a known short key takes the general road
+    bool const_key_shape = true;      // QUANTA_OPT_CONST_KEY_SHAPE=0: a keyed read of a known key stays the site's generic read, not GetNamed's shape check and slot load
     bool soft_stores = false;         // QUANTA_OPT_SOFT_STORES=1: a cautious unit's element stores take the generic keyed store too
     bool rt_keyic_once = true;        // QUANTA_OPT_RT_KEYIC_ONCE=0: a generic keyed read whose cache was read before saving reads it again after
     bool num_stub = true;             // QUANTA_OPT_NUM_STUB=0: each CheckNum tells NaN and the infinities apart in a slow side of its own
@@ -811,6 +812,7 @@ inline void config_init() {
         if (const char* e = std::getenv("QUANTA_OPT_RT_KEYIC_ONCE")) c.rt_keyic_once = e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_SOFT_STORES")) c.soft_stores = e[0] == '1';
         if (const char* e = std::getenv("QUANTA_OPT_RT_CONST_KEY")) c.rt_const_key = e[0] != '0';
+        if (const char* e = std::getenv("QUANTA_OPT_CONST_KEY_SHAPE")) c.const_key_shape = e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_RT_KEY_EARLY")) c.rt_key_early = e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_STR_EQ4")) c.str_eq4 = e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_TRUTHY_BITS")) c.truthy_bits = e[0] != '0';
@@ -1783,6 +1785,44 @@ inline bool Builder::runtime_op(const Insn& in) {
             }
             set(F().acc_var, v);
             return true;
+        }
+    }
+    // `obj["name"]` with the name known here (a literal the compiler left keyed, a decoder's answer folded to a constant): the site's own-property entries
+    // for that name are what a GetNamed site of it would hold, so the read is GetNamed's: the shape checked against the one or few it has seen, and the slot
+    // loaded. (Not for a shape some object of which has had a descriptor map: that object's guard would fail every time.)
+    if (config().const_key_shape && !(cf_ == 0 ? avoided(pc) : (avoid_ && avoid_->generic_in.count({F().chunk, pc})))) {
+        const Node& kn = g_.n[resolve(value(F().acc_var))];
+        const KeyedFeedback* kf = ic.keyed(kfi);
+        uint32_t idx_unused;
+        if (kn.op == K::ConstTagged && kf && !kf->mega && kf->count > 0 && [&] { const Node& nd = g_.n[resolve(value(rcv))]; if (nd.rep != Rep::Tagged) return false; if (nd.op != K::ConstTagged) return true; const Value cv = std::bit_cast<Value>(nd.imm); return cv.is_object() || cv.is_function(); }()) {
+            const Value kv = std::bit_cast<Value>(kn.imm);
+            if (kv.is_string() && !kv.as_string()->is_link() && !array_index_key(kv, idx_unused)) {
+                const std::string& kstr = kv.as_string()->str();
+                Graph::Poly p;
+                bool ok = true;
+                for (uint8_t i = 0; i < kf->count && ok; i++) {
+                    const KeyedFeedback::Entry& e = kf->entries[i];
+                    if (e.key != kstr) continue;
+                    if (e.type != static_cast<uint8_t>(Object::ObjectType::Ordinary) || !e.shape || p.n == 4 || (e.shape->facts() & Shape::kFactDesc)) { ok = false; break; }
+                    p.word[p.n] = reinterpret_cast<uint64_t>(e.shape) | e.type;
+                    p.slot[p.n] = e.slot_index;
+                    p.n++;
+                }
+                if (ok && p.n >= 1) {
+                    const int32_t obj = guarded(K::CheckObj, Rep::Ptr, tagged(value(rcv)), -1, 0);
+                    int32_t v;
+                    if (p.n == 1) {
+                        guarded(K::CheckShape, Rep::None, obj, -1, 0, p.word[0]);
+                        v = emit(K::LoadSlot, Rep::Tagged, obj, -1, p.slot[0]);
+                    } else {
+                        if (config().shape_facts) for (uint8_t k = 0; k < p.n; k++) shape_facts_guard(p.word[k]);
+                        g_.polys.push_back(p);
+                        v = guarded(K::LoadPoly, Rep::Tagged, obj, -1, static_cast<uint32_t>(g_.polys.size() - 1));
+                    }
+                    set(F().acc_var, v);
+                    return true;
+                }
+            }
         }
     }
     auto d = std::make_unique<JitCode::OptUnit::RtDesc>();
@@ -2812,6 +2852,53 @@ inline bool Builder::translate_fast(const Insn& in, bool& ended) {
             }
             return false;
         };
+        // `obj["name"] = v` with the name known here: the site's own-slot entries and learned transitions for that name are what a SetNamed site of it would
+        // hold, so the store is SetNamed's of a few shapes (K::StorePoly), each by its shape word. Only ordinary objects, as there.
+        if (config().const_key_shape && !((cf_ == 0 && avoided(pc)) || generic_here) && F().chunk->ic_feedback && u16(pc + 3) < F().chunk->ic_feedback->keyed_feedback.size()) {
+            const Node& kn = g_.n[resolve(value(kreg))];
+            const KeyedFeedback* kf = F().chunk->ic_feedback->keyed(u16(pc + 3));
+            uint32_t idx_unused;
+            if (kn.op == K::ConstTagged && kf && !kf->mega && !kf->transition_mega && object_value(value(rcv))) {
+                const Value kv = std::bit_cast<Value>(kn.imm);
+                if (kv.is_string() && !kv.as_string()->is_link() && !array_index_key(kv, idx_unused)) {
+                    const std::string& kstr = kv.as_string()->str();
+                    Graph::StorePolyDesc sp;
+                    bool plain = true;
+                    const uint64_t ord = static_cast<uint64_t>(Object::ObjectType::Ordinary);
+                    for (uint8_t k = 0; k < kf->count && plain; k++) {
+                        const KeyedFeedback::Entry& e = kf->entries[k];
+                        if (e.key != kstr) continue;
+                        if (e.type != static_cast<uint8_t>(Object::ObjectType::Ordinary) || !e.shape || sp.n == 4) { plain = false; break; }
+                        sp.word[sp.n] = (reinterpret_cast<uint64_t>(e.shape) & ~JitObjectLayout::kShapeTypeMask) | ord;
+                        sp.kind[sp.n] = 0; sp.slot[sp.n] = e.slot_index; sp.n++;
+                    }
+                    uint64_t epoch = 0;
+                    bool any_trans = false;
+                    for (uint8_t k = 0; k < kf->transition_count && plain; k++) {
+                        const KeyedFeedback::TransitionEntry& te = kf->transitions[k];
+                        if (te.key != kstr) continue;
+                        const uint32_t nc = te.to_shape ? te.to_shape->slot_count() : 0;
+                        if (sp.n == 4 || !te.from_shape || !te.to_shape || !te.prototype || nc < 1 || nc > 64 || te.proto_epoch != Object::proto_epoch()) { plain = false; break; }
+                        epoch = te.proto_epoch;
+                        any_trans = true;
+                        sp.word[sp.n] = (reinterpret_cast<uint64_t>(te.from_shape) & ~JitObjectLayout::kShapeTypeMask) | ord;
+                        sp.kind[sp.n] = 1; sp.slot[sp.n] = nc;
+                        sp.proto[sp.n] = reinterpret_cast<uint64_t>(te.prototype);
+                        sp.to[sp.n] = reinterpret_cast<uint64_t>(te.to_shape) & ~JitObjectLayout::kShapeTypeMask;
+                        sp.n++;
+                    }
+                    if (plain && sp.n >= 1) {
+                        for (uint8_t k = 0; k < sp.n; k++)
+                            if (sp.kind[k] == 1) Object::note_shape_proto(reinterpret_cast<const Shape*>(sp.to[k]), reinterpret_cast<Object*>(sp.proto[k]));
+                        const int32_t obj = guarded(K::CheckObj, Rep::Ptr, tagged(value(rcv)));
+                        if (any_trans) epoch_guard(0, epoch);
+                        g_.store_polys.push_back(sp);
+                        guarded(K::StorePoly, Rep::None, obj, tagged(value(acc())), static_cast<uint32_t>(g_.store_polys.size() - 1));
+                        return true;
+                    }
+                }
+            }
+        }
         if (generic_keyed_set) return generic_set();
         if (const int kind = typed_kind(pc + 3); kind >= 0) {
             if (!object_value(value(rcv)) || !numeric_value(value(kreg)) || !numeric_value(value(acc()))) return false;

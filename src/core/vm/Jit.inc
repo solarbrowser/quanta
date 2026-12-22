@@ -3130,7 +3130,10 @@ bool opt_reclaim();
 struct EpochSiteReg { uint8_t* at; uint8_t* target; void* mem; uint8_t kind; uint64_t expect; };
 struct EpochSiteOut { uint32_t off; uint32_t target; uint8_t kind; uint64_t expect; };      // (a unit's, by offset: Emitter::epoch_sites)
 inline void epoch_sites_add(void* mem, uint8_t* start, const std::vector<EpochSiteOut>& sites);
-static thread_local std::vector<EpochSiteReg> g_epoch_sites;   // (static: an inline one left lld-link with ThinLTO on Windows an associative COMDAT whose symbol was gone)
+// One list per kind, so that a move of one epoch looks only at the sites on it; g_epoch_seen is each epoch's value at the last look, and a kind
+// whose epoch still has it is skipped (a site is registered only while it holds, Opt.inc's install patches any that does not).
+static thread_local std::vector<EpochSiteReg> g_epoch_sites[6];   // (static: an inline one left lld-link with ThinLTO on Windows an associative COMDAT whose symbol was gone)
+static thread_local uint64_t g_epoch_seen[5] = {~uint64_t(0), ~uint64_t(0), ~uint64_t(0), ~uint64_t(0), ~uint64_t(0)};
 // The jump written over the no-op at `at` (code at offset `off` of its unit) to the unit's offset `target`.
 inline void epoch_site_jump(uint8_t* at, uint32_t off, uint32_t target) {
     const int32_t rel = static_cast<int32_t>(static_cast<int64_t>(target) - static_cast<int64_t>(off + 5));
@@ -3148,7 +3151,8 @@ inline bool epoch_site_holds(uint8_t kind, uint64_t expect) {
 }
 inline void fault_sites_forget(void* mem);
 inline void epoch_sites_forget(void* mem) {
-    if (!g_epoch_sites.empty()) std::erase_if(g_epoch_sites, [mem](const EpochSiteReg& r) { return r.mem == mem; });
+    for (auto& v : g_epoch_sites)
+        if (!v.empty()) std::erase_if(v, [mem](const EpochSiteReg& r) { return r.mem == mem; });
     fault_sites_forget(mem);
 }
 // ---- type checks left to a memory access (Emitter::fault_sites) ----
@@ -3164,29 +3168,47 @@ inline void fault_sites_forget(void* mem) {
 #include "Opt.inc"
 #if defined(__linux__) && defined(__x86_64__)
 inline void epoch_sites_add(void* mem, uint8_t* start, const std::vector<EpochSiteOut>& sites) {
-    for (const auto& e : sites) g_epoch_sites.push_back({start + e.off, start + e.target, mem, e.kind, e.expect});
+    for (const auto& e : sites) g_epoch_sites[e.kind < 6 ? e.kind : 5].push_back({start + e.off, start + e.target, mem, e.kind, e.expect});
     if (!sites.empty()) Object::epoch_moved_hook_ = &epoch_moved;
 }
 void epoch_moved() noexcept {
+    bool look[6];
+    bool any = false;
+    for (uint8_t k = 0; k < 5; ++k) {
+        const uint64_t now = epoch_now(k);
+        look[k] = now != g_epoch_seen[k] && !g_epoch_sites[k].empty();
+        g_epoch_seen[k] = now;
+        any |= look[k];
+    }
+    look[5] = Object::shape_facts_moved_ && !g_epoch_sites[5].empty();
+    Object::shape_facts_moved_ = false;
+    any |= look[5];
+    if (!any) return;
     const size_t page = platform::page_size();
     std::vector<uintptr_t> pages;
-    for (const EpochSiteReg& r : g_epoch_sites) {
-        if (epoch_site_holds(r.kind, r.expect)) continue;
-        const uintptr_t p0 = reinterpret_cast<uintptr_t>(r.at) & ~(page - 1), p1 = (reinterpret_cast<uintptr_t>(r.at) + 4) & ~(page - 1);
-        pages.push_back(p0);
-        if (p1 != p0) pages.push_back(p1);
+    for (uint8_t k = 0; k < 6; ++k) {
+        if (!look[k]) continue;
+        for (const EpochSiteReg& r : g_epoch_sites[k]) {
+            if (epoch_site_holds(r.kind, r.expect)) continue;
+            const uintptr_t p0 = reinterpret_cast<uintptr_t>(r.at) & ~(page - 1), p1 = (reinterpret_cast<uintptr_t>(r.at) + 4) & ~(page - 1);
+            pages.push_back(p0);
+            if (p1 != p0) pages.push_back(p1);
+        }
     }
     if (pages.empty()) return;
     std::sort(pages.begin(), pages.end());
     pages.erase(std::unique(pages.begin(), pages.end()), pages.end());
     for (uintptr_t pg : pages) mprotect(reinterpret_cast<void*>(pg), page, PROT_READ | PROT_WRITE);
-    std::erase_if(g_epoch_sites, [&](const EpochSiteReg& r) {
-        if (epoch_site_holds(r.kind, r.expect)) return false;
-        const int32_t rel = static_cast<int32_t>(r.target - (r.at + 5));
-        r.at[0] = 0xE9;
-        std::memcpy(r.at + 1, &rel, 4);
-        return true;
-    });
+    for (uint8_t k = 0; k < 6; ++k) {
+        if (!look[k]) continue;
+        std::erase_if(g_epoch_sites[k], [&](const EpochSiteReg& r) {
+            if (epoch_site_holds(r.kind, r.expect)) return false;
+            const int32_t rel = static_cast<int32_t>(r.target - (r.at + 5));
+            r.at[0] = 0xE9;
+            std::memcpy(r.at + 1, &rel, 4);
+            return true;
+        });
+    }
     for (uintptr_t pg : pages) mprotect(reinterpret_cast<void*>(pg), page, PROT_READ | PROT_EXEC);
 }
 #else

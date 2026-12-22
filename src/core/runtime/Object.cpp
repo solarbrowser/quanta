@@ -57,6 +57,7 @@ constinit thread_local Context* Object::current_context_ = nullptr;
 constinit thread_local uint64_t Object::proto_epoch_ = 0;
 constinit thread_local uint64_t Object::descriptor_epoch_ = 0;
 constinit thread_local void (*Object::epoch_moved_hook_)() = nullptr;
+constinit thread_local bool Object::shape_facts_moved_ = false;
 constinit thread_local uint32_t Object::descriptor_epoch_holds_ = 0;
 constinit thread_local uint64_t Object::const_epoch_ = 0;
 constinit thread_local Object* Object::const_watch_ = nullptr;
@@ -325,7 +326,7 @@ void Object::note_shape_facts_slow() const {
     if (proto_.flag(kHasDescriptors) && !(f & Shape::kFactDesc)) { f |= Shape::kFactDesc; moved = true; }
     if (proto_.flag(kUsedAsPrototype) && !(f & Shape::kFactProto)) { f |= Shape::kFactProto; moved = true; }
     s->set_facts(f, hint);
-    if (moved && epoch_moved_hook_) epoch_moved_hook_();
+    if (moved && epoch_moved_hook_) { shape_facts_moved_ = true; epoch_moved_hook_(); }
 }
 
 void Object::note_shape_proto(const Shape* s, const Object* proto) {
@@ -335,7 +336,7 @@ void Object::note_shape_proto(const Shape* s, const Object* proto) {
     if (!(f & Shape::kFactHinted)) { s->set_facts(f | Shape::kFactHinted, proto); return; }
     if (s->proto_hint() == proto) return;
     s->set_facts(f | Shape::kFactMixed, s->proto_hint());
-    if (epoch_moved_hook_) epoch_moved_hook_();
+    if (epoch_moved_hook_) { shape_facts_moved_ = true; epoch_moved_hook_(); }
 }
 
 void Object::note_became_prototype() {

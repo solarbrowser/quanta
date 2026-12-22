@@ -122,6 +122,8 @@ private:
 public:
     // Called after either epoch moves, when generated code has checks of them that were compiled away (the optimizing tier's patched epoch sites).
     static constinit thread_local void (*epoch_moved_hook_)();
+    // Set before the hook runs when a shape's facts turned on (note_shape_facts_slow, note_shape_proto), so that it rechecks the sites on shape facts.
+    static constinit thread_local bool shape_facts_moved_;
     // The optimizing tier's constant globals: a read of a slot of the global object (const_watch_) that nothing has changed since the watch began
     // is compiled as the value the slot holds. The watched object carries kUsedAsPrototype, so that every store into one of its slots reaches
     // note_slot_store (the tiers' own stores test that flag); const_epoch_ moves when a slot such a read was compiled from gets another value.

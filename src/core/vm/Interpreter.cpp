@@ -2074,10 +2074,10 @@ KeyedFeedback::Entry* find_keyed_entry_hashed(KeyedFeedback* fb, Shape* shape, c
 // several different keys against the same shape (e.g. `obj[k]` in a loop
 // where k varies over a small bounded set) -- each (shape, key) pair is a
 // separate slot in the fixed budget.
-void learn_keyed(KeyedFeedback* fb, Shape* shape, const std::string& key, uint32_t slot_index) {
+void learn_keyed(KeyedFeedback* fb, Shape* shape, const std::string& key, uint32_t slot_index, uint8_t type = 0xFF) {
     if (find_keyed_entry(fb, shape, key)) return;
     if (KeyedFeedback::Entry* entry = fb->next_entry()) {
-        *entry = {shape, key, slot_index, std::hash<std::string>{}(key)};
+        *entry = {shape, key, slot_index, std::hash<std::string>{}(key), type};
         uint32_t s = KeyedFeedback::index_slot(entry->hash, shape);
         while (fb->index[s] != 0) s = (s + 1) & (KeyedFeedback::kIndexSlots - 1);   // (at most 32 entries in 64 slots: there is always room)
         fb->index[s] = fb->count;     // (the entry's number plus one: next_entry has counted it)
@@ -2237,7 +2237,7 @@ Value get_keyed(Context& ctx, const Value& receiver, const std::string& key, Key
         shape_fast_path_ok(obj->get_type()) && !obj->has_descriptor_override(key)) {
         Shape* s = obj->get_shape();
         int32_t idx = s ? s->find_slot(key) : -1;
-        if (idx >= 0) learn_keyed(fb, s, key, static_cast<uint32_t>(idx));
+        if (idx >= 0) learn_keyed(fb, s, key, static_cast<uint32_t>(idx), static_cast<uint8_t>(obj->get_type()));
     }
     return result;
 }
@@ -2299,7 +2299,7 @@ void set_keyed(Context& ctx, const Value& receiver, const std::string& key,
         shape_fast_path_ok(obj->get_type()) && !obj->has_descriptor_override(key)) {
         Shape* s = obj->get_shape();
         int32_t idx = s ? s->find_slot(key) : -1;
-        if (idx >= 0) learn_keyed(fb, s, key, static_cast<uint32_t>(idx));
+        if (idx >= 0) learn_keyed(fb, s, key, static_cast<uint32_t>(idx), static_cast<uint8_t>(obj->get_type()));
     }
     // Re-checked fresh, not the pre-call `was_new`'s own type/override
     // reads: set_named's slow path can migrate obj to dictionary mode,
