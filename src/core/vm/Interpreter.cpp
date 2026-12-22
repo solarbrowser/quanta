@@ -5521,6 +5521,26 @@ bool revalidate_global_entry(Frame& f, uint32_t idx) {
 // A frame's entry for a name of the global object, made again for a unit that found it empty or from before the last change of the bindings (every eval that
 // declares something retires them all). Only where nothing has to run to know the answer: no `with` on the way and no binding of the name closer than the global
 // object's. False leaves the lookup to the interpreter.
+// refill_global_entry's entry for the global object's environment `env`, once the walk has found nothing closer.
+static bool fill_global_entry(Frame& f, uint32_t idx, Environment* env) {
+    const BytecodeChunk& chunk = *f.chunk;
+    const std::string* key = chunk.names[idx];
+    uint32_t slot = 0;
+    bool writable = false;
+    BytecodeChunk::LookupCacheEntry made;
+    if (env->cacheable_object_binding(*key, slot, &writable)) {
+        made = BytecodeChunk::LookupCacheEntry::make_shape(env, env->get_binding_object()->get_shape(), Object::descriptor_epoch(), slot, writable, Environment::binding_shadow_epoch());
+    } else if (const PropertyDescriptor* dd = env->cacheable_object_dictionary_binding(*key, &writable)) {
+        made = BytecodeChunk::LookupCacheEntry::make_dict(env, dd, Object::descriptor_epoch(), writable, Environment::binding_shadow_epoch());
+    } else {
+        return false;
+    }
+    env->mark_referenced();
+    f.lookup_cache_data[idx] = made;
+    if (chunk.uses_lookup_cache) chunk.lookup_cache.data()[idx] = made;
+    return true;
+}
+
 bool refill_global_entry(Frame& f, uint32_t idx) {
     const BytecodeChunk& chunk = *f.chunk;
     if (idx >= chunk.names.size() || idx >= chunk.lookup_cache.size() || !f.lookup_cache_data) return false;
@@ -5533,39 +5553,82 @@ bool refill_global_entry(Frame& f, uint32_t idx) {
             continue;
         }
         if (env->get_outer()) return false;
-        uint32_t slot = 0;
-        bool writable = false;
-        BytecodeChunk::LookupCacheEntry made;
-        if (env->cacheable_object_binding(*key, slot, &writable)) {
-            made = BytecodeChunk::LookupCacheEntry::make_shape(env, env->get_binding_object()->get_shape(), Object::descriptor_epoch(), slot, writable, Environment::binding_shadow_epoch());
-        } else if (const PropertyDescriptor* dd = env->cacheable_object_dictionary_binding(*key, &writable)) {
-            made = BytecodeChunk::LookupCacheEntry::make_dict(env, dd, Object::descriptor_epoch(), writable, Environment::binding_shadow_epoch());
-        } else {
-            return false;
-        }
-        env->mark_referenced();
-        f.lookup_cache_data[idx] = made;
-        if (chunk.uses_lookup_cache) chunk.lookup_cache.data()[idx] = made;
-        return true;
+        return fill_global_entry(f, idx, env);
     }
     return false;
 }
 
 // The same for any name a unit reads: a captured binding of a scope that outlives the frame is kept by its slot's address, under the rule Op::LdaLookup keeps
 // (found at or beyond the frame's entry environment, not at it in a function, not in a scope built anew per call); anything else is the global object's.
+// QUANTA_LOOKUP_HINTS=0: a closure's empty name cache is filled by asking every scope out from the frame, as before.
+static bool config_lookup_hints() {
+    static const bool on = [] { const char* e = std::getenv("QUANTA_LOOKUP_HINTS"); return !(e && e[0] == '0'); }();
+    return on;
+}
 bool refill_binding_entry(Frame& f, uint32_t idx) {
     const BytecodeChunk& chunk = *f.chunk;
     if (idx >= chunk.names.size() || idx >= chunk.lookup_cache.size() || !f.lookup_cache_data) return false;
     const std::string* key = chunk.names[idx];
     bool beyond_frame = false;
-    for (Environment* env = frame_lexical_env(f); env; env = env->get_outer()) {
-        if (env == f.entry_env) beyond_frame = true;
+    // Where this name was found the last time, while no binding has been shadowed since: looked at there first. The scopes passed on the way are the
+    // ones the last walk passed (a closure's chain is laid out by its code), and their inline entries are asked all the same.
+    Environment* hinted = nullptr;
+    Value* hinted_slot = nullptr;
+    bool hinted_writable = false, hinted_beyond = false;
+    if (chunk.ic_feedback && idx < chunk.ic_feedback->lookup_hints.size() && config_lookup_hints()) {
+        const uint64_t h = chunk.ic_feedback->lookup_hints[idx];
+        if (h && static_cast<uint32_t>(h >> 32) == Environment::binding_shadow_epoch()) {
+            const uint32_t hops = static_cast<uint32_t>(h >> 16) & 0xFFFF, at = static_cast<uint32_t>(h & 0xFFFF) - 1;
+            const bool global = (h & 0xFFFF) == 0xFFFF;
+            Environment* env = frame_lexical_env(f);
+            bool beyond = false;
+            for (uint32_t k = 0; env; k++, env = env->get_outer()) {
+                if (env == f.entry_env) beyond = true;
+                if (env->is_with_environment()) { env = nullptr; break; }
+                if (k == hops) break;
+                if (env->get_type() == Environment::Type::Object || env->binds_inline(key)) { env = nullptr; break; }
+            }
+            // (Last time no scope on the way had the name, and it was the global object's.)
+            if (global) {
+                if (env && env->get_type() == Environment::Type::Object && !env->get_outer()) return fill_global_entry(f, idx, env);
+                env = nullptr;
+            }
+            if (env && env->get_type() == Environment::Type::Object) env = nullptr;
+            if (env) {
+                bool bound = false, writable = false;
+                Value* slot = env->stable_binding_slot_at(at, key, bound, writable);
+                if (slot) { hinted = env; hinted_slot = slot; hinted_writable = writable; hinted_beyond = beyond; }
+            }
+        }
+    }
+    uint32_t hops = 0;
+    for (Environment* env = hinted ? hinted : frame_lexical_env(f); env; env = env->get_outer(), hops++) {
+        if (hinted) beyond_frame = hinted_beyond;
+        else if (env == f.entry_env) beyond_frame = true;
         if (env->is_with_environment()) return false;
-        if (env->get_type() == Environment::Type::Object) break;
+        if (env->get_type() == Environment::Type::Object) {
+            // (No scope on the way binds the name, in its dead zone or not: the global object's entry, as refill_global_entry would make it after walking again.)
+            if (!hinted && config_lookup_hints() && !env->get_outer() && hops < 0xFFFF && fill_global_entry(f, idx, env)) {
+                auto& hints = const_cast<BytecodeChunk&>(chunk).ensure_ic_feedback().lookup_hints;
+                if (hints.size() < chunk.names.size()) hints.resize(chunk.names.size(), 0);
+                hints[idx] = (static_cast<uint64_t>(Environment::binding_shadow_epoch()) << 32) | (static_cast<uint64_t>(hops) << 16) | 0xFFFFu;
+                return true;
+            }
+            break;
+        }
         bool bound = false, writable = false;
-        Value* slot = env->stable_binding_slot_interned(key, bound, writable);
-        if (!bound) continue;
+        Value* slot = hinted ? hinted_slot : env->stable_binding_slot_interned(key, bound, writable);
+        if (hinted) { bound = true; writable = hinted_writable; }
+        else if (!bound) continue;
         if (!slot || !beyond_frame || (env == f.entry_env && !entry_env_cacheable(f)) || env->is_per_call_scope()) return false;
+        if (!hinted && config_lookup_hints() && hops < 0xFFFF) {
+            const int32_t at = env->binding_entry_index(slot);
+            if (at >= 0 && at < 0xFFFF) {
+                auto& hints = const_cast<BytecodeChunk&>(chunk).ensure_ic_feedback().lookup_hints;
+                if (hints.size() < chunk.names.size()) hints.resize(chunk.names.size(), 0);
+                hints[idx] = (static_cast<uint64_t>(Environment::binding_shadow_epoch()) << 32) | (static_cast<uint64_t>(hops) << 16) | static_cast<uint64_t>(at + 1);
+            }
+        }
         if (shared_slot_refused(chunk, f.lookup_cache_data)) {
             // A frame that was given the chunk's own cache before the chunk turned to a cache per closure (a call that was set up from what it read
             // earlier): it takes its closure's from here on, or this lookup is refused and made again at every read.

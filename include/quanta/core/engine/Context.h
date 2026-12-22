@@ -1109,6 +1109,31 @@ public:
     // The value an import stands for: the slot of an import holds an alias (an ImportBindingObject), which a read resolves.
     static Value resolve_indirect_slot(const BindingSlot& slot);
     // stable_binding_slot() of a declarative environment by the interned key, in one lookup: `bound` says whether the name is this environment's at all.
+    // Where a slot stable_binding_slot_interned answered sits among the inline and reserved entries (SlotMap::entry_at), or -1 (an overflow entry).
+    int32_t binding_entry_index(const Value* v) const {
+        for (size_t i = 0; i < SlotMap::kInlineCapacity; i++)
+            if (slots_.inline_entries[i].key && &slots_.inline_entries[i].slot.value == v) return static_cast<int32_t>(i);
+        if (slots_.ext && v >= &slots_.ext[0].slot.value && v <= &slots_.ext[slots_.ext_capacity - 1].slot.value) {
+            const size_t e = static_cast<size_t>(reinterpret_cast<const char*>(v) - reinterpret_cast<const char*>(&slots_.ext[0].slot.value)) / sizeof(SlotMap::InlineEntry);
+            if (e < slots_.ext_capacity && &slots_.ext[e].slot.value == v) return static_cast<int32_t>(SlotMap::kInlineCapacity + e);
+        }
+        return -1;
+    }
+    // stable_binding_slot_interned's answer for the binding at entry `index`, when that entry holds `key`; null otherwise (bound then says whether it holds it).
+    Value* stable_binding_slot_at(uint32_t index, const std::string* key, bool& bound, bool& writable) {
+        SlotMap::InlineEntry* e = slots_.entry_at(index);
+        bound = e && e->key == key;
+        if (!bound) return nullptr;
+        BindingSlot* slot = &e->slot;
+        if (slot->indirect || slot->deletable || !slot->initialized) return nullptr;
+        writable = slot->mutable_flag;
+        return &slot->value;
+    }
+    // Whether one of the inline entries holds `key` (the quick half of a lookup, without the reserved entries' scan).
+    bool binds_inline(const std::string* key) const {
+        for (const auto& e : slots_.inline_entries) if (e.key == key) return true;
+        return false;
+    }
     Value* stable_binding_slot_interned(const std::string* key, bool& bound, bool& writable) {
         BindingSlot* slot = slots_.find_interned(key);
         bound = slot != nullptr;

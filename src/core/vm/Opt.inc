@@ -7921,9 +7921,14 @@ inline QUANTA_JIT_ABI uint64_t helper_rt_setfnname(VM::Frame* f, uint64_t v, uin
     const Value fv = std::bit_cast<Value>(v);
     if (!fv.is_function()) return v;
     Function* fn = fv.as_function();
+    // (A closure of the executable this site has named before: its declaration site holds the name already.)
+    if (d->named_exe && fn->get_name().empty() && fn->take_decl_site_name(d->named_exe)) return v;
     const std::string& cur = fn->get_name();
     if (!cur.empty() && cur != "<arrow>") return v;
-    if (fn->set_name_plain(*d->name)) return v;
+    if (fn->set_name_plain(*d->name)) {
+        if (const auto* exe = fn->get_executable().get(); exe && exe->name == *d->name) const_cast<JitCode::OptUnit::RtDesc*>(d)->named_exe = exe;
+        return v;
+    }
     return rt_run(f, d->pc, [&](Context&) -> Value {
         fn->set_name(*d->name);
         return fv;

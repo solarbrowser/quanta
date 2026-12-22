@@ -2126,6 +2126,14 @@ public:
     // constructor built it, never shared).
     // SetFunctionName on a closure the optimizing tier just made (helper_rt_setfnname): set_name's work when the function has no descriptor map, which is
     // then all of it -- nothing runs and nothing is allocated on the heap. False when it has one (the runtime path rewrites the "name" entry there).
+    // set_name_plain's answer when the executable's own declaration-site name is the one being given (the same site names its closures alike): only the bit
+    // that said "empty" changes, and any per-instance override goes. False when the function is not that case.
+    bool take_decl_site_name(const void* exe) {
+        if (!executable_ || executable_.get() != exe || descriptors() || executable_->name.empty()) return false;
+        name_is_empty_ = false;
+        if (auto* d = instance_data(); d && d->overrides) { d->overrides->name.clear(); d->overrides->has_name = false; }
+        return true;
+    }
     bool set_name_plain(const std::string& name) {
         if (!executable_ || descriptors()) return false;
         assign_decl_site_name(name);

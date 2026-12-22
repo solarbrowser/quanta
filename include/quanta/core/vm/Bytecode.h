@@ -1046,6 +1046,10 @@ struct BytecodeChunk {
     // (unlike std::vector, pointee constness isn't propagated), so runtime
     // readers need no `mutable` here.
     struct IcFeedback {
+        // Where refill_binding_entry last found each captured name, from the frame's scope: the shadow epoch then (high 32 bits), the scopes walked out
+        // (bits 16..31) and the binding's entry in that scope plus one (low 16). A closure made anew has an empty cache of its own, and its scope chain is laid
+        // out as the last one's was: the binding is looked for there first, instead of asking every scope on the way.
+        std::vector<uint64_t> lookup_hints;
         std::vector<PrivateFeedback> private_feedback;
         // One slot per keyed site, filled in the first time the site runs. A
         // KeyedFeedback is several kilobytes and most computed accesses in a

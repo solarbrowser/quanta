@@ -251,6 +251,7 @@ struct JitCode {
             KeyWay* kh = nullptr;
             uint32_t kh_fills = 0;
             uint32_t misses = 0;                       // (a polymorphic read's miss path, helper_poly_miss) the receivers of other shapes it has served
+            const void* named_exe = nullptr;          // (helper_rt_setfnname) the executable whose declaration site already holds this name
             RtDesc() = default;
             RtDesc(const RtDesc&) = delete;
             RtDesc& operator=(const RtDesc&) = delete;
