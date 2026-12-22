@@ -1745,6 +1745,9 @@ struct BoundInfo {
     Function* target = nullptr;
     Value this_value;
     std::vector<Value> args;
+    // What the optimizing tier's calls through the runtime (helper_call_fn) found this to be, the first time: `Function.prototype.call.bind(native)` of a
+    // native it answers without a call (its intrinsic number), or 0 for anything else; 0xFF until asked. Nothing it depends on can change after bind().
+    mutable uint8_t call_shortcut = 0xFF;
 };
 
 class Function : public Object {

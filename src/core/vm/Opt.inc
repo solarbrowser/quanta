@@ -524,6 +524,7 @@ struct Config {
     bool cold_live = true;             // QUANTA_OPT_COLD_LIVE=0: a slow path that calls C++ keeps every register the unit uses (as before), not only those live at its node
     bool native_specials = true;       // QUANTA_OPT_NATIVE_SPECIALS=0: fromCharCode, String indexOf and isNaN always call the native
     bool unwrap_bound_call = true;     // QUANTA_OPT_UNWRAP_BOUND_CALL=0: a bound Function.prototype.call is called as the native
+    bool bound_shortcut = true;        // QUANTA_OPT_BOUND_SHORTCUT=0: helper_call_fn unwraps a bound Function.prototype.call each time
     bool bound_natives = true;         // QUANTA_OPT_BOUND_NATIVES=0: Function.prototype.call.bind(native)(t, ...) is not taken as t.native(...)
     bool keyed_more = true;            // QUANTA_OPT_KEYED_MORE=0: a keyed read of a string's length or method, a typed array's length or a function's own property is the slow path's
     bool inline_pushpop = true;        // QUANTA_OPT_PUSHPOP=0: a.push(x) and a.pop() always call the helper
@@ -773,6 +774,7 @@ inline void config_init() {
         if (const char* e = std::getenv("QUANTA_OPT_NATIVE_SPECIALS")) c.native_specials = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_UNWRAP_BOUND_CALL")) c.unwrap_bound_call = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_BOUND_NATIVES")) c.bound_natives = std::atoi(e) != 0;
+        if (const char* e = std::getenv("QUANTA_OPT_BOUND_SHORTCUT")) c.bound_shortcut = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_STR_ITER")) c.str_iter = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_RT_FINCOMPUTED")) c.rt_fincomputed = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_RT_PROPKEY")) c.rt_propkey = std::atoi(e) != 0;
@@ -7504,6 +7506,28 @@ inline QUANTA_JIT_ABI uint64_t helper_call_fn(VM::Frame* f, uint64_t fn_bits, ui
     uint64_t meta = argv[kCallFnMetaSlot];
     // `Function.prototype.call.bind(native)(t, ...)` and `call.call(native, t, ...)` (an obfuscator's ways to call a method) of the two natives that answer
     // without a call (s.charCodeAt(i), String.fromCharCode(c)) for a string and a number: the answer, before any of the call's own work.
+    // (The usual case first, from what the bound function was found to be the first time: one layer, the native's receiver and one argument.)
+    if (__builtin_expect(!(meta & 0x30), 1) && config().bound_natives && config().bound_shortcut && (meta & 0x0F) == 2) {
+        if (const BoundInfo* b = fv.as_function()->bound()) {
+            if (b->call_shortcut == 0xFF) {
+                uint8_t k = 0;
+                if (b->args.empty() && b->target && b->target->is_native() && b->this_value.is_function() && !b->this_value.as_function()->bound()) {
+                    const Context* home = b->target->get_closure_context();
+                    const Realm* realm = home ? home->realm() : nullptr;
+                    const uint8_t ik = b->this_value.as_function()->intrinsic();
+                    if (realm && realm->pristine_call == b->target && (ik == 1 || ik == 4)) k = ik;
+                }
+                b->call_shortcut = k;
+            }
+            const Value recv = std::bit_cast<Value>(argv[0]), a = std::bit_cast<Value>(argv[1]);
+            if (b->call_shortcut == 1 && recv.is_string() && a.is_number()) return std::bit_cast<uint64_t>(Value(recv.as_string()->char_code_at_number(a.as_number())));
+            if (b->call_shortcut == 4 && a.is_number()) {
+                const double c = a.as_number();
+                if (c >= 0 && c < 65536.0 && c == static_cast<double>(static_cast<int>(c)))
+                    if (String* one = String::single_unit(static_cast<uint32_t>(c))) return std::bit_cast<uint64_t>(Value(one));
+            }
+        }
+    }
     if (__builtin_expect(!(meta & 0x30), 1) && config().bound_natives && (meta & 0x0F) >= 2) {
         Function* target = fv.as_function();
         Value recv = std::bit_cast<Value>(this_bits);
