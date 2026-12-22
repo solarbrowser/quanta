@@ -5565,6 +5565,10 @@ static bool config_lookup_hints() {
     static const bool on = [] { const char* e = std::getenv("QUANTA_LOOKUP_HINTS"); return !(e && e[0] == '0'); }();
     return on;
 }
+static bool config_entry_turn() {
+    static const bool on = [] { const char* e = std::getenv("QUANTA_ENTRY_TURN"); return !(e && e[0] == '0'); }();
+    return on;
+}
 bool refill_binding_entry(Frame& f, uint32_t idx) {
     const BytecodeChunk& chunk = *f.chunk;
     if (idx >= chunk.names.size() || idx >= chunk.lookup_cache.size() || !f.lookup_cache_data) return false;
@@ -5620,7 +5624,11 @@ bool refill_binding_entry(Frame& f, uint32_t idx) {
         Value* slot = hinted ? hinted_slot : env->stable_binding_slot_interned(key, bound, writable);
         if (hinted) { bound = true; writable = hinted_writable; }
         else if (!bound) continue;
-        if (!slot || !beyond_frame || (env == f.entry_env && !entry_env_cacheable(f)) || env->is_per_call_scope()) return false;
+        // (A binding of the closure's own scope read by a frame that still has the chunk's shared cache: the chunk turns to a cache per closure
+        // below, as for a scope further out, rather than refusing the entry, and the name being looked up again, at every read.)
+        const bool entry_shared = env == f.entry_env && !entry_env_cacheable(f) && config_entry_turn() && chunk.shared_lookups && f.owner &&
+                                  f.entry_env == f.owner->get_closure_environment() && f.lookup_cache_data == chunk.lookup_cache.data();
+        if (!slot || !beyond_frame || (env == f.entry_env && !entry_env_cacheable(f) && !entry_shared) || env->is_per_call_scope()) return false;
         if (!hinted && config_lookup_hints() && hops < 0xFFFF) {
             const int32_t at = env->binding_entry_index(slot);
             if (at >= 0 && at < 0xFFFF) {
@@ -5636,6 +5644,8 @@ bool refill_binding_entry(Frame& f, uint32_t idx) {
             PrivateFeedback* unused_private = nullptr;
             inline_instance_caches(chunk, f.owner, f.lookup_cache_data, unused_private);
             if (f.lookup_cache_data == chunk.lookup_cache.data()) return false;
+        } else if (entry_shared) {
+            return false;
         }
         env->mark_referenced();
         f.lookup_cache_data[idx] = BytecodeChunk::LookupCacheEntry::make_slot(env, slot, writable, Environment::binding_shadow_epoch());
