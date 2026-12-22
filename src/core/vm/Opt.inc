@@ -549,6 +549,7 @@ struct Config {
     bool rt_keyic_once = true;        // QUANTA_OPT_RT_KEYIC_ONCE=0: a generic keyed read whose cache was read before saving reads it again after
     bool num_stub = true;             // QUANTA_OPT_NUM_STUB=0: each CheckNum tells NaN and the infinities apart in a slow side of its own
     bool shared_exits = true;         // QUANTA_OPT_SHARED_EXITS=0: each call that can throw has exits of its own
+    bool rt_key_int = true;           // QUANTA_OPT_RT_KEY_INT=0: a generic element read whose key was made from an int32 converts the boxed double back
     bool rt_key_trim = true;          // QUANTA_OPT_RT_KEY_TRIM=0: a generic element read or store tests its key's exponent before converting it
     bool snap_reuse = true;           // QUANTA_OPT_SNAP_REUSE=0: every guard works out its state again, even with nothing written since the last
     bool soft_generic_set = true;     // QUANTA_OPT_SOFT_GENERIC_SET=0: a cautious unit steps an element store whose key is not known to be a number
@@ -812,6 +813,7 @@ inline void config_init() {
         if (const char* e = std::getenv("QUANTA_OPT_TRUTHY_STR_FIRST")) c.truthy_str_first = e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_SNAP_REUSE")) c.snap_reuse = e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_RT_KEY_TRIM")) c.rt_key_trim = e[0] != '0';
+        if (const char* e = std::getenv("QUANTA_OPT_RT_KEY_INT")) c.rt_key_int = e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_SHARED_EXITS")) c.shared_exits = e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_NUM_STUB")) c.num_stub = e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_RT_KEYIC_ONCE")) c.rt_keyic_once = e[0] != '0';
@@ -1841,7 +1843,13 @@ inline bool Builder::runtime_op(const Insn& in) {
     for (int32_t k = cf_; k > 0; k = g_.funcs[k].parent) d->pc = g_.funcs[k].call_pc;   // (an error is placed at the root's call)
     JitCode::OptUnit::RtDesc* dp = d.get();
     g_.rtdescs.push_back(std::move(d));
-    set(F().acc_var, runtime(tagged(value(rcv)), tagged(value(F().acc_var)), kRtGetKeyed, reinterpret_cast<uint64_t>(dp)));
+    const int32_t kraw = resolve(value(F().acc_var));
+    const int32_t rt = runtime(tagged(value(rcv)), tagged(value(F().acc_var)), kRtGetKeyed, reinterpret_cast<uint64_t>(dp));
+    // A key made from an int32 (`a[i]` in a loop): the integer goes along as the third operand, and the element read's way tests and uses it as it is,
+    // instead of converting the boxed double back.
+    if (config().rt_key_int && kraw >= 0 && g_.n[kraw].op == K::I32ToF64 && g_.n[kraw].a >= 0 && g_.n[resolve(g_.n[kraw].a)].rep == Rep::I32)
+        g_.n[rt].c = resolve(g_.n[kraw].a);
+    set(F().acc_var, rt);
     return true;
 }
 
@@ -12369,6 +12377,11 @@ inline void Emitter::emit_node(int32_t id) {
             Label& slow = new_label();
             if (!fast_done) fast_done = &new_label();
             const Reg o = use_g(n.a, RAX);
+            if (n.c >= 0 && g_.n[n.c].rep == Rep::I32) {
+                // (The key's int32 itself, which the builder passed along: see Builder's keyed read.)
+                const Reg ki = use_g(n.c, RCX);
+                a_.mov32(R11, ki);
+            } else {
             const Reg k = use_g(n.b, RCX);
             // (A key that is not a number is a NaN as a double, and a negative one converts to a negative int32: the round trip and the sign test below send both on.)
             if (!config().rt_key_trim) {
@@ -12383,6 +12396,7 @@ inline void Emitter::emit_node(int32_t id) {
             a_.ucomisd(XMM15, XMM14);
             a_.jcc(CC_P, slow);
             a_.jcc(CC_NE, slow);
+            }
             a_.test32(R11, R11);
             a_.jcc(CC_S, slow);
             a_.mov(RDX, o);
@@ -12661,7 +12675,7 @@ inline void Emitter::emit_node(int32_t id) {
             }
         }
         // A third operand (kRtSetKeyed's value) goes to the frame's accumulator, where the helper reads it.
-        if (n.c >= 0) { const Reg r = use_g(n.c, RAX); a_.mov_store(mem(RBX, static_cast<int32_t>(kOffAcc)), r); }
+        if (n.c >= 0 && n.aux != kRtGetKeyed) { const Reg r = use_g(n.c, RAX); a_.mov_store(mem(RBX, static_cast<int32_t>(kOffAcc)), r); }
         if (n.a >= 0) { const Reg r = use_g(n.a, RAX); a_.mov_store(mem(RSP, area), r); }
         if (n.b >= 0) { const Reg r = use_g(n.b, RAX); a_.mov_store(mem(RSP, area + 8), r); }
         int32_t bytes;
