@@ -524,6 +524,9 @@ struct Config {
     bool cold_live = true;             // QUANTA_OPT_COLD_LIVE=0: a slow path that calls C++ keeps every register the unit uses (as before), not only those live at its node
     bool native_specials = true;       // QUANTA_OPT_NATIVE_SPECIALS=0: fromCharCode, String indexOf and isNaN always call the native
     bool unwrap_bound_call = true;     // QUANTA_OPT_UNWRAP_BOUND_CALL=0: a bound Function.prototype.call is called as the native
+    size_t wide_learn_bytes = 131072;  // QUANTA_OPT_WIDE_LEARN_BYTES (0: off): a unit of this much code that dies learns wide (all of the loop's variables, caution about numbers)
+    bool wide_soft = false;            // QUANTA_OPT_WIDE_SOFT=1: such a unit's chunk is made cautious about numbers at its first failure about one
+    bool keep_no_inline = true;        // QUANTA_OPT_KEEP_NO_INLINE=0: a call site found not inlinable is forgotten with the build that found it
     bool bound_shortcut = true;        // QUANTA_OPT_BOUND_SHORTCUT=0: helper_call_fn unwraps a bound Function.prototype.call each time
     bool bound_natives = true;         // QUANTA_OPT_BOUND_NATIVES=0: Function.prototype.call.bind(native)(t, ...) is not taken as t.native(...)
     bool keyed_more = true;            // QUANTA_OPT_KEYED_MORE=0: a keyed read of a string's length or method, a typed array's length or a function's own property is the slow path's
@@ -774,6 +777,9 @@ inline void config_init() {
         if (const char* e = std::getenv("QUANTA_OPT_NATIVE_SPECIALS")) c.native_specials = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_UNWRAP_BOUND_CALL")) c.unwrap_bound_call = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_BOUND_NATIVES")) c.bound_natives = std::atoi(e) != 0;
+        if (const char* e = std::getenv("QUANTA_OPT_WIDE_LEARN_BYTES")) c.wide_learn_bytes = static_cast<size_t>(std::atoll(e));
+        if (const char* e = std::getenv("QUANTA_OPT_WIDE_SOFT")) c.wide_soft = std::atoi(e) != 0;
+        if (const char* e = std::getenv("QUANTA_OPT_KEEP_NO_INLINE")) c.keep_no_inline = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_BOUND_SHORTCUT")) c.bound_shortcut = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_STR_ITER")) c.str_iter = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_RT_FINCOMPUTED")) c.rt_fincomputed = std::atoi(e) != 0;
@@ -15938,6 +15944,8 @@ inline bool compile_build(CompileJob& j, const Frame* peek, bool defer) {
         if (g.failed_site.first && j.attempt < 8) {
             if (config().log) std::fprintf(stderr, "[opt] not inlining the call at pc %u of chunk %p: %s\n", g.failed_site.second, static_cast<const void*>(g.failed_site.first), g.why ? g.why : "?");
             j.no_inline.insert(g.failed_site);
+            // (and the chunk keeps it: its next build, after a unit of it has died, would find the same site and build everything again before it)
+            if (config().keep_no_inline) deopt_feedback(*j.chunk).no_inline.insert(g.failed_site);
             continue;
         }
         if (g.too_small) j.chunk->entry_too_small = true;
@@ -16242,6 +16250,7 @@ inline int compile_poll(const BytecodeChunk& chunk, uint32_t pc, bool native, co
         if (config().log) std::fprintf(stderr, "[opt] not inlining the call at pc %u of chunk %p: %s\n", j.g->failed_site.second, static_cast<const void*>(j.g->failed_site.first), j.g->why ? j.g->why : "?");
         std::set<Builder::Site> ni = std::move(j.no_inline);
         ni.insert(j.g->failed_site);
+        if (config().keep_no_inline) deopt_feedback(chunk).no_inline.insert(j.g->failed_site);
         const int attempt = j.attempt + 1;
         jp.reset();
         return compile_submit(chunk, pc, peek, native ? native_info : nullptr, std::move(ni), attempt) ? 3 : 2;

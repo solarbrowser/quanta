@@ -3801,6 +3801,10 @@ int opt_unit_exit(Frame& f, const BytecodeChunk& chunk, JitCode* jc, long ui, ui
             std::fprintf(stderr, "[opt]   in the callee: pc %u [%s] (state pc %u, origin %u of %zu)\n", site_in_sc, op_name(static_cast<Op>(sc->code[site_in_sc])), raw_pc, lo, cu.guard_origins.size());
         static const bool dis_callee = std::getenv("QUANTA_OPT_LOG_DISASM") != nullptr;
         if (opt::config().log && inlined && dis_callee) { static std::set<const BytecodeChunk*> shown; if (shown.insert(sc).second) std::fprintf(stderr, "%s", disassemble_chunk(*sc, "callee").c_str()); }
+        // A big unit (an obfuscated program's dispatcher, a whole function with dozens of callees inlined) costs a lot to make again: what a failure there
+        // teaches is taken wide (all of a loop's variables, caution about numbers at the first such failure), so that it is made again fewer times.
+        const bool big_unit = opt::config().wide_learn_bytes && ui >= 0 && static_cast<size_t>(ui) < jc->opt_units.size() &&
+                              jc->opt_units[ui].code_bytes >= opt::config().wide_learn_bytes;
         bool learned = false;
         if (opt::config().stress) {
             // (Forced failures say nothing.)
@@ -3851,6 +3855,7 @@ int opt_unit_exit(Frame& f, const BytecodeChunk& chunk, JitCode* jc, long ui, ui
         else if (int_guard) learned = av.nonarrow.insert(gpc).second;
         else if (evar >= 0) {
             learned = av.phis.insert({gpc, static_cast<uint32_t>(evar)}).second;
+            if (learned && big_unit) av.phis_all.insert(gpc);
             // A second variable of the same loop that was not a number (a dispatch loop whose registers hold anything): the next build takes none of that
             // loop's variables for numbers, instead of a rebuild of the whole unit for each.
             if (learned && opt::config().wide_phis) {
@@ -3870,7 +3875,7 @@ int opt_unit_exit(Frame& f, const BytecodeChunk& chunk, JitCode* jc, long ui, ui
         }
         // A chunk that keeps being wrong about numbers is made cautious. (Only failures a cautious unit would not have had count: a shape or a callee that changed says nothing of numbers.)
         if (learned && (int_guard || !std::strcmp(kind, "CheckNum") || !std::strcmp(kind, "LoadLookup") || !std::strcmp(kind, "CheckDense")) &&
-            ++av.soft_fails >= opt::config().soft_after && chunk.code.size() >= opt::config().soft_bytes) av.soft = true;
+            ++av.soft_fails >= (big_unit && opt::config().wide_soft ? 1u : opt::config().soft_after) && chunk.code.size() >= opt::config().soft_bytes) av.soft = true;
         if (opt::config().log) std::fprintf(stderr, "[opt]   learning: kind %s gpc %u: %s, epoch rebuilds %u, evar %d\n", gkind ? gkind : "?", gpc, learned ? "new" : "already known", av.epoch_rebuilds, evar);
         if (learned) {
             av.wait = av.deaths++;
