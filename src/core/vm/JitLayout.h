@@ -252,6 +252,11 @@ struct JitCode {
             uint32_t kh_fills = 0;
             uint32_t misses = 0;                       // (a polymorphic read's miss path, helper_poly_miss) the receivers of other shapes it has served
             const void* named_exe = nullptr;          // (helper_rt_setfnname) the executable whose declaration site already holds this name
+            // A keyed read of a function's property (`String[k]` with k "fromCharCode", `f[k]` with k "call"): the last function, key and where the value was
+            // (its own slot, or a prototype's), valid while the function's shape word and the descriptor epoch (and for a prototype's, its prototype and the
+            // prototype epoch) are what they were. The function is compared by address and its shape word, the key by its bytes, so nothing here has to be kept alive.
+            struct FnMemo { const void* obj = nullptr; const void* holder = nullptr; const void* proto = nullptr; uint64_t word = 0, desc_epoch = 0, proto_epoch = 0, q1 = 0, q2 = 0; uint32_t len = 0, slot = 0; };
+            FnMemo fm;
             RtDesc() = default;
             RtDesc(const RtDesc&) = delete;
             RtDesc& operator=(const RtDesc&) = delete;

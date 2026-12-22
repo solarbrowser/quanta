@@ -526,6 +526,7 @@ struct Config {
     bool unwrap_bound_call = true;     // QUANTA_OPT_UNWRAP_BOUND_CALL=0: a bound Function.prototype.call is called as the native
     size_t wide_learn_bytes = 131072;  // QUANTA_OPT_WIDE_LEARN_BYTES (0: off): a unit of this much code that dies learns wide (all of the loop's variables, caution about numbers)
     bool wide_soft = false;            // QUANTA_OPT_WIDE_SOFT=1: such a unit's chunk is made cautious about numbers at its first failure about one
+    bool fn_key_memo = true;           // QUANTA_OPT_FN_KEY_MEMO=0: a keyed read of a function's property is looked up again at each read
     bool keep_no_inline = true;        // QUANTA_OPT_KEEP_NO_INLINE=0: a call site found not inlinable is forgotten with the build that found it
     bool bound_shortcut = true;        // QUANTA_OPT_BOUND_SHORTCUT=0: helper_call_fn unwraps a bound Function.prototype.call each time
     bool bound_natives = true;         // QUANTA_OPT_BOUND_NATIVES=0: Function.prototype.call.bind(native)(t, ...) is not taken as t.native(...)
@@ -779,6 +780,7 @@ inline void config_init() {
         if (const char* e = std::getenv("QUANTA_OPT_BOUND_NATIVES")) c.bound_natives = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_WIDE_LEARN_BYTES")) c.wide_learn_bytes = static_cast<size_t>(std::atoll(e));
         if (const char* e = std::getenv("QUANTA_OPT_WIDE_SOFT")) c.wide_soft = std::atoi(e) != 0;
+        if (const char* e = std::getenv("QUANTA_OPT_FN_KEY_MEMO")) c.fn_key_memo = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_KEEP_NO_INLINE")) c.keep_no_inline = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_BOUND_SHORTCUT")) c.bound_shortcut = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_STR_ITER")) c.str_iter = std::atoi(e) != 0;
@@ -8250,6 +8252,19 @@ inline QUANTA_JIT_ABI uint64_t helper_rt_getkeyed(VM::Frame* f, uint64_t recv_bi
         Object* obj = recv.is_function() ? static_cast<Object*>(recv.as_function()) : recv.as_object();
         const String* ks = key.as_string();
         const std::string& name = ks->str();
+        uint64_t fq1 = 0, fq2 = 0;
+        const bool fn_memo = config().fn_key_memo && recv.is_function() && !name.empty() && name.size() <= 16;
+        if (fn_memo) {
+            keyed_key_words(name.data(), name.size(), fq1, fq2);
+            const auto& m = d->fm;
+            if (m.obj == obj && m.q1 == fq1 && m.q2 == fq2 && m.len == name.size() && m.word == obj->raw_shape_word() && m.desc_epoch == Object::descriptor_epoch() &&
+                (!m.holder || (m.proto_epoch == Object::proto_epoch() && m.proto == obj->get_prototype())))
+                if (const Value* slot = static_cast<const Object*>(m.holder ? m.holder : m.obj)->get_shape_slot_unchecked(m.slot)) return std::bit_cast<uint64_t>(*slot);
+        }
+        auto fn_memo_fill = [&](const Object* holder, uint32_t slot, uint64_t pepoch) {
+            if (!fn_memo) return;
+            const_cast<JitCode::OptUnit::RtDesc*>(d)->fm = {obj, holder, holder ? obj->get_prototype() : nullptr, obj->raw_shape_word(), Object::descriptor_epoch(), pepoch, fq1, fq2, static_cast<uint32_t>(name.size()), slot};
+        };
         // A typed array's `length` while the prototype's getter is the original (get_named's own case), and a function's own data property that the
         // site's GetNamed cache for the key has learned (`String["fromCharCode"]`): what get_keyed would answer, without the runtime wrapper.
         if (config().keyed_more) {
@@ -8260,7 +8275,10 @@ inline QUANTA_JIT_ABI uint64_t helper_rt_getkeyed(VM::Frame* f, uint64_t recv_bi
                 return std::bit_cast<uint64_t>(Value(static_cast<double>(obj->get_length())));
             if (config().keyed_own && obj->get_type() == Object::ObjectType::Function) {
                 Value v;
-                if (obj->try_read_function_own_data_slot(name, v)) return std::bit_cast<uint64_t>(v);
+                if (obj->try_read_function_own_data_slot(name, v)) {
+                    if (fn_memo) if (const int32_t idx = obj->get_shape()->find_data_slot(name); idx >= 0) fn_memo_fill(nullptr, static_cast<uint32_t>(idx), 0);
+                    return std::bit_cast<uint64_t>(v);
+                }
             }
             if (obj->get_type() == Object::ObjectType::Function && !obj->has_any_descriptor_override() && obj->get_shape() && d->kf &&
                 !d->kf->named_reads.empty() && d->owner && (d->owner != f->owner || f->feedback_rooted) && function_proto_read_cacheable(name)) {
@@ -8313,7 +8331,10 @@ inline QUANTA_JIT_ABI uint64_t helper_rt_getkeyed(VM::Frame* f, uint64_t recv_bi
                         if (pe.desc_epoch == Object::descriptor_epoch()) return std::bit_cast<uint64_t>(pe.cached_value);
                         break;
                     }
-                    if (const Value* slot = pe.holder->get_shape_slot_unchecked(pe.slot_index)) return std::bit_cast<uint64_t>(*slot);
+                    if (const Value* slot = pe.holder->get_shape_slot_unchecked(pe.slot_index)) {
+                        fn_memo_fill(pe.holder, pe.slot_index, epoch);
+                        return std::bit_cast<uint64_t>(*slot);
+                    }
                     break;
                 }
                 break;
