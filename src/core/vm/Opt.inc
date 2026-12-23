@@ -539,7 +539,10 @@ struct Config {
     bool loose_bool_eq = true;         // QUANTA_OPT_LOOSE_BOOL_EQ=0: the objects' `==` (TestEq) leaves for a boolean instead of comparing it
     bool parseint_num = true;
     bool desc_miss_read = true;
-    bool desc_known_own = true;      // a constant receiver with descriptors, none for the name: its own slot read under the descriptor epoch      // a runtime read of an object with descriptors, none for the name, answered from the site's entries          // QUANTA_OPT_PARSEINT_NUM=0: parseInt(x) of a number is the native's call, not computed in the unit
+    bool desc_known_own = true;
+    bool coalesce_add = true;
+    bool coalesce_bits = true;
+    bool share_phi_slots = true;     // a spilled value and a phi it feeds share a stack slot where their lives do not meet (QUANTA_OPT_SHARE_PHI_SLOTS)       // the same for and, or, xor, the shifts and not (QUANTA_OPT_COALESCE_BITS)        // an integer add or subtract takes its first operand's register where that operand's life ends (QUANTA_OPT_COALESCE_ADD)      // a constant receiver with descriptors, none for the name: its own slot read under the descriptor epoch      // a runtime read of an object with descriptors, none for the name, answered from the site's entries          // QUANTA_OPT_PARSEINT_NUM=0: parseInt(x) of a number is the native's call, not computed in the unit
     bool soft_keyed_seen = true;       // QUANTA_OPT_SOFT_KEYED_SEEN=0: a cautious unit reads every element through the generic keyed read, even where the site has only read dense arrays
     bool keyed_own_desc = true;        // QUANTA_OPT_KEYED_OWN_DESC=0: F[k] of an own property in F's descriptor map stays the generic keyed read
     bool wrap_add = true;              // QUANTA_OPT_WRAP_ADD=0: ToInt32 of a sum of two int32 values stays a double sum and a conversion
@@ -801,6 +804,9 @@ inline void config_init() {
         if (const char* e = std::getenv("QUANTA_OPT_PARSEINT_NUM")) c.parseint_num = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_DESC_MISS_READ")) c.desc_miss_read = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_DESC_KNOWN_OWN")) c.desc_known_own = std::atoi(e) != 0;
+        if (const char* e = std::getenv("QUANTA_OPT_COALESCE_ADD")) c.coalesce_add = std::atoi(e) != 0;
+        if (const char* e = std::getenv("QUANTA_OPT_COALESCE_BITS")) c.coalesce_bits = std::atoi(e) != 0;
+        if (const char* e = std::getenv("QUANTA_OPT_SHARE_PHI_SLOTS")) c.share_phi_slots = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_LOOSE_BOOL_EQ")) c.loose_bool_eq = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_PROTO_GLOBAL_STORE")) c.proto_global_store = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_PROTO_SETTER")) c.proto_setter_call = std::atoi(e) != 0;
@@ -10318,6 +10324,14 @@ inline bool Emitter::allocate() {
     for (int32_t blk : order_) { const double w = level(blk); for (int32_t id : g_.b[blk].nodes) def_w[id] = w; }
     // One allocation over the intervals [start, endv]; split: the values whose register ends at their own last use (rend). The cost: the weighted uses of the values
     // that got no register, and the weighted stores of the split ones.
+    // The phis each value is an input of.
+    std::vector<std::vector<int32_t>> phi_users(nn);
+    for (int32_t blk : order_)
+        for (int32_t id : g_.b[blk].nodes) {
+            if (g_.n[id].op != K::Phi) break;
+            if (g_.n[id].dead) continue;
+            for (int32_t in : g_.n[id].ins) if (in >= 0 && needs_loc(in)) phi_users[in].push_back(id);
+        }
     auto alloc_once = [&](const std::vector<int32_t>& endv, const std::vector<uint8_t>& split, std::vector<Loc>& locs, int32_t& slots, uint32_t& ugpr, uint32_t& uxmm) -> double {
     const std::vector<int32_t>& end = endv;
     std::vector<Loc>& loc_ = locs;
@@ -10330,8 +10344,29 @@ inline bool Emitter::allocate() {
     for (size_t i = 0; i < sizeof(kGprPool) / sizeof(kGprPool[0]); i++) if (!(native_ && kGprPool[i] == R12)) free_g |= 1u << i;
     for (int r = kXmmFirst; r <= kXmmLast; r++) free_x |= 1u << r;
     auto gpr_index = [&](uint8_t reg) { for (size_t i = 0; i < sizeof(kGprPool) / sizeof(kGprPool[0]); i++) if (kGprPool[i] == reg) return static_cast<int>(i); return -1; };
+    // A value on the stack shares the slot of a phi it is an input of (or a phi the slot of one of its inputs) when the two lives do not meet: the move
+    // on the edge between them is then from the slot to itself, which is no move. Each slot remembers where the last value in it ends.
+    std::vector<int32_t> slot_end;
+    auto stack_slot = [&](int32_t v) -> int32_t {
+        if (config().share_phi_slots) {
+            auto try_slot = [&](int32_t other) -> int32_t {
+                if (other < 0 || other == v || loc_[other].kind != kStack || g_.n[other].rep != g_.n[v].rep) return -1;
+                const int32_t sl = loc_[other].slot;
+                if (sl < 0 || static_cast<size_t>(sl) >= slot_end.size() || slot_end[sl] >= start[v]) return -1;
+                return sl;
+            };
+            int32_t sl = -1;
+            for (int32_t ph : phi_users[v]) if ((sl = try_slot(ph)) >= 0) break;
+            if (sl < 0 && g_.n[v].op == K::Phi) for (int32_t in : g_.n[v].ins) if ((sl = try_slot(in)) >= 0) break;
+            if (sl >= 0) { slot_end[sl] = end[v]; return sl; }
+        }
+        const int32_t sl = nslots_++;
+        if (static_cast<size_t>(sl) >= slot_end.size()) slot_end.resize(sl + 1, -1);
+        slot_end[sl] = end[v];
+        return sl;
+    };
     for (int32_t id : ids) {
-        if (crosses_step[id]) { loc_[id] = {kStack, 0, nslots_++}; continue; }
+        if (crosses_step[id]) { loc_[id] = {kStack, 0, stack_slot(id)}; continue; }
         const bool fp = g_.n[id].rep == Rep::F64;
         auto& active = fp ? active_x : active_g;
         uint32_t& freem = fp ? free_x : free_g;
@@ -10359,6 +10394,23 @@ inline bool Emitter::allocate() {
                 }
             }
         }
+        // An integer add or subtract whose first operand ends here takes that operand's register too (`i + 1` at the end of a loop: the back edge's move from
+        // the sum to the loop variable is then no move at all). The emitter undoes the operation on the way out when it overflows.
+        if (!fp && config().coalesce_add) {
+            const Node& nd = g_.n[id];
+            const bool coalescing_op = nd.op == K::AddI || nd.op == K::SubI ||
+                (config().coalesce_bits && (nd.op == K::AndI || nd.op == K::OrI || nd.op == K::XorI || nd.op == K::ShlI || nd.op == K::SarI || nd.op == K::ShrI || nd.op == K::NotI));
+            if (coalescing_op && nd.a >= 0 && nd.a != nd.b && needs_loc(nd.a) && loc_[nd.a].kind == kGpr && end[nd.a] == start[id] &&
+                (nd.b < 0 || g_.n[nd.b].op == K::ConstI32 || !needs_loc(nd.b) || loc_[nd.b].kind != kGpr || loc_[nd.b].reg != loc_[nd.a].reg)) {
+                auto it = std::find(active.begin(), active.end(), nd.a);
+                if (it != active.end()) {
+                    loc_[id] = loc_[nd.a];
+                    active.erase(it);
+                    active.push_back(id);
+                    continue;
+                }
+            }
+        }
         if (freem) {
             const int bit = __builtin_ctz(freem);
             freem &= ~(1u << bit);
@@ -10375,10 +10427,10 @@ inline bool Emitter::allocate() {
             if (wo < wv || (wo == wv && end[o] > end[victim])) victim = o;
         }
         if (victim == id) {
-            loc_[id] = {kStack, 0, nslots_++};
+            loc_[id] = {kStack, 0, stack_slot(id)};
         } else {
             loc_[id] = loc_[victim];
-            loc_[victim] = {kStack, 0, nslots_++};
+            loc_[victim] = {kStack, 0, stack_slot(victim)};
             active.erase(std::find(active.begin(), active.end(), victim));
             active.push_back(id);
         }
@@ -11629,7 +11681,21 @@ inline void Emitter::emit_node(int32_t id) {
             if (d != a) a_.mov32(d, a);
             const int32_t k = static_cast<int32_t>(g_.n[n.b].imm);
             if (n.op == K::AddI) a_.add32_imm_o(d, k); else a_.sub32_imm_o(d, k);
-            if (n.imm != kWrapI32 && !no_overflow(n)) a_.jcc(CC_O, deopt_label(n.state));
+            if (n.imm != kWrapI32 && !no_overflow(n)) {
+                if (d == a) {
+                    // (The sum is in the operand's register, which the deoptimization may read: put the operand back first.)
+                    Label& undo = new_label();
+                    Label* dl = &deopt_label(n.state);
+                    a_.jcc(CC_O, undo);
+                    cold_.push_back([this, &undo, d, k, add = n.op == K::AddI, dl]() {
+                        a_.bind(undo);
+                        if (add) a_.sub32_imm_o(d, k); else a_.add32_imm_o(d, k);
+                        a_.jmp(*dl);
+                    });
+                } else {
+                    a_.jcc(CC_O, deopt_label(n.state));
+                }
+            }
             commit_g(id, d);
             return;
         }
@@ -11639,7 +11705,20 @@ inline void Emitter::emit_node(int32_t id) {
         if (d == b && d != a) d = RAX;
         if (d != a) a_.mov32(d, a);
         if (n.op == K::AddI) a_.add32(d, b); else a_.sub32(d, b);
-        if (n.imm != kWrapI32 && !no_overflow(n)) a_.jcc(CC_O, deopt_label(n.state));
+        if (n.imm != kWrapI32 && !no_overflow(n)) {
+            if (d == a && d != b) {
+                Label& undo = new_label();
+                Label* dl = &deopt_label(n.state);
+                a_.jcc(CC_O, undo);
+                cold_.push_back([this, &undo, d, b, add = n.op == K::AddI, dl]() {
+                    a_.bind(undo);
+                    if (add) a_.sub32(d, b); else a_.add32(d, b);
+                    a_.jmp(*dl);
+                });
+            } else {
+                a_.jcc(CC_O, deopt_label(n.state));
+            }
+        }
         if (loc_[id].kind == kGpr && static_cast<Reg>(loc_[id].reg) != d) a_.mov32(static_cast<Reg>(loc_[id].reg), d);
         else commit_g(id, d);
         return;
