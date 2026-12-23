@@ -2308,6 +2308,12 @@ void Compiler::emit_get_keyed(const Insn& in, size_t idx) {
     a_.mov_load(RAX, reg_mem(r));
     a_.call_mem(mem(R14, static_cast<int32_t>(offsetof(JitRt, stubs) + kStubGetKeyed * sizeof(void*))));
     a_.jcc(CC_B, slow);
+    // (The site has read a dense array's element: KeyedFeedback::saw_dense, for a cautious unit of the optimizing tier. RCX is the stub's scratch.)
+    if (const uint32_t kfi = read_u16(chunk_.code.data(), in.pc + 2); chunk_.ic_feedback && kfi < chunk_.ic_feedback->keyed_feedback.size()) {
+        KeyedFeedback* kf = const_cast<BytecodeChunk&>(chunk_).ic_feedback->keyed(kfi);
+        a_.mov_imm64(RCX, reinterpret_cast<uint64_t>(&kf->saw_dense));
+        a_.mov_store8_imm(mem(RCX, 0), 1);
+    }
     emit_step_cold(in, slow);
     (void)idx;
 }

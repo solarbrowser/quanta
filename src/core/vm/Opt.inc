@@ -526,6 +526,7 @@ struct Config {
     bool unwrap_bound_call = true;     // QUANTA_OPT_UNWRAP_BOUND_CALL=0: a bound Function.prototype.call is called as the native
     size_t wide_learn_bytes = 131072;  // QUANTA_OPT_WIDE_LEARN_BYTES (0: off): a unit of this much code that dies learns wide (all of the loop's variables, caution about numbers)
     bool wide_soft = false;            // QUANTA_OPT_WIDE_SOFT=1: such a unit's chunk is made cautious about numbers at its first failure about one
+    bool soft_keyed_seen = true;       // QUANTA_OPT_SOFT_KEYED_SEEN=0: a cautious unit reads every element through the generic keyed read, even where the site has only read dense arrays
     bool fn_key_memo = true;           // QUANTA_OPT_FN_KEY_MEMO=0: a keyed read of a function's property is looked up again at each read
     bool keep_no_inline = true;        // QUANTA_OPT_KEEP_NO_INLINE=0: a call site found not inlinable is forgotten with the build that found it
     bool bound_shortcut = true;        // QUANTA_OPT_BOUND_SHORTCUT=0: helper_call_fn unwraps a bound Function.prototype.call each time
@@ -780,6 +781,7 @@ inline void config_init() {
         if (const char* e = std::getenv("QUANTA_OPT_BOUND_NATIVES")) c.bound_natives = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_WIDE_LEARN_BYTES")) c.wide_learn_bytes = static_cast<size_t>(std::atoll(e));
         if (const char* e = std::getenv("QUANTA_OPT_WIDE_SOFT")) c.wide_soft = std::atoi(e) != 0;
+        if (const char* e = std::getenv("QUANTA_OPT_SOFT_KEYED_SEEN")) c.soft_keyed_seen = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_FN_KEY_MEMO")) c.fn_key_memo = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_KEEP_NO_INLINE")) c.keep_no_inline = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_BOUND_SHORTCUT")) c.bound_shortcut = std::atoi(e) != 0;
@@ -2838,7 +2840,10 @@ inline bool Builder::translate_fast(const Insn& in, bool& ended) {
         }
         // A cautious unit (a large chunk that keeps leaving its units) reads its own elements through the generic keyed read, which reads a dense array's
         // element itself with no call: a site that has never run says "dense array" like one that has, and learning them one rebuild of a large unit at a time costs more.
-        if (cf_ == 0 && soft() && config().soft_keyed && config().rt_dense_index) return false;
+        if (cf_ == 0 && soft() && config().soft_keyed && config().rt_dense_index &&
+            !(config().soft_keyed_seen && [&] { const KeyedFeedback* kf = F().chunk->ic_feedback && read_u16(code, pc + 2) < F().chunk->ic_feedback->keyed_feedback.size() ? F().chunk->ic_feedback->keyed_feedback[read_u16(code, pc + 2)].get() : nullptr;
+                                                 return kf && kf->saw_dense && !kf->other_receiver && !kf->plain_elems && kf->elem_kind == 0 && !kf->plain_failed; }()))
+            return false;   // (a site that has read a dense array's element, KeyedFeedback::saw_dense, is taken for one all the same)
         if (!dense_array_receiver(pc + 2) || (plain_site && (cf_ == 0 ? avoided(pc) : generic_here))) {
             // (What was a step: not a dense array just now, and the interpreter has met the plain-element road at this site.)
             if (plain_keyed(pc + 2) && object_value(value(rcv)) && numeric_value(value(acc()))) {

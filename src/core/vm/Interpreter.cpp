@@ -9840,6 +9840,20 @@ QUANTA_HANDLER Value h_GetKeyedElement(HANDLER_PARAMS);
     ic->keyed(fb)->plain_elems = true;
 }
 
+[[gnu::noinline]] void note_dense_elem_slow(const Frame& f, uint32_t fb) {
+    auto* ic = f.chunk->ic_feedback.get();
+    if (!ic || fb >= ic->keyed_feedback.size()) return;
+    ic->keyed(fb)->saw_dense = true;
+}
+[[gnu::always_inline]] inline void note_dense_elem(const Frame& f, uint32_t fb) {
+    auto* ic = f.chunk->ic_feedback.get();
+    if (LIKELY(ic && fb < ic->keyed_feedback.size())) {
+        const KeyedFeedback* kf = ic->keyed_feedback[fb].get();
+        if (LIKELY(kf && kf->saw_dense)) return;
+    }
+    note_dense_elem_slow(f, fb);
+}
+
 [[gnu::noinline]] void note_other_receiver(const Frame& f, uint32_t fb, const Value& recv) {
     if (recv.is_object() && recv.as_object()->is_verified_dense_array()) return;
     auto* ic = f.chunk->ic_feedback.get();
@@ -9858,6 +9872,11 @@ QUANTA_HANDLER Value h_GetKeyedFast(HANDLER_PARAMS) {
         if (LIKELY(recv.is_object())) {
             Object* obj = recv.as_object();
             if (LIKELY(obj->is_verified_dense_array() && index < obj->element_count())) {
+                // (A site not yet marked as having read a dense array, KeyedFeedback::saw_dense, is marked by the handler below, once.)
+                const auto* ic = f.chunk->ic_feedback.get();
+                const uint32_t kfi = read_u16(code, pc + 2);
+                const KeyedFeedback* kf = ic && kfi < ic->keyed_feedback.size() ? ic->keyed_feedback[kfi].get() : nullptr;
+                if (UNLIKELY(!kf || !kf->saw_dense)) [[clang::musttail]] return h_GetKeyedElement(f, pc, acc, regs, code);
                 acc = obj->get_element_unchecked(index);
                 pc += 4;
                 DISPATCH();
@@ -9882,6 +9901,7 @@ QUANTA_HANDLER Value h_GetKeyedElement(HANDLER_PARAMS) {
         const Value& recv = regs[code[pc + 1]];
         if (LIKELY(dense_element_slot(recv, index, dense))) {
             acc = dense->get_element_unchecked(index);
+            note_dense_elem(f, read_u16(code, pc + 2));
             pc += 4;
             DISPATCH();
         }

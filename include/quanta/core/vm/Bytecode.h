@@ -926,6 +926,9 @@ struct KeyedFeedback {
     bool other_receiver = false;
     // A unit's guard for the plain-element road failed here: the next build does not take it.
     bool plain_failed = false;
+    // A read here has found a dense array and an index in it (the interpreter's element road, the baseline tier's stub): a cautious unit, which otherwise
+    // does not trust an empty record (a site that never ran says the same), takes the site for a dense array's.
+    bool saw_dense = false;
 
     // SetKeyed-only: mirrors FeedbackBody::TransitionEntry (caches adding a
     // brand-new own property, keyed by the shape BEFORE the add, the
