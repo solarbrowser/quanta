@@ -762,6 +762,9 @@ public:
     // Where this thread keeps proto_chain_has_no_indices()'s one-entry memo (the chain's head, the epoch it was asked at, the answer as a byte), for
     // generated code that asks the same question without the call: the optimizing tier's inline Array.prototype.push.
     static void chain_memo_addresses(const void*& head, const void*& epoch, const void*& answer);
+    // Whether no object on the chain that starts at `head` (itself included) has an index of its own, a proxy, or an index descriptor: what
+    // proto_chain_has_no_indices() answers for an object whose prototype is `head`.
+    static bool chain_has_no_indices_from(const Object* head);
 private:
     bool walk_proto_chain_for_indices() const;
 public:

@@ -499,6 +499,8 @@ struct Config {
     bool strict_any = true;            // QUANTA_OPT_STRICT_ANY=0: `===` assumes numbers unless one side is undefined, null or a boolean
     bool inline_charcode = true;       // QUANTA_OPT_CHARCODE=0: s.charCodeAt(i) always calls the helper
     bool inline_pushpop = true;        // QUANTA_OPT_PUSHPOP=0: a.push(x) and a.pop() always call the helper
+    bool push_chain_guard = true;      // QUANTA_OPT_PUSH_CHAIN=0: a push asks proto_chain_has_no_indices()'s memo at run time, not the unit's prototype epoch
+    bool lean_result = true;           // QUANTA_OPT_LEAN_RESULT=0: an inlined push makes its result (the new length) even where nothing reads it
     bool inline_array_const = true;    // QUANTA_OPT_ARRAY_CONST=0: an array literal of constants always calls helper_new_array_const
     bool isfn_consts = true;           // QUANTA_OPT_ISFN_CONSTS=0: the callee test of a method read by receiver shape always looks at the function
     bool fuse_not = true;              // QUANTA_OPT_FUSENOT=0: a branch on the not of a comparison tests the not's value
@@ -699,6 +701,8 @@ inline void config_init() {
         if (const char* e = std::getenv("QUANTA_OPT_THUNK_INSNS")) c.thunk_insns = static_cast<uint32_t>(std::atoi(e));
         if (const char* e = std::getenv("QUANTA_OPT_CHARCODE")) c.inline_charcode = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_PUSHPOP")) c.inline_pushpop = std::atoi(e) != 0;
+        if (const char* e = std::getenv("QUANTA_OPT_PUSH_CHAIN")) c.push_chain_guard = std::atoi(e) != 0;
+        if (const char* e = std::getenv("QUANTA_OPT_LEAN_RESULT")) c.lean_result = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_ARRAY_CONST")) c.inline_array_const = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_ISFN_CONSTS")) c.isfn_consts = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_FUSENOT")) c.fuse_not = std::atoi(e) != 0;
@@ -3536,7 +3540,21 @@ inline bool Builder::native_call(const Insn& in) {
         const int32_t thisv = resolved ? tagged(value(this_r)) : const_of(Value());
         const int32_t a0 = argc >= 1 ? tagged(value(start)) : -1;
         const int32_t a1 = argc >= 2 ? tagged(value(start + 1)) : -1;
-        set(acc(), guarded(K::CallNative, Rep::Tagged, thisv, a0, 0, reinterpret_cast<uint64_t>(dp), a1));
+        // A push onto an array of Array.prototype's: that no object of the chain has an index (what the inlined push asks the memo of
+        // proto_chain_has_no_indices() at run time) is answered here, and stands while the prototype epoch does; the code compares the prototype word alone.
+        uint64_t push_head = 0;
+        if (dp->special == 2 && argc == 1 && config().push_chain_guard && config().inline_pushpop) {
+            Object* global = g_.frame->ctx->get_global_object();
+            const Value ac = global ? global->get_property("Array") : Value();
+            const Value ap = ac.is_function() ? ac.as_function()->get_property("prototype") : Value();
+            if (ap.is_object() && Object::chain_has_no_indices_from(ap.as_object())) {
+                epoch_guard(0, Object::proto_epoch());
+                push_head = reinterpret_cast<uint64_t>(ap.as_object());
+            }
+        }
+        const int32_t cn = guarded(K::CallNative, Rep::Tagged, thisv, a0, 0, reinterpret_cast<uint64_t>(dp), a1);
+        g_.n[cn].imm2 = push_head;
+        set(acc(), cn);
         return true;
     }
     return false;
@@ -10805,20 +10823,26 @@ inline void Emitter::emit_node(int32_t id) {
             const int32_t alen_off = static_cast<int32_t>(-JitObjectLayout::kExtrasBack + static_cast<int64_t>(offsetof(ButterflyExtras, array_length)));
             const int32_t cap_off = -static_cast<int32_t>(sizeof(Value)) + static_cast<int32_t>(offsetof(ButterflyCore, elements_capacity));
             const int32_t elem0 = -static_cast<int32_t>(JitObjectLayout::kElementBase * 8);
-            a_.mov(RCX, r);
+            // (The object's tag taken off: what is left is its address, with nothing above bit 47 -- anything else is no object.)
+            a_.mov_imm64(RCX, static_cast<uint64_t>(kTopObject) << 48);
+            a_.xor_(RCX, r);
+            a_.mov(RDX, RCX);
             a_.shr_imm(RCX, 48);
-            a_.cmp32_imm(RCX, kTopObject);
             a_.jcc(CC_NE, *slow);
-            if (r != RDX) a_.mov(RDX, r);
-            a_.shl_imm(RDX, 16);
-            a_.shr_imm(RDX, 16);
             a_.mov_load(RCX, mem(RDX, static_cast<int32_t>(JitObjectLayout::shape())));
             a_.and32_imm(RCX, static_cast<int32_t>(JitObjectLayout::kShapeTypeMask));
             a_.cmp32_imm(RCX, static_cast<int32_t>(JitObjectLayout::kArrayType));
             a_.jcc(CC_NE, *slow);
-            a_.test8_mem_imm(mem(RDX, static_cast<int32_t>(JitObjectLayout::proto())), 0xF);
-            a_.jcc(CC_NE, *slow);
-            if (push) {
+            if (push && n.imm2) {
+                // (Array.prototype, flagless: the chain the unit's prototype epoch vouches for, which says the rest -- see Builder::native_call.)
+                a_.mov_imm64(RCX, n.imm2);
+                a_.cmp_load(RCX, mem(RDX, static_cast<int32_t>(JitObjectLayout::proto())));
+                a_.jcc(CC_NE, *slow);
+            } else {
+                a_.test8_mem_imm(mem(RDX, static_cast<int32_t>(JitObjectLayout::proto())), 0xF);
+                a_.jcc(CC_NE, *slow);
+            }
+            if (push && !n.imm2) {
                 // (With no flag, the prototype word is the chain's head as the memo keeps it.)
                 a_.mov_imm64(RCX, reinterpret_cast<uint64_t>(g_.tv.chain_answer));
                 a_.cmp8_mem_imm(mem(RCX), 1);
@@ -10856,14 +10880,16 @@ inline void Emitter::emit_node(int32_t id) {
                 a_.mov_store32(mem(R11, alen_off), RCX);
                 emit_barrier_check(n.b, RDX, v);
                 // (The barrier's call, when it makes one, leaves nothing in the scratch registers: the new length is read again.)
-                const Reg r2 = use_g(n.a, RDX);
-                if (r2 != RDX) a_.mov(RDX, r2);
-                a_.shl_imm(RDX, 16);
-                a_.shr_imm(RDX, 16);
-                a_.mov_load(R11, mem(RDX, static_cast<int32_t>(JitObjectLayout::butterfly())));
-                a_.mov_load32(RCX, mem(R11, len_off));
-                a_.cvtsi2sd32(XMM15, RCX);
-                a_.movq_from_xmm(RAX, XMM15);
+                if (!(loc_[id].kind == kNone && config().lean_result)) {      // (nothing reads the new length: none is made)
+                    const Reg r2 = use_g(n.a, RDX);
+                    if (r2 != RDX) a_.mov(RDX, r2);
+                    a_.shl_imm(RDX, 16);
+                    a_.shr_imm(RDX, 16);
+                    a_.mov_load(R11, mem(RDX, static_cast<int32_t>(JitObjectLayout::butterfly())));
+                    a_.mov_load32(RCX, mem(R11, len_off));
+                    a_.cvtsi2sd32(XMM15, RCX);
+                    a_.movq_from_xmm(RAX, XMM15);
+                }
             } else {
                 a_.test32(RCX, RCX);
                 a_.jcc(CC_E, *slow);

@@ -2370,6 +2370,16 @@ bool Object::proto_chain_has_no_indices() const {
     return answer;
 }
 
+bool Object::chain_has_no_indices_from(const Object* head) {
+    for (const Object* p = head; p; p = p->get_prototype()) {
+        if (p->get_type() == ObjectType::Proxy) return false;
+        if (p->elements_length() != 0) return false;
+        if (p->has_index_descriptor()) return false;
+        if (auto* sparse = p->sparse_overflow(); sparse && !sparse->empty()) return false;
+    }
+    return true;
+}
+
 bool Object::walk_proto_chain_for_indices() const {
     for (Object* p = proto_; p; p = p->get_prototype()) {
         if (p->get_type() == ObjectType::Proxy) return false;
