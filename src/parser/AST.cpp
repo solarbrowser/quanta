@@ -178,30 +178,59 @@ std::vector<int32_t>& template_object_free_slots() {
 
 }  // namespace
 
+namespace {
+// A site whose tree more than one realm reads (a shared unit's) has one object per realm: the first in the site's own slot, the others in slots
+// listed here under it. Which realm an object is for is told by its prototype, that realm's Array.prototype.
+std::unordered_map<int32_t, std::vector<int32_t>>& template_object_more() {
+    static std::unordered_map<int32_t, std::vector<int32_t>> more;
+    return more;
+}
+int32_t template_object_take_slot() {
+    auto& store = template_object_store();
+    auto& free_slots = template_object_free_slots();
+    if (!free_slots.empty()) {
+        const int32_t s = free_slots.back();
+        free_slots.pop_back();
+        return s;
+    }
+    store.push_back(Value());
+    return static_cast<int32_t>(store.size() - 1);
+}
+bool template_object_of_realm(const Value& v) {
+    return v.is_object() && v.as_object()->get_prototype() == ObjectFactory::get_array_prototype();
+}
+}  // namespace
+
 TemplateLiteral::~TemplateLiteral() {
     if (template_object_slot_ < 0) return;
-    template_object_store()[template_object_slot_] = Value();
+    auto& store = template_object_store();
+    auto& more = template_object_more();
+    if (auto it = more.find(template_object_slot_); it != more.end()) {
+        for (int32_t s : it->second) { store[s] = Value(); template_object_free_slots().push_back(s); }
+        more.erase(it);
+    }
+    store[template_object_slot_] = Value();
     template_object_free_slots().push_back(template_object_slot_);
 }
 
 Value TemplateLiteral::cached_template_object() const {
     if (template_object_slot_ < 0) return Value();
-    return template_object_store()[template_object_slot_];
+    auto& store = template_object_store();
+    const Value& first = store[template_object_slot_];
+    if (template_object_of_realm(first)) return first;
+    auto& more = template_object_more();
+    if (auto it = more.find(template_object_slot_); it != more.end())
+        for (int32_t s : it->second) if (template_object_of_realm(store[s])) return store[s];
+    return Value();
 }
 
 void TemplateLiteral::cache_template_object(const Value& obj) {
     auto& store = template_object_store();
-    if (template_object_slot_ < 0) {
-        auto& free_slots = template_object_free_slots();
-        if (!free_slots.empty()) {
-            template_object_slot_ = free_slots.back();
-            free_slots.pop_back();
-        } else {
-            template_object_slot_ = static_cast<int32_t>(store.size());
-            store.push_back(Value());
-        }
-    }
-    store[template_object_slot_] = obj;
+    if (template_object_slot_ < 0) template_object_slot_ = template_object_take_slot();
+    if (!store[template_object_slot_].is_object()) { store[template_object_slot_] = obj; return; }
+    const int32_t s = template_object_take_slot();
+    template_object_store()[s] = obj;
+    template_object_more()[template_object_slot_].push_back(s);
 }
 
 

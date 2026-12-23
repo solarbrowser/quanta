@@ -4,6 +4,7 @@
  * file, You can obtain one at http://mozilla.org/MPL/2.0/.
  */
 
+#include <cstdlib>
 #include "quanta/parser/FunctionExecutable.h"
 #include "quanta/parser/AST.h"
 #include "quanta/parser/ScriptUnit.h"
@@ -388,6 +389,21 @@ ASTNode* FunctionExecutable::ensure_body() const {
     // the body was attached. The token stream that produced it does not have to
     // still exist -- which is the point: for a multi-megabyte script it ran to
     // tens of megabytes and was kept for the life of the program.
+    // A shared unit lends the tree of a body read before (see ScriptUnit::shared_body_at).
+    static const bool share_bodies = [] { const char* e = std::getenv("QUANTA_SHARE_BODIES"); return !e || e[0] != '0'; }();
+    const bool share = share_bodies && unit_->shared();
+    const uint32_t share_key = body_start_.offset;
+    if (share) {
+        if (ASTNode* kept = unit_->shared_body_at(share_key)) {
+            owned_body_.reset();
+            body_ = kept;
+            body_start_ = body_->get_start();
+            body_end_offset_ = body_->get_end().offset;
+            body_deferred_ = false;
+            rebuilt_from_range_ = false;
+            return body_;
+        }
+    }
     auto parsed = unit_->parse_body_from_source(body_start_, body_end_offset_, deferred_strict_,
                                                 deferred_generator_, deferred_async_,
                                                 deferred_concise_);
@@ -405,6 +421,15 @@ ASTNode* FunctionExecutable::ensure_body() const {
         // matters because the one way this fails is running out of stack, and
         // how much there is depends on where the call came from.
         return nullptr;
+    }
+    if (share && unit_->note_body_read(share_key)) {
+        owned_body_.reset();
+        body_ = unit_->keep_shared_body(share_key, std::move(parsed));
+        body_start_ = body_->get_start();
+        body_end_offset_ = body_->get_end().offset;
+        body_deferred_ = false;
+        rebuilt_from_range_ = false;
+        return body_;
     }
     owned_body_ = std::move(parsed);
     body_ = owned_body_.get();

@@ -168,9 +168,18 @@ void Context::operator delete(void* ptr) {
 
 void Environment::SlotMap::note_owner_impure(const void* map) { Heap::note_impure(map); }
 
+void Environment::SlotMap::index_build() {
+    size_t size = 64;
+    while (size < 2u * ext_capacity) size <<= 1;
+    ensure_overflow();      // (the index lives in the overflow map's allocation, which tells the sweep to destroy the cell)
+    overflow->index.reset(new uint16_t[size]());
+    overflow->index_mask = size - 1;
+    for (uint16_t i = 0; i < ext_capacity; i++) if (ext[i].key) index_insert(&ext[i]);
+}
+
 void Environment::SlotMap::ensure_overflow() {
     if (!overflow) {
-        overflow = std::make_unique<OverflowMap>();
+        overflow = std::make_unique<OverflowHolder>();
         note_owner_impure(this);
     }
 }
@@ -228,6 +237,13 @@ void Context::jit_class_field_init_bit(size_t& byte, uint8_t& mask) {
     // A bit-field has no offset to take: the flag is set on a zeroed copy of the layout, and the byte that changed is it.
     alignas(Context) unsigned char a[sizeof(Context)] = {}, b[sizeof(Context)] = {};
     reinterpret_cast<Context*>(b)->in_class_field_init_ = true;
+    byte = 0; mask = 0;
+    for (size_t i = 0; i < sizeof(Context); i++) if (a[i] != b[i]) { byte = i; mask = static_cast<uint8_t>(a[i] ^ b[i]); break; }
+}
+
+void Context::jit_exposed_bit(size_t& byte, uint8_t& mask) {
+    alignas(Context) unsigned char a[sizeof(Context)] = {}, b[sizeof(Context)] = {};
+    reinterpret_cast<Context*>(b)->exposed_to_escape_ = true;
     byte = 0; mask = 0;
     for (size_t i = 0; i < sizeof(Context); i++) if (a[i] != b[i]) { byte = i; mask = static_cast<uint8_t>(a[i] ^ b[i]); break; }
 }
@@ -459,7 +475,12 @@ void Context::create_binding_force(const std::string& name, const Value& value) 
 uint32_t Environment::s_binding_shadow_epoch = 1;
 
 void Context::create_lexical_binding_force(const std::string& name, const Value& value) {
-    Environment::bump_binding_shadow_epoch();
+    // A binding the scope already has in a slot of its own (a block's function declaration made again each time the block is entered) is
+    // written where it is: nothing is shadowed, so the name lookups cached across scopes (the shadow epoch's) still hold. A new binding, or
+    // one of an object environment, may hide an outer one.
+    const bool in_place = lexical_environment_ && lexical_environment_->get_type() != Environment::Type::Object &&
+                          lexical_environment_->has_own_binding(name);
+    if (!in_place) Environment::bump_binding_shadow_epoch();
     if (lexical_environment_) {
         lexical_environment_->force_set_binding(name, value);
     }
@@ -1150,6 +1171,7 @@ Environment::Environment(Type type, Environment* outer)
 Environment::Environment(Object* binding_object, Environment* outer)
     : type_(Type::Object), outer_environment_(outer), binding_object_(binding_object) {
     if (outer) outer->add_inner();
+    if (binding_object && !outer) Object::note_binding_object(binding_object);   // (a global object: a `with` object is never cached)
 }
 
 // outer_environment_ is never reassigned after construction, so this pairs

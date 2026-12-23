@@ -196,7 +196,7 @@ public:
     // the whole object falling to a hash table. Every shape past kMaxSlots copies a table of that depth, so the number of
     // them across the thread is bounded (kDeepShapeBudget), which keeps a program that fills many objects with computed
     // keys at the old behaviour once the budget is spent.
-    static constexpr uint32_t kMaxChainSlots = 1024;
+    static constexpr uint32_t kMaxChainSlots = 16384;
     static constexpr uint32_t kDeepShapeBudget = 65536;
 
 private:

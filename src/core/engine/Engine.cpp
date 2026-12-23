@@ -46,6 +46,7 @@ std::vector<Engine*>& engine_registry() {
 }
 
 constinit thread_local size_t Engine::live_engines_ = 0;
+constinit thread_local size_t Engine::live_heaps_ = 0;
 
 const std::vector<Engine*>& Engine::all_engines() {
     return engine_registry();

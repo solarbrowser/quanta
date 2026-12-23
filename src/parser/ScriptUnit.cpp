@@ -18,6 +18,24 @@ ExecutableRef<ScriptUnit> ScriptUnit::create(std::unique_ptr<ASTNode> root) {
     return ref;
 }
 
+ASTNode* ScriptUnit::shared_body_at(uint32_t start) {
+    std::lock_guard<std::mutex> lock(shared_bodies_mu_);
+    auto it = shared_bodies_.find(start);
+    return it == shared_bodies_.end() ? nullptr : it->second.get();
+}
+
+bool ScriptUnit::note_body_read(uint32_t start) {
+    std::lock_guard<std::mutex> lock(shared_bodies_mu_);
+    return !bodies_read_.insert(start).second;
+}
+
+ASTNode* ScriptUnit::keep_shared_body(uint32_t start, std::unique_ptr<ASTNode> body) {
+    std::lock_guard<std::mutex> lock(shared_bodies_mu_);
+    auto& slot = shared_bodies_[start];
+    if (!slot) slot = std::move(body);
+    return slot.get();
+}
+
 void ScriptUnit::set_root(std::unique_ptr<ASTNode> root) {
     root_ = std::move(root);
 }

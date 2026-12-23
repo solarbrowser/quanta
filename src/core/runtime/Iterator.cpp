@@ -254,6 +254,7 @@ void Iterator::setup_iterator_prototype(Context& ctx) {
     }
     install_next(str_iter_proto.get());
     s_string_iterator_prototype_() = str_iter_proto.get();
+    Object::watch_string_iterator_prototype(str_iter_proto.get());      // (after install_next, as the array one)
     ctx.create_binding("@@StringIteratorPrototype", Value(str_iter_proto.release()));
 
     // %MapIteratorPrototype%

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <memory>
+#include <mutex>
 #include <string>
 #include <unordered_map>
 #include <algorithm>
@@ -348,6 +349,13 @@ public:
     // A unit that several realms run (a compiled Script): the executables a node keeps for itself are then good for
     // one realm each, and the node checks. Off for every other unit, which has one run and pays nothing.
     bool shared() const { return shared_; }
+    // A body read back out of a shared unit (one more than one realm runs) is parsed by each realm's executable of its function, and by an executable
+    // whose tree was let go after its compile and is asked for again. From the second read of one body on, the tree is kept here and lent out:
+    // it is what its source says, whoever reads it (what a node keeps for an executable or a template object is checked against the realm asking).
+    // shared_body_at: the tree kept for the body that starts at `start`, or null; note_body_read: whether that body was read before (and now it has been).
+    ASTNode* shared_body_at(uint32_t start);
+    bool note_body_read(uint32_t start);
+    ASTNode* keep_shared_body(uint32_t start, std::unique_ptr<ASTNode> body);
     void mark_shared() { shared_ = true; }
     // A realm that is going: the executables made for it are let go.
     void drop_realm(uint64_t realm_id) {
@@ -383,6 +391,9 @@ private:
     // See scope_info_at.
     std::unordered_map<uint32_t, BodyScopeInfo> body_scopes_;
     std::unordered_map<uint64_t, ExecutableRef<FunctionExecutable>> ctor_executables_;
+    std::unordered_map<uint32_t, std::unique_ptr<ASTNode>> shared_bodies_;
+    std::unordered_set<uint32_t> bodies_read_;
+    std::mutex shared_bodies_mu_;
     mutable uint32_t ref_count_ = 0;
     bool shared_ = false;
     std::string filename_;

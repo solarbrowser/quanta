@@ -253,6 +253,12 @@ public:
     // handing one heap's cell to another. Traced as a root: nothing else
     // refers to an entry that is currently unused.
     static String* single_char(unsigned char c);
+    // The string of one UTF-16 code unit (String.fromCharCode(unit) for an integer unit below 0x10000), a cell shared the same way as single_char's: made
+    // the first time a unit is asked for. Null when there is no active heap.
+    static String* single_unit(uint32_t unit);
+    // Where this thread's one-unit cells are, for generated code that reads them: the heap the ASCII table is for and its 128 cells, and the heap the
+    // table of the units past ASCII is for and the pointer to its 65536 cells (null until one is asked for).
+    static void jit_single_cells(const void*& char_owner, const void*& char_cells, const void*& unit_owner, const void*& unit_cells);
     static void gc_trace_roots(class Visitor& v);
     // What JS calls .length: UTF-16 code units, not bytes. Cached -- see
     // utf16_len_. Prefer this over the free utf16_length(std::string) below
@@ -316,6 +322,8 @@ public:
     // The same for one piece of text (a copy of the bytes), or for a string the caller has built and does not need again
     // (kept as it is when it cannot go inline).
     static String* make_flat(const char* bytes, size_t len);
+    // The same of bytes the caller knows to be ASCII: the cell starts out knowing it (its length in UTF-16 units is its size, with no scan).
+    static String* make_flat_ascii(const char* bytes, size_t len) { return make_flat_parts(bytes, len, nullptr, 0, true); }
     static String* make_flat_string(std::string&& s);
     // A view of `parent`'s bytes [byte_offset, byte_offset + byte_len), or a
     // plain flat copy when the range is too short to be worth pinning the

@@ -111,6 +111,9 @@ public:
     // %ArrayIteratorPrototype%, %IteratorPrototype%, %Array.prototype% and %Object.prototype%, once they were seen to hold no
     // "return" (see Object::array_close_is_noop): a write of that name to any of them clears the thread-wide flag.
     Object* return_watch[4] = {};
+    // %StringIteratorPrototype% (string_iterator_proto) holds its own `next` and no `return`, as the realm made it: a for-of over a string may walk it by
+    // index (ForOfStatement::get_iterator). Cleared for good by a write of either name to it.
+    bool string_iter_intact = false;
     Object* watched_regexp_proto = nullptr;
     Object* watched_regexp_ctor = nullptr;      // %RegExp%: its Symbol.species is read by split (and watched with the prototype)
     // What the watched prototype holds under Symbol.match, matchAll, replace, search and split while regexp_proto_intact: a String method given a pattern reads these

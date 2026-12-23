@@ -132,6 +132,10 @@ struct JitRt {
     // optimizing tier's number check: one compare with memory.
     int64_t tag_floor = 0x7FF0000000000000ll;
     uint32_t last_origin = 0;          // 1 + the index in the unit's guard_origins of the instruction the failed guard checks for (0: not known)
+    uint32_t bail_exit = 0;            // set by an exit into a block the unit left out (T::Bail), read and cleared by opt_unit_exit
+    uint64_t cmp_scratch = 0;          // optimizing tier: one word of a string compared inline (Emitter::str_bytes_eq), held while the other is read
+    uint64_t cmp_cell_a = 0;           // ... and the two strings' cells
+    uint64_t cmp_cell_b = 0;
 };
 static_assert(sizeof(JitIC) == 64, "generated code scales an IC index by 64");
 
@@ -197,6 +201,7 @@ struct JitCode {
         bool leaf = false;                                   // a unit that only reads (see DirectCall::leaf)
         uint8_t leaf_regs = 0;
         uint32_t deopts = 0;
+        uint32_t bails = 0;                                  // exits into blocks the unit left out (a loop's unit: frames that go on past the loop)
         // Inlined callees (index 0 is the root and unused): what rebuilding their interpreter frames needs.
         struct InlFrame {
             const BytecodeChunk* chunk = nullptr;
@@ -222,7 +227,12 @@ struct JitCode {
         };
         std::vector<std::unique_ptr<NewDesc>> descs;
         // A native function a unit calls directly (helper_call_native): what it may be given, and how many arguments.
-        struct NativeDesc { Function* fn = nullptr; uint8_t argc = 0; uint8_t recv = 0; bool any_arg = false; uint8_t special = 0; };   // special: 1 charCodeAt, 2 charAt
+        struct NativeDesc {
+            Function* fn = nullptr; uint8_t argc = 0; uint8_t recv = 0; bool any_arg = false; uint8_t special = 0;   // special: 1 charCodeAt, 2 charAt
+            // s.indexOf(c) (special 8, one argument) of one single-byte string s, learned by helper_call_native: s's bits, the sweep generation it was seen
+            // in (a sweep could free s and put another string in its cell), and for each byte below 128 one more than its first index in s, or 0.
+            uint64_t idx_hay = 0; uint64_t idx_gen = 0; uint16_t idx_table[128] = {};
+        };
         std::vector<std::unique_ptr<NativeDesc>> natives;
         // A property access the unit makes through the interpreter's generic path (K::Rt): the name, the site's feedback,
         // the function the access is made for, and the root's pc a throw is reported at.
@@ -241,6 +251,12 @@ struct JitCode {
             KeyWay* kh = nullptr;
             uint32_t kh_fills = 0;
             uint32_t misses = 0;                       // (a polymorphic read's miss path, helper_poly_miss) the receivers of other shapes it has served
+            const void* named_exe = nullptr;          // (helper_rt_setfnname) the executable whose declaration site already holds this name
+            // A keyed read of a function's property (`String[k]` with k "fromCharCode", `f[k]` with k "call"): the last function, key and where the value was
+            // (its own slot, or a prototype's), valid while the function's shape word and the descriptor epoch (and for a prototype's, its prototype and the
+            // prototype epoch) are what they were. The function is compared by address and its shape word, the key by its bytes, so nothing here has to be kept alive.
+            struct FnMemo { const void* obj = nullptr; const void* holder = nullptr; const void* proto = nullptr; uint64_t word = 0, desc_epoch = 0, proto_epoch = 0, q1 = 0, q2 = 0; uint32_t len = 0, slot = 0; };
+            FnMemo fm;
             RtDesc() = default;
             RtDesc(const RtDesc&) = delete;
             RtDesc& operator=(const RtDesc&) = delete;

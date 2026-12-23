@@ -2153,7 +2153,11 @@ void register_string_builtins(Context& ctx) {
             // below needs to look at the next unit, and coercing it twice would
             // run a valueOf twice, which is observable.
             // One character below 128 is a cell every such string shares.
+            // (One character of any code unit is a cell every such string shares, past ASCII too: String::single_unit.)
             if (args.size() == 1 && args[0].is_number()) {
+                const double d = args[0].as_number();
+                if (d >= 0 && d < 65536.0 && d == static_cast<double>(static_cast<uint32_t>(d)))
+                    if (String* one = String::single_unit(static_cast<uint32_t>(d))) return Value(one);
                 const uint32_t unit = static_cast<uint32_t>(args[0].to_number()) & 0xFFFF;
                 if (unit < 0x80) return Value(String::single_char(static_cast<unsigned char>(unit)));
             }
@@ -2195,6 +2199,7 @@ void register_string_builtins(Context& ctx) {
             }
             return Value(result);
         }, 1);
+    fromCharCode_fn->set_intrinsic(4);      // (one code unit from a number: answered by the JIT's call helper without the call)
     string_constructor->set_property("fromCharCode", Value(fromCharCode_fn.release()), PropertyAttributes::BuiltinFunction);
 
     auto fromCodePoint_fn = ObjectFactory::create_native_function("fromCodePoint",

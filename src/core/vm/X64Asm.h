@@ -65,6 +65,34 @@ public:
 
     // ---- labels --------------------------------------------------------
     uint32_t binds = 0;      // labels bound so far (a place another path can come in at)
+    std::vector<uint32_t> rel_sites;      // every label's rel32 field (forward_jumps)
+    // A jump or conditional jump whose target is itself a `jmp rel32` (an empty block, a loop's back edge that only jumps): aimed at where that one goes.
+    // Only the code's own jumps are touched, and only once everything is bound; the code does not move.
+    uint32_t forward_jumps() {
+        uint32_t n = 0;
+        auto is_jmp = [&](uint32_t at) { return at + 5 <= buf.size() && buf[at] == 0xE9; };
+        auto dest = [&](uint32_t at) { int32_t r; std::memcpy(&r, &buf[at + 1], 4); return static_cast<int64_t>(at) + 5 + r; };
+        for (uint32_t site : rel_sites) {
+            if (site < 1 || site + 4 > buf.size()) continue;
+            const bool jmp = buf[site - 1] == 0xE9;
+            const bool jcc = site >= 2 && buf[site - 2] == 0x0F && (buf[site - 1] & 0xF0) == 0x80;
+            if (!jmp && !jcc) continue;
+            int32_t r;
+            std::memcpy(&r, &buf[site], 4);
+            int64_t t = static_cast<int64_t>(site) + 4 + r;
+            int64_t to = t;
+            for (int k = 0; k < 8 && to >= 0 && to < static_cast<int64_t>(buf.size()) && is_jmp(static_cast<uint32_t>(to)); k++) {
+                const int64_t nx = dest(static_cast<uint32_t>(to));
+                if (nx == to || nx == static_cast<int64_t>(site) - (jmp ? 1 : 2)) break;
+                to = nx;
+            }
+            if (to != t && to >= 0 && to <= static_cast<int64_t>(buf.size())) {
+                patch32(site, static_cast<int32_t>(to - (static_cast<int64_t>(site) + 4)));
+                n++;
+            }
+        }
+        return n;
+    }
     void bind(Label& l) {
         binds++;
         l.pos = static_cast<int32_t>(buf.size());
@@ -196,6 +224,7 @@ public:
     void call_reg(Reg r) { if (r >> 3) byte(0x41); byte(0xFF); modrm_rr(static_cast<Reg>(2), r); }
     void call_abs(const void* fn) { mov_imm64(RAX, reinterpret_cast<uint64_t>(fn)); call_reg(RAX); }
     void ret() { byte(0xC3); }
+    void call(Label& l) { byte(0xE8); rel32(l); }
     void clc() { byte(0xF8); }
     void stc() { byte(0xF9); }
     void call_mem(Mem m) { rex_rm(false, RAX, m); byte(0xFF); modrm_mem(static_cast<Reg>(2), m); }
@@ -313,6 +342,7 @@ private:
         byte(prefix); rex(false, d >> 3, 0, s >> 3); byte(0x0F); byte(op); modrm_rr(static_cast<Reg>(d), static_cast<Reg>(s));
     }
     void rel32(Label& l) {
+        rel_sites.push_back(static_cast<uint32_t>(buf.size()));
         if (l.pos >= 0) {
             u32(static_cast<uint32_t>(l.pos - static_cast<int32_t>(buf.size() + 4)));
         } else {

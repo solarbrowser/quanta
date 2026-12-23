@@ -323,6 +323,8 @@ public:
     static size_t jit_call_offset();
     static void jit_class_field_init_bit(size_t& byte, uint8_t& mask);
     static void jit_param_eval_bit(size_t& byte, uint8_t& mask);
+    // Where exposed_to_escape_ lives (a closure that takes this context marks it): its byte and bit.
+    static void jit_exposed_bit(size_t& byte, uint8_t& mask);
     void set_in_class_field_init(bool v) { in_class_field_init_ = v; }
     Value get_import_meta();
     void set_import_meta(const Value& v) { import_meta_ = v; }
@@ -712,13 +714,58 @@ public:
         InlineEntry* ext = nullptr;
         uint16_t ext_capacity = 0;
         bool ext_owned = false;
+        // A scope with many bindings -- a function with hundreds of variables, as an obfuscated script's virtual machine is -- found a name by reading its
+        // entries one by one: a lookup that missed read them all, and refilling a closure's lookup cache walks the chain asking each scope. Past
+        // kIndexMin extension entries, a scope asked a few times gets an index of its extension's keys (open addressing on the interned pointer:
+        // 0 free, kIndexGone an erased key, otherwise the entry's position + 1), kept by every change of a key below.
+        // (Only ever made by a lookup, never present while a fresh scope is seeded: what lays a scope out without these methods -- a seed plan, the
+        // optimizing tier's image of one -- writes its keys before anything asks it.)
+        // (The index lives beside the overflow map, in the same allocation: an environment stays the size of its allocator bin.)
+        static constexpr uint16_t kIndexMin = 24, kIndexGone = 0xFFFF;
+        uint8_t scans_ = 0;
         SlotMap() = default;
         SlotMap(const SlotMap&) = delete;
         SlotMap& operator=(const SlotMap&) = delete;
         ~SlotMap() { if (ext_owned) delete[] ext; }
+        static size_t index_hash(const std::string* key) {
+            uint64_t x = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(key)) >> 3;
+            x *= 0x9E3779B97F4A7C15ull;
+            return static_cast<size_t>(x >> 40);
+        }
+        int32_t index_find(const std::string* key) const {
+            const uint16_t* index_ = overflow->index.get();
+            const size_t index_mask_ = overflow->index_mask;
+            for (size_t h = index_hash(key) & index_mask_;; h = (h + 1) & index_mask_) {
+                const uint16_t v = index_[h];
+                if (v == 0) return -1;
+                if (v != kIndexGone && ext[v - 1].key == key) return v - 1;
+            }
+        }
+        bool indexed() const { return overflow && overflow->index; }
+        void index_insert(const InlineEntry* e) {
+            if (!indexed() || e < ext || e >= ext + ext_capacity) return;
+            uint16_t* index_ = overflow->index.get();
+            const size_t index_mask_ = overflow->index_mask;
+            const uint16_t pos = static_cast<uint16_t>(e - ext);
+            for (size_t h = index_hash(e->key) & index_mask_;; h = (h + 1) & index_mask_) {
+                if (index_[h] == 0 || index_[h] == kIndexGone) { index_[h] = static_cast<uint16_t>(pos + 1); return; }
+            }
+        }
+        void index_erase(const InlineEntry* e) {
+            if (!indexed() || e < ext || e >= ext + ext_capacity || !e->key) return;
+            uint16_t* index_ = overflow->index.get();
+            const size_t index_mask_ = overflow->index_mask;
+            const uint16_t pos = static_cast<uint16_t>(e - ext);
+            for (size_t h = index_hash(e->key) & index_mask_;; h = (h + 1) & index_mask_) {
+                if (index_[h] == 0) return;
+                if (index_[h] == pos + 1) { index_[h] = kIndexGone; return; }
+            }
+        }
+        void index_build();
         // The environment owning this map is a cell the sweep may free without running destructors; anything this map allocates for itself tells the sweep not to.
         static void note_owner_impure(const void* map);
         void adopt_trailing(InlineEntry* memory, size_t count) {
+            scans_ = 0;
             for (size_t i = 0; i < count; i++) new (memory + i) InlineEntry();
             ext = memory;
             ext_capacity = static_cast<uint16_t>(count);
@@ -752,9 +799,19 @@ public:
                                                 std::hash<const std::string*>,
                                                 std::equal_to<const std::string*>,
                                                 SmallMapAllocator<std::pair<const std::string* const, BindingSlot>>>;
-        std::unique_ptr<OverflowMap> overflow;
+        struct OverflowHolder : OverflowMap {
+            std::unique_ptr<uint16_t[]> index;      // the extension's index (see kIndexMin), when there is one
+            size_t index_mask = 0;
+        };
+        std::unique_ptr<OverflowHolder> overflow;
 
         BindingSlot* find(const std::string& name) {
+            // A large scope is asked by its interned key, which its index answers: every key here comes from Shape::intern, so a name the pool
+            // has never seen is bound nowhere in it. (A scan compared the text of thousands of names, one memcmp each, to find one.)
+            if (ext_capacity >= kIndexMin) {
+                const std::string* key = Shape::intern_existing(name);
+                return key ? find_interned(key) : nullptr;
+            }
             for (auto& e : inline_entries) {
                 if (e.key && *e.key == name) return &e.slot;
             }
@@ -788,6 +845,7 @@ public:
             if (InlineEntry* e = free_entry()) {
                 e->key = Shape::intern(name);
                 e->slot = BindingSlot{};
+                index_insert(e);
                 return &e->slot;
             }
             ensure_overflow();
@@ -801,8 +859,14 @@ public:
             for (auto& e : inline_entries) {
                 if (e.key == key) return &e.slot;
             }
-            for (uint16_t i = 0; i < ext_capacity; i++) {
-                if (ext[i].key == key) return &ext[i].slot;
+            if (indexed()) {
+                const int32_t at = index_find(key);
+                if (at >= 0) return &ext[at].slot;
+            } else if (ext_capacity) {
+                for (uint16_t i = 0; i < ext_capacity; i++) {
+                    if (ext[i].key == key) return &ext[i].slot;
+                }
+                if (ext_capacity >= kIndexMin && ++scans_ >= 4) index_build();
             }
             if (overflow) {
                 auto it = overflow->find(key);
@@ -837,6 +901,7 @@ public:
             if (free_entry_found) {
                 free_entry_found->key = key;
                 free_entry_found->slot = BindingSlot{};
+                index_insert(free_entry_found);
                 return &free_entry_found->slot;
             }
             ensure_overflow();
@@ -848,6 +913,7 @@ public:
             if (InlineEntry* e = free_entry()) {
                 e->key = key;
                 e->slot = BindingSlot{};
+                index_insert(e);
                 return e->slot;
             }
             ensure_overflow();
@@ -859,6 +925,7 @@ public:
             if (InlineEntry* e = free_entry()) {
                 e->key = Shape::intern(name);
                 e->slot = BindingSlot{};
+                index_insert(e);
                 return e->slot;
             }
             ensure_overflow();
@@ -868,7 +935,7 @@ public:
         // Bytes this map owns outside the environment object itself. The GC
         // budget is charged with it, since none of it lives in the cell heap.
         size_t side_bytes() const {
-            return ext_capacity * sizeof(InlineEntry);
+            return ext_capacity * sizeof(InlineEntry) + (indexed() ? (overflow->index_mask + 1) * sizeof(uint16_t) : 0);
         }
 
         // First free entry across both regions, or null when both are full and
@@ -886,6 +953,7 @@ public:
             for (size_t i = 0; i < kInlineCapacity + ext_capacity; i++) {
                 InlineEntry* e = entry_at(i);
                 if (e->key && *e->key == name) {
+                    index_erase(e);
                     e->slot = BindingSlot{};
                     e->key = nullptr;
                     return true;
@@ -994,6 +1062,13 @@ public:
     Type get_type() const { return type_; }
     Environment* get_outer() const { return outer_environment_; }
     Object* get_binding_object() const { return binding_object_; }
+    // Whether no binding has been made here (nor is there an object whose properties would be bindings).
+    bool has_no_bindings() const {
+        if (binding_object_ || slots_.overflow) return false;
+        for (const auto& e : slots_.inline_entries) if (e.key) return false;
+        for (uint16_t i = 0; i < slots_.ext_capacity; i++) if (slots_.ext[i].key) return false;
+        return true;
+    }
     bool is_with_environment() const { return is_with_environment_; }
     // has_own_binding followed by is_initialized_binding asks slots_ for the
     // same name twice, and the TDZ check on every uncached name read did
@@ -1034,6 +1109,31 @@ public:
     // The value an import stands for: the slot of an import holds an alias (an ImportBindingObject), which a read resolves.
     static Value resolve_indirect_slot(const BindingSlot& slot);
     // stable_binding_slot() of a declarative environment by the interned key, in one lookup: `bound` says whether the name is this environment's at all.
+    // Where a slot stable_binding_slot_interned answered sits among the inline and reserved entries (SlotMap::entry_at), or -1 (an overflow entry).
+    int32_t binding_entry_index(const Value* v) const {
+        for (size_t i = 0; i < SlotMap::kInlineCapacity; i++)
+            if (slots_.inline_entries[i].key && &slots_.inline_entries[i].slot.value == v) return static_cast<int32_t>(i);
+        if (slots_.ext && v >= &slots_.ext[0].slot.value && v <= &slots_.ext[slots_.ext_capacity - 1].slot.value) {
+            const size_t e = static_cast<size_t>(reinterpret_cast<const char*>(v) - reinterpret_cast<const char*>(&slots_.ext[0].slot.value)) / sizeof(SlotMap::InlineEntry);
+            if (e < slots_.ext_capacity && &slots_.ext[e].slot.value == v) return static_cast<int32_t>(SlotMap::kInlineCapacity + e);
+        }
+        return -1;
+    }
+    // stable_binding_slot_interned's answer for the binding at entry `index`, when that entry holds `key`; null otherwise (bound then says whether it holds it).
+    Value* stable_binding_slot_at(uint32_t index, const std::string* key, bool& bound, bool& writable) {
+        SlotMap::InlineEntry* e = slots_.entry_at(index);
+        bound = e && e->key == key;
+        if (!bound) return nullptr;
+        BindingSlot* slot = &e->slot;
+        if (slot->indirect || slot->deletable || !slot->initialized) return nullptr;
+        writable = slot->mutable_flag;
+        return &slot->value;
+    }
+    // Whether one of the inline entries holds `key` (the quick half of a lookup, without the reserved entries' scan).
+    bool binds_inline(const std::string* key) const {
+        for (const auto& e : slots_.inline_entries) if (e.key == key) return true;
+        return false;
+    }
     Value* stable_binding_slot_interned(const std::string* key, bool& bound, bool& writable) {
         BindingSlot* slot = slots_.find_interned(key);
         bound = slot != nullptr;
@@ -1226,6 +1326,7 @@ public:
         SlotMap::InlineEntry* e = slots_.entry_at(index);
         e->key = key;
         e->slot = slot;
+        slots_.index_insert(e);
     }
     // What this environment costs in real memory: the object plus whatever its
     // slot storage allocated alongside it. The survivor path charges this

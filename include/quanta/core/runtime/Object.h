@@ -122,6 +122,8 @@ private:
 public:
     // Called after either epoch moves, when generated code has checks of them that were compiled away (the optimizing tier's patched epoch sites).
     static constinit thread_local void (*epoch_moved_hook_)();
+    // Set before the hook runs when a shape's facts turned on (note_shape_facts_slow, note_shape_proto), so that it rechecks the sites on shape facts.
+    static constinit thread_local bool shape_facts_moved_;
     // The optimizing tier's constant globals: a read of a slot of the global object (const_watch_) that nothing has changed since the watch began
     // is compiled as the value the slot holds. The watched object carries kUsedAsPrototype, so that every store into one of its slots reaches
     // note_slot_store (the tiers' own stores test that flag); const_epoch_ moves when a slot such a read was compiled from gets another value.
@@ -137,6 +139,7 @@ public:
     // watched object goes to the runtime when its byte has kConstSlowStore.
     static constexpr uint32_t kConstSlots = 1u << 16;
     static constexpr uint8_t kConstSlowStore = 8;
+    static constexpr uint8_t kConstFolded = 1;       // (the state's bit for a slot a unit was compiled from, see Object.cpp)
     static uint8_t* const_slot_table();
 private:
     static constinit thread_local uint64_t const_epoch_;
@@ -175,6 +178,11 @@ public:
     // Registered once per realm by Iterator's setup so a later write to its
     // %ArrayIteratorPrototype%.next can be recognised as invalidating.
     static void watch_array_iterator_prototype(Object* proto);
+    // Whether a string may be iterated by index: the running realm's %StringIteratorPrototype% still has the `next` it was made with and no `return`,
+    // its prototype is %IteratorPrototype%, and nothing on that chain has a `return` (so closing the iterator does nothing).
+    static bool string_iteration_plain();
+    // Registered once per realm by Iterator's setup, after it has installed `next`.
+    static void watch_string_iterator_prototype(Object* proto);
     // Same idea for RegExp.prototype's exec and flags: true while neither has
     // been redefined or deleted, which is what lets [Symbol.replace] answer
     // without running exec and building a match object per match. Armed once
@@ -234,6 +242,11 @@ public:
     // read (own_desc_value/own_desc_epoch in h_GetNamedRest) can keep
     // answering the pre-write value.
     static void bump_descriptor_epoch() { if (!descriptor_epoch_holds_) { ++descriptor_epoch_; if (epoch_moved_hook_) epoch_moved_hook_(); } }
+    // The objects scopes are made of (a global object, a `with` object): the global-variable caches answer from them under the descriptor epoch alone,
+    // so a property defined on one moves it whatever else holds. Kept per thread, as the epoch is; one freed is never taken off (a cell later made at
+    // its address only moves the epoch more often than it needs to).
+    static void note_binding_object(const Object* o);
+    static bool is_binding_object(const Object* o);
     // While one of these is alive, defining descriptors does not move the
     // epoch. Only for an object nothing else can have seen yet -- a cache
     // entry can only have gone stale for something it could already reach, and
@@ -488,7 +501,7 @@ public:
         return static_cast<size_t>(capacity) * sizeof(Value) +
                sizeof(ButterflyCore) + sizeof(ButterflyExtras);
     }
-    void adopt_inline_array_butterfly(size_t object_bytes, uint32_t capacity);
+    void adopt_inline_array_butterfly(size_t object_bytes, uint32_t capacity, uint32_t shape_slots = 0);
 
     static void  operator delete(void* p) noexcept;
     static void* operator new[](size_t) = delete;
@@ -762,6 +775,9 @@ public:
     // Where this thread keeps proto_chain_has_no_indices()'s one-entry memo (the chain's head, the epoch it was asked at, the answer as a byte), for
     // generated code that asks the same question without the call: the optimizing tier's inline Array.prototype.push.
     static void chain_memo_addresses(const void*& head, const void*& epoch, const void*& answer);
+    // Whether no object on the chain that starts at `head` (itself included) has an index of its own, a proxy, or an index descriptor: what
+    // proto_chain_has_no_indices() answers for an object whose prototype is `head`.
+    static bool chain_has_no_indices_from(const Object* head);
 private:
     bool walk_proto_chain_for_indices() const;
 public:
@@ -1036,6 +1052,9 @@ public:
     // non-ordinary object -- so a false is never a claim that the key is
     // absent, only that this shortcut cannot serve it.
     bool try_read_own_data_slot(const std::string& key, Value& out) const;
+    // The same for a function: an own data property kept in its shape (a constructor's static method, `String.fromCharCode`), never one a function
+    // answers itself (prototype, name, length).
+    bool try_read_function_own_data_slot(const std::string& key, Value& out) const;
     // For an ordinary object and a plain name (not an index, not a private one): 1 with the value when `key` is an own data property,
     // 0 when it has no own property of that name at all. -1 for anything else (an accessor, an object of another kind): the general lookup's.
     int read_plain_own(const std::string& key, Value& out) const;
@@ -1436,19 +1455,33 @@ public:
     void copy_inline(const HybridDescriptorMap& from) {
         for (uint8_t i = 0; i < from.inline_count_; i++) inline_[i] = from.inline_[i];
         inline_count_ = from.inline_count_;
-        key_bits_ = from.key_bits_;
+        for (int i = 0; i < 2; i++) key_bits_[i] = from.key_bits_[i];
     }
     PropertyDescriptor& inline_at(size_t i) { return inline_[i].desc; }
-    static uint64_t key_bit(const std::string& key) {
+    // Two bits of 128 from the length and three of the bytes (the ends and the middle): a map of a prototype or a global, with dozens of keys, had all
+    // 64 bits of a one-bit summary set, and every miss on it hashed the whole key.
+    static uint32_t key_mix(const std::string& key) {
         const size_t n = key.size();
-        if (n == 0) return 1ull;
-        const unsigned char a = static_cast<unsigned char>(key[0]);
-        const unsigned char b = static_cast<unsigned char>(key[n - 1]);
-        return 1ull << ((n * 31u + a * 7u + b) & 63u);
+        if (n == 0) return 0;
+        const uint32_t a = static_cast<unsigned char>(key[0]), b = static_cast<unsigned char>(key[n - 1]), m = static_cast<unsigned char>(key[n >> 1]);
+        uint32_t h = static_cast<uint32_t>(n) * 0x9E3779B1u ^ a * 0x85EBCA77u ^ b * 0xC2B2AE3Du ^ m * 0x27D4EB2Fu;
+        h ^= h >> 15;
+        h *= 0x2C1B3C6Du;
+        h ^= h >> 12;
+        return h;
+    }
+    bool may_hold(const std::string& key) const {
+        const uint32_t h = key_mix(key), b1 = h & 127u, b2 = (h >> 8) & 127u;
+        return (key_bits_[b1 >> 6] >> (b1 & 63u) & 1u) && (key_bits_[b2 >> 6] >> (b2 & 63u) & 1u);
+    }
+    void note_key(const std::string& key) {
+        const uint32_t h = key_mix(key), b1 = h & 127u, b2 = (h >> 8) & 127u;
+        key_bits_[b1 >> 6] |= 1ull << (b1 & 63u);
+        key_bits_[b2 >> 6] |= 1ull << (b2 & 63u);
     }
 
     PropertyDescriptor* find(const std::string& key) {
-        if (!(key_bits_ & key_bit(key))) return nullptr;
+        if (!may_hold(key)) return nullptr;
         for (size_t i = 0; i < inline_count_; i++) {
             if (inline_[i].key->str() == key) return &inline_[i].desc;
         }
@@ -1480,7 +1513,7 @@ public:
 
     PropertyDescriptor& operator[](const std::string& key) {
         if (PropertyDescriptor* existing = find(key)) return *existing;
-        key_bits_ |= key_bit(key);
+        note_key(key);
         if (!overflow_ && inline_count_ < kInlineCapacity) {
             inline_[inline_count_].key = AtomTable::intern(key);
             return inline_[inline_count_++].desc;
@@ -1573,10 +1606,10 @@ private:
     std::array<Entry, kInlineCapacity> inline_;
     uint8_t inline_count_ = 0;
     std::unique_ptr<OverflowMap> overflow_;
-    uint64_t key_bits_ = 0;
+    uint64_t key_bits_[2] = {};
 };
 static_assert(sizeof(PropertyDescriptor) == 24, "a property descriptor is 24 bytes");
-static_assert(sizeof(HybridDescriptorMap) == 152, "an object's descriptor map is 152 bytes (the 160 size class)");
+static_assert(sizeof(HybridDescriptorMap) == 160, "an object's descriptor map is 160 bytes (the 160 size class)");
 
 // Internal engine slots parked on an object outside the property table (see
 // Object::set_internal_slot): Date's own [[DateValue]], a class's private-
@@ -1721,6 +1754,9 @@ struct BoundInfo {
     Function* target = nullptr;
     Value this_value;
     std::vector<Value> args;
+    // What the optimizing tier's calls through the runtime (helper_call_fn) found this to be, the first time: `Function.prototype.call.bind(native)` of a
+    // native it answers without a call (its intrinsic number), or 0 for anything else; 0xFF until asked. Nothing it depends on can change after bind().
+    mutable uint8_t call_shortcut = 0xFF;
 };
 
 class Function : public Object {
@@ -2030,9 +2066,18 @@ public:
     // ClosureTemplate::jit_image's length, and where the generated code finds the two bits of a closure it sets for itself (bit-fields have no offset).
     static constexpr size_t kClosureImageWords = 11;
     static void jit_closure_bits(size_t& strict_byte, uint8_t& strict_mask, size_t& empty_byte, uint8_t& empty_mask);
+    // Where an arrow keeps the `this` of the code that made it, for the optimizing tier's copy of an arrow image.
+    static size_t jit_arrow_this_offset();
     static const bool* jit_private_brands_addr() { return &any_private_brands_; }
+    // Where a function's own private names are, for generated code: its instance data, that data's class slots, and their private names (each a pointer,
+    // null when there is none).
+    static void jit_private_brands_path(size_t& data_off, size_t& slots_off, size_t& brands_off);
+    // `inlined_this`: the closure is made by a callee the optimizing tier inlined, called plainly with this receiver, which the context does not hold.
     static Function* make_plain_closure(class Context& ctx, const struct ClosureTemplate& tpl, class Environment* env,
-                                        bool ctx_is_borrowed);
+                                        bool ctx_is_borrowed, const Value* inlined_this = nullptr);
+    static bool maker_has_private_brands();
+    static Function* make_plain_arrow(class Context& ctx, const struct ClosureTemplate& tpl, class Environment* env, bool ctx_is_borrowed,
+                                      const Value* inlined_this);
     // Whether any function has been given private names: until one has, no closure can inherit them from its maker.
     static bool any_private_brands() { return any_private_brands_; }
 private:
@@ -2093,6 +2138,14 @@ public:
     // constructor built it, never shared).
     // SetFunctionName on a closure the optimizing tier just made (helper_rt_setfnname): set_name's work when the function has no descriptor map, which is
     // then all of it -- nothing runs and nothing is allocated on the heap. False when it has one (the runtime path rewrites the "name" entry there).
+    // set_name_plain's answer when the executable's own declaration-site name is the one being given (the same site names its closures alike): only the bit
+    // that said "empty" changes, and any per-instance override goes. False when the function is not that case.
+    bool take_decl_site_name(const void* exe) {
+        if (!executable_ || executable_.get() != exe || descriptors() || executable_->name.empty()) return false;
+        name_is_empty_ = false;
+        if (auto* d = instance_data(); d && d->overrides) { d->overrides->name.clear(); d->overrides->has_name = false; }
+        return true;
+    }
     bool set_name_plain(const std::string& name) {
         if (!executable_ || descriptors()) return false;
         assign_decl_site_name(name);
@@ -2593,7 +2646,7 @@ namespace ObjectFactory {
     // a literal that is about to store that many. Past kInlineArrayMax it is
     // create_array(0) and the elements get a block of their own.
     constexpr uint32_t kInlineArrayMax = 16;
-    std::unique_ptr<Object> create_array_with_room(uint32_t capacity);
+    std::unique_ptr<Object> create_array_with_room(uint32_t capacity, uint32_t shape_slots = 0);   // (shape_slots: room in the cell for that many named properties too)
     // An array literal's array of `n` elements (holes until stored), as the interpreter's CreateArray makes it before the realm fixup: for n up to
     // kInlineArrayMax a byte copy of the first one made, which the optimizing tier copies in place as well (Opt.inc, emit_inline_array). An image is taken
     // only while one engine runs, and used only while its prototype is still the array prototype; `words` is 0 until it is taken.
