@@ -17,7 +17,7 @@ namespace Quanta {
 // Keep the two in step -- this is the same walk.
 template <class V>
 inline void Object::trace_fast(V& v) {
-    v.edge_object(proto_);
+    v.edge_proto(proto_);
     // Only the logically valid extent of each region: the capacity beyond it is unused slack.
     const uint32_t elen = elements_length();
     // A numeric array is the common big one, and a per-element classify was most of what

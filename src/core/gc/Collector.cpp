@@ -152,6 +152,7 @@ public:
         local.clear(); deferred.clear(); contexts.clear();
         weak_maps.clear(); weak_sets.clear(); weak_refs.clear(); registries.clear();
         marked = 0;
+        last_proto_ = nullptr;
         ring_head = ring_tail = ring_count = 0;
     }
 
@@ -161,6 +162,14 @@ public:
         marked++;
         local.push_back(r);
     }
+    // An object's prototype: most objects a round traces share a handful of prototypes, and asking for one that is already marked was a call per object
+    // (a sixth of what tracing a small object cost). The last one asked for is marked (or not this thread's) until the round ends.
+    [[gnu::always_inline]] void edge_proto(Object* p) {
+        if (p == last_proto_) return;
+        last_proto_ = p;
+        edge_object(p);
+    }
+    Object* last_proto_ = nullptr;
     [[gnu::always_inline]] void edge_string(String* s) {
         Heap::ProbeResult r = Heap::mark_string_edge_par(s);
         if (!r.cell) return;
@@ -565,6 +574,13 @@ public:
         marked_cells++;
         gray_.push_back(r);
     }
+    // (As ParMarker's: the last prototype asked for this cycle is marked already.)
+    [[gnu::always_inline]] void edge_proto(Object* p) {
+        if (p == last_proto_) return;
+        last_proto_ = p;
+        edge_object(p);
+    }
+    Object* last_proto_ = nullptr;
     [[gnu::always_inline]] void edge_environment(Environment* env) { visit_environment(env); }
     [[gnu::always_inline]] void edge_string(String* s) {
         Heap::ProbeResult r = Heap::mark_string_edge_fast(s);
@@ -815,6 +831,7 @@ public:
         // Zero means "never queued", so it is skipped on wrap.
         if (++cycle_ == 0) ++cycle_;
         marked_cells = 0;
+        last_proto_ = nullptr;
         parallel_busy_ = false;
         gray_.clear();
         pf_head_ = pf_tail_ = pf_count_ = 0;
