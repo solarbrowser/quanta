@@ -3868,7 +3868,11 @@ int opt_unit_exit(Frame& f, const BytecodeChunk& chunk, JitCode* jc, long ui, ui
                 const auto first = av.phis.lower_bound({gpc, 0u});
                 if (first != av.phis.end() && first->first == gpc && std::next(first) != av.phis.end() && std::next(first)->first == gpc) av.phis_all.insert(gpc);
             }
-        } else learned = av.pcs.insert(gpc).second;
+        } else {
+            // (A typed array's own guard: the site is not made for a typed array again, see translate_fast's typed_site.)
+            if (!std::strcmp(kind, "CheckTyped") || !std::strcmp(kind, "LoadTyped") || !std::strcmp(kind, "StoreTyped")) av.typed_failed.insert(gpc);
+            learned = av.pcs.insert(gpc).second;
+        }
         // A product that left the int32 range is a function's hashing or mixing, and its other products are too: all of that function's multiplications
         // are made doubles at once, instead of one rebuild of the whole unit for each of them.
         if (learned && !std::strcmp(kind, "MulI") && opt::config().wide_mul) {

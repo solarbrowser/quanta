@@ -412,6 +412,7 @@ struct Avoid {
     std::set<std::pair<const BytecodeChunk*, uint32_t>> nonarrow_in;  // arithmetic of inlined callees (chunk, pc) whose int32 speculation failed: the call stays inlined
     std::set<std::pair<const BytecodeChunk*, uint32_t>> loose_failed;   // `==` sites (chunk, pc) whose speculation on objects and nullish values failed: the generic operation
     std::set<uint32_t> nohoist;                                      // pcs of loop headers whose hoisted checks failed before entering the loop: nothing is hoisted out of those
+    std::set<uint32_t> typed_failed;                                 // pcs of element accesses whose typed-array speculation failed (see translate_fast's typed_site)
     bool fallback_all = false;                                       // one did: every inlined call of this chunk's units is built that way (the profile was too short for this chunk's callees)
     uint32_t epoch_rebuilds = 0;                        // builds made again for a moved epoch
     // Polymorphic loads (chunk, pc) that met a receiver shape their unit did not know: the interpreter has added it to the site's feedback, so the next build
@@ -530,6 +531,8 @@ struct Config {
     bool unwrap_bound_call = true;     // QUANTA_OPT_UNWRAP_BOUND_CALL=0: a bound Function.prototype.call is called as the native
     size_t wide_learn_bytes = 131072;  // QUANTA_OPT_WIDE_LEARN_BYTES (0: off): a unit of this much code that dies learns wide (all of the loop's variables, caution about numbers)
     bool wide_soft = false;            // QUANTA_OPT_WIDE_SOFT=1: such a unit's chunk is made cautious about numbers at its first failure about one
+    bool env_alias = true;             // QUANTA_OPT_ENV_ALIAS=0: a store to an environment slot forgets every read of an environment slot, not only those of its binding's name
+    bool typed_relearn = true;         // QUANTA_OPT_TYPED_RELEARN=0: an element access whose dense-array guard failed stays the generic one, even where the site has met a typed array since
     bool forwarder_new = true;         // QUANTA_OPT_FORWARDER_NEW=0: `new` of a `this.m.apply(this, arguments)` constructor that a unit leaves to the runtime is the general construct
     bool proto_setter_call = true;     // QUANTA_OPT_PROTO_SETTER=0: a store that runs a setter found on the prototype goes to the runtime's store
     bool proto_global_store = true;    // QUANTA_OPT_PROTO_GLOBAL_STORE=0: a store to a global of a watched global object that is also a prototype always goes to the runtime
@@ -798,6 +801,8 @@ inline void config_init() {
         if (const char* e = std::getenv("QUANTA_OPT_PROTO_GLOBAL_STORE")) c.proto_global_store = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_PROTO_SETTER")) c.proto_setter_call = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_FORWARDER_NEW")) c.forwarder_new = std::atoi(e) != 0;
+        if (const char* e = std::getenv("QUANTA_OPT_TYPED_RELEARN")) c.typed_relearn = std::atoi(e) != 0;
+        if (const char* e = std::getenv("QUANTA_OPT_ENV_ALIAS")) c.env_alias = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_KEYED_OWN_DESC")) c.keyed_own_desc = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_WRAP_ADD")) c.wrap_add = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_FN_KEY_MEMO")) c.fn_key_memo = std::atoi(e) != 0;
@@ -1955,6 +1960,10 @@ inline bool Builder::translate_fast(const Insn& in, bool& ended) {
     const uint32_t pc = in.pc;
     // (A site the dense-array guards kept failing at is a step, unless the interpreter has met the plain-element road there: that is compiled for what it is.)
     const bool plain_site = (op == Op::GetKeyed && plain_keyed(pc + 2)) || (op == Op::SetKeyed && plain_keyed(pc + 3));
+    // (An element access whose dense-array guard failed and whose site has met a typed array since -- a site nobody had run when the unit was made reads as a
+    // dense array's -- is made for the typed array the next time, unless that speculation failed as well.)
+    const bool typed_site = config().typed_relearn && cf_ == 0 && (op == Op::GetKeyed || op == Op::SetKeyed) && typed_kind(pc + (op == Op::GetKeyed ? 2 : 3)) >= 0 &&
+                            !(avoid_ && avoid_->typed_failed.count(pc));
     const bool generic_here = cf_ != 0 && avoid_ && !avoid_->generic_in.empty() && avoid_->generic_in.count({F().chunk, pc});
     // A lookup whose cached entry keeps failing is read by name rather than left to a step, if the name is a declarative binding.
     if ((op == Op::LdaLookup || op == Op::LdaLookupStar) && ((cf_ == 0 && avoided(pc)) || generic_here)) {
@@ -1984,7 +1993,7 @@ inline bool Builder::translate_fast(const Insn& in, bool& ended) {
     // (A `==` whose speculation on numbers failed is speculated on objects next, unless that failed too: TestEq.)
     loose_only_ = (op == Op::TestEq || op == Op::TestNe) && config().loose_obj_eq && ((cf_ == 0 && avoided(pc)) || generic_here) &&
                   !(avoid_ && avoid_->loose_failed.count({F().chunk, pc}));
-    if (cf_ == 0 && avoided(pc) && !plain_site && !generic_keyed_set && !loose_only_) { if (config().log) std::fprintf(stderr, "[opt] pc %u avoided\n", pc); return false; }
+    if (cf_ == 0 && avoided(pc) && !plain_site && !typed_site && !generic_keyed_set && !loose_only_) { if (config().log) std::fprintf(stderr, "[opt] pc %u avoided\n", pc); return false; }
     if (generic_here && !plain_site && !generic_keyed_set && !loose_only_) { if (config().log) std::fprintf(stderr, "[opt] callee pc %u made generic\n", pc); return false; }
     auto reg = [&](uint32_t at) -> uint32_t { return F().var_base + code[at]; };
     auto ok_reg = [&](uint32_t r) { return r < F().acc_var; };
@@ -6987,6 +6996,10 @@ inline void Builder::cse() {
     std::unordered_map<Key, int32_t, KeyHash> table;
     // The slot reads in the table, by field epoch and index: what a store to that index forgets.
     std::map<std::pair<uint64_t, uint32_t>, std::vector<Key>> slot_reads;
+    // The reads of environment slots by the binding's name (the key a LoadEnv is checked against, imm): a store to an environment changes the bindings of its
+    // name only, whichever slot it finds them in (a store that misses its slot stores by that name), so it forgets those reads and no others.
+    const bool env_alias = config().env_alias;
+    std::map<std::pair<uint64_t, uint64_t>, std::vector<Key>> env_reads;
     uint64_t next_epoch = 1;
     std::vector<uint64_t> end_epoch(nb, 0), end_bepoch(nb, 0), end_gepoch(nb, 0), end_oepoch(nb, 0), end_pepoch(nb, 0), end_fepoch(nb, 0), end_yepoch(nb, 0);
     const bool slot_alias = config().slot_alias;
@@ -7238,6 +7251,7 @@ inline void Builder::cse() {
                     table.emplace(k, id);
                     fr.added.push_back(k);
                     if (kind == 7) slot_reads[{fepoch, nd.aux}].push_back(k);
+                    if (kind == 3 && env_alias && nd.op == K::LoadEnv) env_reads[{bepoch, nd.imm}].push_back(k);
                 }
                 if (nd.op == K::CheckShape && nd.aux == 0) note_shape(nd.a, nd.imm, gepoch);
             }
@@ -7265,7 +7279,13 @@ inline void Builder::cse() {
                 if (breaks_bfly(eop)) yepoch = next_epoch++;
             }
             if (breaks_memory(eop)) epoch = next_epoch++;
-            if (breaks_bindings(eop)) bepoch = next_epoch++;
+            if (env_alias && eop == K::StoreEnv && nd.op == K::StoreEnv) {
+                auto eit = env_reads.find({bepoch, nd.imm});
+                if (eit != env_reads.end()) {
+                    for (const Key& rk : eit->second) table.erase(rk);
+                    env_reads.erase(eit);
+                }
+            } else if (breaks_bindings(eop)) bepoch = next_epoch++;
             if (breaks_guards(eop)) gepoch = next_epoch++;
             if (breaks_globals(eop)) oepoch = next_epoch++;
             if (breaks_epochs(eop)) pepoch = next_epoch++;
