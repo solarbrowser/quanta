@@ -748,6 +748,8 @@ struct ClosureTemplate {
     // words: the function's own bytes with is_strict_ clear, then the realm it belongs to). Made once, on the thread that runs the code, and never changed: null
     // until then, and for a template whose closures take the context that makes them or walk to the outermost scope.
     mutable std::unique_ptr<uint64_t[]> jit_image;
+    // The same for a sync arrow (make_plain_arrow's first one): its `this` and its context are the maker's, written over the copy when one is made.
+    mutable std::unique_ptr<uint64_t[]> jit_arrow_image;
 };
 
 }

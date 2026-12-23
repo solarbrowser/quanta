@@ -3297,7 +3297,7 @@ Value RegExp::exec(const std::string& str, const String* cell, const std::u16str
             if (n <= 256) {
                 char narrow[256];
                 for (size_t i = 0; i < n; ++i) narrow[i] = static_cast<char>(orig[from + i]);
-                if (String* flat = String::make_flat(narrow, n)) return Value(flat);
+                if (String* flat = String::make_flat_ascii(narrow, n)) return Value(flat);
                 return Value(std::string(narrow, n));
             }
             return Value(String::make_slice(const_cast<String*>(cell), from, n));
@@ -3316,7 +3316,7 @@ Value RegExp::exec(const std::string& str, const String* cell, const std::u16str
         bulk_values[0] = piece(match_start, match_end);
         for (uint32_t i = 1; i <= capture_count; ++i)
             bulk_values[i] = saved[2 * i] == PCRE2_UNSET ? Value() : piece(saved[2 * i], saved[2 * i + 1]);
-        result_owner = ObjectFactory::create_array_with_room(capture_count + 1);
+        result_owner = ObjectFactory::create_array_with_room(capture_count + 1, 3);   // (index, input, groups)
         result_owner->set_length(capture_count + 1);
         result_owner->reserve_elements(capture_count + 1);
         result_owner->fill_new_array(bulk_values, capture_count + 1);

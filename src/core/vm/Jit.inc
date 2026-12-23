@@ -1191,9 +1191,9 @@ QUANTA_JIT_ABI int32_t call_op(Frame* f, uint32_t pc, uint32_t kind) noexcept {
         } else if (callee.is_function()) {
             Function* fn = callee.as_function();
             // A pure native (Math.floor, charCodeAt) needs none of the layers between here
-            // and the native itself. Not across realms: the one Engine::multi_engine() test
-            // is cheaper than asking the function which realm it belongs to.
-            if (fn->is_pure_native() && !Engine::multi_engine() && !ctx.has_pending_construct_call() &&
+            // and the native itself. Not across realms: a native of another realm is called in
+            // its own (call_native_in_realm), which only the general path does.
+            if (fn->is_pure_native() && (!Engine::multi_engine() || !fn->runs_in_foreign_realm()) && !ctx.has_pending_construct_call() &&
                 fn->call_pure_native(ctx, call_args, receiver, acc)) {
                 f->acc = acc;
                 return after_call(f, jc, pc, next);
@@ -2308,6 +2308,12 @@ void Compiler::emit_get_keyed(const Insn& in, size_t idx) {
     a_.mov_load(RAX, reg_mem(r));
     a_.call_mem(mem(R14, static_cast<int32_t>(offsetof(JitRt, stubs) + kStubGetKeyed * sizeof(void*))));
     a_.jcc(CC_B, slow);
+    // (The site has read a dense array's element: KeyedFeedback::saw_dense, for a cautious unit of the optimizing tier. RCX is the stub's scratch.)
+    if (const uint32_t kfi = read_u16(chunk_.code.data(), in.pc + 2); chunk_.ic_feedback && kfi < chunk_.ic_feedback->keyed_feedback.size()) {
+        KeyedFeedback* kf = const_cast<BytecodeChunk&>(chunk_).ic_feedback->keyed(kfi);
+        a_.mov_imm64(RCX, reinterpret_cast<uint64_t>(&kf->saw_dense));
+        a_.mov_store8_imm(mem(RCX, 0), 1);
+    }
     emit_step_cold(in, slow);
     (void)idx;
 }
@@ -3130,7 +3136,10 @@ bool opt_reclaim();
 struct EpochSiteReg { uint8_t* at; uint8_t* target; void* mem; uint8_t kind; uint64_t expect; };
 struct EpochSiteOut { uint32_t off; uint32_t target; uint8_t kind; uint64_t expect; };      // (a unit's, by offset: Emitter::epoch_sites)
 inline void epoch_sites_add(void* mem, uint8_t* start, const std::vector<EpochSiteOut>& sites);
-static thread_local std::vector<EpochSiteReg> g_epoch_sites;   // (static: an inline one left lld-link with ThinLTO on Windows an associative COMDAT whose symbol was gone)
+// One list per kind, so that a move of one epoch looks only at the sites on it; g_epoch_seen is each epoch's value at the last look, and a kind
+// whose epoch still has it is skipped (a site is registered only while it holds, Opt.inc's install patches any that does not).
+static thread_local std::vector<EpochSiteReg> g_epoch_sites[6];   // (static: an inline one left lld-link with ThinLTO on Windows an associative COMDAT whose symbol was gone)
+static thread_local uint64_t g_epoch_seen[5] = {~uint64_t(0), ~uint64_t(0), ~uint64_t(0), ~uint64_t(0), ~uint64_t(0)};
 // The jump written over the no-op at `at` (code at offset `off` of its unit) to the unit's offset `target`.
 inline void epoch_site_jump(uint8_t* at, uint32_t off, uint32_t target) {
     const int32_t rel = static_cast<int32_t>(static_cast<int64_t>(target) - static_cast<int64_t>(off + 5));
@@ -3148,7 +3157,8 @@ inline bool epoch_site_holds(uint8_t kind, uint64_t expect) {
 }
 inline void fault_sites_forget(void* mem);
 inline void epoch_sites_forget(void* mem) {
-    if (!g_epoch_sites.empty()) std::erase_if(g_epoch_sites, [mem](const EpochSiteReg& r) { return r.mem == mem; });
+    for (auto& v : g_epoch_sites)
+        if (!v.empty()) std::erase_if(v, [mem](const EpochSiteReg& r) { return r.mem == mem; });
     fault_sites_forget(mem);
 }
 // ---- type checks left to a memory access (Emitter::fault_sites) ----
@@ -3164,29 +3174,47 @@ inline void fault_sites_forget(void* mem) {
 #include "Opt.inc"
 #if defined(__linux__) && defined(__x86_64__)
 inline void epoch_sites_add(void* mem, uint8_t* start, const std::vector<EpochSiteOut>& sites) {
-    for (const auto& e : sites) g_epoch_sites.push_back({start + e.off, start + e.target, mem, e.kind, e.expect});
+    for (const auto& e : sites) g_epoch_sites[e.kind < 6 ? e.kind : 5].push_back({start + e.off, start + e.target, mem, e.kind, e.expect});
     if (!sites.empty()) Object::epoch_moved_hook_ = &epoch_moved;
 }
 void epoch_moved() noexcept {
+    bool look[6];
+    bool any = false;
+    for (uint8_t k = 0; k < 5; ++k) {
+        const uint64_t now = epoch_now(k);
+        look[k] = now != g_epoch_seen[k] && !g_epoch_sites[k].empty();
+        g_epoch_seen[k] = now;
+        any |= look[k];
+    }
+    look[5] = Object::shape_facts_moved_ && !g_epoch_sites[5].empty();
+    Object::shape_facts_moved_ = false;
+    any |= look[5];
+    if (!any) return;
     const size_t page = platform::page_size();
     std::vector<uintptr_t> pages;
-    for (const EpochSiteReg& r : g_epoch_sites) {
-        if (epoch_site_holds(r.kind, r.expect)) continue;
-        const uintptr_t p0 = reinterpret_cast<uintptr_t>(r.at) & ~(page - 1), p1 = (reinterpret_cast<uintptr_t>(r.at) + 4) & ~(page - 1);
-        pages.push_back(p0);
-        if (p1 != p0) pages.push_back(p1);
+    for (uint8_t k = 0; k < 6; ++k) {
+        if (!look[k]) continue;
+        for (const EpochSiteReg& r : g_epoch_sites[k]) {
+            if (epoch_site_holds(r.kind, r.expect)) continue;
+            const uintptr_t p0 = reinterpret_cast<uintptr_t>(r.at) & ~(page - 1), p1 = (reinterpret_cast<uintptr_t>(r.at) + 4) & ~(page - 1);
+            pages.push_back(p0);
+            if (p1 != p0) pages.push_back(p1);
+        }
     }
     if (pages.empty()) return;
     std::sort(pages.begin(), pages.end());
     pages.erase(std::unique(pages.begin(), pages.end()), pages.end());
     for (uintptr_t pg : pages) mprotect(reinterpret_cast<void*>(pg), page, PROT_READ | PROT_WRITE);
-    std::erase_if(g_epoch_sites, [&](const EpochSiteReg& r) {
-        if (epoch_site_holds(r.kind, r.expect)) return false;
-        const int32_t rel = static_cast<int32_t>(r.target - (r.at + 5));
-        r.at[0] = 0xE9;
-        std::memcpy(r.at + 1, &rel, 4);
-        return true;
-    });
+    for (uint8_t k = 0; k < 6; ++k) {
+        if (!look[k]) continue;
+        std::erase_if(g_epoch_sites[k], [&](const EpochSiteReg& r) {
+            if (epoch_site_holds(r.kind, r.expect)) return false;
+            const int32_t rel = static_cast<int32_t>(r.target - (r.at + 5));
+            r.at[0] = 0xE9;
+            std::memcpy(r.at + 1, &rel, 4);
+            return true;
+        });
+    }
     for (uintptr_t pg : pages) mprotect(reinterpret_cast<void*>(pg), page, PROT_READ | PROT_EXEC);
 }
 #else
@@ -3697,6 +3725,28 @@ int opt_unit_exit(Frame& f, const BytecodeChunk& chunk, JitCode* jc, long ui, ui
     }
     rt->opt_exits++;
     if (opt::config().log) { auto& m = opt::exit_tally(); m[{&chunk, static_cast<uint32_t>(status), static_cast<uint32_t>(f.pc)}]++; }
+    if (status == opt::kStatusResume && rt->bail_exit) {
+        rt->bail_exit = 0;
+        // A loop's unit left at an exit: a frame that came in at the loop goes on in the interpreter. Past a few of those, the chunk's loop units are made
+        // again with the rest of the function in them.
+        if (target != 0 && opt::config().osr_rest == 1 && ui >= 0 && static_cast<size_t>(ui) < jc->opt_units.size() &&
+            ++jc->opt_units[ui].bails >= opt::config().osr_rest_after && !jc->opt_units[ui].entries.empty()) {
+            opt::Avoid& av = opt::deopt_feedback(chunk);
+            if (!av.osr_rest) {
+                av.osr_rest = true;
+                if (opt::config().log) std::fprintf(stderr, "[opt] the loop at pc %u of chunk %p is left at its exit: its units take in the rest of the function\n", target, static_cast<const void*>(&chunk));
+                for (size_t k = 0; k < jc->opt_units.size(); k++) {
+                    auto& u = jc->opt_units[k];
+                    if (u.entries.empty() || (u.entries.size() == 1 && u.entries[0].first == 0)) continue;     // (the function's own entry unit stays)
+                    u.entries.clear();
+                    if (chunk.direct && chunk.direct->ix == k) chunk.direct = nullptr;
+                }
+                for (auto it = refused.begin(); it != refused.end();) {       // (a loop entry refused before may be made now)
+                    if (it->first == &chunk && it->second != 0) it = refused.erase(it); else ++it;
+                }
+            }
+        }
+    }
     if (status == opt::kStatusDeopt) {
         ++jc->opt_deopts;
         auto& gs = jc->opt_units[ui].guards;
@@ -3757,6 +3807,10 @@ int opt_unit_exit(Frame& f, const BytecodeChunk& chunk, JitCode* jc, long ui, ui
             std::fprintf(stderr, "[opt]   in the callee: pc %u [%s] (state pc %u, origin %u of %zu)\n", site_in_sc, op_name(static_cast<Op>(sc->code[site_in_sc])), raw_pc, lo, cu.guard_origins.size());
         static const bool dis_callee = std::getenv("QUANTA_OPT_LOG_DISASM") != nullptr;
         if (opt::config().log && inlined && dis_callee) { static std::set<const BytecodeChunk*> shown; if (shown.insert(sc).second) std::fprintf(stderr, "%s", disassemble_chunk(*sc, "callee").c_str()); }
+        // A big unit (an obfuscated program's dispatcher, a whole function with dozens of callees inlined) costs a lot to make again: what a failure there
+        // teaches is taken wide (all of a loop's variables, caution about numbers at the first such failure), so that it is made again fewer times.
+        const bool big_unit = opt::config().wide_learn_bytes && ui >= 0 && static_cast<size_t>(ui) < jc->opt_units.size() &&
+                              jc->opt_units[ui].code_bytes >= opt::config().wide_learn_bytes;
         bool learned = false;
         if (opt::config().stress) {
             // (Forced failures say nothing.)
@@ -3805,11 +3859,33 @@ int opt_unit_exit(Frame& f, const BytecodeChunk& chunk, JitCode* jc, long ui, ui
         else if (inlined && trap && opt::config().warm_inlined && av.warm_in.insert({sc, site_in_sc}).second) learned = true;
         else if (inlined) learned = av.no_inline.insert({&chunk, site_pc}).second;
         else if (int_guard) learned = av.nonarrow.insert(gpc).second;
-        else if (evar >= 0) learned = av.phis.insert({gpc, static_cast<uint32_t>(evar)}).second;
-        else learned = av.pcs.insert(gpc).second;
+        else if (evar >= 0) {
+            learned = av.phis.insert({gpc, static_cast<uint32_t>(evar)}).second;
+            if (learned && big_unit) av.phis_all.insert(gpc);
+            // A second variable of the same loop that was not a number (a dispatch loop whose registers hold anything): the next build takes none of that
+            // loop's variables for numbers, instead of a rebuild of the whole unit for each.
+            if (learned && opt::config().wide_phis) {
+                const auto first = av.phis.lower_bound({gpc, 0u});
+                if (first != av.phis.end() && first->first == gpc && std::next(first) != av.phis.end() && std::next(first)->first == gpc) av.phis_all.insert(gpc);
+            }
+        } else {
+            // (A typed array's own guard: the site is not made for a typed array again, see translate_fast's typed_site.)
+            if (!std::strcmp(kind, "CheckTyped") || !std::strcmp(kind, "LoadTyped") || !std::strcmp(kind, "StoreTyped")) av.typed_failed.insert(gpc);
+            learned = av.pcs.insert(gpc).second;
+        }
+        // A product that left the int32 range is a function's hashing or mixing, and its other products are too: all of that function's multiplications
+        // are made doubles at once, instead of one rebuild of the whole unit for each of them.
+        if (learned && !std::strcmp(kind, "MulI") && opt::config().wide_mul) {
+            const BytecodeChunk* mc = inlined ? sc : &chunk;
+            for (uint32_t at = 0; at < mc->code.size(); at += 1 + static_cast<uint32_t>(op_operand_bytes(static_cast<Op>(mc->code[at])))) {
+                if (static_cast<Op>(mc->code[at]) != Op::Mul) continue;
+                if (inlined) av.nonarrow_in.insert({mc, at});
+                else av.nonarrow.insert(at);
+            }
+        }
         // A chunk that keeps being wrong about numbers is made cautious. (Only failures a cautious unit would not have had count: a shape or a callee that changed says nothing of numbers.)
         if (learned && (int_guard || !std::strcmp(kind, "CheckNum") || !std::strcmp(kind, "LoadLookup") || !std::strcmp(kind, "CheckDense")) &&
-            ++av.soft_fails >= opt::config().soft_after && chunk.code.size() >= opt::config().soft_bytes) av.soft = true;
+            ++av.soft_fails >= (big_unit && opt::config().wide_soft ? 1u : opt::config().soft_after) && chunk.code.size() >= opt::config().soft_bytes) av.soft = true;
         if (opt::config().log) std::fprintf(stderr, "[opt]   learning: kind %s gpc %u: %s, epoch rebuilds %u, evar %d\n", gkind ? gkind : "?", gpc, learned ? "new" : "already known", av.epoch_rebuilds, evar);
         if (learned) {
             av.wait = av.deaths++;
@@ -4265,7 +4341,7 @@ static const void* build_compiled_call() {
     a.mov_load(RAX, mem(RAX, 0));
     a.cmp_load(RAX, D(offsetof(DC, realm)));
     a.jcc(CC_NE, miss);
-    a.mov_imm64(RAX, reinterpret_cast<uint64_t>(&Engine::live_engines_));
+    a.mov_imm64(RAX, reinterpret_cast<uint64_t>(&Engine::live_heaps_));
     a.cmp_mem_imm(mem(RAX, 0), 1);
     a.jcc(CC_A, miss);
     // A sloppy callee that reads `this` takes objects only (the helper boxes and substitutes).
@@ -4601,6 +4677,84 @@ const void* compiled_call_entry() {
     if (UNLIKELY(!entry)) {
         if (!std::getenv("QUANTA_NO_CALL_STUB")) entry = build_compiled_call();
         if (!entry) entry = reinterpret_cast<const void*>(&opt::helper_call_fn);
+    }
+    return entry;
+}
+
+// The cold side of a unit's call whose callee is not its site cache's first way (K::CallFn), shared by every call of the thread's units instead of written out
+// at each: the cache's other ways (by code first, then by function), entered directly when one holds the callee; else the call goes to compiled_call_entry()
+// with the cache and the call's count, flags and pc in their slots. In: the call's arguments as the helper takes them (A0 the frame, A1 the callee's bits, A2 the
+// receiver, A3 the argument area), RAX the site's cache, R11 the call's count, flags and pc. Entered by a call: what it calls returns to the unit.
+static const void* build_call_scan() {
+    const void* generic = compiled_call_entry();
+    if (!generic) return nullptr;
+    Assembler a;
+    Label generic_l, fn_ways, enter;
+    Label chit[JitCallIC::kCodeWays], hit[JitCallIC::kWays];
+    const int32_t fn_bits = static_cast<int32_t>(offsetof(JitCallIC, fn_bits));
+    const int32_t entries = static_cast<int32_t>(offsetof(JitCallIC, entry));
+    a.cmp32_mem_imm(mem(RAX, static_cast<int32_t>(offsetof(JitCallIC, any))), 0);
+    a.jcc(CC_E, generic_l);
+    if (opt::config().code_ways) {
+        a.cmp32_mem_imm(mem(RAX, static_cast<int32_t>(offsetof(JitCallIC, code_any))), 0);
+        a.jcc(CC_E, fn_ways);
+        a.mov(R10, abi::A1);
+        a.shr_imm(R10, 48);
+        a.cmp32_imm(R10, 0x7FF9);
+        a.jcc(CC_NE, generic_l);
+        a.mov(R10, abi::A1);
+        a.shl_imm(R10, 16);
+        a.shr_imm(R10, 16);
+        a.mov_load(R10, mem(R10, static_cast<int32_t>(JitObjectLayout::function_executable())));
+        a.test(R10, R10);
+        a.jcc(CC_E, fn_ways);
+        for (int w = 0; w < JitCallIC::kCodeWays; w++) {
+            a.cmp_load(R10, mem(RAX, fn_bits + 8 * (JitCallIC::kWays + w)));
+            a.jcc(CC_E, chit[w]);
+        }
+    }
+    a.bind(fn_ways);
+    for (int w = 1; w < JitCallIC::kWays; w++) {
+        a.cmp_load(abi::A1, mem(RAX, fn_bits + 8 * w));
+        a.jcc(CC_E, hit[w]);
+    }
+    a.jmp(generic_l);
+    for (int w = 1; w < JitCallIC::kWays; w++) {
+        a.bind(hit[w]);
+        a.mov_load(RAX, mem(RAX, entries + 8 * w));
+        a.jmp(enter);
+    }
+    if (opt::config().code_ways)
+        for (int w = 0; w < JitCallIC::kCodeWays; w++) {
+            a.bind(chit[w]);
+            a.mov_load(RAX, mem(RAX, entries + 8 * (JitCallIC::kWays + w)));
+            a.jmp(enter);
+        }
+    a.bind(enter);
+    a.mov(R10, R11);
+    a.shr_imm(R10, 8);
+    a.mov_store32(mem(RBX, static_cast<int32_t>(opt::FrameOff::instr_pc)), R10);      // (where a stack trace names the call)
+    a.jmp_reg(RAX);
+    a.bind(generic_l);
+    a.mov_store(mem(abi::A3, static_cast<int32_t>(8 * opt::kCallFnIcSlot)), RAX);       // (the helper learns which cache it is for)
+    a.mov_store(mem(abi::A3, static_cast<int32_t>(8 * opt::kCallFnMetaSlot)), R11);     // (and the call's count of arguments, flags and pc)
+    a.mov_imm64(RAX, reinterpret_cast<uint64_t>(generic));
+    a.jmp_reg(RAX);
+    if (a.failed()) return nullptr;
+    static thread_local void* mem_block = nullptr;
+    static thread_local size_t mem_size = 0;
+    uint8_t* start = nullptr;
+    if (!alloc_exec(a.buf, mem_block, mem_size, start)) return nullptr;
+    perfmap::note(start, a.buf.size(), "stub", "call_scan", nullptr, 0);
+    return start;
+}
+
+const void* compiled_call_scan() {
+    static thread_local const void* entry = nullptr;
+    static thread_local bool tried = false;
+    if (UNLIKELY(!tried)) {
+        tried = true;
+        if (opt::config().shared_call_scan) entry = build_call_scan();
     }
     return entry;
 }

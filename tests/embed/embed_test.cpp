@@ -2836,6 +2836,19 @@ static void test_compiled_scripts() {
     CHECK(a->Evaluate("globalThis.fromA = made").ok);
     Embed::Set(b->GetContext(), Value(b->GetContext().get_global_object()), "fromA", Embed::Get(a->GetContext(), Value(a->GetContext().get_global_object()), "made"));
     CHECK(b->Evaluate("globalThis.proto = Object.getPrototypeOf(fromA) === Function.prototype").ok && text_of(*b, "proto") == "false");
+    // Bodies read back in each realm: one tree lent to all once read twice, each realm's own objects made from it (a tagged template's object is the
+    // realm's own, and the same object each time in that realm).
+    Embed::CompileResult lent = isolate->CompileScript(
+        "function tag(s) { return s; } function site() { return tag`a${1}b`; }"
+        "function outer(n) { function inner(k) { var t = 0; for (var i = 0; i < k; i++) t += i; return t + n; } return inner(4) + inner(5); }"
+        "globalThis.lentReport = [outer(1), outer(2), site() === site(), Object.getPrototypeOf(site()) === Array.prototype, site().raw.join()].join();"
+        "globalThis.siteFn = site;", "lent.js");
+    CHECK(lent.script && lent.error.empty());
+    std::unique_ptr<Embed::Realm> third = isolate->CreateRealm();
+    for (Embed::Realm* r : {a.get(), b.get(), third.get(), a.get()})
+        CHECK(r->EvaluateScript(*lent.script).ok && text_of(*r, "lentReport") == "18,20,true,true,a,b");
+    Embed::Set(b->GetContext(), Value(b->GetContext().get_global_object()), "siteA", Embed::Get(a->GetContext(), Value(a->GetContext().get_global_object()), "siteFn"));
+    CHECK(b->Evaluate("globalThis.apart = siteA() !== siteFn() && Object.getPrototypeOf(siteA()) !== Array.prototype && siteA() === siteA()").ok && text_of(*b, "apart") == "true");
 
     // A syntax error is in the result, placed.
     Embed::CompileResult bad = isolate->CompileScript("var ok = 1;\nvar = ;\n", "bad.js");

@@ -65,6 +65,39 @@ static bool ordinary_set_prototype_of(Object* obj, Object* new_proto) {
 }
 
 
+// ToPropertyDescriptor's six reads of an ordinary object whose six fields, where it has them, are plain data properties of its own, when no object on its prototype chain
+// has any of the six names (worked out once per first prototype, good while no prototype and no descriptor has changed): each field read from the
+// object's own slot, `has` set where there is one. False: the general reads are needed (a getter, a proxy, a name on the chain could be met).
+static bool read_descriptor_fields_fast(Object* desc, Value out[6], bool has[6]) {
+    static const std::string kNames[6] = {"get", "set", "value", "writable", "enumerable", "configurable"};
+    if (desc->get_type() != Object::ObjectType::Ordinary || desc->has_any_descriptor_override()) return false;
+    Shape* shape = desc->get_shape();
+    if (!shape) return false;
+    Object* proto = desc->get_prototype_raw();
+    struct ChainCache { Object* proto = nullptr; uint64_t pe = 0, de = 0; bool ok = false; bool set = false; };
+    static thread_local ChainCache c;
+    const uint64_t pe = Object::proto_epoch(), de = Object::descriptor_epoch();
+    if (!c.set || c.proto != proto || c.pe != pe || c.de != de) {
+        bool ok = true;
+        for (Object* p = proto; p && ok; p = p->get_prototype_raw()) {
+            if (p->get_type() != Object::ObjectType::Ordinary) { ok = false; break; }
+            for (const std::string& n : kNames) if (p->has_own_property(n)) { ok = false; break; }
+        }
+        c = {proto, pe, de, ok, true};
+    }
+    if (!c.ok) return false;
+    for (int i = 0; i < 6; i++) {
+        const int32_t slot = shape->find_slot(kNames[i]);
+        if (slot < 0) continue;
+        if (shape->is_accessor_slot(kNames[i])) return false;      // (an accessor of its own: read through its getter)
+        const Value* v = desc->get_shape_slot_unchecked(static_cast<uint32_t>(slot));
+        if (!v) return false;
+        out[i] = *v;
+        has[i] = true;
+    }
+    return true;
+}
+
 Value object_prototype_to_string(Context& ctx, const Value& this_val) {
     if (this_val.is_undefined()) {
         return Value(std::string("[object Undefined]"));
@@ -1106,6 +1139,28 @@ void register_object_builtins(Context& ctx) {
 
                 PropertyDescriptor prop_desc;
 
+                // An ordinary descriptor object whose prototypes have none of the six names (a literal, nearly always): each field read from its own
+                // slots in one look, nothing observable skipped (no getter and no proxy can be met on the way).
+                Value fast_val[6];
+                bool fast_has[6] = {};
+                const bool fast = read_descriptor_fields_fast(desc, fast_val, fast_has);
+                if (fast) {
+                    if (fast_has[0]) {
+                        if (fast_val[0].is_undefined()) prop_desc.set_getter(nullptr);
+                        else if (!fast_val[0].is_function()) { ctx.throw_type_error("Property descriptor getter must be callable"); return Value(); }
+                        else prop_desc.set_getter(fast_val[0].as_object());
+                    }
+                    if (fast_has[1]) {
+                        if (fast_val[1].is_undefined()) prop_desc.set_setter(nullptr);
+                        else if (!fast_val[1].is_function()) { ctx.throw_type_error("Property descriptor setter must be callable"); return Value(); }
+                        else prop_desc.set_setter(fast_val[1].as_object());
+                    }
+                    if (fast_has[2]) prop_desc.set_value(fast_val[2]);
+                    if (fast_has[3]) prop_desc.set_writable(fast_val[3].to_boolean());
+                    if (fast_has[4]) prop_desc.set_enumerable(fast_val[4].to_boolean());
+                    if (fast_has[5]) prop_desc.set_configurable(fast_val[5].to_boolean());
+                } else {
+
                 if (desc->has_property("get")) {
                     Value getter = desc->get_property("get");
                     if (getter.is_undefined()) {
@@ -1146,11 +1201,12 @@ void register_object_builtins(Context& ctx) {
                 if (desc->has_property("configurable")) {
                     prop_desc.set_configurable(desc->get_property("configurable").to_boolean());
                 }
+                }
 
                 // Spec: accessor descriptor (get/set) and data descriptor (value/writable) are mutually exclusive
                 // Only check for plain objects to avoid false positives from internal String wrapper "value" property
-                bool has_accessor = desc->has_property("get") || desc->has_property("set");
-                bool has_data = desc->has_own_property("value") || desc->has_own_property("writable");
+                bool has_accessor = fast ? (fast_has[0] || fast_has[1]) : (desc->has_property("get") || desc->has_property("set"));
+                bool has_data = fast ? (fast_has[2] || fast_has[3]) : (desc->has_own_property("value") || desc->has_own_property("writable"));
                 if (has_accessor && has_data) {
                     ctx.throw_type_error("Invalid property descriptor: cannot combine get/set with value/writable");
                     return Value();

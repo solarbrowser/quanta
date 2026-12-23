@@ -1020,6 +1020,12 @@ std::unique_ptr<ASTNode> ForInStatement::clone() const {
     return std::make_unique<ForInStatement>(left_->clone(), right_->clone(), body_->clone(), start_, end_, left_decl_kind_);
 }
 
+// QUANTA_STRING_INDEX_ITER=0: a for-of over a string makes the String Iterator object, as before the index form.
+static bool string_index_iteration() {
+    static const bool on = [] { const char* e = std::getenv("QUANTA_STRING_INDEX_ITER"); return !(e && e[0] == '0'); }();
+    return on;
+}
+
 // Mirrors this function's own sync (non-await), non-string-fallback GetIterator
 // steps below (see the `if (iterator_symbol && obj && ...)` block) -- the VM's
 // Op::GetIterator calls this directly instead of duplicating the logic.
@@ -1038,6 +1044,13 @@ bool ForOfStatement::get_iterator(Context& ctx, const Value& iterable, Value& ou
             out_next_fn = Value(0.0);
             return true;
         }
+    }
+    // A string likewise, while its iterator is the realm's own (Object::string_iteration_plain): the number is the byte offset of the next code point in
+    // the string's UTF-8 (WTF-8) text, which is what StringIterator walks.
+    if (iterable.is_string() && string_index_iteration() && Object::string_iteration_plain()) {
+        out_iterator = iterable;
+        out_next_fn = Value(0.0);
+        return true;
     }
     if (!iterable.is_object() && !iterable.is_string() && !iterable.is_function()) {
         ctx.throw_type_error(iterable.to_string() + " is not iterable");
@@ -1108,6 +1121,29 @@ bool ForOfStatement::iterator_step(Context& ctx, const Value& iterator, Value& n
     // than trusted from the start: the body can redefine the iteration or make
     // the array sparse, and either has to stop this from answering.
     if (next_fn.is_number()) {
+        if (iterator.is_string()) {
+            // StringIterator::next_impl's step, from the offset in the number.
+            const std::string& str = iterator.as_string()->str();
+            const size_t pos = static_cast<size_t>(next_fn.as_number());
+            if (pos >= str.size()) { out_done = true; return true; }
+            const unsigned char ch = static_cast<unsigned char>(str[pos]);
+            size_t char_len = 1;
+            if (ch >= 0xF0) char_len = 4;
+            else if (ch >= 0xE0) char_len = 3;
+            else if (ch >= 0xC0) char_len = 2;
+            if (pos + char_len > str.size()) char_len = 1;
+            if (char_len == 3 && ch == 0xED && pos + 6 <= str.size()) {
+                const unsigned char b1 = static_cast<unsigned char>(str[pos + 1]);
+                const unsigned char n0 = static_cast<unsigned char>(str[pos + 3]);
+                const unsigned char n1 = static_cast<unsigned char>(str[pos + 4]);
+                if (b1 >= 0xA0 && b1 <= 0xAF && n0 == 0xED && n1 >= 0xB0 && n1 <= 0xBF) char_len = 6;
+            }
+            String* one = char_len == 1 && ch < 0x80 ? String::single_char(ch) : nullptr;
+            out_value = one ? Value(one) : Value(str.substr(pos, char_len));
+            out_done = false;
+            next_fn = Value(static_cast<double>(pos + char_len));
+            return true;
+        }
         Object* a = iterator.as_object();
         const double di = next_fn.as_number();
         const uint32_t i = static_cast<uint32_t>(di);

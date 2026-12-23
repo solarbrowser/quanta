@@ -883,7 +883,8 @@ struct PrivateFeedback {
 // replicating here yet).
 struct KeyedFeedback {
     // `hash`: std::hash of the key (a String's own cached hash()), so a site that already holds the key's String passes over the entries of other keys without comparing text.
-    struct Entry { Shape* shape = nullptr; std::string key; uint32_t slot_index = 0; size_t hash = 0; };
+    // `type`: the receiver's object type (its shape word's low bits, Object::raw_shape_word), 0xFF where the learner did not say.
+    struct Entry { Shape* shape = nullptr; std::string key; uint32_t slot_index = 0; size_t hash = 0; uint8_t type = 0xFF; };
     // Bigger budget than FeedbackBody's own kMaxEntries (8): a keyed site's
     // entries are keyed on (shape, key) instead of shape alone, so a single
     // site enumerating a wider object (`for (const k in o) sum += o[k]`,
@@ -925,6 +926,9 @@ struct KeyedFeedback {
     bool other_receiver = false;
     // A unit's guard for the plain-element road failed here: the next build does not take it.
     bool plain_failed = false;
+    // A read here has found a dense array and an index in it (the interpreter's element road, the baseline tier's stub): a cautious unit, which otherwise
+    // does not trust an empty record (a site that never ran says the same), takes the site for a dense array's.
+    bool saw_dense = false;
 
     // SetKeyed-only: mirrors FeedbackBody::TransitionEntry (caches adding a
     // brand-new own property, keyed by the shape BEFORE the add, the
@@ -1045,6 +1049,10 @@ struct BytecodeChunk {
     // (unlike std::vector, pointee constness isn't propagated), so runtime
     // readers need no `mutable` here.
     struct IcFeedback {
+        // Where refill_binding_entry last found each captured name, from the frame's scope: the shadow epoch then (high 32 bits), the scopes walked out
+        // (bits 16..31) and the binding's entry in that scope plus one (low 16). A closure made anew has an empty cache of its own, and its scope chain is laid
+        // out as the last one's was: the binding is looked for there first, instead of asking every scope on the way.
+        std::vector<uint64_t> lookup_hints;
         std::vector<PrivateFeedback> private_feedback;
         // One slot per keyed site, filled in the first time the site runs. A
         // KeyedFeedback is several kilobytes and most computed accesses in a
@@ -1087,6 +1095,10 @@ struct BytecodeChunk {
         std::unique_ptr<uint8_t[]> odd_operands;
         // What the optimizing tier's units of this chunk assumed and found not to hold (opt::Avoid); the next build reads it. Dies with the chunk.
         std::shared_ptr<void> deopt;
+        // The optimizing tier's liveness of the chunk's registers before each instruction (opt::Builder::compute_liveness), kept for the next build of a unit
+        // that reads the chunk: it depends on the bytecode alone. Read and written under opt's own lock (a build can run on the compile thread).
+        std::shared_ptr<const std::vector<uint64_t>> live_cache;
+        uint32_t live_cache_regs = 0;
         // The optimizing tier's function-entry hook: the chunk's bytes with the entry stop at the front, for the
         // frames that start through it.
         std::unique_ptr<uint8_t[]> entry_code;
@@ -1107,6 +1119,8 @@ struct BytecodeChunk {
     };
     IcFeedback& ensure_ic_feedback() { if (!ic_feedback) ic_feedback = std::make_unique<IcFeedback>(); return *ic_feedback; }
     bool saw_odd_operand(uint32_t pc) const { return ic_feedback && ic_feedback->odd_operands && pc < code.size() && ic_feedback->odd_operands[pc]; }
+    // The byte itself: bit 0 a value that is not a number, bit 1 (IteratorNextOrJump) a string walked in the index form.
+    uint8_t odd_bits(uint32_t pc) const { return ic_feedback && ic_feedback->odd_operands && pc < code.size() ? ic_feedback->odd_operands[pc] : 0; }
     // Per-name outer-variable cache for LdaLookup/StaLookup: a resolved
     // stable binding pointer is only valid for the one captured-environment
     // chain it was resolved against, so this chunk-level vector is only used
@@ -1262,6 +1276,8 @@ struct BytecodeChunk {
     mutable uint8_t native_off : 2 = 0;
     // A constructor whose body is only `this.name = <parameter or small constant>` stores (Interpreter.cpp, ctor_leaf_construct): 0 not looked at, 1 yes, 2 no, 3 yes but a call just failed.
     mutable uint8_t ctor_leaf : 2 = 0;
+    // Whether the chunk is a `this.<name>.apply(this, arguments)` constructor (the optimizing tier's call helper, Opt.inc, apply_forwarder): 0 not looked at, 1 yes, 2 no.
+    mutable uint8_t fwd_state : 2 = 0;
     // The baseline JIT has code for this chunk: a stackless frame of it is run in that code (Jit.inc, h_RunCompiledFrame).
     mutable uint8_t opt_loops = 0;     // 1: the tier has declined this chunk's loops, so a call no longer offers them at its first back edge
     mutable uint16_t opt_calls = 0;

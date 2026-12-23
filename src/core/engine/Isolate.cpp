@@ -26,6 +26,7 @@ const std::vector<Isolate*>& Isolate::all() { return thread_isolates(); }
 Isolate::Isolate() : heap_(new Heap()) {
     Heap::set_active(heap_);
     thread_isolates().push_back(this);
+    Engine::live_heaps_++;
 }
 
 Isolate::~Isolate() {
@@ -46,6 +47,7 @@ Isolate::~Isolate() {
     retired_contexts_.clear();
     std::vector<Isolate*>& isolates = thread_isolates();
     isolates.erase(std::remove(isolates.begin(), isolates.end(), this), isolates.end());
+    Engine::live_heaps_--;
 }
 
 void Isolate::add_engine(Engine* engine) {

@@ -4,6 +4,7 @@
  * file, You can obtain one at http://mozilla.org/MPL/2.0/.
  */
 
+#include <optional>
 #include <unordered_set>
 #include <span>
 #include "quanta/core/runtime/ShapeCaches.h"
@@ -57,6 +58,7 @@ constinit thread_local Context* Object::current_context_ = nullptr;
 constinit thread_local uint64_t Object::proto_epoch_ = 0;
 constinit thread_local uint64_t Object::descriptor_epoch_ = 0;
 constinit thread_local void (*Object::epoch_moved_hook_)() = nullptr;
+constinit thread_local bool Object::shape_facts_moved_ = false;
 constinit thread_local uint32_t Object::descriptor_epoch_holds_ = 0;
 constinit thread_local uint64_t Object::const_epoch_ = 0;
 constinit thread_local Object* Object::const_watch_ = nullptr;
@@ -197,17 +199,18 @@ void Object::adopt_inline_butterfly(size_t object_bytes, uint32_t slots) {
     butterfly_ = slot_base;
 }
 
-void Object::adopt_inline_array_butterfly(size_t object_bytes, uint32_t capacity) {
+void Object::adopt_inline_array_butterfly(size_t object_bytes, uint32_t capacity, uint32_t shape_slots) {
     char* trailing = reinterpret_cast<char*>(this) + object_bytes;
     // Low to high: elements (element i at butterfly_ - kFullHeaderWidths - 1 - i),
-    // extras, core; the shape slots would follow and there are none.
+    // extras, core, then the shape slots asked for (undefined until a property takes one).
     Value* butterfly = reinterpret_cast<Value*>(trailing) + capacity + kFullHeaderWidths;
     ButterflyCore* core = reinterpret_cast<ButterflyCore*>(butterfly) - 1;
     // (Dense from birth: no element, no hole, nothing sparse, a length of nothing, no descriptor. Everything that can change one of those clears the bit,
     // as it must for one set by dense_check_slow; set here, a fresh array's first push or index is not sent the long way to learn it.)
-    core->shape_capacity = kInlineButterflyBit | kButterflyExtrasBit | kDenseVerifiedBit;
+    core->shape_capacity = kInlineButterflyBit | kButterflyExtrasBit | kDenseVerifiedBit | shape_slots;
     core->elements_capacity = capacity;
     butterfly_ = butterfly;
+    for (uint32_t i = 0; i < shape_slots; i++) ::new (butterfly + i) Value();
     ::new (butterfly_extras()) ButterflyExtras();
 }
 
@@ -325,7 +328,7 @@ void Object::note_shape_facts_slow() const {
     if (proto_.flag(kHasDescriptors) && !(f & Shape::kFactDesc)) { f |= Shape::kFactDesc; moved = true; }
     if (proto_.flag(kUsedAsPrototype) && !(f & Shape::kFactProto)) { f |= Shape::kFactProto; moved = true; }
     s->set_facts(f, hint);
-    if (moved && epoch_moved_hook_) epoch_moved_hook_();
+    if (moved && epoch_moved_hook_) { shape_facts_moved_ = true; epoch_moved_hook_(); }
 }
 
 void Object::note_shape_proto(const Shape* s, const Object* proto) {
@@ -335,7 +338,7 @@ void Object::note_shape_proto(const Shape* s, const Object* proto) {
     if (!(f & Shape::kFactHinted)) { s->set_facts(f | Shape::kFactHinted, proto); return; }
     if (s->proto_hint() == proto) return;
     s->set_facts(f | Shape::kFactMixed, s->proto_hint());
-    if (epoch_moved_hook_) epoch_moved_hook_();
+    if (epoch_moved_hook_) { shape_facts_moved_ = true; epoch_moved_hook_(); }
 }
 
 void Object::note_became_prototype() {
@@ -496,6 +499,21 @@ bool Object::try_read_own_data_slot(const std::string& key, Value& out) const {
     // global object in particular -- every `var` there is defined with explicit
     // attributes (non-configurable), so treating any entry as disqualifying
     // would give up on every global.
+    if (HybridDescriptorMap* d = descriptors()) {
+        const PropertyDescriptor* pd = d->find(key);
+        if (pd && pd->is_accessor_descriptor()) return false;
+    }
+    const Value* slot = get_shape_slot_unchecked(static_cast<uint32_t>(idx));
+    if (!slot) return false;
+    out = *slot;
+    return true;
+}
+
+bool Object::try_read_function_own_data_slot(const std::string& key, Value& out) const {
+    if (!shape_ || get_type() != ObjectType::Function || key.empty()) return false;
+    if (key == "prototype" || key == "name" || key == "length" || key == "caller" || key == "arguments") return false;
+    const int32_t idx = shape_->find_data_slot(key);
+    if (idx < 0) return false;
     if (HybridDescriptorMap* d = descriptors()) {
         const PropertyDescriptor* pd = d->find(key);
         if (pd && pd->is_accessor_descriptor()) return false;
@@ -1629,6 +1647,9 @@ void note_watched_write(const Object* target, const std::string& key) {
         if (target == realm->watched_array_iterator_proto && key == "next") {
             g_array_iterator_intact = false;
         }
+        if (realm->string_iter_intact && target == realm->string_iterator_proto && (key == "next" || key == "return")) {
+            realm->string_iter_intact = false;
+        }
         // RegExp.prototype's exec, its flags getter, and the eight accessors that
         // getter reads. A replace that skips building a match object reads none of
         // them and asks the pattern itself instead, so it may only be taken while
@@ -1716,9 +1737,8 @@ bool Object::array_iterator_protector_intact() { return g_array_iterator_intact;
 // iterator a custom @@iterator made, it is looked up on the array: Array.prototype, Object.prototype. Neither finds one
 // while none of the four has it and the chains are the ones they were made with, and the array has none of its own; the
 // four are looked at once, then watched for a write of that name.
-bool Object::array_close_is_noop(const Object* a) {
-    if (!g_iter_return_intact || a->get_type() != ObjectType::Array) return false;
-    Realm& realm = current_realm();
+// The realm's return_watch, found once: false while it cannot be (setup not finished) or once something on it has a `return`.
+static bool return_watch_ready(Realm& realm) {
     Object* aip = realm.watched_array_iterator_proto;
     if (!aip) return false;
     Object** w = realm.return_watch;
@@ -1728,11 +1748,35 @@ bool Object::array_close_is_noop(const Object* a) {
         Object* op = ObjectFactory::get_object_prototype();
         if (!ip || !arp || !op) return false;
         for (Object* o : {aip, ip, arp, op}) {
-            if (o->get_type() == ObjectType::Proxy || o->has_own_property("return")) { g_iter_return_intact = false; return false; }
+            if (o->get_type() == Object::ObjectType::Proxy || o->has_own_property("return")) { g_iter_return_intact = false; return false; }
         }
         w[0] = aip; w[1] = ip; w[2] = arp; w[3] = op;
         for (int i = 0; i < 4; i++) watch_filter_add(w[i]);
     }
+    return true;
+}
+
+bool Object::string_iteration_plain() {
+    if (!g_iter_return_intact) return false;
+    Realm& realm = current_realm();
+    if (!realm.string_iter_intact || !return_watch_ready(realm) || !g_iter_return_intact) return false;
+    Object** w = realm.return_watch;
+    const Object* sip = realm.string_iterator_proto;
+    return sip && sip->get_prototype() == w[1] && w[1]->get_prototype() == w[3] && w[3]->get_prototype() == nullptr;
+}
+
+void Object::watch_string_iterator_prototype(Object* proto) {
+    Realm& realm = current_realm();
+    realm.string_iter_intact = proto && proto == realm.string_iterator_proto && proto->get_type() != ObjectType::Proxy && !proto->has_own_property("return");
+    watch_filter_add(proto);
+}
+
+bool Object::array_close_is_noop(const Object* a) {
+    if (!g_iter_return_intact || a->get_type() != ObjectType::Array) return false;
+    Realm& realm = current_realm();
+    Object* aip = realm.watched_array_iterator_proto;
+    if (!return_watch_ready(realm)) return false;
+    Object** w = realm.return_watch;
     if (w[0] != aip || a->get_prototype() != w[2]) return false;
     if (aip->get_prototype() != w[1] || w[1]->get_prototype() != w[3] || w[2]->get_prototype() != w[3] || w[3]->get_prototype() != nullptr) return false;
     // has_own_property for an Array, without building the key each time: "return" is no index and no "length".
@@ -2713,6 +2757,18 @@ bool Object::any_own_enumerable() const {
     return false;
 }
 
+namespace {
+thread_local std::vector<const Object*> g_binding_objects;
+}
+void Object::note_binding_object(const Object* o) {
+    for (const Object* b : g_binding_objects) if (b == o) return;
+    g_binding_objects.push_back(o);
+}
+bool Object::is_binding_object(const Object* o) {
+    for (const Object* b : g_binding_objects) if (b == o) return true;
+    return false;
+}
+
 bool Object::is_hidden_key(const std::string& k) { return is_hidden_own_key(k); }
 
 bool Object::is_internal_key(const std::string& k) { return is_internal_own_key(k); }
@@ -3162,7 +3218,19 @@ bool Object::set_property_descriptor_default(const std::string& key, const Prope
     // rare enough in practice that bumping unconditionally here (rather
     // than at each of its several descriptors_ write sites) costs nothing
     // measurable.
-    bump_descriptor_epoch();
+    // Except for a key the object did not have, on an object that is nobody's prototype and no scope's: what any cache holds about such an
+    // object's own properties is checked against the object's own descriptor flag or map when it is used (a cache of what its prototypes hold
+    // is the prototypes' epoch's), and a key it did not have was in no cache of its values. pdf.js defines a property this way on a fresh object
+    // for every lazily computed value, and each one retired every cached builtin method and getter of the page. (A map whose insert moves its
+    // entries still moves the epoch: a dictionary object's cache points into it.)
+    static const bool quiet_new_keys = [] { const char* e = std::getenv("QUANTA_QUIET_NEW_DESC"); return !(e && e[0] == '0'); }();
+    const bool quiet = quiet_new_keys && (get_type() == ObjectType::Ordinary || get_type() == ObjectType::Function) && !used_as_prototype() &&
+                       !is_array_index(key) && !(!key.empty() && key[0] == '#') && !is_binding_object(this) &&
+                       (!descriptors() || descriptors()->insert_keeps_addresses()) && !has_own_property(key);
+    // (Held to the end: ensure_descriptors moves it on every insert.)
+    std::optional<DescriptorEpochHold> quiet_hold;
+    if (quiet) quiet_hold.emplace();
+    else bump_descriptor_epoch();
 
     // Runs before the configurability checks below: an out-of-range length throws
     // RangeError even when the descriptor also conflicts with length's non-configurability.
@@ -4730,7 +4798,7 @@ std::unique_ptr<Object> create_object_with_slots(uint32_t slots) {
     return std::unique_ptr<Object>(obj);
 }
 
-std::unique_ptr<Object> create_array_with_room(uint32_t capacity) {
+std::unique_ptr<Object> create_array_with_room(uint32_t capacity, uint32_t shape_slots) {
     // (An array with nothing in it yet has room for four, as one made by the constructor does, and in its cell: a block of its own was a second allocation and
     // made the cell one the sweep has to destroy.)
     if (capacity == 0) capacity = 4;
@@ -4742,9 +4810,9 @@ std::unique_ptr<Object> create_array_with_room(uint32_t capacity) {
         if (Object* array_proto = get_array_prototype()) array->initialize_prototype_of_new(array_proto);
         return array;
     }
-    void* cell = Object::operator new(sizeof(Object), Object::inline_array_bytes(capacity), Object::PureTag{});
+    void* cell = Object::operator new(sizeof(Object), Object::inline_array_bytes(capacity) + shape_slots * sizeof(Value), Object::PureTag{});
     Object* array = ::new (cell) Object(Object::ObjectType::Array, Object::StorageAdoptedTag{});
-    array->adopt_inline_array_butterfly(sizeof(Object), capacity);
+    array->adopt_inline_array_butterfly(sizeof(Object), capacity, shape_slots);
     if (Object* array_proto = get_array_prototype()) array->initialize_prototype_of_new(array_proto);
     return std::unique_ptr<Object>(array);
 }
@@ -4756,7 +4824,7 @@ Object* new_array_literal(uint32_t n) {
         ArrayLiteralImage& im = g_array_literal_images[n];
         const uint32_t cap = n ? n : 4;
         const size_t bytes = sizeof(Object) + Object::inline_array_bytes(cap);
-        if (im.words * 8 == bytes && !Engine::multi_engine() && im.proto == get_array_prototype()) {
+        if (im.words * 8 == bytes && !Engine::multi_heap() && im.proto == get_array_prototype()) {
             void* cell = Object::operator new(sizeof(Object), bytes - sizeof(Object), Object::PureTag{});
             std::memcpy(cell, im.image, bytes);
             Object* copy = static_cast<Object*>(cell);
@@ -4768,7 +4836,7 @@ Object* new_array_literal(uint32_t n) {
             arr->set_length(n);
             arr->reserve_elements(n);
         }
-        if (bytes % 8 == 0 && bytes / 8 <= kArrayLiteralImageWords && !Engine::multi_engine() && arr->butterfly_is_inline() &&
+        if (bytes % 8 == 0 && bytes / 8 <= kArrayLiteralImageWords && !Engine::multi_heap() && arr->butterfly_is_inline() &&
             arr->get_prototype() == get_array_prototype() && arr->get_prototype()) {
             std::memcpy(im.image, arr, bytes);
             im.proto = arr->get_prototype();

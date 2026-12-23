@@ -530,7 +530,7 @@ bool Value::strict_equals(const Value& other) const {
         const String* a = as_string();
         const String* b = other.as_string();
         // (Two atoms are the same text only as the same cell.)
-        return a == b || (!(a->interned() && b->interned() && !Engine::multi_engine()) && a->str() == b->str());
+        return a == b || (!(a->interned() && b->interned() && !Engine::multi_heap()) && a->str() == b->str());
     }
     if (is_bigint() && other.is_bigint()) return *as_bigint() == *other.as_bigint();
     if (is_symbol() && other.is_symbol()) return as_symbol()->equals(other.as_symbol());

@@ -119,7 +119,52 @@ struct SingleCharCache {
     String* cells[128] = {};
 };
 thread_local SingleCharCache g_single_char;
+// The same for the code units past ASCII (an obfuscator's string decoder makes one character at a time from codes up to 0xFFFF): a table of all of them,
+// made the first time one is asked for.
+struct SingleUnitCache {
+    Heap* owner = nullptr;
+    std::unique_ptr<String*[]> cells;
+    String** raw = nullptr;           // cells.get(), where generated code reads it
+};
+thread_local SingleUnitCache g_single_unit;
 }  // namespace
+
+void String::jit_single_cells(const void*& char_owner, const void*& char_cells, const void*& unit_owner, const void*& unit_cells) {
+    char_owner = &g_single_char.owner;
+    char_cells = &g_single_char.cells[0];
+    unit_owner = &g_single_unit.owner;
+    unit_cells = &g_single_unit.raw;
+}
+
+String* String::single_unit(uint32_t unit) {
+    if (unit < 0x80) return single_char(static_cast<unsigned char>(unit));
+    if (unit > 0xFFFF) return nullptr;
+    Heap* active = Heap::active_or_null();
+    if (!active) return nullptr;
+    if (g_single_unit.owner != active || !g_single_unit.cells) {
+        if (!g_single_unit.cells) { g_single_unit.cells.reset(new String*[0x10000]()); g_single_unit.raw = g_single_unit.cells.get(); }
+        else std::fill(g_single_unit.cells.get(), g_single_unit.cells.get() + 0x10000, nullptr);
+        g_single_unit.owner = active;
+    }
+    String*& slot = g_single_unit.cells[unit];
+    if (!slot) {
+        // As String.fromCharCode encodes one unit: two bytes below 0x800, three above (a lone surrogate too, as the native writes it).
+        char b[3];
+        size_t n;
+        if (unit <= 0x7FF) {
+            b[0] = static_cast<char>(0xC0 | (unit >> 6));
+            b[1] = static_cast<char>(0x80 | (unit & 0x3F));
+            n = 2;
+        } else {
+            b[0] = static_cast<char>(0xE0 | (unit >> 12));
+            b[1] = static_cast<char>(0x80 | ((unit >> 6) & 0x3F));
+            b[2] = static_cast<char>(0x80 | (unit & 0x3F));
+            n = 3;
+        }
+        slot = new String(std::string(b, n));
+    }
+    return slot;
+}
 
 String* String::single_char(unsigned char c) {
     if (c >= 128) return nullptr;
@@ -137,6 +182,9 @@ String* String::single_char(unsigned char c) {
 }
 
 void String::gc_trace_roots(Visitor& v) {
+    if (g_single_unit.owner == Heap::active_or_null() && g_single_unit.cells)
+        for (uint32_t u = 0x80; u < 0x10000; u++)
+            if (String* cell = g_single_unit.cells[u]) v.visit_string(cell);
     if (g_single_char.owner != Heap::active_or_null()) return;
     for (String* cell : g_single_char.cells)
         if (cell) v.visit_string(cell);

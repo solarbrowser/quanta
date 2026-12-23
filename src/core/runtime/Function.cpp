@@ -275,6 +275,15 @@ Function::Function(const std::string& name,
     }
 }
 
+#if defined(__clang__)
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Winvalid-offsetof"
+#endif
+size_t Function::jit_arrow_this_offset() { return offsetof(Function, arrow_this_); }
+#if defined(__clang__)
+#pragma clang diagnostic pop
+#endif
+
 void Function::jit_closure_bits(size_t& strict_byte, uint8_t& strict_mask, size_t& empty_byte, uint8_t& empty_mask) {
     // A bit-field has no offset to take: the flag is set on a zeroed copy of the layout, and the byte that changed is it (Context::jit_class_field_init_bit).
     auto find = [](auto set, size_t& byte, uint8_t& mask) {
@@ -287,23 +296,48 @@ void Function::jit_closure_bits(size_t& strict_byte, uint8_t& strict_mask, size_
     find([](Function* f) { f->name_is_empty_ = true; }, empty_byte, empty_mask);
 }
 
+// Whether the closure about to be made takes private names from its maker: instantiate_closure's own test (the function on top of the call stack, which
+// has some). Once any class has handed out private names, a closure made by code that has none is still a plain one.
+void Function::jit_private_brands_path(size_t& data_off, size_t& slots_off, size_t& brands_off) {
+    static_assert(sizeof(std::unique_ptr<ClassSlots>) == sizeof(void*), "a unique pointer is the pointer");
+    data_off = offsetof(Function, instance_data_);
+    slots_off = offsetof(NonNativeInstanceData, class_slots);
+    brands_off = offsetof(ClassSlots, private_brands);
+}
+
+bool Function::maker_has_private_brands() {
+    CallStack& cs = CallStack::instance();
+    if (cs.depth() == 0) return false;
+    const Function* creator = cs.top().function_ptr;
+    return creator && creator->private_brands();
+}
+
 Function* Function::make_plain_closure(Context& ctx, const ClosureTemplate& tpl, Environment* env,
-                                       bool ctx_is_borrowed) {
+                                       bool ctx_is_borrowed, const Value* inlined_this) {
     if (tpl.plain_closure_state != 1) {
         if (tpl.plain_closure_state == 2) return nullptr;
-        // QUANTA_PLAIN_CLOSURE=0: every closure is made by instantiate_closure.
-        static const bool enabled = [] { const char* e = std::getenv("QUANTA_PLAIN_CLOSURE"); return !e || e[0] != '0'; }();
-        if (!enabled) { tpl.plain_closure_state = 2; return nullptr; }
-        const bool plain = tpl.executable && !tpl.is_async && !tpl.is_generator && !tpl.is_arrow &&
-                           !tpl.needs_self_binding && !tpl.has_direct_eval && !tpl.is_class_element &&
-                           (tpl.form == ClosureTemplate::Form::FunctionExpr ||
-                            tpl.form == ClosureTemplate::Form::Declaration);
-        tpl.plain_closure_state = plain ? 1 : 2;
-        if (!plain) return nullptr;
+        if (tpl.plain_closure_state == 0) {
+            // QUANTA_PLAIN_CLOSURE=0: every closure is made by instantiate_closure.
+            static const bool enabled = [] { const char* e = std::getenv("QUANTA_PLAIN_CLOSURE"); return !e || e[0] != '0'; }();
+            // QUANTA_PLAIN_ARROW=0: arrows are made by instantiate_closure.
+            static const bool arrows = [] { const char* e = std::getenv("QUANTA_PLAIN_ARROW"); return !e || e[0] != '0'; }();
+            if (!enabled) { tpl.plain_closure_state = 2; return nullptr; }
+            const bool common = tpl.executable && !tpl.is_async && !tpl.is_generator && !tpl.needs_self_binding &&
+                                !tpl.has_direct_eval && !tpl.is_class_element;
+            const bool plain = common && !tpl.is_arrow &&
+                               (tpl.form == ClosureTemplate::Form::FunctionExpr ||
+                                tpl.form == ClosureTemplate::Form::Declaration);
+            // A sync arrow is the same closure with the `this` of the code that makes it: state 3, which has no image for
+            // the optimizing tier (that copies one closure's bytes, and an arrow's `this` is its own).
+            const bool arrow = arrows && common && tpl.is_arrow && tpl.form == ClosureTemplate::Form::Arrow;
+            tpl.plain_closure_state = plain ? 1 : arrow ? 3 : 2;
+            if (!plain && !arrow) return nullptr;
+        }
+        if (tpl.plain_closure_state == 3) return make_plain_arrow(ctx, tpl, env, ctx_is_borrowed, inlined_this);
     }
     // (What instantiate_closure leaves to the general path: the private names a closure takes from its maker, and the
     // flag a function expression in a parameter default carries.)
-    if (any_private_brands_ || !env) return nullptr;
+    if (!env || (any_private_brands_ && maker_has_private_brands())) return nullptr;
     if (tpl.form == ClosureTemplate::Form::FunctionExpr && ctx.is_in_param_eval()) return nullptr;
     FunctionExecutable* exe = tpl.executable.get();
     // The name: assign_decl_site_name's two cases that keep no per-instance override.
@@ -330,7 +364,7 @@ Function* Function::make_plain_closure(Context& ctx, const ClosureTemplate& tpl,
     // ones differ from it only in the scope they capture and the strictness of the code that makes them.
     // (Taken whoever made this one: the context word is the one a closure made from generated code has, the realm's own context, the code's context being one
     // it borrows -- helper_new_closure's case.)
-    if (!tpl.jit_image && !tpl.needs_own_context() && !tpl.capture_free && ctx.realm() && ctx.realm() == g_current_realm && ctx.realm()->global_ctx) {
+    if (!tpl.jit_image && ctx.realm() && ctx.realm() == g_current_realm && ctx.realm()->global_ctx) {
         static_assert(sizeof(Function) % 8 == 0 && sizeof(Function) / 8 + 1 == kClosureImageWords, "the image is the function's words and its realm");
         auto img = std::make_unique<uint64_t[]>(kClosureImageWords);
         std::memcpy(img.get(), static_cast<const void*>(fn), sizeof(Function));
@@ -341,6 +375,54 @@ Function* Function::make_plain_closure(Context& ctx, const ClosureTemplate& tpl,
         img[offsetof(Function, closure_context_) / 8] = reinterpret_cast<uint64_t>(ctx.realm()->global_ctx);
         img[kClosureImageWords - 1] = reinterpret_cast<uint64_t>(ctx.realm());
         tpl.jit_image = std::move(img);
+    }
+    if (ctx.is_strict_mode() || tpl.body_is_strict) fn->is_strict_ = true;
+    return fn;
+}
+
+// instantiate_closure's work for a sync arrow, in place, as make_plain_closure does it for a plain function: no prototype of
+// its own, the `this` of the code that makes it, and nothing the general path keeps in internal slots (an arrow made in a
+// class field initializer, or where new.target has a value, goes there).
+Function* Function::make_plain_arrow(Context& ctx, const ClosureTemplate& tpl, Environment* env, bool ctx_is_borrowed,
+                                     const Value* inlined_this) {
+    if (!env || (any_private_brands_ && maker_has_private_brands())) return nullptr;
+    if (ctx.is_in_class_field_init() || (!inlined_this && !ctx.get_new_target().is_undefined())) return nullptr;
+    FunctionExecutable* exe = tpl.executable.get();
+    bool name_empty = tpl.name.empty();
+    if (!name_empty) {
+        if (exe->name.empty()) exe->name = tpl.name;
+        else if (exe->name != tpl.name) return nullptr;
+    }
+    if (exe->outer_scope_chain != tpl.outer_scope_chain) exe->outer_scope_chain = tpl.outer_scope_chain;
+    exe->needs_self_binding = false;
+    exe->declared_length = tpl.declared_length;
+    const bool context_free = tpl.capture_free || (ctx_is_borrowed && !tpl.needs_own_context());
+    Context* cc = capture_closure_context(&ctx, context_free);
+    Environment* ce = env;
+    if (tpl.capture_free) {
+        while (ce->get_outer()) ce = ce->get_outer();
+    }
+    ce->mark_referenced();
+    Function* fn = new Function(PlainClosureTag{}, ExecutableRef<const FunctionExecutable>(tpl.executable), cc, ce, false);
+    fn->name_is_empty_ = name_empty;
+    if (tpl.needs_outer_env) ce->mark_escaped();
+    fn->is_arrow_ = true;
+    fn->set_arrow_this(inlined_this ? *inlined_this : ctx.get_this_value());
+    // The optimizing tier's image of this arrow (ClosureTemplate::jit_arrow_image): as make_plain_closure's, with its `this` and its context left to
+    // the code that copies it (the context word is the realm's own, for a maker whose context is borrowed and a template that takes none of its own).
+    if (!tpl.jit_arrow_image && ctx.realm() && ctx.realm() == g_current_realm && ctx.realm()->global_ctx) {
+        static_assert(sizeof(Function) % 8 == 0 && sizeof(Function) / 8 + 1 == kClosureImageWords, "the image is the function's words and its realm");
+        auto img = std::make_unique<uint64_t[]>(kClosureImageWords);
+        std::memcpy(img.get(), static_cast<const void*>(fn), sizeof(Function));
+        size_t sb, eb;
+        uint8_t sm, em;
+        jit_closure_bits(sb, sm, eb, em);
+        reinterpret_cast<unsigned char*>(img.get())[sb] &= static_cast<uint8_t>(~sm);
+        img[offsetof(Function, closure_context_) / 8] = reinterpret_cast<uint64_t>(ctx.realm()->global_ctx);
+        const Value undef;
+        std::memcpy(reinterpret_cast<unsigned char*>(img.get()) + offsetof(Function, arrow_this_), &undef, sizeof(Value));
+        img[kClosureImageWords - 1] = reinterpret_cast<uint64_t>(ctx.realm());
+        tpl.jit_arrow_image = std::move(img);
     }
     if (ctx.is_strict_mode() || tpl.body_is_strict) fn->is_strict_ = true;
     return fn;
@@ -1352,6 +1434,18 @@ bool Function::call_pure_native(Context& ctx, std::span<const Value> args, const
             // bindings lazily, so creating this before run() binds them is fine.
             if (executable_->bytecode_chunk->needs_arguments && !is_arrow_) {
                 create_arguments_object(function_context, args);
+            }
+            // A body compiled in register mode keeps nothing in the scope the general path made for the call: while that scope is still empty (no
+            // `arguments`, no binding of the function's own name), it runs in the scope its function closed over, as every other way into such a body
+            // runs it. Its reads of outer names were compiled for that chain: through the empty scope each one missed its slot and walked by name.
+            static const bool keep_empty_scope = std::getenv("QUANTA_KEEP_CALL_SCOPE") != nullptr;
+            if (!keep_empty_scope && !executable_->bytecode_chunk->env_mode && !is_class_constructor_ && get_function_kind() == FunctionKind::Plain) {
+                Environment* le = function_context.get_lexical_environment();
+                if (le && le == function_context.get_variable_environment() && le->get_type() == Environment::Type::Function && le->get_outer() &&
+                    le->get_outer() == get_closure_environment() && le->has_no_bindings()) {
+                    function_context.set_lexical_environment(le->get_outer());
+                    function_context.set_variable_environment(le->get_outer());
+                }
             }
             Context* prev_context = Object::current_context_;
             Object::current_context_ = &function_context;
