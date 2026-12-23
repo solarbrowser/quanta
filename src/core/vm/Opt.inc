@@ -162,6 +162,10 @@ struct Node {
     bool light = false;       // Step: only the registers the instruction reads were written back, and values stay live across it
 };
 
+// K::AddI / K::SubI with this imm: the 32-bit result that wraps, with no overflow check (its only reader wanted ToInt32 of the exact sum). (imm is in the value
+// numbering's key: it is never merged with a checked one.)
+constexpr uint64_t kWrapI32 = 0x57524150u;
+
 enum class T : uint8_t { None, Jump, Branch, Return, StepBranch, Exit, Bail };
 
 struct Term {
@@ -528,6 +532,7 @@ struct Config {
     bool wide_soft = false;            // QUANTA_OPT_WIDE_SOFT=1: such a unit's chunk is made cautious about numbers at its first failure about one
     bool soft_keyed_seen = true;       // QUANTA_OPT_SOFT_KEYED_SEEN=0: a cautious unit reads every element through the generic keyed read, even where the site has only read dense arrays
     bool keyed_own_desc = true;        // QUANTA_OPT_KEYED_OWN_DESC=0: F[k] of an own property in F's descriptor map stays the generic keyed read
+    bool wrap_add = true;              // QUANTA_OPT_WRAP_ADD=0: ToInt32 of a sum of two int32 values stays a double sum and a conversion
     bool fn_key_memo = true;           // QUANTA_OPT_FN_KEY_MEMO=0: a keyed read of a function's property is looked up again at each read
     bool keep_no_inline = true;        // QUANTA_OPT_KEEP_NO_INLINE=0: a call site found not inlinable is forgotten with the build that found it
     bool bound_shortcut = true;        // QUANTA_OPT_BOUND_SHORTCUT=0: helper_call_fn unwraps a bound Function.prototype.call each time
@@ -784,6 +789,7 @@ inline void config_init() {
         if (const char* e = std::getenv("QUANTA_OPT_WIDE_SOFT")) c.wide_soft = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_SOFT_KEYED_SEEN")) c.soft_keyed_seen = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_KEYED_OWN_DESC")) c.keyed_own_desc = std::atoi(e) != 0;
+        if (const char* e = std::getenv("QUANTA_OPT_WRAP_ADD")) c.wrap_add = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_FN_KEY_MEMO")) c.fn_key_memo = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_KEEP_NO_INLINE")) c.keep_no_inline = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_BOUND_SHORTCUT")) c.bound_shortcut = std::atoi(e) != 0;
@@ -6231,6 +6237,11 @@ inline void Builder::compute_ranges() {
                 case K::AddI: case K::SubI: {
                     const R a = get(nd.a), b = get(nd.b);
                     nr = nd.op == K::AddI ? clampr(a.lo + b.lo, a.hi + b.hi) : clampr(a.lo - b.hi, a.hi - b.lo);
+                    if (nd.imm == kWrapI32) {
+                        // (one that wraps lies anywhere unless the exact range fits)
+                        const int64_t lo = nd.op == K::AddI ? a.lo + b.lo : a.lo - b.hi, hi = nd.op == K::AddI ? a.hi + b.hi : a.hi - b.lo;
+                        if (lo < INT32_MIN || hi > INT32_MAX) nr = R{INT32_MIN, INT32_MAX, true};
+                    }
                     break;
                 }
                 case K::MulI: {
@@ -6748,7 +6759,23 @@ inline void Builder::fold() {
             switch (nd.op) {
             case K::ToI32:
                 if (cf(nd.a, x)) { make_i(nd, js_to_int32(x)); break; }
-                if (g_.n[nd.a].op == K::I32ToF64 || g_.n[nd.a].op == K::U32ToF64) { g_.repl[id] = g_.n[nd.a].a; nd.dead = true; }
+                if (g_.n[nd.a].op == K::I32ToF64 || g_.n[nd.a].op == K::U32ToF64) { g_.repl[id] = g_.n[nd.a].a; nd.dead = true; break; }
+                // ToInt32 of the sum or difference of two int32 values: the double is exact (well inside 2^53), and its ToInt32 is the 32-bit sum that wraps, so it
+                // is an int32 addition with no overflow check (kWrapI32) -- what a cautious unit, which makes no int32 speculation, computes `(a + b) | 0` with.
+                if (config().wrap_add && (g_.n[nd.a].op == K::AddF || g_.n[nd.a].op == K::SubF) && !g_.n[nd.a].dead) {
+                    const Node& sum = g_.n[nd.a];
+                    const int32_t l = resolve(sum.a), r = resolve(sum.b);
+                    if (l >= 0 && r >= 0 && g_.n[l].op == K::I32ToF64 && g_.n[r].op == K::I32ToF64) {
+                        nd.op = sum.op == K::AddF ? K::AddI : K::SubI;
+                        nd.a = resolve(g_.n[l].a);
+                        nd.b = resolve(g_.n[r].a);
+                        nd.c = -1;
+                        nd.aux = 0;
+                        nd.imm = kWrapI32;
+                        nd.rep = Rep::I32;
+                        nd.state = -1;
+                    }
+                }
                 break;
             case K::I32ToF64: if (ci(nd.a, u)) make_f(nd, static_cast<double>(static_cast<int32_t>(u))); break;
             case K::U32ToF64: if (ci(nd.a, u)) make_f(nd, static_cast<double>(u)); break;
@@ -11395,7 +11422,7 @@ inline void Emitter::emit_node(int32_t id) {
             if (d != a) a_.mov32(d, a);
             const int32_t k = static_cast<int32_t>(g_.n[n.b].imm);
             if (n.op == K::AddI) a_.add32_imm_o(d, k); else a_.sub32_imm_o(d, k);
-            if (!no_overflow(n)) a_.jcc(CC_O, deopt_label(n.state));
+            if (n.imm != kWrapI32 && !no_overflow(n)) a_.jcc(CC_O, deopt_label(n.state));
             commit_g(id, d);
             return;
         }
@@ -11405,7 +11432,7 @@ inline void Emitter::emit_node(int32_t id) {
         if (d == b && d != a) d = RAX;
         if (d != a) a_.mov32(d, a);
         if (n.op == K::AddI) a_.add32(d, b); else a_.sub32(d, b);
-        if (!no_overflow(n)) a_.jcc(CC_O, deopt_label(n.state));
+        if (n.imm != kWrapI32 && !no_overflow(n)) a_.jcc(CC_O, deopt_label(n.state));
         if (loc_[id].kind == kGpr && static_cast<Reg>(loc_[id].reg) != d) a_.mov32(static_cast<Reg>(loc_[id].reg), d);
         else commit_g(id, d);
         return;
