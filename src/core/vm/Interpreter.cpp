@@ -331,6 +331,29 @@ inline bool add_strings_fast(const Value& l, const Value& r, Value& out) {
 [[gnu::always_inline]] inline bool binary_primitive_quick(BinOp op, const Value& l, const Value& r, Value& out) {
     switch (op) {
     case BinOp::STRICT_EQUAL: case BinOp::STRICT_NOT_EQUAL: case BinOp::EQUAL: case BinOp::NOT_EQUAL: {
+        // `==` of two of undefined, null, a boolean and a number (IsLooselyEqual with no object, string, symbol or bigint): undefined and null equal only each other,
+        // and anything else is compared as a number (a boolean is 0 or 1).
+        if ((op == BinOp::EQUAL || op == BinOp::NOT_EQUAL) && !l.is_string() && !r.is_string()) {
+            auto nullish = [](const Value& v) { return v.is_undefined() || v.is_null(); };
+            auto numeric = [](const Value& v, double& n) {
+                if (v.is_number()) n = v.as_number();
+                else if (v.is_boolean()) n = v.as_boolean() ? 1.0 : 0.0;
+                else return false;
+                return true;
+            };
+            double a, b;
+            bool equal;
+            if (nullish(l) || nullish(r)) {
+                if (!(nullish(l) || numeric(l, a)) || !(nullish(r) || numeric(r, b))) return false;
+                equal = nullish(l) && nullish(r);
+            } else if (numeric(l, a) && numeric(r, b)) {
+                equal = a == b;
+            } else {
+                return false;
+            }
+            out = Value(equal == (op == BinOp::EQUAL));
+            return true;
+        }
         if (!l.is_string() || !r.is_string()) return false;
         const String* ls = l.as_string();
         const String* rs = r.as_string();
@@ -370,6 +393,28 @@ inline bool add_strings_fast(const Value& l, const Value& r, Value& out) {
         default: out = Value(a >= b); return true;
         }
         out = std::isnan(result) ? Value::nan() : std::isinf(result) ? (result > 0 ? Value::positive_infinity() : Value::negative_infinity()) : Value(result);
+        return true;
+    }
+    case BinOp::BITWISE_AND: case BinOp::BITWISE_OR: case BinOp::BITWISE_XOR:
+    case BinOp::LEFT_SHIFT: case BinOp::RIGHT_SHIFT: case BinOp::UNSIGNED_RIGHT_SHIFT: {
+        // ToInt32 of a number, a boolean, null or undefined observes nothing.
+        auto int32 = [](const Value& v, int32_t& n) {
+            if (v.is_number()) n = js_to_int32(v.as_number());
+            else if (v.is_boolean()) n = v.as_boolean() ? 1 : 0;
+            else if (v.is_null() || v.is_undefined()) n = 0;
+            else return false;
+            return true;
+        };
+        int32_t a, b;
+        if (!int32(l, a) || !int32(r, b)) return false;
+        switch (op) {
+        case BinOp::BITWISE_AND: out = Value(static_cast<double>(a & b)); break;
+        case BinOp::BITWISE_OR: out = Value(static_cast<double>(a | b)); break;
+        case BinOp::BITWISE_XOR: out = Value(static_cast<double>(a ^ b)); break;
+        case BinOp::LEFT_SHIFT: out = Value(static_cast<double>(static_cast<int32_t>(static_cast<uint32_t>(a) << (b & 31)))); break;
+        case BinOp::RIGHT_SHIFT: out = Value(static_cast<double>(a >> (b & 31))); break;
+        default: out = Value(static_cast<double>(static_cast<uint32_t>(a) >> (b & 31))); break;
+        }
         return true;
     }
     default:
@@ -4842,6 +4887,8 @@ namespace jit { void forget_code_ways(const BytecodeChunk* chunk) noexcept; }
     // closure's unit reads would be refused here, and looked up again, at every read.
     if (!chunk.uses_lookup_cache && chunk.direct) {
         auto& d = const_cast<BytecodeChunk::DirectCall&>(*chunk.direct);
+        // (with the count of names the closure's cache must hold: a stub that was filled before the chunk read its names had none, and sized the closure's cache from it)
+        d.names = static_cast<uint32_t>(chunk.names.size());
         d.uses_lookup = true;
         d.uses_caches = true;
     }

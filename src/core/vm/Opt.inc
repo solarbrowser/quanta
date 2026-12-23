@@ -530,6 +530,10 @@ struct Config {
     bool unwrap_bound_call = true;     // QUANTA_OPT_UNWRAP_BOUND_CALL=0: a bound Function.prototype.call is called as the native
     size_t wide_learn_bytes = 131072;  // QUANTA_OPT_WIDE_LEARN_BYTES (0: off): a unit of this much code that dies learns wide (all of the loop's variables, caution about numbers)
     bool wide_soft = false;            // QUANTA_OPT_WIDE_SOFT=1: such a unit's chunk is made cautious about numbers at its first failure about one
+    bool proto_setter_call = true;     // QUANTA_OPT_PROTO_SETTER=0: a store that runs a setter found on the prototype goes to the runtime's store
+    bool proto_global_store = true;    // QUANTA_OPT_PROTO_GLOBAL_STORE=0: a store to a global of a watched global object that is also a prototype always goes to the runtime
+    bool loose_bool_eq = true;         // QUANTA_OPT_LOOSE_BOOL_EQ=0: the objects' `==` (TestEq) leaves for a boolean instead of comparing it
+    bool parseint_num = true;          // QUANTA_OPT_PARSEINT_NUM=0: parseInt(x) of a number is the native's call, not computed in the unit
     bool soft_keyed_seen = true;       // QUANTA_OPT_SOFT_KEYED_SEEN=0: a cautious unit reads every element through the generic keyed read, even where the site has only read dense arrays
     bool keyed_own_desc = true;        // QUANTA_OPT_KEYED_OWN_DESC=0: F[k] of an own property in F's descriptor map stays the generic keyed read
     bool wrap_add = true;              // QUANTA_OPT_WRAP_ADD=0: ToInt32 of a sum of two int32 values stays a double sum and a conversion
@@ -788,6 +792,10 @@ inline void config_init() {
         if (const char* e = std::getenv("QUANTA_OPT_WIDE_LEARN_BYTES")) c.wide_learn_bytes = static_cast<size_t>(std::atoll(e));
         if (const char* e = std::getenv("QUANTA_OPT_WIDE_SOFT")) c.wide_soft = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_SOFT_KEYED_SEEN")) c.soft_keyed_seen = std::atoi(e) != 0;
+        if (const char* e = std::getenv("QUANTA_OPT_PARSEINT_NUM")) c.parseint_num = std::atoi(e) != 0;
+        if (const char* e = std::getenv("QUANTA_OPT_LOOSE_BOOL_EQ")) c.loose_bool_eq = std::atoi(e) != 0;
+        if (const char* e = std::getenv("QUANTA_OPT_PROTO_GLOBAL_STORE")) c.proto_global_store = std::atoi(e) != 0;
+        if (const char* e = std::getenv("QUANTA_OPT_PROTO_SETTER")) c.proto_setter_call = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_KEYED_OWN_DESC")) c.keyed_own_desc = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_WRAP_ADD")) c.wrap_add = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_FN_KEY_MEMO")) c.fn_key_memo = std::atoi(e) != 0;
@@ -2842,6 +2850,64 @@ inline bool Builder::translate_fast(const Insn& in, bool& ended) {
                 return true;
             }
         }
+        // A setter found on the prototype (`set x(v)` of a class, or one defined with Object.defineProperty): the entry holds under the receiver's shape and prototype and
+        // the two epochs, as a getter's does (see GetNamed), and the store is the call of that function with the receiver as `this` and the value as its argument; the
+        // accumulator keeps the value.
+        if (config().proto_setter_call && fb.count == 0 && !fb.mega && !fb.proto_mega && fb.proto_count == 1 && config().callfn == 1 && !F().no_light && !F().ctor) {
+            const FeedbackBody::ProtoEntry& se = fb.proto_entries[0];
+            if (se.is_setter && !se.is_getter && !se.absent && se.receiver_word && se.prototype && se.proto_epoch == Object::proto_epoch() &&
+                se.desc_epoch == Object::descriptor_epoch() && se.cached_value.is_function() && !se.cached_value.as_function()->is_native() && object_value(value(rcv))) {
+                const int32_t sobj = guarded(K::CheckObj, Rep::Ptr, tagged(value(rcv)), -1, (se.receiver_word & FeedbackBody::Entry::kTypeBits) == static_cast<uint64_t>(Object::ObjectType::Function) ? 3 : 0);
+                guarded(K::CheckShape, Rep::None, sobj, -1, 0, se.receiver_word);
+                guarded(K::CheckProto, Rep::None, sobj, -1, 0, reinterpret_cast<uint64_t>(se.prototype));
+                epoch_guard(0, se.proto_epoch);
+                epoch_guard(1, se.desc_epoch);
+                uint32_t root_pc = pc;
+                for (int32_t k = cf_; k > 0; k = g_.funcs[k].parent) root_pc = g_.funcs[k].call_pc;
+                const int32_t calleev = const_of(se.cached_value);
+                const int32_t thisv = tagged(value(rcv));
+                const int32_t a0 = tagged(value(acc()));
+                guarded(K::CallFn, Rep::Tagged, calleev, thisv, 1u | (root_pc << 8), 0, a0);
+                return true;
+            }
+        }
+        // The same of a site that has seen a few receiver shapes (each with the setter on its prototype): the receiver's shape and prototype pick the setter (as a
+        // method read of several shapes does, K::LoadProtoPoly), and the call is made with it.
+        if (config().proto_setter_call && config().proto_poly && fb.count == 0 && !fb.mega && !fb.proto_mega && fb.proto_count >= 2 && fb.proto_count <= 4 &&
+            config().callfn == 1 && !F().no_light && !F().ctor && object_value(value(rcv))) {
+            Graph::ProtoPoly pp;
+            bool ok = true;
+            const bool first_fn = (fb.proto_entries[0].receiver_word & FeedbackBody::Entry::kTypeBits) == static_cast<uint64_t>(Object::ObjectType::Function);
+            for (uint8_t k = 0; k < fb.proto_count && ok; k++) {
+                const FeedbackBody::ProtoEntry& se = fb.proto_entries[k];
+                const bool fnk = (se.receiver_word & FeedbackBody::Entry::kTypeBits) == static_cast<uint64_t>(Object::ObjectType::Function);
+                if (!se.is_setter || se.is_getter || se.absent || !se.receiver_word || !se.prototype || se.proto_epoch != Object::proto_epoch() ||
+                    se.desc_epoch != Object::descriptor_epoch() || !se.cached_value.is_function() || se.cached_value.as_function()->is_native() || fnk != first_fn) { ok = false; break; }
+                pp.word[k] = se.receiver_word;
+                pp.proto[k] = reinterpret_cast<uint64_t>(se.prototype);
+                pp.kind[k] = 1;
+                std::memcpy(&pp.value[k], &se.cached_value, 8);
+                pp.exe[k] = reinterpret_cast<uint64_t>(se.cached_value.as_function()->get_executable().get());
+            }
+            if (ok) {
+                pp.n = fb.proto_count;
+                const int32_t pobj = guarded(K::CheckObj, Rep::Ptr, tagged(value(rcv)), -1, first_fn ? 3 : 0);
+                epoch_guard(0, Object::proto_epoch());
+                epoch_guard(1, Object::descriptor_epoch());
+                pp.same_shape = config().proto_poly_shape;
+                for (uint8_t k = 1; k < pp.n; k++) if (pp.word[k] != pp.word[0]) pp.same_shape = false;
+                if (pp.same_shape) guarded(K::CheckShape, Rep::None, pobj, -1, 0, pp.word[0]);
+                else if (config().shape_facts) for (uint8_t k = 0; k < pp.n; k++) shape_facts_guard(pp.word[k]);
+                g_.proto_polys.push_back(pp);
+                const int32_t setter = guarded(K::LoadProtoPoly, Rep::Tagged, pobj, -1, static_cast<uint32_t>(g_.proto_polys.size() - 1));
+                uint32_t root_pc = pc;
+                for (int32_t k = cf_; k > 0; k = g_.funcs[k].parent) root_pc = g_.funcs[k].call_pc;
+                const int32_t thisv = tagged(value(rcv));
+                const int32_t a0 = tagged(value(acc()));
+                guarded(K::CallFn, Rep::Tagged, setter, thisv, 1u | (root_pc << 8), 0, a0);
+                return true;
+            }
+        }
         if (fb.count < 1 || fb.mega || fb.entries[0].is_accessor || (fb.entries[0].word & FeedbackBody::Entry::kSlow)) return false;
         // A site that also adds the property (a constructor's `this.x = ...` sees both: an object that has it, and a new one) would leave the unit for every object
         // of the other kind; the runtime's store does both.
@@ -3634,8 +3700,10 @@ inline bool Builder::inline_targets(int32_t fi, const Insn& in, std::vector<Func
 
 // The Math functions the tier computes itself (kMathFns), by name and arity.
 constexpr struct { const char* name; uint8_t arity; } kMathNames[] = {
-    {"floor", 1}, {"ceil", 1}, {"trunc", 1}, {"round", 1}, {"sqrt", 1}, {"abs", 1}, {"min", 2}, {"max", 2}, {"pow", 2}, {"imul", 2}};
+    {"floor", 1}, {"ceil", 1}, {"trunc", 1}, {"round", 1}, {"sqrt", 1}, {"abs", 1}, {"min", 2}, {"max", 2}, {"pow", 2}, {"imul", 2},
+    {"sin", 1}, {"cos", 1}, {"tan", 1}, {"atan", 1}, {"atan2", 2}, {"exp", 1}, {"log", 1}, {"asin", 1}, {"acos", 1}};
 constexpr uint32_t kMathCount = sizeof(kMathNames) / sizeof(kMathNames[0]);
+constexpr uint32_t kMathParseInt = kMathCount;      // kMathFns' entry after the Math ones: parseInt of a number (math_parseint)
 
 // Natives a unit calls without a frame, and what each may be given. The helper checks these before it calls, and
 // hands the call back to the interpreter (a deoptimization) for anything else: a receiver or argument that could run
@@ -3943,6 +4011,16 @@ inline bool Builder::native_call(const Insn& in) {
         argc--;
     }
     const std::string& name = fn->get_name();
+    // parseInt(x) of a number, with no radix, is computed here too (the global's own parseInt).
+    if (config().parseint_num && !shifted && argc == 1 && name == "parseInt" && numeric_arg(value(start))) {
+        Object* global = g_.frame->ctx->get_global_object();
+        const Value pi = global ? global->get_property("parseInt") : Value();
+        if (pi.is_function() && pi.as_function() == fn) {
+            guarded(K::CheckFn, Rep::None, tagged(value(callee_r)), -1, 1, reinterpret_cast<uint64_t>(fn));
+            set(acc(), emit(K::MathF, Rep::F64, num(value(start)), -1, kMathParseInt));
+            return true;
+        }
+    }
     // Math functions are computed here, so the function must be the real one.
     for (uint32_t k = 0; k < kMathCount && !shifted; k++) {
         if (name != kMathNames[k].name || argc != kMathNames[k].arity) continue;
@@ -7331,11 +7409,40 @@ inline QUANTA_JIT_ABI double math_imul(double x, double y) noexcept {
     };
     return static_cast<double>(static_cast<int32_t>(bits(x) * bits(y)));
 }
+// The rest of the Math functions the tier calls directly: each the same libm function the native calls.
+inline QUANTA_JIT_ABI double math_sin(double x) noexcept { return std::sin(x); }
+inline QUANTA_JIT_ABI double math_cos(double x) noexcept { return std::cos(x); }
+inline QUANTA_JIT_ABI double math_tan(double x) noexcept { return std::tan(x); }
+inline QUANTA_JIT_ABI double math_atan(double x) noexcept { return std::atan(x); }
+inline QUANTA_JIT_ABI double math_atan2(double y, double x) noexcept { return std::atan2(y, x); }
+inline QUANTA_JIT_ABI double math_exp(double x) noexcept { return std::exp(x); }
+inline QUANTA_JIT_ABI double math_log(double x) noexcept { return std::log(x); }
+inline QUANTA_JIT_ABI double math_asin(double x) noexcept { return std::asin(x); }
+inline QUANTA_JIT_ABI double math_acos(double x) noexcept { return std::acos(x); }
+// parseInt(x) of a number with no radix: the integer at the start of ToString(x). Between 1e-6 and 1e21 that is x truncated (a sign kept, -0 for -0.5),
+// 0 for either zero; anything else (NaN, an infinity, the exponent forms) reads the text.
+inline QUANTA_JIT_ABI double math_parseint(double x) noexcept {
+    if (x == 0) return 0.0;
+    const double a = std::fabs(x);
+    if (a >= 1e-6 && a < 1e21) return std::trunc(x);
+    if (x != x || std::isinf(x)) return std::numeric_limits<double>::quiet_NaN();
+    const std::string t = Value(x).to_string();
+    size_t i = t[0] == '-' ? 1 : 0;
+    double v = 0;
+    bool any = false;
+    for (; i < t.size() && t[i] >= '0' && t[i] <= '9'; i++) { v = v * 10 + (t[i] - '0'); any = true; }
+    if (!any) return std::numeric_limits<double>::quiet_NaN();
+    return t[0] == '-' ? -v : v;
+}
 inline const void* const kMathFns[] = {
     reinterpret_cast<const void*>(&math_floor), reinterpret_cast<const void*>(&math_ceil), reinterpret_cast<const void*>(&math_trunc),
     reinterpret_cast<const void*>(&math_round), reinterpret_cast<const void*>(&math_sqrt), reinterpret_cast<const void*>(&math_abs),
     reinterpret_cast<const void*>(&math_min), reinterpret_cast<const void*>(&math_max), reinterpret_cast<const void*>(&math_pow),
-    reinterpret_cast<const void*>(&math_imul)};
+    reinterpret_cast<const void*>(&math_imul), reinterpret_cast<const void*>(&math_sin), reinterpret_cast<const void*>(&math_cos),
+    reinterpret_cast<const void*>(&math_tan), reinterpret_cast<const void*>(&math_atan), reinterpret_cast<const void*>(&math_atan2),
+    reinterpret_cast<const void*>(&math_exp), reinterpret_cast<const void*>(&math_log), reinterpret_cast<const void*>(&math_asin),
+    reinterpret_cast<const void*>(&math_acos), reinterpret_cast<const void*>(&math_parseint)};
+static_assert(sizeof(kMathFns) / sizeof(kMathFns[0]) == kMathCount + 1);
 
 // A whitelisted native called with its arguments in a small array (see kNativeRules). All ones is "no": the receiver or
 // an argument is not one it may be given, or the call threw; the exception is dropped and the unit deoptimizes to the
@@ -11630,21 +11737,27 @@ inline void Emitter::emit_node(int32_t id) {
         const Reg b = use_g(n.b, RCX);
         const Reg d = def_g(id, RDX);
         if (n.aux & 2) {
-            // `==` of objects, functions, null and undefined (see TestEq): the same bits, or null and undefined, are equal; an object and another object or a
-            // nullish value are not; anything else leaves.
+            // `==` of objects, functions, null, undefined and booleans (see TestEq): the same bits, or null and undefined, are equal; an object and another object or a
+            // nullish value are not, and neither are a boolean and the other boolean or a nullish value; anything else (which would convert) leaves.
             const uint32_t want = n.op == K::EqTag ? 1u : 0u;
+            const bool bools = config().loose_bool_eq;
             Label& dl = deopt_label(n.state);
             Label& same = new_label();
             Label& a_nullish = new_label();
+            Label& a_bool = new_label();
             Label& yes = new_label();
             Label& no = new_label();
             Label& done = new_label();
-            auto kind = [&](Reg v) { a_.mov(R11, v); a_.shr_imm(R11, 48); a_.sub32_imm(R11, 0x7FF0); };     // 0 undefined, 1 null, 7 object, 9 function
+            auto kind = [&](Reg v) { a_.mov(R11, v); a_.shr_imm(R11, 48); a_.sub32_imm(R11, 0x7FF0); };     // 0 undefined, 1 null, 2 false, 3 true, 7 object, 9 function
             a_.cmp(a, b);
             a_.jcc(CC_E, same);
             kind(a);
             a_.cmp32_imm(R11, 1);
             a_.jcc(CC_BE, a_nullish);
+            if (bools) {
+                a_.cmp32_imm(R11, 3);
+                a_.jcc(CC_BE, a_bool);
+            }
             a_.cmp32_imm(R11, 7);
             Label& a_obj = new_label();
             a_.jcc(CC_E, a_obj);
@@ -11660,17 +11773,28 @@ inline void Emitter::emit_node(int32_t id) {
             a_.jcc(CC_E, no);
             a_.jmp(dl);
             a_.bind(a_nullish);
-            kind(b);                                   // null and undefined: equal; a nullish value and an object: not
+            kind(b);                                   // null and undefined: equal; a nullish value and an object (or a boolean): not
             a_.cmp32_imm(R11, 1);
             a_.jcc(CC_BE, yes);
+            if (bools) {
+                a_.cmp32_imm(R11, 3);
+                a_.jcc(CC_BE, no);
+            }
             a_.cmp32_imm(R11, 7);
             a_.jcc(CC_E, no);
             a_.cmp32_imm(R11, 9);
             a_.jcc(CC_E, no);
             a_.jmp(dl);
+            if (bools) {
+                a_.bind(a_bool);
+                kind(b);                               // a boolean and the other boolean or a nullish value: not equal; anything else converts, and leaves
+                a_.cmp32_imm(R11, 3);
+                a_.jcc(CC_BE, no);
+                a_.jmp(dl);
+            }
             a_.bind(same);
-            kind(a);                                   // the same object or nullish value: equal; the same bits of another kind (a number: NaN) leave
-            a_.cmp32_imm(R11, 1);
+            kind(a);                                   // the same object, nullish value or boolean: equal; the same bits of another kind (a number: NaN) leave
+            a_.cmp32_imm(R11, bools ? 3 : 1);
             a_.jcc(CC_BE, yes);
             a_.cmp32_imm(R11, 7);
             a_.jcc(CC_E, yes);
@@ -14353,6 +14477,7 @@ inline void Emitter::emit_node(int32_t id) {
             // The store made here for a value that holds no cell (a number, a boolean, undefined): what the helper does for it, without the call. A value that may hold
             // a cell, and any entry that does not pass a check, goes to the helper (which records the cell for the collector).
             Label& slow = new_label();
+            Label& reload_slow = new_label();
             Label& not_slot = new_label();
             const Node& vn = g_.n[n.a];
             bool no_cell = vn.op == K::BoxF64 || vn.op == K::BoxBool;
@@ -14423,9 +14548,24 @@ inline void Emitter::emit_node(int32_t id) {
                 if (!g_.tv.const_slots) { a_.jmp(slow); }
                 else {
                     static_assert(Object::kConstSlots >= 0x10000, "the index is masked to 16 bits above");
+                    // (RCX, the entry, is the helper's argument on the slow path: the table goes through it only on the way to a store, and the way to the helper
+                    // takes the entry again first)
                     a_.mov_imm64(RCX, reinterpret_cast<uint64_t>(g_.tv.const_slots));
                     a_.test8_mem_imm(mem_idx(RCX, RAX, 1, 0), Object::kConstSlowStore);
-                    a_.jcc(CC_NE, slow);
+                    if (!config().proto_global_store) {
+                        a_.jcc(CC_NE, reload_slow);
+                    } else {
+                        // Every slot of a watched global that is somebody's prototype goes to the runtime; what the runtime does there for a slot no unit was compiled from
+                        // (no kFolded) is only to move the prototype epoch when a function is replaced. A slot that does not hold one is stored here.
+                        a_.jcc(CC_E, plain);
+                        a_.test8_mem_imm(mem_idx(RCX, RAX, 1, 0), Object::kConstFolded);
+                        a_.jcc(CC_NE, reload_slow);
+                        a_.mov_load(RCX, mem(R11, static_cast<int32_t>(JitObjectLayout::butterfly())));
+                        a_.mov_load(RCX, mem_idx(RCX, RAX, 8, 0));
+                        a_.shr_imm(RCX, 48);
+                        a_.cmp32_imm(RCX, 0x7FF9);
+                        a_.jcc(CC_E, reload_slow);
+                    }
                 }
                 a_.bind(plain);
             }
@@ -14437,6 +14577,13 @@ inline void Emitter::emit_node(int32_t id) {
                 emit_barrier_check(n.a, RAX, v, true);
             }
             a_.jmp(done);
+            a_.bind(reload_slow);
+            if (n.aux & 0x100) {
+                a_.mov_load(RCX, mem(RBX, static_cast<int32_t>(kOffLookup)));
+                if (n.imm) a_.add_imm(RCX, static_cast<int32_t>(n.imm));
+            } else {
+                a_.mov_imm64(RCX, n.imm);
+            }
             a_.bind(slow);
         } else {
             a_.cmp8_mem_imm(mem(RCX, static_cast<int32_t>(JitLookupLayout::kind())), JitLookupLayout::kSlot);

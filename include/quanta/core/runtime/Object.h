@@ -139,6 +139,7 @@ public:
     // watched object goes to the runtime when its byte has kConstSlowStore.
     static constexpr uint32_t kConstSlots = 1u << 16;
     static constexpr uint8_t kConstSlowStore = 8;
+    static constexpr uint8_t kConstFolded = 1;       // (the state's bit for a slot a unit was compiled from, see Object.cpp)
     static uint8_t* const_slot_table();
 private:
     static constinit thread_local uint64_t const_epoch_;
