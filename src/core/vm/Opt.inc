@@ -537,7 +537,9 @@ struct Config {
     bool proto_setter_call = true;     // QUANTA_OPT_PROTO_SETTER=0: a store that runs a setter found on the prototype goes to the runtime's store
     bool proto_global_store = true;    // QUANTA_OPT_PROTO_GLOBAL_STORE=0: a store to a global of a watched global object that is also a prototype always goes to the runtime
     bool loose_bool_eq = true;         // QUANTA_OPT_LOOSE_BOOL_EQ=0: the objects' `==` (TestEq) leaves for a boolean instead of comparing it
-    bool parseint_num = true;          // QUANTA_OPT_PARSEINT_NUM=0: parseInt(x) of a number is the native's call, not computed in the unit
+    bool parseint_num = true;
+    bool desc_miss_read = true;
+    bool desc_known_own = true;      // a constant receiver with descriptors, none for the name: its own slot read under the descriptor epoch      // a runtime read of an object with descriptors, none for the name, answered from the site's entries          // QUANTA_OPT_PARSEINT_NUM=0: parseInt(x) of a number is the native's call, not computed in the unit
     bool soft_keyed_seen = true;       // QUANTA_OPT_SOFT_KEYED_SEEN=0: a cautious unit reads every element through the generic keyed read, even where the site has only read dense arrays
     bool keyed_own_desc = true;        // QUANTA_OPT_KEYED_OWN_DESC=0: F[k] of an own property in F's descriptor map stays the generic keyed read
     bool wrap_add = true;              // QUANTA_OPT_WRAP_ADD=0: ToInt32 of a sum of two int32 values stays a double sum and a conversion
@@ -797,6 +799,8 @@ inline void config_init() {
         if (const char* e = std::getenv("QUANTA_OPT_WIDE_SOFT")) c.wide_soft = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_SOFT_KEYED_SEEN")) c.soft_keyed_seen = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_PARSEINT_NUM")) c.parseint_num = std::atoi(e) != 0;
+        if (const char* e = std::getenv("QUANTA_OPT_DESC_MISS_READ")) c.desc_miss_read = std::atoi(e) != 0;
+        if (const char* e = std::getenv("QUANTA_OPT_DESC_KNOWN_OWN")) c.desc_known_own = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_LOOSE_BOOL_EQ")) c.loose_bool_eq = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_PROTO_GLOBAL_STORE")) c.proto_global_store = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_PROTO_SETTER")) c.proto_setter_call = std::atoi(e) != 0;
@@ -2779,7 +2783,24 @@ inline bool Builder::translate_fast(const Insn& in, bool& ended) {
             }
         } else if (own && (v = const_own(value(rcv), fb.entries[0], F().chunk->names[u16(pc + 2)])) >= 0) {
         } else if (own) {
-            guarded(K::CheckShape, Rep::None, obj, -1, 0, fb.entries[0].word);
+            // An object the unit holds as a constant whose own descriptor map does not name the property (a page's `window`, defined into with defineProperty):
+            // its shape guard need not ask for the map, and the map gaining the name moves the descriptor epoch, which is checked instead.
+            const Node& rn = g_.n[resolve(value(rcv))];
+            Object* known = nullptr;
+            if (config().desc_known_own && rn.op == K::ConstTagged && !fb.entries[0].is_accessor && !(fb.entries[0].word & FeedbackBody::Entry::kSlow)) {
+                const Value cv = std::bit_cast<Value>(rn.imm);
+                Object* o = cv.is_function() ? static_cast<Object*>(cv.as_function()) : cv.is_object() ? cv.as_object() : nullptr;
+                if (o && o->has_any_descriptor_override() && o->raw_shape_word() == fb.entries[0].word && !o->find_descriptor_override(*F().chunk->names[u16(pc + 2)]) &&
+                    !Object::is_binding_object(o))
+                    known = o;
+            }
+            if (config().log) std::fprintf(stderr, "[opt]   own read: receiver %s, %s\n", rn.op == K::ConstTagged ? "known" : "not known", known ? "descriptors without the name" : "the usual guard");
+            if (known) {
+                epoch_guard(1, Object::descriptor_epoch());
+                guarded(K::CheckShape, Rep::None, obj, -1, 1, fb.entries[0].word);
+            } else {
+                guarded(K::CheckShape, Rep::None, obj, -1, 0, fb.entries[0].word);
+            }
             v = emit(K::LoadSlot, Rep::Tagged, obj, -1, fb.entries[0].slot_index);
         } else {
             guarded(K::CheckDense, Rep::None, obj);
@@ -8297,7 +8318,8 @@ inline QUANTA_JIT_ABI uint64_t helper_rt_getnamed(VM::Frame* f, uint64_t recv, u
                 if (VM::mega_probe(obj, d->name, shared)) return std::bit_cast<uint64_t>(shared);
             }
             const uint64_t word = obj->raw_shape_word();
-            if (!obj->has_any_descriptor_override()) {
+            // (An object with descriptors of its own, none of them for this name, reads it as one without: the map's summary answers a miss from the name's ends.)
+            if (!obj->has_any_descriptor_override() || (config().desc_miss_read && !obj->find_descriptor_override(*d->name))) {
                 for (uint8_t k = 0; k < fb->count; k++) {
                     const FeedbackSlot::Entry& e = fb->entries[k];
                     if (e.word == word && !e.is_accessor) return std::bit_cast<uint64_t>(*obj->shape_slot_for_cached_index(e.slot_index));

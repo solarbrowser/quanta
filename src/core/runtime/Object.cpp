@@ -4,6 +4,7 @@
  * file, You can obtain one at http://mozilla.org/MPL/2.0/.
  */
 
+#include <optional>
 #include <unordered_set>
 #include <span>
 #include "quanta/core/runtime/ShapeCaches.h"
@@ -198,17 +199,18 @@ void Object::adopt_inline_butterfly(size_t object_bytes, uint32_t slots) {
     butterfly_ = slot_base;
 }
 
-void Object::adopt_inline_array_butterfly(size_t object_bytes, uint32_t capacity) {
+void Object::adopt_inline_array_butterfly(size_t object_bytes, uint32_t capacity, uint32_t shape_slots) {
     char* trailing = reinterpret_cast<char*>(this) + object_bytes;
     // Low to high: elements (element i at butterfly_ - kFullHeaderWidths - 1 - i),
-    // extras, core; the shape slots would follow and there are none.
+    // extras, core, then the shape slots asked for (undefined until a property takes one).
     Value* butterfly = reinterpret_cast<Value*>(trailing) + capacity + kFullHeaderWidths;
     ButterflyCore* core = reinterpret_cast<ButterflyCore*>(butterfly) - 1;
     // (Dense from birth: no element, no hole, nothing sparse, a length of nothing, no descriptor. Everything that can change one of those clears the bit,
     // as it must for one set by dense_check_slow; set here, a fresh array's first push or index is not sent the long way to learn it.)
-    core->shape_capacity = kInlineButterflyBit | kButterflyExtrasBit | kDenseVerifiedBit;
+    core->shape_capacity = kInlineButterflyBit | kButterflyExtrasBit | kDenseVerifiedBit | shape_slots;
     core->elements_capacity = capacity;
     butterfly_ = butterfly;
+    for (uint32_t i = 0; i < shape_slots; i++) ::new (butterfly + i) Value();
     ::new (butterfly_extras()) ButterflyExtras();
 }
 
@@ -2745,6 +2747,18 @@ bool Object::any_own_enumerable() const {
     return false;
 }
 
+namespace {
+thread_local std::vector<const Object*> g_binding_objects;
+}
+void Object::note_binding_object(const Object* o) {
+    for (const Object* b : g_binding_objects) if (b == o) return;
+    g_binding_objects.push_back(o);
+}
+bool Object::is_binding_object(const Object* o) {
+    for (const Object* b : g_binding_objects) if (b == o) return true;
+    return false;
+}
+
 bool Object::is_hidden_key(const std::string& k) { return is_hidden_own_key(k); }
 
 bool Object::is_internal_key(const std::string& k) { return is_internal_own_key(k); }
@@ -3194,7 +3208,19 @@ bool Object::set_property_descriptor_default(const std::string& key, const Prope
     // rare enough in practice that bumping unconditionally here (rather
     // than at each of its several descriptors_ write sites) costs nothing
     // measurable.
-    bump_descriptor_epoch();
+    // Except for a key the object did not have, on an object that is nobody's prototype and no scope's: what any cache holds about such an
+    // object's own properties is checked against the object's own descriptor flag or map when it is used (a cache of what its prototypes hold
+    // is the prototypes' epoch's), and a key it did not have was in no cache of its values. pdf.js defines a property this way on a fresh object
+    // for every lazily computed value, and each one retired every cached builtin method and getter of the page. (A map whose insert moves its
+    // entries still moves the epoch: a dictionary object's cache points into it.)
+    static const bool quiet_new_keys = [] { const char* e = std::getenv("QUANTA_QUIET_NEW_DESC"); return !(e && e[0] == '0'); }();
+    const bool quiet = quiet_new_keys && (get_type() == ObjectType::Ordinary || get_type() == ObjectType::Function) && !used_as_prototype() &&
+                       !is_array_index(key) && !(!key.empty() && key[0] == '#') && !is_binding_object(this) &&
+                       (!descriptors() || descriptors()->insert_keeps_addresses()) && !has_own_property(key);
+    // (Held to the end: ensure_descriptors moves it on every insert.)
+    std::optional<DescriptorEpochHold> quiet_hold;
+    if (quiet) quiet_hold.emplace();
+    else bump_descriptor_epoch();
 
     // Runs before the configurability checks below: an out-of-range length throws
     // RangeError even when the descriptor also conflicts with length's non-configurability.
@@ -4762,7 +4788,7 @@ std::unique_ptr<Object> create_object_with_slots(uint32_t slots) {
     return std::unique_ptr<Object>(obj);
 }
 
-std::unique_ptr<Object> create_array_with_room(uint32_t capacity) {
+std::unique_ptr<Object> create_array_with_room(uint32_t capacity, uint32_t shape_slots) {
     // (An array with nothing in it yet has room for four, as one made by the constructor does, and in its cell: a block of its own was a second allocation and
     // made the cell one the sweep has to destroy.)
     if (capacity == 0) capacity = 4;
@@ -4774,9 +4800,9 @@ std::unique_ptr<Object> create_array_with_room(uint32_t capacity) {
         if (Object* array_proto = get_array_prototype()) array->initialize_prototype_of_new(array_proto);
         return array;
     }
-    void* cell = Object::operator new(sizeof(Object), Object::inline_array_bytes(capacity), Object::PureTag{});
+    void* cell = Object::operator new(sizeof(Object), Object::inline_array_bytes(capacity) + shape_slots * sizeof(Value), Object::PureTag{});
     Object* array = ::new (cell) Object(Object::ObjectType::Array, Object::StorageAdoptedTag{});
-    array->adopt_inline_array_butterfly(sizeof(Object), capacity);
+    array->adopt_inline_array_butterfly(sizeof(Object), capacity, shape_slots);
     if (Object* array_proto = get_array_prototype()) array->initialize_prototype_of_new(array_proto);
     return std::unique_ptr<Object>(array);
 }

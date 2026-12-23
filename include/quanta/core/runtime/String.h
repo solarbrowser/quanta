@@ -322,6 +322,8 @@ public:
     // The same for one piece of text (a copy of the bytes), or for a string the caller has built and does not need again
     // (kept as it is when it cannot go inline).
     static String* make_flat(const char* bytes, size_t len);
+    // The same of bytes the caller knows to be ASCII: the cell starts out knowing it (its length in UTF-16 units is its size, with no scan).
+    static String* make_flat_ascii(const char* bytes, size_t len) { return make_flat_parts(bytes, len, nullptr, 0, true); }
     static String* make_flat_string(std::string&& s);
     // A view of `parent`'s bytes [byte_offset, byte_offset + byte_len), or a
     // plain flat copy when the range is too short to be worth pinning the

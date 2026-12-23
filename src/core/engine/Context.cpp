@@ -1171,6 +1171,7 @@ Environment::Environment(Type type, Environment* outer)
 Environment::Environment(Object* binding_object, Environment* outer)
     : type_(Type::Object), outer_environment_(outer), binding_object_(binding_object) {
     if (outer) outer->add_inner();
+    if (binding_object && !outer) Object::note_binding_object(binding_object);   // (a global object: a `with` object is never cached)
 }
 
 // outer_environment_ is never reassigned after construction, so this pairs

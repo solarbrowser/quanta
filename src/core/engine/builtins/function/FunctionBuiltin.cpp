@@ -508,7 +508,11 @@ void register_function_builtins(Context& ctx) {
             PropertyDescriptor len_desc(Value(bound_length), static_cast<PropertyAttributes>(PropertyAttributes::Configurable));
             len_desc.set_enumerable(false);
             len_desc.set_writable(false);
-            bound_function->set_property_descriptor("length", len_desc);
+            {
+                // (The bound function is new: no cache can hold anything of it yet, and every bind moved the epoch that retires all of them.)
+                Object::DescriptorEpochHold hold;
+                bound_function->set_property_descriptor("length", len_desc);
+            }
 
             return Value(bound_function.release());
         });

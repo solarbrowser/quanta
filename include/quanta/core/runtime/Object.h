@@ -242,6 +242,11 @@ public:
     // read (own_desc_value/own_desc_epoch in h_GetNamedRest) can keep
     // answering the pre-write value.
     static void bump_descriptor_epoch() { if (!descriptor_epoch_holds_) { ++descriptor_epoch_; if (epoch_moved_hook_) epoch_moved_hook_(); } }
+    // The objects scopes are made of (a global object, a `with` object): the global-variable caches answer from them under the descriptor epoch alone,
+    // so a property defined on one moves it whatever else holds. Kept per thread, as the epoch is; one freed is never taken off (a cell later made at
+    // its address only moves the epoch more often than it needs to).
+    static void note_binding_object(const Object* o);
+    static bool is_binding_object(const Object* o);
     // While one of these is alive, defining descriptors does not move the
     // epoch. Only for an object nothing else can have seen yet -- a cache
     // entry can only have gone stale for something it could already reach, and
@@ -496,7 +501,7 @@ public:
         return static_cast<size_t>(capacity) * sizeof(Value) +
                sizeof(ButterflyCore) + sizeof(ButterflyExtras);
     }
-    void adopt_inline_array_butterfly(size_t object_bytes, uint32_t capacity);
+    void adopt_inline_array_butterfly(size_t object_bytes, uint32_t capacity, uint32_t shape_slots = 0);
 
     static void  operator delete(void* p) noexcept;
     static void* operator new[](size_t) = delete;
@@ -2638,7 +2643,7 @@ namespace ObjectFactory {
     // a literal that is about to store that many. Past kInlineArrayMax it is
     // create_array(0) and the elements get a block of their own.
     constexpr uint32_t kInlineArrayMax = 16;
-    std::unique_ptr<Object> create_array_with_room(uint32_t capacity);
+    std::unique_ptr<Object> create_array_with_room(uint32_t capacity, uint32_t shape_slots = 0);   // (shape_slots: room in the cell for that many named properties too)
     // An array literal's array of `n` elements (holes until stored), as the interpreter's CreateArray makes it before the realm fixup: for n up to
     // kInlineArrayMax a byte copy of the first one made, which the optimizing tier copies in place as well (Opt.inc, emit_inline_array). An image is taken
     // only while one engine runs, and used only while its prototype is still the array prototype; `words` is 0 until it is taken.
