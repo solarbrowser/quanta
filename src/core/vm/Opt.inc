@@ -526,7 +526,6 @@ struct Config {
     bool unwrap_bound_call = true;     // QUANTA_OPT_UNWRAP_BOUND_CALL=0: a bound Function.prototype.call is called as the native
     size_t wide_learn_bytes = 131072;  // QUANTA_OPT_WIDE_LEARN_BYTES (0: off): a unit of this much code that dies learns wide (all of the loop's variables, caution about numbers)
     bool wide_soft = false;            // QUANTA_OPT_WIDE_SOFT=1: such a unit's chunk is made cautious about numbers at its first failure about one
-    bool keyed_const_named = true;     // QUANTA_OPT_KEYED_CONST_NAMED=0: obj[k] with a key the unit knows stays the generic keyed read
     bool fn_key_memo = true;           // QUANTA_OPT_FN_KEY_MEMO=0: a keyed read of a function's property is looked up again at each read
     bool keep_no_inline = true;        // QUANTA_OPT_KEEP_NO_INLINE=0: a call site found not inlinable is forgotten with the build that found it
     bool bound_shortcut = true;        // QUANTA_OPT_BOUND_SHORTCUT=0: helper_call_fn unwraps a bound Function.prototype.call each time
@@ -781,7 +780,6 @@ inline void config_init() {
         if (const char* e = std::getenv("QUANTA_OPT_BOUND_NATIVES")) c.bound_natives = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_WIDE_LEARN_BYTES")) c.wide_learn_bytes = static_cast<size_t>(std::atoll(e));
         if (const char* e = std::getenv("QUANTA_OPT_WIDE_SOFT")) c.wide_soft = std::atoi(e) != 0;
-        if (const char* e = std::getenv("QUANTA_OPT_KEYED_CONST_NAMED")) c.keyed_const_named = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_FN_KEY_MEMO")) c.fn_key_memo = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_KEEP_NO_INLINE")) c.keep_no_inline = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_BOUND_SHORTCUT")) c.bound_shortcut = std::atoi(e) != 0;
@@ -2826,45 +2824,6 @@ inline bool Builder::translate_fast(const Insn& in, bool& ended) {
     case Op::GetKeyed: {
         const uint32_t rcv = reg(pc + 1);
         if (!ok_reg(rcv)) return false;
-        // `obj["v"]` with a key the unit knows (a name the code computed, folded): the own data property the site's entries hold for that key, read as GetNamed
-        // reads one, under the receiver's shape (one to four of them), instead of the generic keyed read. A receiver of another shape leaves the unit, which
-        // then leaves the site to the generic read (the Avoid table).
-        if (config().keyed_const_named && F().chunk->ic_feedback) {
-            const int32_t kn = resolve(value(acc()));
-            const uint32_t kfi = read_u16(code, pc + 2);
-            const Value kv = g_.n[kn].op == K::ConstTagged ? std::bit_cast<Value>(g_.n[kn].imm) : Value();
-            if (kv.is_string() && kfi < F().chunk->ic_feedback->keyed_feedback.size() && object_value(value(rcv)) &&
-                !(cf_ == 0 ? avoided(pc) : (avoid_ && (avoid_->generic_in.count({F().chunk, pc}) || avoid_->no_generic.count({F().chunk, pc}))))) {
-                const std::string& key = kv.as_string()->str();
-                const KeyedFeedback* kf = F().chunk->ic_feedback->keyed(kfi);
-                if (kf && !kf->mega && !key.empty() && !(key[0] >= '0' && key[0] <= '9')) {
-                    Graph::Poly p;
-                    bool ok = true;
-                    for (uint8_t k = 0; k < kf->count && ok; k++) {
-                        const KeyedFeedback::Entry& e = kf->entries[k];
-                        if (e.key != key) continue;
-                        if (e.type != static_cast<uint8_t>(Object::ObjectType::Ordinary) || !e.shape || e.shape->is_accessor_slot(key) || p.n == 4) { ok = false; break; }
-                        p.word[p.n] = reinterpret_cast<uint64_t>(e.shape) | e.type;
-                        p.slot[p.n] = e.slot_index;
-                        p.n++;
-                    }
-                    if (ok && p.n >= 1) {
-                        const int32_t obj = guarded(K::CheckObj, Rep::Ptr, tagged(value(rcv)));
-                        for (uint8_t k = 0; k < p.n; k++) shape_facts_guard(p.word[k]);      // (Shape::facts: no object of the shape has descriptors)
-                        int32_t v;
-                        if (p.n == 1) {
-                            guarded(K::CheckShape, Rep::None, obj, -1, 0, p.word[0]);
-                            v = emit(K::LoadSlot, Rep::Tagged, obj, -1, p.slot[0]);
-                        } else {
-                            g_.polys.push_back(p);
-                            v = guarded(K::LoadPoly, Rep::Tagged, obj, -1, static_cast<uint32_t>(g_.polys.size() - 1));
-                        }
-                        set(acc(), v);
-                        return true;
-                    }
-                }
-            }
-        }
         if (const int kind = typed_kind(pc + 2); kind >= 0) {
             if (!object_value(value(rcv)) || !numeric_value(value(acc()))) return false;
             const int32_t idx = guarded(K::ToIndex, Rep::I32, num(value(acc())));
