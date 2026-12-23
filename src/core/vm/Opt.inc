@@ -530,6 +530,7 @@ struct Config {
     bool unwrap_bound_call = true;     // QUANTA_OPT_UNWRAP_BOUND_CALL=0: a bound Function.prototype.call is called as the native
     size_t wide_learn_bytes = 131072;  // QUANTA_OPT_WIDE_LEARN_BYTES (0: off): a unit of this much code that dies learns wide (all of the loop's variables, caution about numbers)
     bool wide_soft = false;            // QUANTA_OPT_WIDE_SOFT=1: such a unit's chunk is made cautious about numbers at its first failure about one
+    bool forwarder_new = true;         // QUANTA_OPT_FORWARDER_NEW=0: `new` of a `this.m.apply(this, arguments)` constructor that a unit leaves to the runtime is the general construct
     bool proto_setter_call = true;     // QUANTA_OPT_PROTO_SETTER=0: a store that runs a setter found on the prototype goes to the runtime's store
     bool proto_global_store = true;    // QUANTA_OPT_PROTO_GLOBAL_STORE=0: a store to a global of a watched global object that is also a prototype always goes to the runtime
     bool loose_bool_eq = true;         // QUANTA_OPT_LOOSE_BOOL_EQ=0: the objects' `==` (TestEq) leaves for a boolean instead of comparing it
@@ -796,6 +797,7 @@ inline void config_init() {
         if (const char* e = std::getenv("QUANTA_OPT_LOOSE_BOOL_EQ")) c.loose_bool_eq = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_PROTO_GLOBAL_STORE")) c.proto_global_store = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_PROTO_SETTER")) c.proto_setter_call = std::atoi(e) != 0;
+        if (const char* e = std::getenv("QUANTA_OPT_FORWARDER_NEW")) c.forwarder_new = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_KEYED_OWN_DESC")) c.keyed_own_desc = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_WRAP_ADD")) c.wrap_add = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_FN_KEY_MEMO")) c.fn_key_memo = std::atoi(e) != 0;
@@ -4275,6 +4277,10 @@ inline bool Builder::block_is_cold(int32_t fi, int32_t blk) const {
 // the object it makes (its only stores are `this.name = value` adding properties along transitions the site has seen).
 // Then every guard in it can leave through the `new` itself, and the object can be made with its final shape.
 static bool fail_plan(int why) { if (config().log) std::fprintf(stderr, "[opt] ctor plan refused: %d\n", why); return false; }
+// Where, in a chunk apply_forwarder takes, its GetNamedStar and its CallViaFunctionApply are.
+inline const uint32_t kFwdNamePc = 1 + static_cast<uint32_t>(op_operand_bytes(Op::LdaThisStar));
+inline const uint32_t kFwdApplyPc = kFwdNamePc + 1 + static_cast<uint32_t>(op_operand_bytes(Op::GetNamedStar)) + 1 + static_cast<uint32_t>(op_operand_bytes(Op::LdarStar)) +
+                                    1 + static_cast<uint32_t>(op_operand_bytes(Op::LdaFrameArgsMarker)) + 1 + static_cast<uint32_t>(op_operand_bytes(Op::Star));
 // Whether `c` is exactly `function () { this.<name>.apply(this, arguments); }`; the name's index when it is.
 inline bool apply_forwarder(const BytecodeChunk& c, uint32_t& name_index) {
     static constexpr Op kShape[] = {Op::LdaThisStar, Op::GetNamedStar, Op::LdarStar, Op::LdaFrameArgsMarker, Op::Star,
@@ -7886,6 +7892,58 @@ inline QUANTA_JIT_ABI uint64_t helper_call_fn(VM::Frame* f, uint64_t fn_bits, ui
             Object* proto = pv.is_function() ? static_cast<Object*>(pv.as_function()) : pv.is_object() ? pv.as_object() : nullptr;
             Value made;
             if (proto && fn->fast_callable() && ctor_leaf_construct(fn, proto, args, argc, made)) return std::bit_cast<uint64_t>(made);
+            // A constructor that is exactly `function () { this.<name>.apply(this, arguments); }` (Prototype's Class.create, RayTrace's every class): the object is made
+            // here and the method is called with it as `this`, through this helper, where a method that is hot has a compiled body of its own. The forwarder's own frame,
+            // its arguments object and the apply in between are nothing anyone can see, while the method is a plain data property of the prototype chain and `apply` is
+            // the realm's own.
+            if (nc0 && nc0->fwd_state == 0) {
+                uint32_t ni = 0;
+                nc0->fwd_state = apply_forwarder(*nc0, ni) && ni < nc0->names.size() ? 1 : 2;
+            }
+            if (proto && config().forwarder_new && nc0 && nc0->fwd_state == 1 && fn->fast_callable() && fn->get_function_kind() == Function::FunctionKind::Plain &&
+                !fn->is_class_constructor() && argc <= kCallFnMaxArgs) {
+                // (the forwarder's instructions are in a fixed order: the name is the GetNamedStar's operand, the apply the sixth instruction)
+                const uint32_t fwd_name = read_u16(nc0->code.data(), kFwdNamePc + 2);
+                const uint32_t fwd_apply_pc = kFwdApplyPc;
+                const std::string& name = *nc0->names[fwd_name];
+                Function* method = nullptr;
+                bool plain_chain = true;
+                for (Object* o = proto; o && plain_chain && !method; o = o->get_prototype_raw()) {
+                    Shape* sh = o->get_shape();
+                    if (!sh || o->has_descriptor_override(name)) { plain_chain = false; break; }
+                    const int32_t slot = sh->find_slot(name);
+                    if (slot < 0) continue;
+                    if (sh->is_accessor_slot(name)) { plain_chain = false; break; }
+                    const Value* sv = o->get_shape_slot_unchecked(static_cast<uint32_t>(slot));
+                    if (!sv || !sv->is_function()) { plain_chain = false; break; }
+                    method = sv->as_function();
+                }
+                // (`apply` the realm's own: what the forwarder's own `.apply` read has learned, as the tier asks it -- via_apply_pristine_in)
+                bool apply_ok = false;
+                if (plain_chain && method && !method->is_native() && !method->bound()) {
+                    apply_ok = via_apply_pristine_in(*nc0, fwd_apply_pc, Value(method));
+                }
+                if (apply_ok) {
+                    const uint32_t hint = fn->get_construct_slot_hint();
+                    std::unique_ptr<Object> made_obj;
+                    if (hint <= 12) made_obj = ObjectFactory::create_object_with_slots(fn->construct_room(hint));
+                    else { made_obj = ObjectFactory::create_object(); made_obj->reserve_property_slots(hint); }
+                    made_obj->initialize_prototype_of_new(proto);
+                    Object* const obj = made_obj.release();          // (the collector's from here: a method that throws may have kept it somewhere)
+                    fn->initialize_base_instance(ctx, obj);
+                    if (__builtin_expect(ctx.has_exception(), 0)) { f->acc = Value(); return kThrew; }
+                    uint64_t area[kCallFnAreaSlots];
+                    for (uint32_t i = 0; i < kCallFnAreaSlots; i++) area[i] = argv[i];
+                    area[kCallFnRecvSlot] = std::bit_cast<uint64_t>(Value(obj));
+                    area[kCallFnMetaSlot] = (meta & ~0x70ull);
+                    area[kCallFnIcSlot] = 0;          // (the site's cache is for the constructor)
+                    const uint64_t got = helper_call_fn(f, std::bit_cast<uint64_t>(Value(method)), std::bit_cast<uint64_t>(Value(obj)), area);
+                    if (got == kThrew || got == kRethrow) return got;
+                    if (got == kNotFn) return kNotFn;
+                    fn->learn_construct_slot_hint(obj);
+                    return std::bit_cast<uint64_t>(Value(obj));
+                }
+            }
         }
         try {
             if (compiled_construct(*f, fn, args, argc, r)) {
