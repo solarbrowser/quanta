@@ -527,6 +527,7 @@ struct Config {
     size_t wide_learn_bytes = 131072;  // QUANTA_OPT_WIDE_LEARN_BYTES (0: off): a unit of this much code that dies learns wide (all of the loop's variables, caution about numbers)
     bool wide_soft = false;            // QUANTA_OPT_WIDE_SOFT=1: such a unit's chunk is made cautious about numbers at its first failure about one
     bool soft_keyed_seen = true;       // QUANTA_OPT_SOFT_KEYED_SEEN=0: a cautious unit reads every element through the generic keyed read, even where the site has only read dense arrays
+    bool keyed_own_desc = true;        // QUANTA_OPT_KEYED_OWN_DESC=0: F[k] of an own property in F's descriptor map stays the generic keyed read
     bool fn_key_memo = true;           // QUANTA_OPT_FN_KEY_MEMO=0: a keyed read of a function's property is looked up again at each read
     bool keep_no_inline = true;        // QUANTA_OPT_KEEP_NO_INLINE=0: a call site found not inlinable is forgotten with the build that found it
     bool bound_shortcut = true;        // QUANTA_OPT_BOUND_SHORTCUT=0: helper_call_fn unwraps a bound Function.prototype.call each time
@@ -782,6 +783,7 @@ inline void config_init() {
         if (const char* e = std::getenv("QUANTA_OPT_WIDE_LEARN_BYTES")) c.wide_learn_bytes = static_cast<size_t>(std::atoll(e));
         if (const char* e = std::getenv("QUANTA_OPT_WIDE_SOFT")) c.wide_soft = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_SOFT_KEYED_SEEN")) c.soft_keyed_seen = std::atoi(e) != 0;
+        if (const char* e = std::getenv("QUANTA_OPT_KEYED_OWN_DESC")) c.keyed_own_desc = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_FN_KEY_MEMO")) c.fn_key_memo = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_KEEP_NO_INLINE")) c.keep_no_inline = std::atoi(e) != 0;
         if (const char* e = std::getenv("QUANTA_OPT_BOUND_SHORTCUT")) c.bound_shortcut = std::atoi(e) != 0;
@@ -1771,6 +1773,29 @@ inline bool Builder::runtime_op(const Insn& in) {
     const uint32_t kfi = read_u16(code, pc + 2);
     if (rcv >= F().acc_var || !F().chunk->ic_feedback || kfi >= F().chunk->ic_feedback->keyed_feedback.size()) return false;
     BytecodeChunk::IcFeedback& ic = *F().chunk->ic_feedback;
+    // `F[key]` where the site has only ever read one key, an own property in F's descriptor map (`String[k]` of String.fromCharCode, every builtin namespace
+    // function): the key checked by its bytes, F by identity, and the value a constant while the descriptor epoch holds, as GetNamed reads such a property.
+    // A call of it is then a call of a known native.
+    if (const KeyedFeedback* kf = ic.keyed(kfi); config().keyed_own_desc && kf && kf->count == 0 && !kf->mega && !kf->named_reads_mega && kf->named_reads.size() == 1 &&
+        keyic_layout().on && !(cf_ == 0 ? avoided(pc) : (avoid_ && avoid_->generic_in.count({F().chunk, pc}))) && g_.n[resolve(value(rcv))].rep == Rep::Tagged) {
+        const auto& nr = *kf->named_reads[0];
+        const FeedbackBody* nb = nr.slot.peek();
+        if (nb && !nr.key.empty() && nr.key.size() <= 16 && nb->count == 0 && nb->own_desc_receiver() && nb->own_desc_epoch() == Object::descriptor_epoch()) {
+            Object* r = nb->own_desc_receiver();
+            const Value rv = r->get_type() == Object::ObjectType::Function ? Value(static_cast<Function*>(r)) : Value(r);
+            const Node& rn = g_.n[resolve(value(rcv))];
+            if (rn.op != K::ConstTagged || rn.imm == std::bit_cast<uint64_t>(rv)) {
+                Graph::KeyBytes kb{static_cast<uint32_t>(nr.key.size()), 0, 0};
+                keyed_key_words(nr.key.data(), nr.key.size(), kb.q1, kb.q2);
+                g_.keys.push_back(kb);
+                guarded(K::CheckKey, Rep::None, tagged(value(F().acc_var)), -1, static_cast<uint32_t>(g_.keys.size() - 1));
+                if (rn.op != K::ConstTagged) guarded(K::CheckBits, Rep::None, tagged(value(rcv)), -1, 0, std::bit_cast<uint64_t>(rv));
+                epoch_guard(2, reinterpret_cast<uint64_t>(make_held_property_guard(nb->own_desc_epoch(), r, &nr.key, nb->own_desc_value())));
+                set(F().acc_var, const_of(nb->own_desc_value()));
+                return true;
+            }
+        }
+    }
     // `obj[key]` where the site has only ever read one key, found on the receiver's prototype chain (`F[name]` of a method, `fn[CALL]`): the key is checked by
     // its bytes and the property read as GetNamed reads an inherited one, under the receiver's shape and prototype and the epochs.
     if (const KeyedFeedback* kf = ic.keyed(kfi); kf && kf->count == 0 && !kf->mega && !kf->named_reads_mega && kf->named_reads.size() == 1 && keyic_layout().on &&
