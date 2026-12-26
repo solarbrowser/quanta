@@ -77,8 +77,13 @@ enum class Surrogates { Replace, Keep };
 // becoming U+FFFD, which is what a DOMString needs: it is a sequence of code units, not scalar
 // values. A high surrogate directly followed by a low one is still one code point.
 std::string to_scalar_values(std::string_view in, bool wtf8, Surrogates surrogates = Surrogates::Replace) {
+    // (ASCII is itself whatever else is asked: most text is only that, and it is copied, not decoded a byte at a time.)
+    size_t ascii = 0;
+    while (ascii < in.size() && static_cast<uint8_t>(in[ascii]) < 0x80) ascii++;
+    if (ascii == in.size()) return std::string(in);
     std::string out;
     out.reserve(in.size());
+    out.append(in.data(), ascii);
 
     uint32_t cp = 0;
     int needed = 0, seen = 0;
@@ -104,11 +109,18 @@ std::string to_scalar_values(std::string_view in, bool wtf8, Surrogates surrogat
         }
     };
 
-    for (size_t i = 0; i < in.size();) {
+    for (size_t i = ascii; i < in.size();) {
         uint8_t b = static_cast<uint8_t>(in[i]);
         if (needed == 0) {
             i++;
-            if (b <= 0x7F) {
+            if (b <= 0x7F && !pending_high) {
+                // (And so is a run of it between other characters.)
+                size_t end = i;
+                while (end < in.size() && static_cast<uint8_t>(in[end]) < 0x80) end++;
+                out.push_back(static_cast<char>(b));
+                out.append(in.data() + i, end - i);
+                i = end;
+            } else if (b <= 0x7F) {
                 emit(b);
             } else if (b >= 0xC2 && b <= 0xDF) {
                 needed = 1; cp = b & 0x1F;
