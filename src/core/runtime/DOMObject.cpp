@@ -171,6 +171,17 @@ static bool is_named_properties_object(const Object* object) {
 }
 
 static bool named_visible(const DOMObject* self, const DOMLegacyHooks& h, Context& ctx, const std::string& key, Value* out) {
+    if (h.has_named && !h.has_named(self)) return false;
+    // (What hides a named property is asked first: the getter may look through every item of a collection, and for `length` or `item` on an
+    // HTMLCollection the answer does not depend on it.)
+    if (!h.subject) {
+        if (self->ordinary_has_own_property(key)) return false;
+        if (!h.override_builtins) {
+            for (Object* proto = self->get_prototype(); proto; proto = proto->get_prototype()) {
+                if (proto->has_own_property(key)) return false;
+            }
+        }
+    }
     Value found;
     if (!h.named_get(ctx, const_cast<DOMObject*>(self), key, out ? out : &found)) return false;
     if (h.subject) {
@@ -182,11 +193,6 @@ static bool named_visible(const DOMObject* self, const DOMLegacyHooks& h, Contex
             if (!is_named_properties_object(proto) && proto->has_own_property(key)) return false;
         }
         return true;
-    }
-    if (self->ordinary_has_own_property(key)) return false;
-    if (h.override_builtins) return true;
-    for (Object* proto = self->get_prototype(); proto; proto = proto->get_prototype()) {
-        if (proto->has_own_property(key)) return false;
     }
     return true;
 }
@@ -262,6 +268,23 @@ static bool legacy_own(const DOMObject* self, const DOMLegacyHooks& h, Context& 
 
 bool DOMObject::answers_with_hooks() const { return type_ && (type_->legacy || type_->exotic) && g_ordinary_self != this; }
 bool DOMObject::answers_with_legacy_hooks_only() const { return type_ && type_->legacy && !type_->exotic && g_ordinary_self != this; }
+bool DOMObject::legacy_indexed(uint32_t index, Value& out) const {
+    if (!answers_with_legacy_hooks_only() || !type_->legacy->indexed_get || index == 0xFFFFFFFFu) return false;
+    Context* ctx = hook_context();
+    if (!ctx) return false;
+    return type_->legacy->indexed_get(*ctx, const_cast<DOMObject*>(this), index, &out);
+}
+
+bool DOMObject::legacy_prototype_names_plain() const {
+    if (!answers_with_legacy_hooks_only()) return false;
+    const DOMLegacyHooks* h = type_->legacy;
+    return !h->override_builtins && !h->subject;
+}
+bool DOMObject::legacy_names_plain() const {
+    if (!answers_with_legacy_hooks_only()) return false;
+    const DOMLegacyHooks* h = type_->legacy;
+    return !h->named_get || (h->has_named && !h->has_named(this));
+}
 
 bool DOMObject::legacy_has_own_property(const std::string& key) const {
     {

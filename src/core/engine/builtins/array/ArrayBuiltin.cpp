@@ -3,6 +3,7 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/.
  */
+#include "quanta/core/runtime/DOMObject.h"
 #include "quanta/core/runtime/StableSort.h"
 #include "quanta/core/engine/builtins/ArrayBuiltin.h"
 #include <span>
@@ -28,6 +29,16 @@
 #include "quanta/parser/AST.h"
 
 namespace Quanta {
+
+// An element of an array-like that a host answers indices for itself (a NodeList, an HTMLCollection), asked of its hook by number:
+// what Array.prototype's methods called on one would otherwise ask by a string made of the index and read back as one, twice.
+// True with the element when the object has it; false when the caller should ask as usual.
+static inline bool host_element(const Object* o, uint32_t index, Value& out) {
+    return o->get_type() == Object::ObjectType::Custom &&
+           static_cast<const CustomObjectBase*>(o)->get_custom_kind() == CustomObjectBase::CustomKind::Host &&
+           static_cast<const DOMObject*>(static_cast<const CustomObjectBase*>(o))->legacy_indexed(index, out);
+}
+
 
 // ToObject for array generics: boxes primitive this (bool/number/string) with the correct prototype. 
 // Only Array.prototype methods should call this -- Iterator/Number/String methods must NOT box
@@ -2342,6 +2353,7 @@ void register_array_builtins(Context& ctx, Object* function_prototype) {
                 Value element;
                 if (dense_fast(this_obj) && i < this_obj->element_count()) {
                     element = this_obj->get_element_unchecked(i);
+                } else if (host_element(this_obj, i, element)) {
                 } else {
                     if (!this_obj->has_property(std::to_string(i))) {
                         continue;
@@ -2402,6 +2414,7 @@ void register_array_builtins(Context& ctx, Object* function_prototype) {
                 Value element;
                 if (fast) {
                     element = this_obj->get_element_unchecked(static_cast<uint32_t>(i));
+                } else if (i < 4294967295.0 && host_element(this_obj, static_cast<uint32_t>(i), element)) {
                 } else {
                     std::string key = Value(i).to_string();
                     bool present = this_obj->has_property(key);
@@ -2914,6 +2927,8 @@ void register_array_builtins(Context& ctx, Object* function_prototype) {
                 if ((slice_fast || (plain_arguments && !this_obj->element_is_hole(static_cast<uint32_t>(k)))) && k < this_obj->element_count()) {
                     present = true;
                     elem = this_obj->get_element_unchecked(static_cast<uint32_t>(k));
+                } else if (k < 4294967295.0 && host_element(this_obj, static_cast<uint32_t>(k), elem)) {
+                    present = true;
                 } else {
                     std::string pk = Value(k).to_string();
                     present = this_obj->has_property(pk);

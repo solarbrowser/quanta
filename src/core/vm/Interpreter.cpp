@@ -1035,6 +1035,20 @@ inline bool plain_custom_named(const Object* o) {
     }
 }
 
+// A host object whose hooks answer indices only (a NodeList): a name that is not an index is read as the plain object reads it.
+// A host object whose named properties a prototype's property hides (an HTMLCollection): a name found on its prototype chain, and not an index, is
+// read as the plain object reads it. (One found nowhere is not: the named getter may answer it.)
+inline bool host_prototype_names_plain(const Object* o) {
+    return o->get_type() == Object::ObjectType::Custom &&
+           static_cast<const CustomObjectBase*>(o)->get_custom_kind() == CustomObjectBase::CustomKind::Host &&
+           static_cast<const DOMObject*>(static_cast<const CustomObjectBase*>(o))->legacy_prototype_names_plain();
+}
+inline bool host_names_plain(const Object* o) {
+    return o->get_type() == Object::ObjectType::Custom &&
+           static_cast<const CustomObjectBase*>(o)->get_custom_kind() == CustomObjectBase::CustomKind::Host &&
+           static_cast<const DOMObject*>(static_cast<const CustomObjectBase*>(o))->legacy_names_plain();
+}
+
 // The property cache a megamorphic site falls back to. A site learns at most a few
 // shapes (see FeedbackSlot::kMaxEntries); past that it used to resolve every read
 // from scratch -- two hash lookups per object on the chain, about four hundred
@@ -1490,9 +1504,13 @@ Value get_named(Context& ctx, const Value& receiver, const std::string& name,
               recv_type == Object::ObjectType::Date ||
               recv_type == Object::ObjectType::Error ||
               recv_type == Object::ObjectType::Promise ||
-              (recv_type == Object::ObjectType::Custom && plain_custom_named(obj));
+              (recv_type == Object::ObjectType::Custom &&
+               (plain_custom_named(obj) || (host_names_plain(obj) && !(!name.empty() && name[0] >= '0' && name[0] <= '9'))));
+    // (Entries a host object of this kind learned are of names found on its chain: see the learning below.)
+    const bool host_found_ok = recv_type == Object::ObjectType::Custom && !exotic_proto_ok && host_prototype_names_plain(obj) &&
+                               !(!name.empty() && name[0] >= '0' && name[0] <= '9');
     if (rooted && fb && !fb->proto_mega &&
-        (obj->get_type() == Object::ObjectType::Ordinary || exotic_proto_ok) &&
+        (obj->get_type() == Object::ObjectType::Ordinary || exotic_proto_ok || host_found_ok) &&
         !obj->has_descriptor_override(name)) {
         Shape* shape = obj->get_shape();
         Object* proto0 = obj->get_prototype();
@@ -1504,7 +1522,10 @@ Value get_named(Context& ctx, const Value& receiver, const std::string& name,
                 // undefined. The gate above has already re-established the
                 // receiver's own side (its shape is the entry's key, and the
                 // descriptor map its shape cannot show has just been asked).
-                if (pe.absent) return Value();
+                if (pe.absent) {
+                    if (host_found_ok) break;
+                    return Value();
+                }
                 if (pe.is_getter) {
                     if (pe.desc_epoch == cur_epoch) {
                         Function* getter_fn = as_function(as_object_like(pe.cached_value));
@@ -1730,7 +1751,7 @@ Value get_named(Context& ctx, const Value& receiver, const std::string& name,
                     // desc_epoch retires the entry if the accessor is
                     // redefined.
                     if (rooted && fb_slot && !(fb && fb->proto_mega) && getter_fn && obj->get_shape() &&
-                        (fast_type_ok || (recv_type == Object::ObjectType::Custom && exotic_proto_ok)) &&
+                        (fast_type_ok || (recv_type == Object::ObjectType::Custom && (exotic_proto_ok || host_found_ok))) &&
                         shape_fast_path_ok(proto->get_type()) &&
                         !(!name.empty() && name[0] >= '0' && name[0] <= '9')) {
                         learn_proto(fb_slot, obj, obj->get_shape(), obj->get_prototype(), proto, 0,
@@ -1767,7 +1788,7 @@ Value get_named(Context& ctx, const Value& receiver, const std::string& name,
                         chain_learn(obj, name, ChainEntry::Desc, proto, 0, proto_desc.get_value());
                     }
                     if (rooted && fb_slot && !(fb && fb->proto_mega) &&
-                        (fast_type_ok || exotic_proto_ok) &&
+                        (fast_type_ok || exotic_proto_ok || host_found_ok) &&
                         holder_ok) {
                         Shape* hs = proto->get_shape();
                         int32_t hidx = proto->has_descriptor_override(name)
