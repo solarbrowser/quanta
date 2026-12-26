@@ -5163,6 +5163,16 @@ QUANTA_HANDLER Value h_gen_LdaLookup(HANDLER_PARAMS) {
                             }
                         }
                     } else if (entry.slot()) { acc = *entry.slot(); break; }
+                    else if (const PropertyDescriptor* gd = entry.getter_desc()) {
+                        // An accessor of the global object (document, location): its getter, on the global object.
+                        Object* bo = entry.env->get_binding_object();
+                        if (bo && !bo->get_shape() && entry.descriptor_epoch == Object::descriptor_epoch() &&
+                            gd->is_accessor_descriptor() && gd->get_getter() && gd->get_getter()->is_function()) {
+                            acc = static_cast<Function*>(gd->get_getter())->call_register_args(ctx, {}, Value(bo));
+                            CHECK_EXC();
+                            break;
+                        }
+                    }
                 }
                 // Mirrors Identifier::evaluate: TDZ first, then one scope-chain walk.
                 const std::string* key = chunk.names[name_idx];
@@ -5219,6 +5229,9 @@ QUANTA_HANDLER Value h_gen_LdaLookup(HANDLER_PARAMS) {
                             env->mark_referenced();
                             lookup_cache_data[name_idx] = BytecodeChunk::LookupCacheEntry::make_dict(env, dd, Object::descriptor_epoch(), dict_writable, Environment::binding_shadow_epoch());
                             if (chunk.uses_lookup_cache) chunk.lookup_cache.data()[name_idx] = lookup_cache_data[name_idx];
+                        } else if (const PropertyDescriptor* gd = env->cacheable_object_dictionary_getter(name)) {
+                            env->mark_referenced();
+                            lookup_cache_data[name_idx] = BytecodeChunk::LookupCacheEntry::make_getter(env, gd, Object::descriptor_epoch(), Environment::binding_shadow_epoch());
                         }
                     }
                 } else if (Environment* lex = frame_lexical_env(f); lex && lex->has_binding(name)) {

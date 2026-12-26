@@ -1075,6 +1075,9 @@ public:
     // `writable`, when asked for, says whether a plain data write through the
     // slot is allowed: false for a property defined non-writable.
     const PropertyDescriptor* cacheable_dictionary_data(const std::string& key, bool* writable = nullptr) const;
+    // An accessor of a dictionary-mode ordinary object (a window's document) whose descriptor node stays where it is until the key is erased,
+    // which moves descriptor_epoch: what LdaLookup's KGetter form reads through. Null for anything else.
+    const PropertyDescriptor* cacheable_dictionary_getter(const std::string& key) const;
     bool cacheable_data_slot(const std::string& key, uint32_t& slot_index,
                              bool* writable = nullptr) const;
     // Single descriptors_ lookup shared by get_named's cacheable-gate and

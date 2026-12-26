@@ -1269,6 +1269,8 @@ public:
     // property of this environment's binding object lives at, for LdaLookup's
     // cache. False for anything the general path has to serve.
     const PropertyDescriptor* cacheable_object_dictionary_binding(const std::string& name, bool* writable = nullptr) const;
+    // The same for an accessor of the binding object (Object::cacheable_dictionary_getter).
+    const PropertyDescriptor* cacheable_object_dictionary_getter(const std::string& name) const;
     bool cacheable_object_binding(const std::string& name, uint32_t& slot_index,
                                   bool* writable = nullptr) const;
     // Guarded direct-index access to slots_'s inline array, backing

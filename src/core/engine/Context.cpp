@@ -1303,6 +1303,11 @@ const PropertyDescriptor* Environment::cacheable_object_dictionary_binding(const
     return binding_object_->cacheable_dictionary_data(name, writable);
 }
 
+const PropertyDescriptor* Environment::cacheable_object_dictionary_getter(const std::string& name) const {
+    if (type_ != Type::Object || !binding_object_ || is_with_environment_) return nullptr;
+    return binding_object_->cacheable_dictionary_getter(name);
+}
+
 bool Environment::cacheable_object_binding(const std::string& name, uint32_t& slot_index,
                                            bool* writable) const {
     if (type_ != Type::Object || !binding_object_ || is_with_environment_) return false;

@@ -1156,7 +1156,10 @@ struct BytecodeChunk {
         //           value in a node of its descriptor map, which stays put until that key is erased (every
         //           erase moves descriptor_epoch). Read through the descriptor so an in-place turn into an
         //           accessor is still seen.
-        enum Kind : uint8_t { KNone = 0, KSlot = 1, KShape = 2, KDict = 3 };
+        //   KGetter- an accessor of a dictionary-mode global (window.document, location): the descriptor, as for KDict, whose getter
+        //           is called on the global object as the read through the chain would. Only the interpreter's LdaLookup reads this form;
+        //           every other reader asks for one of the three above and finds none.
+        enum Kind : uint8_t { KNone = 0, KSlot = 1, KShape = 2, KDict = 3, KGetter = 4 };
         Environment* env = nullptr;
         union {
             Value* slot_ = nullptr;
@@ -1179,6 +1182,11 @@ struct BytecodeChunk {
         Value* slot() const { return kind == KSlot ? slot_ : nullptr; }
         class Shape* obj_shape() const { return kind == KShape ? shape_ : nullptr; }
         const PropertyDescriptor* dict_desc() const { return kind == KDict ? dict_ : nullptr; }
+        const PropertyDescriptor* getter_desc() const { return kind == KGetter ? dict_ : nullptr; }
+        static LookupCacheEntry make_getter(Environment* env, const PropertyDescriptor* dd, uint64_t epoch, uint32_t shadow) {
+            LookupCacheEntry e; e.env = env; e.dict_ = dd; e.kind = dd ? KGetter : KNone;
+            e.descriptor_epoch = epoch; e.writable = false; e.shadow_epoch = shadow; return e;
+        }
         static LookupCacheEntry make_slot(Environment* env, Value* slot, bool writable, uint32_t shadow) {
             LookupCacheEntry e; e.env = env; e.slot_ = slot; e.kind = slot ? KSlot : KNone;
             e.writable = writable; e.shadow_epoch = shadow; return e;

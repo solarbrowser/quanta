@@ -458,6 +458,15 @@ const PropertyDescriptor* Object::cacheable_dictionary_data(const std::string& k
     return pd;
 }
 
+const PropertyDescriptor* Object::cacheable_dictionary_getter(const std::string& key) const {
+    if (get_type() != ObjectType::Ordinary || shape_) return nullptr;
+    HybridDescriptorMap* d = descriptors();
+    if (!d) return nullptr;
+    const PropertyDescriptor* pd = d->find_stable(key);
+    if (!pd || !pd->is_accessor_descriptor() || !pd->get_getter() || !pd->get_getter()->is_function()) return nullptr;
+    return pd;
+}
+
 bool Object::cacheable_data_slot(const std::string& key, uint32_t& slot_index,
                                  bool* writable) const {
     if (get_type() != ObjectType::Ordinary || !shape_) return false;
