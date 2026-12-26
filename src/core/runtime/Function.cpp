@@ -2581,8 +2581,22 @@ Position Function::body_start_position() const {
 
 namespace Quanta {
 
+namespace {
+// Where a host's stand-in can be: an ordinary object or one of the host's own. Not a proxy, whose traps are the script's, nor a module
+// namespace (a deferred one is evaluated by having its keys or properties looked at, which preventExtensions and the others here must not do),
+// nor any other exotic object of the engine's.
+bool may_hold_lazy_stub(const Object* obj) {
+    if (!obj || !Function::any_lazy_stub()) return false;
+    const Object::ObjectType type = obj->get_type();
+    if (type == Object::ObjectType::Proxy) return false;
+    if (type == Object::ObjectType::Custom)
+        return static_cast<const CustomObjectBase*>(obj)->get_custom_kind() == CustomObjectBase::CustomKind::Host;
+    return true;
+}
+}
+
 bool Function::materialize_lazy_stub(Context& ctx, Object* obj, const std::string& key) {
-    if (!obj || obj->get_type() == Object::ObjectType::Proxy) return true;
+    if (!may_hold_lazy_stub(obj)) return true;
     PropertyDescriptor d = obj->get_property_descriptor(key);
     if (!d.is_accessor_descriptor()) return true;
     Object* getter = d.get_getter();
@@ -2595,7 +2609,7 @@ bool Function::materialize_lazy_stub(Context& ctx, Object* obj, const std::strin
 }
 
 bool Function::materialize_lazy_stubs(Context& ctx, Object* obj) {
-    if (!obj || obj->get_type() == Object::ObjectType::Proxy) return true;
+    if (!may_hold_lazy_stub(obj)) return true;
     for (const std::string& key : obj->get_own_property_keys()) {
         if (!materialize_lazy_stub(ctx, obj, key)) return false;
     }

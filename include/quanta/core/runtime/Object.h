@@ -1900,6 +1900,7 @@ private:
     // asks about the property itself rather than its value (its descriptor, a redefinition, freeze, seal) is about the real one, which running
     // the getter makes. See materialize_lazy_stub.
     bool is_lazy_stub_ : 1 = false;
+    static inline bool any_lazy_stub_ = false;
     // Set eagerly the moment a genuine (non-const-marker) __closure_ property
     // is installed (see Function::set_property) -- has_closure_props()
     // becomes an O(1) check instead of scanning every own property key on
@@ -2284,7 +2285,9 @@ public:
     void set_is_param_default(bool v) { is_param_default_ = v; }
     bool is_mapped_arguments_accessor() const { return is_mapped_arguments_accessor_; }
     bool is_lazy_stub() const { return is_lazy_stub_; }
-    void set_lazy_stub() { is_lazy_stub_ = true; }
+    void set_lazy_stub() { is_lazy_stub_ = true; any_lazy_stub_ = true; }
+    // Whether a host has made a stand-in at all: an engine without one (test262, a plain script) never looks for them.
+    static bool any_lazy_stub() { return any_lazy_stub_; }
     // If `key` of `obj` is a host's stand-in (see is_lazy_stub_), runs its getter, which puts the real property there. False if that threw.
     static bool materialize_lazy_stub(Context& ctx, Object* obj, const std::string& key);
     // The same for every own property of `obj`.
