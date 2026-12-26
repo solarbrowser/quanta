@@ -993,6 +993,11 @@ void Heap::decommit_idle_memory() {
     SmallMapPool::trim();
 }
 
+const Heap* Heap::heap_of(const void* cell) {
+    if (!any_large_cell().load(std::memory_order_relaxed) || BlockAllocator::owns_address(cell)) return HeapBlock::from_cell(cell)->heap();
+    return reinterpret_cast<const LargeCell*>(static_cast<const char*>(cell) - kLargeHeaderSize)->heap;
+}
+
 void Heap::clear_all_marks() {
     for (Heap* heap : thread_heaps()) {
         for (size_t k = 0; k < kNumCellKinds; k++) {

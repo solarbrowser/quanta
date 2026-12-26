@@ -10,6 +10,7 @@
 #include "quanta/core/runtime/Object.h"
 #include "quanta/core/runtime/String.h"
 #include "quanta/core/gc/Collector.h"
+#include "quanta/core/gc/Heap.h"
 #include <set>
 #include <map>
 #include <cstdio>
@@ -211,6 +212,17 @@ TemplateLiteral::~TemplateLiteral() {
     }
     store[template_object_slot_] = Value();
     template_object_free_slots().push_back(template_object_slot_);
+}
+
+// A heap that is retired: the objects made in it leave the store (a site asks for its realm's object again, and none of a closed Isolate's realms is asked
+// for). The store is a root, and an object kept there for a site whose tree outlived the Isolate (a compiled script the host still holds, a unit an
+// executable of the Isolate's keeps) kept cells of the retired heap alive into later collections, which then traced the Contexts of its realms that
+// the Isolate had freed.
+void TemplateLiteral::forget_template_objects_of(const Heap& heap) {
+    auto& store = template_object_store();
+    for (Value& v : store) {
+        if (v.is_object() && Heap::heap_of(v.as_object()) == &heap) v = Value();
+    }
 }
 
 Value TemplateLiteral::cached_template_object() const {

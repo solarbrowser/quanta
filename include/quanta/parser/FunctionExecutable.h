@@ -520,6 +520,8 @@ public:
     mutable uint32_t gc_minor_seen_ = 0;   // the minor collection (Collector::atomic_trace_serial) that traced the chunks last
     // On the pending list (see live_head_) rather than the settled one.
     mutable bool gc_in_pending_ = false;
+    // Off both lists for good (detach_heap): unlink_live and the moves between the lists leave it where it is.
+    mutable bool gc_detached_ = false;
     void recompute_fast_gate() const {
         fast_gate = !vm_incompatible && bytecode_chunk && !bytecode_chunk->env_mode &&
                     strict_directive_state >= 0 && closure_props_state == 0;
@@ -560,6 +562,12 @@ public:
     // long as the program text does, which is longer than the realm, and while they
     // name its cells the collector counts them as roots.
     static void drop_feedback_of(const class Realm* realm);
+    // A heap that is retired (Collector::retire_heap): the executables made while it was the thread's heap leave both lists for good, so that no later
+    // collection traces their chunks. Their constants and feedback name cells of that heap only, which the retirement frees, and functions among them
+    // name Contexts its Isolate frees: a settled walk of a later Isolate's collection reached one (embed-test's frame-files test crashed in its last
+    // collection). An executable a later heap's code has asked for (a function literal's cached one, ensure_shared_executable) is no longer the old heap's.
+    static void detach_heap(const class Heap& heap);
+    void note_used_by_current_heap() const;
     // The realm that parsed this, and so the one its functions belong to.
     class Realm* owner_realm() const { return owner_realm_; }
     // The unit whose tree this function was written in; none for one built another way (eval, new Function).
@@ -594,6 +602,8 @@ public:
 
 private:
     mutable uint32_t ref_count_ = 0;
+    // Heap::id of the thread's heap when this was made (0: none, or used by the code of more than one heap since).
+    mutable uint32_t owner_heap_id_ = 0;
 };
 
 // The `constructor() {}` a class without a written one runs.
