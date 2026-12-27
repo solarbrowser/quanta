@@ -486,7 +486,9 @@ void Task::Run() {
         RealmScope realm_scope(realm->engine_->realm());
         RunningContext running(ctx);
         const int saved = Quanta::timer_nesting_level();
-        Quanta::set_timer_nesting_level(impl->nesting);
+        // (The timer nesting level is a timer's: while another task runs, a message's or a fetch's, it is 0, so that a timer set there is not clamped for the tasks
+        // that posted that task one from another, as each message of a port does.)
+        Quanta::set_timer_nesting_level(impl->native ? 0 : impl->nesting);
         if (impl->native) {
             std::function<void()> fn = impl->native;
             fn();
