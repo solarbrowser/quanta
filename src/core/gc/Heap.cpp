@@ -381,7 +381,15 @@ bool Heap::survives_sweep(const void* cell) {
 namespace {
 // What a cell of this kind counts for against the budget. An environment is a scope's worth of bindings that nearly always dies young, and a minor frees it for the
 // price of a bit in a bitmap: charged in full it would make collections come several times as often as for the same program with the scopes left to their owners.
-inline size_t charged_bytes(CellKind kind, size_t bytes) { return kind == CellKind::Environment ? (bytes + 3) / 4 : bytes; }
+// An environment is charged as one of 208 bytes at the least, what every environment was before they carried only the entries they are given (Context.h,
+// SlotMap): the collections come when they came before. What the scopes' young garbage leaves behind it outside the cells (an object's slots and elements, a
+// string's text) is not charged as it is made, and charging less for the scopes alone made the minors fewer and that garbage more: 8 MB more at the peak of a
+// page of 22 thousand elements, for 0.5 MB less of cells.
+constexpr size_t kEnvironmentChargeMin = 208;
+inline size_t charged_bytes(CellKind kind, size_t bytes, size_t cs) {
+    if (kind != CellKind::Environment) return bytes;
+    return cs >= kEnvironmentChargeMin ? (bytes + 3) / 4 : (bytes / cs * kEnvironmentChargeMin + 3) / 4;
+}
 }
 
 // Everything but a bump in the open buffer: a large cell, the next run of the buffer's block, a new buffer. Out of line, so that the bump saves no registers.
@@ -424,8 +432,8 @@ void* Heap::allocate_in_lane(size_t size, CellKind kind, HeapSegment segment, bo
     HeapBlock* b = l.block;
     if (!on || !b || l.top != l.limit || l.end_idx <= l.start_idx) return nullptr;
     const size_t cs = kSizeClasses[cls];
-    const size_t charge = charged_bytes(kind, cs) ? charged_bytes(kind, cs) : 1;
-    const size_t used = charged_bytes(kind, (l.end_idx - l.start_idx) * cs);
+    const size_t charge = charged_bytes(kind, cs, cs) ? charged_bytes(kind, cs, cs) : 1;
+    const size_t used = charged_bytes(kind, (l.end_idx - l.start_idx) * cs, cs);
     // (room for the run just used, charged now, and for a whole word's worth after it: otherwise refill_lab holds the next run to the budget)
     if (g_bytes_since_gc + used + 64 * charge >= gc_budget()) return nullptr;
     uint32_t ns, ne;
@@ -448,7 +456,7 @@ void Heap::close_lab(Lab& l, CellKind kind) {
     if (used) {
         const uint32_t s = b->index_at(l.start);
         b->commit_run(s, s + static_cast<uint32_t>(used));
-        account_bytes(charged_bytes(kind, used * cs));
+        account_bytes(charged_bytes(kind, used * cs, cs));
     }
     b->set_lab_open(false);
     l = Lab{};
@@ -488,7 +496,7 @@ void Heap::close_lab_of(HeapBlock* block) {
     Lab& l = labs_[k][lane];
     close_lab(l, kind);
     const size_t cs = kSizeClasses[cls];
-    const size_t charge = charged_bytes(kind, cs) ? charged_bytes(kind, cs) : 1;
+    const size_t charge = charged_bytes(kind, cs, cs) ? charged_bytes(kind, cs, cs) : 1;
     const size_t budget = gc_budget();
     const size_t left = budget > g_bytes_since_gc ? budget - g_bytes_since_gc : 0;
     // QUANTA_LAB_MAX: the most cells a buffer holds (1: every cell is placed in its block as it is handed out).
@@ -521,7 +529,7 @@ void Heap::close_lab_of(HeapBlock* block) {
     static const bool eager = std::getenv("QUANTA_LAB_EAGER") != nullptr;
     if (eager) {
         block->commit_run(s, s + 1);
-        account_bytes(charged_bytes(kind, cs));
+        account_bytes(charged_bytes(kind, cs, cs));
         return block->cell_at(s);
     }
     block->set_lab_open(true);
