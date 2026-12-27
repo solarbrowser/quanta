@@ -10516,9 +10516,9 @@ inline QUANTA_JIT_ABI uint64_t helper_frame_op(VM::Frame* f, uint64_t op_bits, u
         return 1;
     }
     if (op == Op::EnterLoopEnv) {
-        frame_push_block_scope(*f);
-        Environment* env = frame_lexical_env(*f);
         const auto& vars = chunk.env->loop_envs[idx];
+        frame_push_block_scope(*f, vars.size());
+        Environment* env = frame_lexical_env(*f);
         const auto& keys = loop_env_keys_for(chunk, static_cast<uint16_t>(idx));
         if (seed_scope_bindings(env, vars, keys, nullptr)) return 1;
         for (size_t i = 0; i < vars.size(); i++) {
@@ -10562,7 +10562,7 @@ inline QUANTA_JIT_ABI uint64_t helper_new_block_env(uint64_t cur_bits, const Byt
     Environment* outer = reinterpret_cast<Environment*>(cur_bits);
     const auto& vars = chunk->env->loop_envs[idx];
     const auto& keys = loop_env_keys_for(*chunk, static_cast<uint16_t>(idx));
-    Environment* e = Environment::create(Environment::Type::Declarative, outer, 0, 3);
+    Environment* e = Environment::create(Environment::Type::Declarative, outer, vars.size(), 3);
     if (!seed_scope_bindings(e, vars, keys, nullptr)) return 0;
     return reinterpret_cast<uint64_t>(e);
 }
@@ -10578,7 +10578,7 @@ inline QUANTA_JIT_ABI uint64_t helper_advance_env(uint64_t cur_bits, const Bytec
     Value carried[8];
     for (size_t i = 0; i < vars.size(); i++)
         if (vars[i].copy_forward) carried[i] = current->get_binding_direct_interned(keys[i], f->ctx);
-    Environment* e = Environment::create(Environment::Type::Declarative, current->get_outer(), 0, 3);
+    Environment* e = Environment::create(Environment::Type::Declarative, current->get_outer(), vars.size(), 3);
     if (!seed_scope_bindings(e, vars, keys, carried)) return 0;
     return reinterpret_cast<uint64_t>(e);
 }

@@ -55,7 +55,7 @@ namespace Quanta {
 
 #if defined(__GLIBCXX__)
 static_assert(sizeof(Context) == 192);
-static_assert(sizeof(Environment) == 208);
+static_assert(sizeof(Environment) == 88);  // (one entry of its own: the rest follow it, see Environment::create)
 #else
 static_assert(sizeof(Context) <= 896);
 static_assert(sizeof(Environment) <= 512);
@@ -185,7 +185,9 @@ void Environment::SlotMap::ensure_overflow() {
 }
 
 Environment* Environment::create(Type type, Environment* outer, size_t total_slots, int site) {
-    // (Past the bound the first ones are still reserved, which the compiler numbered first; the rest are found by name.)
+    // (Past the bound the first ones are still reserved, which the compiler numbered first; the rest are found by name. One made without a count has the
+    // room every environment had in itself before, for the names it is given one by one.)
+    if (total_slots == 0) total_slots = SlotMap::kDefaultSlots;
     const size_t extra = total_slots > SlotMap::kInlineCapacity ? std::min(total_slots, SlotMap::kMaxReservedSlots) - SlotMap::kInlineCapacity : 0;
     void* mem = Heap::active().allocate_pure(sizeof(Environment) + extra * sizeof(SlotMap::InlineEntry), CellKind::Environment);
     Environment* e = new (mem) Environment(type, outer);
@@ -194,6 +196,7 @@ Environment* Environment::create(Type type, Environment* outer, size_t total_slo
 }
 
 bool Environment::build_image(size_t total_slots, size_t seeds, void (*seed)(Environment*, const void*), const void* arg, std::vector<uint64_t>& out) {
+    if (total_slots == 0) total_slots = SlotMap::kDefaultSlots;  // (as create does)
     const size_t extra = total_slots > SlotMap::kInlineCapacity ? std::min(total_slots, SlotMap::kMaxReservedSlots) - SlotMap::kInlineCapacity : 0;
     const size_t bytes = sizeof(Environment) + extra * sizeof(SlotMap::InlineEntry);
     if (bytes % 8) return false;
@@ -1658,7 +1661,16 @@ std::unique_ptr<Context> create_function_context(Engine* engine, Context* parent
     // The new context's env chain hangs off outer_env and can outlive the
     // current block (fibers, survivor contexts) -- pin the chain.
     if (outer_env) outer_env->mark_escaped();
-    context->set_lexical_environment(Environment::create(Environment::Type::Function, outer_env, 0, 9));
+    // (Made with the room its chunk says it will be given, when it has been compiled: the run reserves that much before it binds anything, and room made
+    // without a count would be left for an array of its own.)
+    size_t slots = 0;
+    if (function) {
+        if (const FunctionExecutable* exe = function->get_executable().get()) {
+            if (const BytecodeChunk* chunk = exe->bytecode_chunk.get(); chunk && chunk->env_mode && chunk->env)
+                slots = std::max<size_t>(chunk->env->env_slot_total, Environment::SlotMap::kDefaultSlots);  // (never less than one made without a count)
+        }
+    }
+    context->set_lexical_environment(Environment::create(Environment::Type::Function, outer_env, slots, 9));
     context->set_variable_environment(context->get_lexical_environment());
     context->set_owned_env(context->get_lexical_environment());
 
@@ -1687,8 +1699,8 @@ std::unique_ptr<Context> create_module_context(Engine* engine) {
 }
 
 
-void Context::push_block_scope() {
-    lexical_environment_ = Environment::create(Environment::Type::Declarative, lexical_environment_, 0, 11);
+void Context::push_block_scope(size_t slots) {
+    lexical_environment_ = Environment::create(Environment::Type::Declarative, lexical_environment_, slots, 11);
 }
 
 void Context::pop_block_scope() {

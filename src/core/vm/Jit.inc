@@ -1084,9 +1084,9 @@ QUANTA_JIT_ABI int fast_env_name(Frame* f, uint32_t pc, uint32_t kind) noexcept 
     if (kind == 4) { frame_pop_block_scope(*f); return 1; }
     if (kind == 3) {
         const uint16_t idx = read_u16(code, pc + 1);
-        frame_push_block_scope(*f);
-        Environment* env = frame_lexical_env(*f);
         const auto& vars = f->chunk->env->loop_envs[idx];
+        frame_push_block_scope(*f, vars.size());
+        Environment* env = frame_lexical_env(*f);
         const auto& keys = loop_env_keys_for(*f->chunk, idx);
         if (seed_scope_bindings(env, vars, keys, nullptr)) return 1;
         for (size_t i = 0; i < vars.size(); i++) {
@@ -2449,18 +2449,31 @@ void Compiler::emit_env_slot(const Insn& in, size_t idx, bool store, bool fused)
     a_.bind(have);
     a_.test(RAX, RAX);
     a_.jcc(CC_E, slow);
+    // The entry: the one in the environment itself, or one of those after it (its capacity says whether it has that many).
+    int32_t disp;
+    if (slot < JitEnvLayout::kInlineSlots) {
+        disp = static_cast<int32_t>(JitEnvLayout::entry(slot));
+    } else {
+        const uint32_t e = slot - JitEnvLayout::kInlineSlots;
+        a_.mov_load32(RCX, mem(RAX, static_cast<int32_t>(JitEnvLayout::ext_capacity())));
+        a_.and32_imm(RCX, 0xFFFF);
+        a_.cmp32_imm(RCX, static_cast<int32_t>(e));
+        a_.jcc(CC_BE, slow);
+        a_.mov_load(RAX, mem(RAX, static_cast<int32_t>(JitEnvLayout::ext())));
+        disp = static_cast<int32_t>(e * JitEnvLayout::kEntrySize);
+    }
     // The compiler predicted this slot; the key says whether the prediction holds here.
     a_.mov_imm64(RCX, reinterpret_cast<uint64_t>(key));
-    a_.cmp_load(RCX, mem(RAX, static_cast<int32_t>(JitEnvLayout::entry(slot) + JitEnvLayout::key())));
+    a_.cmp_load(RCX, mem(RAX, disp + static_cast<int32_t>(JitEnvLayout::key())));
     a_.jcc(CC_NE, slow);
-    a_.cmp8_mem_imm(mem(RAX, static_cast<int32_t>(JitEnvLayout::entry(slot) + JitEnvLayout::initialized())), 0);
+    a_.cmp8_mem_imm(mem(RAX, disp + static_cast<int32_t>(JitEnvLayout::initialized())), 0);
     a_.jcc(CC_E, slow);
     if (store) {
-        a_.cmp8_mem_imm(mem(RAX, static_cast<int32_t>(JitEnvLayout::entry(slot) + JitEnvLayout::mutable_flag())), 0);
+        a_.cmp8_mem_imm(mem(RAX, disp + static_cast<int32_t>(JitEnvLayout::mutable_flag())), 0);
         a_.jcc(CC_E, slow);
-        a_.mov_store(mem(RAX, static_cast<int32_t>(JitEnvLayout::entry(slot) + JitEnvLayout::value())), R13);
+        a_.mov_store(mem(RAX, disp + static_cast<int32_t>(JitEnvLayout::value())), R13);
     } else {
-        a_.mov_load(R13, mem(RAX, static_cast<int32_t>(JitEnvLayout::entry(slot) + JitEnvLayout::value())));
+        a_.mov_load(R13, mem(RAX, disp + static_cast<int32_t>(JitEnvLayout::value())));
     }
     a_.bind(done);
     if (fused) a_.mov_store(reg_mem(chunk_.code[in.pc + 4]), R13);
@@ -2774,13 +2787,13 @@ void Compiler::emit_insn(size_t idx) {
     }
     case Op::LdaEnvSlot: case Op::LdaEnvSlotStar: {
         if (u16(in.pc + 2) >= chunk_.names.size() || (op == Op::LdaEnvSlotStar && !reg_ok(code[in.pc + 4]))) { fail("operand"); return; }
-        if (code[in.pc + 1] < JitEnvLayout::kInlineSlots) emit_env_slot(in, idx, false, op == Op::LdaEnvSlotStar);
+        if (code[in.pc + 1] < JitEnvLayout::kMaxSlots) emit_env_slot(in, idx, false, op == Op::LdaEnvSlotStar);
         else emit_fast_inline(in, reinterpret_cast<const void*>(&fast_env_slot), 0, true, op == Op::LdaEnvSlotStar ? code[in.pc + 4] : -1);
         break;
     }
     case Op::StaEnvSlot:
         if (u16(in.pc + 2) >= chunk_.names.size()) { fail("operand"); return; }
-        if (code[in.pc + 1] < JitEnvLayout::kInlineSlots) emit_env_slot(in, idx, true, false);
+        if (code[in.pc + 1] < JitEnvLayout::kMaxSlots) emit_env_slot(in, idx, true, false);
         else emit_fast_inline(in, reinterpret_cast<const void*>(&fast_env_slot), 1, false, -1);
         break;
     case Op::LdaEnvSlotAt:

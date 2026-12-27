@@ -2940,11 +2940,11 @@ inline bool frame_is_in_tdz(Frame& f, const std::string& name) {
 // pass one -- frame_push_block_scope/frame_pop_block_scope are these two
 // closed over Frame's own fields, for every other call site, which already
 // has one.
-inline void push_block_scope_into(Context& ctx, const CallInfo* call_info, Environment*& cur_lex) {
+inline void push_block_scope_into(Context& ctx, const CallInfo* call_info, Environment*& cur_lex, size_t slots = 0) {
     if (call_info) {
-        cur_lex = Environment::create(Environment::Type::Declarative, cur_lex, 0, 3);
+        cur_lex = Environment::create(Environment::Type::Declarative, cur_lex, slots, 3);
     } else {
-        ctx.push_block_scope();
+        ctx.push_block_scope(slots);
         cur_lex = ctx.get_lexical_environment();
     }
 }
@@ -2964,8 +2964,8 @@ inline void pop_block_scope_into(Context& ctx, const CallInfo* call_info, Enviro
         cur_lex = ctx.get_lexical_environment();
     }
 }
-inline void frame_push_block_scope(Frame& f) {
-    push_block_scope_into(*f.ctx, f.call_info, f.current_lexical_env);
+inline void frame_push_block_scope(Frame& f, size_t slots = 0) {
+    push_block_scope_into(*f.ctx, f.call_info, f.current_lexical_env, slots);
 }
 inline void frame_pop_block_scope(Frame& f) {
     pop_block_scope_into(*f.ctx, f.call_info, f.current_lexical_env);
@@ -6754,9 +6754,9 @@ QUANTA_HANDLER Value h_gen_EnterLoopEnv(HANDLER_PARAMS) {
                 {
                 uint16_t idx = read_u16(code, pc);
                 pc += 2;
-                frame_push_block_scope(f);
-                Environment* env = frame_lexical_env(f);
                 const auto& vars = chunk.env->loop_envs[idx];
+                frame_push_block_scope(f, vars.size());
+                Environment* env = frame_lexical_env(f);
                 const auto& keys = loop_env_keys_for(chunk, idx);
                 if (seed_scope_bindings(env, vars, keys, nullptr)) break;
                 for (size_t i = 0; i < vars.size(); i++) {
@@ -6810,7 +6810,7 @@ QUANTA_HANDLER Value h_gen_AdvanceLoopEnv(HANDLER_PARAMS) {
                     if (vars[i].copy_forward) carried_ptr[i] = old_env->get_binding_direct_interned(keys[i], &ctx);
                 }
                 frame_pop_block_scope(f);
-                frame_push_block_scope(f);
+                frame_push_block_scope(f, vars.size());
                 Environment* new_env = frame_lexical_env(f);
                 if (seed_scope_bindings(new_env, vars, keys, carried_ptr)) break;
                 for (size_t i = 0; i < vars.size(); i++) {

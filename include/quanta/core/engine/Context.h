@@ -390,7 +390,7 @@ public:
     Environment* get_script_global_lexical_env() const { return script_global_lexical_env_; }
     void set_script_global_lexical_env(Environment* env) { script_global_lexical_env_ = env; }
     
-    void push_block_scope();
+    void push_block_scope(size_t slots = 0);  // (slots: how many names the scope is made with, when that is known: see Environment::create)
     void pop_block_scope();
     void push_with_scope(class Object* obj);
     void pop_with_scope();
@@ -681,7 +681,11 @@ public:
     // pointer. Re-audit lookup_cache/instance_lookup_cache() before relaxing
     // any of this.
     struct SlotMap {
-        static constexpr size_t kInlineCapacity = 6;
+        // One entry in the object itself; the rest follow it in the same cell, as many as the environment was made with room for (Environment::create):
+        // a scope whose names are known (a call's, a loop's or a block's) has exactly those, and one made without a count has kDefaultSlots. Six entries
+        // in every environment made a closure over one variable 208 bytes.
+        static constexpr size_t kInlineCapacity = 1;
+        static constexpr size_t kDefaultSlots = 6;
         // key is interned (Shape::intern(), same pool Shape's own SlotMap/
         // TransitionMap use) instead of a 32-byte embedded std::string --
         // 8 bytes per entry instead. find()/inline_slot() (the get/set hot
@@ -776,8 +780,12 @@ public:
         // outlives every cached pointer into it, so the inline entries stay
         // where they are and this only ever appends storage after them.
         void reserve(size_t total) {
-            if (ext || total <= kInlineCapacity) return;
             if (total > kMaxReservedSlots) total = kMaxReservedSlots;     // the first ones by index, the rest by name
+            if (total <= kInlineCapacity + ext_capacity) return;
+            // (An environment made without a count has the room after it that one made with kDefaultSlots has: past that, while none of it is bound, the
+            // room is an array of its own instead, as it was for every environment before they carried their entries after themselves.)
+            if (ext_owned) return;
+            for (uint16_t i = 0; i < ext_capacity; i++) if (ext[i].key) return;
             ext_capacity = static_cast<uint16_t>(total - kInlineCapacity);
             ext = new InlineEntry[ext_capacity];
             ext_owned = true;
