@@ -5414,6 +5414,7 @@ inline uint16_t entry_call_weight(const BytecodeChunk& chunk, uint16_t calls) {
 }
 void opt_note_call(const BytecodeChunk& chunk, Frame& callee) {
     if (chunk.opt_entry == 2) return;
+    if (g_opt_hold > 0) return;  // (not counted, not entered: see g_opt_hold)
     if (chunk.opt_entry == 0) {
         if ((chunk.opt_calls = entry_call_weight(chunk, chunk.opt_calls)) < opt::config().entry_arm_at) return;
         init_once();
@@ -5529,6 +5530,9 @@ int opt_fn_enter(Frame& f) { return jit::opt_fn_enter(f); }
 
 int osr_try(Frame& f, uint32_t target_pc, const Value& acc) {
 #ifdef QUANTA_OPT_BACKEND
+    // (Held back: the loop goes on in the interpreter and is offered again after a while, to the tier that would have had it. The baseline JIT is not asked in its
+    // place: a loop it took would not be offered to the optimizing tier after.)
+    if (g_opt_hold > 0 && jit::g_cfg.opt && jit::opt::config().enabled) { f.osr_budget = g_osr_budget_init; return 0; }
     if (jit::g_cfg.opt && jit::opt::config().enabled) {
         const int r = jit::opt_osr(f, target_pc, acc);
         if (r == 1) return 1;

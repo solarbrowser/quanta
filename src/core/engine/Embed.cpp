@@ -700,6 +700,12 @@ Realm* Realm::FromContext(Context& ctx) {
     return engine ? static_cast<Realm*>(engine->host_realm()) : nullptr;
 }
 
+}  // namespace Quanta::Embed
+namespace Quanta::VM { void opt_hold(int delta) noexcept; }
+namespace Quanta::Embed {
+OptimizerHold::OptimizerHold() { VM::opt_hold(1); }
+OptimizerHold::~OptimizerHold() { VM::opt_hold(-1); }
+
 EvaluateResult Realm::Evaluate(std::string_view source, const std::string& filename) {
     Engine::Result r = engine_->execute(std::string(source), filename);
     return describe(r, filename);

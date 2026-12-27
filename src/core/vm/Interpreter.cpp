@@ -3614,6 +3614,10 @@ template <typename Plan>
 // A stackless call is a call the baseline JIT's counters would otherwise never see (they run in run()): the call of a chunk whose compile has not been decided is counted here.
 }  // namespace
 void bl_consider(const BytecodeChunk& chunk) noexcept;      // (defined with the JIT hooks below, in VM, not in the unnamed namespace)
+// While the host holds the optimizing tier back (Embed::OptimizerHold: a browser's own scripts as a window is made, each loop and function of which runs a few times and is
+// not seen again), no loop or function is offered to it: the interpreter goes on, and what is hot once the hold is let go is offered then.
+inline int g_opt_hold = 0;
+void opt_hold(int delta) noexcept { g_opt_hold += delta; }
 namespace {
 
 // Starts a stackless call of `fn` from `f` if everything allows it; true with the callee's

@@ -347,6 +347,17 @@ struct CompileResult {
     bool cacheUsed = false;            // a cache was given and was good for this text
 };
 
+// While one is held (on the thread that runs the scripts), the optimizing JIT is offered no loop and no function: for the host's own scripts that set up a realm, which
+// run once (the compiles they set off took as long as the scripts). The interpreter goes on, and the baseline tier for functions without a loop; what is hot after is offered
+// then. Holds nest.
+class OptimizerHold {
+public:
+    OptimizerHold();
+    ~OptimizerHold();
+    OptimizerHold(const OptimizerHold&) = delete;
+    OptimizerHold& operator=(const OptimizerHold&) = delete;
+};
+
 // One global environment: a document's, or a frame's. It has its own intrinsics
 // (its own Array.prototype, its own %ThrowTypeError%, ...), so an array made in one
 // is not `instanceof Array` in another, as between frames.
