@@ -2295,6 +2295,9 @@ void Collector::write_barrier_value(const void* cell, const Value& value) {
         !value.is_symbol() && !value.is_bigint()) {
         return;
     }
+    // A container not marked asks nothing, with a major open or not: it is young (a minor reaches it from the roots), or the open cycle traces it when it
+    // reaches it, with what it holds then. Most stores are into an object made a moment ago.
+    if (__builtin_expect(!Heap::any_large_cell().load(std::memory_order_relaxed), 1) && !HeapBlock::from_cell(cell)->test_mark(cell)) return;
     // Shade the target, and on every write into a marked container rather than only the first one that dirties it: this is the half that keeps an
     // in-progress mark from losing the edge. (Only a marked container can hide the new edge from the cycle: one not marked is traced when the cycle reaches it, with what it holds then, and one that
     // nothing marks is garbage. A store into an object made a moment ago, most of them, shades nothing.)

@@ -10894,7 +10894,8 @@ inline QUANTA_JIT_ABI void helper_barrier_value(Object* obj, uint64_t bits) noex
     std::memcpy(&v, &bits, 8);
     // The container nothing has marked, with no major cycle open and no large cell about (the usual store: into an object made a moment ago): there is nothing to
     // record or to shade, and the collector's own probe for the cell's block is not needed to say so.
-    if (__builtin_expect(!Collector::major_in_progress() && !Heap::any_large_cell().load(std::memory_order_relaxed) && !HeapBlock::from_cell(obj)->test_mark(obj), 1)) return;
+    // (The container nothing has marked asks nothing, a major open or not: see Collector::write_barrier_value.)
+    if (__builtin_expect(!Heap::any_large_cell().load(std::memory_order_relaxed) && !HeapBlock::from_cell(obj)->test_mark(obj), 1)) return;
     if (Collector::minors_off() && !Collector::major_in_progress()) return;     // (no minor before the next major: nothing to remember)
     Collector::write_barrier_value(obj, v);
     // (Remembered now: the next store into it, until the next cycle, has nothing to do. Only then: a store of a number, or of an old object, records
