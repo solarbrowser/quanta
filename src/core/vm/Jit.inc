@@ -2984,9 +2984,22 @@ bool seal_code(void* mem, size_t size) {
 #if defined(__linux__) && defined(__x86_64__)
     if (code_arena::owns(mem)) {
         if (g_cfg.mapped_bytes + size > g_cfg.max_mapped_bytes) { code_arena::give(mem, size); return false; }
-        // (Written by another thread, in room that may have held code this one ran: a serializing instruction before it runs any of it.)
-        unsigned a = 0, b, c = 0, d;
-        __asm__ __volatile__("cpuid" : "+a"(a), "=b"(b), "+c"(c), "=d"(d) : : "memory");
+        // (Written by another thread, in room that may have held code this one ran: a serializing instruction before it runs any of it. SERIALIZE where the
+        // processor has it (CPUID.(7,0):EDX bit 14): CPUID serializes too, but under a hypervisor it leaves the guest, 7.6 us each on this one against 28 ns.)
+        static const bool has_serialize = [] {
+            unsigned a = 0, b = 0, c = 0, d = 0;
+            __asm__ __volatile__("cpuid" : "+a"(a), "=b"(b), "+c"(c), "=d"(d));
+            if (a < 7) return false;      // (no leaf 7: what it would answer is another leaf's)
+            a = 7; c = 0;
+            __asm__ __volatile__("cpuid" : "+a"(a), "=b"(b), "+c"(c), "=d"(d));
+            return (d & (1u << 14)) != 0;
+        }();
+        if (has_serialize) {
+            __asm__ __volatile__(".byte 0x0f, 0x01, 0xe8" : : : "memory");      // SERIALIZE
+        } else {
+            unsigned a = 0, b, c = 0, d;
+            __asm__ __volatile__("cpuid" : "+a"(a), "=b"(b), "+c"(c), "=d"(d) : : "memory");
+        }
         g_cfg.mapped_bytes += size;
         prof::note_code(mem, size);
         return true;
