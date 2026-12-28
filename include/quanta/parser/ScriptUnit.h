@@ -372,27 +372,26 @@ public:
     bool keeps_body(const ASTNode* body);
 
     // A compiled body other realms can copy instead of compiling it again (BytecodeChunk::copy_unrun). The bytecode a body compiles to does
-    // not depend on the realm: only what the chunk learns as it runs does, and a copy starts with none of it. Kept per kept tree (keeps_body),
-    // and checked against what the compile was given (`inputs`, and the chain of scopes around the function), which a copy must match.
+    // not depend on the realm: only what the chunk learns as it runs does, and the executables of its closures. What is kept is a copy of the
+    // chunk as its compile left it, with none of that (no executable, no cache that has learned anything), so it outlives the realm that
+    // compiled it: the next page of a window, which comes after the last one is gone, copies it too. Kept per kept tree (keeps_body), and
+    // checked against what the compile was given (`inputs`, and the chain of scopes around the function), which a copy must match. Its
+    // constants are roots for as long as it is kept.
     struct ChunkDonor {
-        uint64_t realm_id = 0;
-        ExecutableRef<FunctionExecutable> exe;
+        std::unique_ptr<BytecodeChunk> chunk;
         std::string inputs;
         std::shared_ptr<const ClosureScopeChain> chain;
-        bool uses_lookup_cache = false;
+        ChunkDonor() = default;
+        ChunkDonor(ChunkDonor&&) = default;
+        ChunkDonor& operator=(ChunkDonor&&) = default;
+        ~ChunkDonor();
     };
-    bool chunk_donor(const ASTNode* body, ChunkDonor& out);
+    // The donor kept for `body`, or null. Good until the unit goes.
+    const ChunkDonor* chunk_donor(const ASTNode* body);
     void set_chunk_donor(const ASTNode* body, ChunkDonor donor);
 
     // A realm that is going: the executables made for it are let go.
     void drop_realm(uint64_t realm_id) {
-        {
-            std::lock_guard<std::mutex> lock(shared_bodies_mu_);
-            for (auto it = chunk_donors_.begin(); it != chunk_donors_.end();) {
-                if (it->second.realm_id == realm_id) it = chunk_donors_.erase(it);
-                else ++it;
-            }
-        }
         auto drop = [realm_id](auto& map) {
             for (auto it = map.begin(); it != map.end();) {
                 if ((it->first >> 32) == realm_id) it = map.erase(it);

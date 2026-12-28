@@ -1,4 +1,6 @@
 #include "quanta/parser/ScriptUnit.h"
+#include "quanta/core/gc/Collector.h"
+#include "quanta/core/vm/Bytecode.h"
 #include "quanta/core/engine/Realm.h"
 #include "quanta/parser/Parser.h"
 #include "quanta/lexer/Lexer.h"
@@ -39,16 +41,21 @@ bool ScriptUnit::keeps_body(const ASTNode* body) {
     return body && kept_bodies_.count(body) != 0;
 }
 
-bool ScriptUnit::chunk_donor(const ASTNode* body, ChunkDonor& out) {
+ScriptUnit::ChunkDonor::~ChunkDonor() {
+    if (chunk) Collector::pop_value_array(&chunk->constants);
+}
+
+const ScriptUnit::ChunkDonor* ScriptUnit::chunk_donor(const ASTNode* body) {
     std::lock_guard<std::mutex> lock(shared_bodies_mu_);
     auto it = chunk_donors_.find(body);
-    if (it == chunk_donors_.end()) return false;
-    out = it->second;
-    return true;
+    return it == chunk_donors_.end() ? nullptr : &it->second;
 }
 
 void ScriptUnit::set_chunk_donor(const ASTNode* body, ChunkDonor donor) {
+    if (!donor.chunk) return;
     std::lock_guard<std::mutex> lock(shared_bodies_mu_);
+    if (chunk_donors_.count(body)) return;
+    Collector::push_value_array(&donor.chunk->constants);
     chunk_donors_.emplace(body, std::move(donor));
 }
 

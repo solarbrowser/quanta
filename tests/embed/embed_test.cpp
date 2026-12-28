@@ -2920,6 +2920,24 @@ static void test_compiled_scripts() {
     Embed::Set(third->GetContext(), Value(third->GetContext().get_global_object()), "makeB", Embed::Get(b->GetContext(), Value(b->GetContext().get_global_object()), "makeFn"));
     CHECK(third->Evaluate("globalThis.ownMake = Object.getPrototypeOf(makeFn) === Function.prototype && Object.getPrototypeOf(makeB) !== Function.prototype").ok &&
           text_of(*third, "ownMake") == "true");
+    // What is kept to copy belongs to no realm: once the realms that ran the script are gone and their cells collected, the next one
+    // still copies it, constants and all.
+    {
+        Embed::CompileResult strings = isolate->CompileScript(
+            "function words() { return ['zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz' + 'x'.repeat(3), '', 'q', 7.5, 10n].join('|'); }"
+            "globalThis.wordsReport = words();", "strings.js");
+        CHECK(strings.script && strings.error.empty());
+        {
+            std::unique_ptr<Embed::Realm> once = isolate->CreateRealm();
+            CHECK(once->EvaluateScript(*strings.script).ok);
+        }
+        isolate->CollectGarbage();
+        isolate->CollectGarbage();
+        std::unique_ptr<Embed::Realm> after = isolate->CreateRealm();
+        CHECK(after->EvaluateScript(*strings.script).ok && after->EvaluateScript(*copied.script).ok);
+        CHECK(text_of(*after, "wordsReport") == std::string(150, 'z') + "xxx||q|7.5|10");
+        CHECK(text_of(*after, "copiedReport") == "1,2,3,7,true,true,true|1,2,3,7,true,true,true|1|1");
+    }
 
     // A syntax error is in the result, placed.
     Embed::CompileResult bad = isolate->CompileScript("var ok = 1;\nvar = ;\n", "bad.js");

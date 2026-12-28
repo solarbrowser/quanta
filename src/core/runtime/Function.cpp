@@ -1424,8 +1424,9 @@ bool same_scope_chain(const ClosureScopeChain* a, const ClosureScopeChain* b) {
                                       !function_context.has_binding(self_name) &&
                                       BytecodeCompiler::references_identifier(ast, self_name);
             if (executable_->needs_self_binding && self_name != "<anonymous>") hazards.self_name = self_name;
-            // A body several realms read from the same tree compiles to the same chunk in each: the first realm to compile it lends it
-            // to the others, which copy it (BytecodeChunk::copy_unrun) when it was compiled from the same inputs.
+            // A body several realms read from the same tree compiles to the same chunk in each: the first compile of it is kept, without
+            // anything of its realm (ScriptUnit::ChunkDonor), and the others copy it (BytecodeChunk::copy_unrun) when they would compile it
+            // from the same inputs.
             static const bool share_chunks = [] { const char* e = std::getenv("QUANTA_SHARE_CHUNKS"); return !e || e[0] != '0'; }();
             const bool is_strict_here = is_strict_ || executable_->fast_strict;
             ScriptUnit* donor_unit = nullptr;
@@ -1434,11 +1435,9 @@ bool same_scope_chain(const ClosureScopeChain* a, const ClosureScopeChain* b) {
                 donor_unit = const_cast<ScriptUnit*>(executable_->script_unit());
                 inputs = chunk_inputs_key(is_arrow_, is_strict_here, outer_with, executable_->needs_self_binding,
                                           executable_->param_list().size(), hazards);
-                ScriptUnit::ChunkDonor donor;
-                if (donor_unit->chunk_donor(ast, donor) && donor.realm_id != ScriptUnit::current_realm_id() &&
-                    donor.inputs == inputs && donor.exe && donor.exe->bytecode_chunk &&
-                    same_scope_chain(donor.chain.get(), executable_->outer_scope_chain.get())) {
-                    executable_->bytecode_chunk = donor.exe->bytecode_chunk->copy_unrun(donor.uses_lookup_cache);
+                const ScriptUnit::ChunkDonor* donor = donor_unit->chunk_donor(ast);
+                if (donor && donor->inputs == inputs && same_scope_chain(donor->chain.get(), executable_->outer_scope_chain.get())) {
+                    executable_->bytecode_chunk = donor->chunk->copy_unrun(donor->chunk->uses_lookup_cache, /*make_executables=*/true);
                     if (executable_->bytecode_chunk) donor_unit = nullptr;  // copied: nothing to lend
                 }
             }
@@ -1452,16 +1451,13 @@ bool same_scope_chain(const ClosureScopeChain* a, const ClosureScopeChain* b) {
                                               executable_->outer_scope_chain,
                                               executable_->needs_self_binding,
                                               &hazards);
-                if (donor_unit && executable_->bytecode_chunk && executable_->bytecode_chunk->copyable()) {
+                if (donor_unit && executable_->bytecode_chunk && !donor_unit->chunk_donor(ast)) {
                     ScriptUnit::ChunkDonor donor;
-                    if (!donor_unit->chunk_donor(ast, donor)) {
-                        donor.realm_id = ScriptUnit::current_realm_id();
-                        donor.exe = ExecutableRef<FunctionExecutable>(const_cast<FunctionExecutable*>(executable_.get()));
-                        donor.inputs = std::move(inputs);
-                        donor.chain = executable_->outer_scope_chain;
-                        donor.uses_lookup_cache = executable_->bytecode_chunk->uses_lookup_cache;
-                        donor_unit->set_chunk_donor(ast, std::move(donor));
-                    }
+                    donor.chunk = executable_->bytecode_chunk->copy_unrun(executable_->bytecode_chunk->uses_lookup_cache,
+                                                                          /*make_executables=*/false);
+                    donor.inputs = std::move(inputs);
+                    donor.chain = executable_->outer_scope_chain;
+                    donor_unit->set_chunk_donor(ast, std::move(donor));
                 }
             }
             executable_->recompute_fast_gate();

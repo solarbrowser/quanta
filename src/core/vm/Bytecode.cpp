@@ -92,7 +92,7 @@ bool BytecodeChunk::copyable() const {
     return true;
 }
 
-std::unique_ptr<BytecodeChunk> BytecodeChunk::copy_unrun(bool lookup_cache_at_compile) const {
+std::unique_ptr<BytecodeChunk> BytecodeChunk::copy_unrun(bool lookup_cache_at_compile, bool make_executables) const {
     if (!copyable()) return nullptr;
     auto c = std::make_unique<BytecodeChunk>();
     auto copy_array = [](const auto& from, auto& to) {
@@ -153,7 +153,7 @@ std::unique_ptr<BytecodeChunk> BytecodeChunk::copy_unrun(bool lookup_cache_at_co
             // literal's own and comes out the same.
             ClosureTemplate n;
             const auto* cls = static_cast<const ClassDeclaration*>(t.klass);
-            switch (t.remake) {
+            switch (make_executables ? t.remake : ClosureTemplate::Remake::None) {
                 case ClosureTemplate::Remake::Literal:
                 case ClosureTemplate::Remake::ClassConstructor: {
                     n.executable = closure_template_for(t.literal).executable;
@@ -179,7 +179,7 @@ std::unique_ptr<BytecodeChunk> BytecodeChunk::copy_unrun(bool lookup_cache_at_co
                 case ClosureTemplate::Remake::None:
                     break;
             }
-            if (!n.executable) return nullptr;
+            if (make_executables && !n.executable) return nullptr;
             n.name = t.name;
             n.form = t.form;
             n.is_async = t.is_async;
