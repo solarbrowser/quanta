@@ -2752,6 +2752,43 @@ void Object::fill_new_array(const Value* values, uint32_t count) {
     if (was_dense && header.array_length == count) mark_dense_verified();
 }
 
+size_t Object::save_array_image(uint64_t* out, size_t room, uint32_t capacity) const {
+    if (!butterfly_is_inline() || get_type() != ObjectType::Array) return 0;
+    const char* base = reinterpret_cast<const char*>(this);
+    const Value* expect = reinterpret_cast<const Value*>(base + sizeof(Object)) + capacity + kFullHeaderWidths;
+    if (butterfly_ != expect || elements_capacity() != capacity) return 0;
+    const uint32_t nslots = shape_capacity();
+    const size_t bytes = sizeof(Object) + inline_array_bytes(capacity) + static_cast<size_t>(nslots) * sizeof(Value);
+    if (bytes > room || bytes % 8) return 0;
+    std::memcpy(out, this, bytes);
+    char* image = reinterpret_cast<char*>(out);
+    for (uint32_t i = 0; i < capacity; i++)
+        ::new (image + (reinterpret_cast<const char*>(element_ptr(i)) - base)) Value();
+    for (uint32_t i = 0; i < nslots; i++)
+        ::new (image + (reinterpret_cast<const char*>(shape_slot_ptr(i)) - base)) Value();
+    return bytes;
+}
+
+Object* Object::copy_array_image(const uint64_t* image, size_t bytes, uint32_t capacity) {
+    void* cell = Object::operator new(sizeof(Object), bytes - sizeof(Object), Object::PureTag{});
+    std::memcpy(cell, image, bytes);
+    Object* copy = static_cast<Object*>(cell);
+    copy->adopt_copied_inline_array_butterfly(sizeof(Object), capacity);
+    return copy;
+}
+
+void Object::fill_copied_array(const Value* values, uint32_t count, const Value* slots, uint32_t nslots) {
+    const bool young = Collector::young_container(this);
+    for (uint32_t i = 0; i < count; i++) {
+        if (!young && !values[i].is_finite_double()) Collector::write_barrier_value(this, values[i]);
+        *element_ptr(i) = values[i];
+    }
+    for (uint32_t i = 0; i < nslots; i++) {
+        if (!young && !slots[i].is_finite_double()) Collector::write_barrier_value(this, slots[i]);
+        *shape_slot_ptr(i) = slots[i];
+    }
+}
+
 bool Object::delete_element(uint32_t index) {
     if (get_type() == ObjectType::Custom &&
         static_cast<const CustomObjectBase*>(this)->get_custom_kind() == CustomObjectBase::CustomKind::Host) {

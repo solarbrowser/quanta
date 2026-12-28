@@ -3463,12 +3463,30 @@ bool RegExp::split_all(const std::string& str, uint32_t lim, std::vector<SplitPi
 // shapes on every match any pattern produces -- ArrayCreate's own shape never varies with the reserved element count, since elements never live in
 // shape slots -- so the shapes are remembered once and the later matches skip Shape::transition's own hash lookup entirely; a shape that does not
 // match (never, in practice) just falls back to the ordinary hashed path. groups_val is undefined or the groups object either way.
+static thread_local Shape* mr_from_shape = nullptr;
+static thread_local Shape* mr_after_index = nullptr;
+static thread_local Shape* mr_after_input = nullptr;
+static thread_local Shape* mr_after_groups = nullptr;
+
+// A match result of n elements (n <= kMatchImageMax) as its bytes, taken from one made the long way: the next is a copy, with its elements and its index,
+// input and groups written in, rather than a new array, three property additions and the element fill. Good while it was taken with the shape the
+// additions reach (mr_after_groups) and the running realm's Array.prototype.
+constexpr uint32_t kMatchImageMax = ObjectFactory::kInlineArrayMax;
+struct MatchResultImage {
+    size_t bytes = 0;
+    Shape* shape = nullptr;
+    Object* proto = nullptr;
+    alignas(16) uint64_t words[(sizeof(Object) + Object::inline_array_bytes(kMatchImageMax) + 3 * sizeof(Value) + 7) / 8];
+};
+static thread_local MatchResultImage mr_images[kMatchImageMax + 1];
+
+static void forget_match_result_shapes() {
+    mr_from_shape = mr_after_index = mr_after_input = mr_after_groups = nullptr;
+    for (MatchResultImage& im : mr_images) im.bytes = 0;
+}
+
 static void add_match_result_fields(Object* result, size_t match_start, const Value& input_val, const Value& groups_val) {
-    static thread_local Shape* mr_from_shape = nullptr;
-    static thread_local Shape* mr_after_index = nullptr;
-    static thread_local Shape* mr_after_input = nullptr;
-    static thread_local Shape* mr_after_groups = nullptr;
-    static thread_local const bool registered = ShapeCaches::on_forget([] { mr_from_shape = mr_after_index = mr_after_input = mr_after_groups = nullptr; });
+    static thread_local const bool registered = ShapeCaches::on_forget(forget_match_result_shapes);
     (void)registered;
     const Value index_val(static_cast<double>(match_start));
     if (result->get_shape() == mr_from_shape && mr_after_index && mr_after_input) {
@@ -3551,6 +3569,18 @@ Value RegExp::exec_ascii(const std::string& sbytes, const std::string& str, cons
     Value values[kMaxGroups];
     for (uint32_t i = 0; i <= ncap; ++i)
         values[i] = pairs[2 * i] == PCRE2_UNSET ? Value() : ascii_piece(sbytes, cell, pairs[2 * i], pairs[2 * i + 1]);
+    const Value input_val = cell ? Value(const_cast<String*>(cell)) : Value(str);
+    const uint32_t n = ncap + 1;
+    if (n <= kMatchImageMax && !Engine::multi_heap()) {
+        MatchResultImage& im = mr_images[n];
+        if (im.bytes && im.shape == mr_after_groups && im.proto == ObjectFactory::get_array_prototype()) {
+            Object* result = Object::copy_array_image(im.words, im.bytes, n);
+            const Value slots[3] = {Value(static_cast<double>(match_start)), input_val, Value()};
+            result->fill_copied_array(values, n, slots, 3);
+            Engine::fixup_new_array_realm(result, realm_hint);
+            return Value(result);
+        }
+    }
     // (fill_new_array sets the length: a set_length first would take away the new array's mark that it is dense, which the compiled code that reads
     // the result then has to ask for again, once per match.)
     std::unique_ptr<Object> result_owner = ObjectFactory::create_array_with_room(ncap + 1, 3);   // (index, input, groups)
@@ -3558,7 +3588,16 @@ Value RegExp::exec_ascii(const std::string& sbytes, const std::string& str, cons
     result_owner->fill_new_array(values, ncap + 1);
     Engine::fixup_new_array_realm(result_owner.get(), realm_hint);
     // The subject cell itself when there is one: building a fresh string from the bytes would ask a slice for them.
-    add_match_result_fields(result_owner.get(), match_start, cell ? Value(const_cast<String*>(cell)) : Value(str), Value());
+    add_match_result_fields(result_owner.get(), match_start, input_val, Value());
+    if (n <= kMatchImageMax && !Engine::multi_heap() && result_owner->get_shape() == mr_after_groups && mr_after_groups &&
+        result_owner->get_prototype() == ObjectFactory::get_array_prototype() && result_owner->get_prototype()) {
+        MatchResultImage& im = mr_images[n];
+        if (!im.bytes || im.shape != mr_after_groups) {
+            im.bytes = result_owner->save_array_image(im.words, sizeof(im.words), n);
+            im.shape = mr_after_groups;
+            im.proto = result_owner->get_prototype();
+        }
+    }
     return Value(result_owner.release());
 }
 
