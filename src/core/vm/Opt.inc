@@ -326,7 +326,7 @@ struct Graph {
     std::vector<ProtoPoly> proto_polys;
     // A named store of a few receiver shapes (K::StorePoly): for each, the shape word, and either the own slot (kind 0) or the transition (kind 1: the
     // prototype the object must have, the shape it goes to and its slot count, the new property's slot being the last).
-    struct StorePolyDesc { uint8_t n = 0; uint64_t word[4] = {}; uint8_t kind[4] = {}; uint32_t slot[4] = {}; uint64_t proto[4] = {}; uint64_t to[4] = {}; };
+    struct StorePolyDesc { uint8_t n = 0; uint64_t word[8] = {}; uint8_t kind[8] = {}; uint32_t slot[8] = {}; uint64_t proto[8] = {}; uint64_t to[8] = {}; };
     std::vector<StorePolyDesc> store_polys;
     struct KeyBytes { uint32_t len; uint64_t q1, q2; };
     std::vector<KeyBytes> keys;          // the keys CheckKey compares with
@@ -737,6 +737,7 @@ struct Config {
     bool unwrap_call = true;          // QUANTA_OPT_UNWRAPCALL=0: a call of Function.prototype.call known to the unit is made to call itself
     bool set_transition_rt = true;    // QUANTA_OPT_SETRT=0: a store site that adds and overwrites is compiled on its first entry
     bool store_poly = true;           // QUANTA_OPT_STOREPOLY=0: a store site of several shapes, or one that adds the property, goes through the runtime
+    uint32_t store_poly_max = 8;      // QUANTA_OPT_STOREPOLY_MAX=n: most shapes and transitions together a store site may have and still be made in the unit (at most 8)
     bool leaf = true;                 // QUANTA_OPT_LEAF=0: a unit that only reads is entered like any other
     bool gctor = true;                // QUANTA_OPT_GCTOR=0: a constructor of no plan is not inlined
     bool mixed_strict = true;         // QUANTA_OPT_MIXSTRICT=0: a callee of the other strictness (a class method called from sloppy code) is not inlined
@@ -912,6 +913,7 @@ inline void config_init() {
         if (const char* e = std::getenv("QUANTA_OPT_UNWRAPCALL")) c.unwrap_call = e[0] && e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_SETRT")) c.set_transition_rt = e[0] && e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_STOREPOLY")) c.store_poly = e[0] && e[0] != '0';
+        if (const char* e = std::getenv("QUANTA_OPT_STOREPOLY_MAX")) c.store_poly_max = std::min<uint32_t>(8, static_cast<uint32_t>(std::atoi(e)));
         if (const char* e = std::getenv("QUANTA_OPT_MIXSTRICT")) c.mixed_strict = e[0] && e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_LEAF")) c.leaf = e[0] && e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_DEOPT_RATIO")) c.deopt_ratio = static_cast<uint32_t>(std::atoi(e));
@@ -3406,7 +3408,8 @@ inline bool Builder::translate_fast(const Insn& in, bool& ended) {
             }
         }
         const FeedbackBody& fb = F().chunk->feedback[fbi].read();
-        if (config().store_poly && !fb.mega && !fb.transition_mega && (fb.transition_count > 0 || fb.count >= 2) && fb.count + fb.transition_count <= 4 &&
+        // (Up to eight cases: a tree's `node.left = x` meets nodes that have left of their own and nodes that are given it, each in a few orders of their fields.)
+        if (config().store_poly && !fb.mega && !fb.transition_mega && (fb.transition_count > 0 || fb.count >= 2) && fb.count + fb.transition_count <= config().store_poly_max &&
             object_value(value(rcv))) {
             // A store of a few receiver shapes (an object that has the property, or one it is added to along a learned transition), each by its own shape word
             // (K::StorePoly). Only ordinary objects: a function's or an array's header is other.
@@ -8463,7 +8466,7 @@ inline void Builder::cse() {
     // The few shapes a polymorphic read or store (with no road but leaving for any other) has left an object with, and under which guard epoch: a later
     // polymorphic read of it that finds the property in the same slot for every one of them is a plain slot read. (An index into shape_sets.)
     // src: a read that serves any other shape through the runtime (Poly::miss), which leaves instead from the first time a later read relies on its shapes.
-    struct ShapeSet { uint8_t n = 0; uint64_t word[4] = {}; int32_t src = -1; };
+    struct ShapeSet { uint8_t n = 0; uint64_t word[8] = {}; int32_t src = -1; };
     std::vector<ShapeSet> shape_sets;
     std::unordered_map<int32_t, std::pair<int32_t, uint64_t>> known_set;
     // A polymorphic store whose every case writes a slot the object has: it changes no shape, prototype or descriptor.
