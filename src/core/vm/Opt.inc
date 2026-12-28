@@ -9760,6 +9760,27 @@ inline uint64_t concat3_add(Value x, Value y, bool& fail) noexcept {
     return 0;
 }
 inline QUANTA_JIT_ABI uint64_t helper_str_concatn(const uint64_t* v, uint64_t n) noexcept {
+    // Flat pieces already known to be ASCII, joined into more than fits in the string itself and no more than a join flattens at once: the bytes
+    // copied straight into a cell of their own (`'String for key ' + key + ' in leaf node'`), without the general join's questions.
+    if (n <= 4) {
+        const std::string* b[4];
+        size_t total = 0;
+        uint64_t i = 0;
+        for (; i < n; i++) {
+            const Value x = std::bit_cast<Value>(v[i]);
+            if (!x.is_string()) break;
+            b[i] = x.as_string()->flat_ascii_bytes();
+            if (!b[i]) break;
+            total += b[i]->size();
+        }
+        char* out;
+        if (i == n && total > 15) {
+            if (String* s = String::make_flat_ascii_reserved(total, out)) {
+                for (uint64_t k = 0; k < n; k++) { std::memcpy(out, b[k]->data(), b[k]->size()); out += b[k]->size(); }
+                return std::bit_cast<uint64_t>(Value(s));
+            }
+        }
+    }
     bool all_str = true;
     size_t bytes = 0;
     for (uint64_t i = 0; i < n; i++) {
