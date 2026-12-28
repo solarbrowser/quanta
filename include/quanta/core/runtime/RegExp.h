@@ -154,8 +154,11 @@ public:
     // for a pattern without named groups or the y flag; false for any other, with nothing done. `global`: from zero, to the end; lastIndex is left at zero.
     bool collect_matches(const std::string& str, std::vector<size_t>& pairs, uint32_t& captures);
     bool match_all_texts(const std::string& str, std::vector<std::string>& texts);
-    struct SplitPiece { std::string text; bool undefined = false; };
-    bool split_all(const std::string& str, uint32_t lim, std::vector<SplitPiece>& pieces);
+    // A piece is `text`, or, when `ranged`, the subject's bytes [from, from + len): a subject of one byte per unit (ASCII), whose pieces are cut by
+    // whoever makes the strings, with no copy in between.
+    struct SplitPiece { std::string text; bool undefined = false; bool ranged = false; size_t from = 0, len = 0; };
+    // `cell`, when given, is the subject's own string cell (it knows whether it is ASCII without a walk of the bytes).
+    bool split_all(const std::string& str, uint32_t lim, std::vector<SplitPiece>& pieces, const class String* cell = nullptr);
     void compile(const std::string& pattern, const std::string& flags = "");
 
     std::string get_source() const { return pattern_; }

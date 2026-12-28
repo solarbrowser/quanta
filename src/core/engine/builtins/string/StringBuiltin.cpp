@@ -1396,8 +1396,7 @@ void register_string_builtins(Context& ctx) {
                     }
                     auto sized = ObjectFactory::create_array_with_room(pieces);
                     Engine::fixup_new_array_realm(sized.get(), home_ctx);
-                    sized->set_length(pieces);
-                    sized->reserve_elements(pieces);
+                    sized->reserve_elements(pieces);      // (fill_new_array sets the length, and the new array stays marked dense)
                     sized->fill_new_array(cuts, pieces);
                     // (The empty array made above is left to the collector: freeing a cell by hand closes the allocation buffer of its block, and
                     // the next allocation opens another.)

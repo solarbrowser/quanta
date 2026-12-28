@@ -3380,14 +3380,16 @@ bool RegExp::match_all_texts(const std::string& str, std::vector<std::string>& t
     return true;
 }
 
-bool RegExp::split_all(const std::string& str, uint32_t lim, std::vector<SplitPiece>& pieces) {
+bool RegExp::split_all(const std::string& str, uint32_t lim, std::vector<SplitPiece>& pieces, const String* cell) {
     if (backtrack_engine_ || !code_ || lim == 0) return false;
     resource_exhausted_ = false;
     SubjectBuffer decode_buffer;
     std::u16string& decode_scratch = decode_buffer.get();
     uint64_t subject_id = 0;
-    const std::string* bytes8 = nullptr;     // (no cell: the bytes are str)
-    pcre2_code_8* const c8 = eight_bit_code(code_owner_.get(), str, nullptr, bytes8);
+    const std::string* bytes8 = nullptr;
+    // (with a cell, only one whose bytes are `str` itself: the pieces are cut from str)
+    if (cell && cell->flat_bytes() != &str) cell = nullptr;
+    pcre2_code_8* const c8 = eight_bit_code(code_owner_.get(), str, cell, bytes8);
     pcre2_match_data_8* const md8 = c8 ? eight_bit_data(code_owner_.get()) : nullptr;
     std::u16string_view orig = c8 ? std::u16string_view() : decode_subject(str, decode_scratch, &subject_id);
     std::u16string sanitized;
@@ -3415,6 +3417,10 @@ bool RegExp::split_all(const std::string& str, uint32_t lim, std::vector<SplitPi
     auto record = [&]() {
         if (!last_match_pairs.empty()) note_legacy_match(str, nullptr, last_match_pairs.data(), last_match_pairs.size() / 2);
     };
+    auto piece = [&](size_t from, size_t to) -> SplitPiece {
+        if (bytes_are_units) return SplitPiece{std::string(), false, true, from, to - from};
+        return SplitPiece{cut(from, to), false};
+    };
     auto advance = [&](size_t at) {
         size_t next = at + 1;
         if (unicode_ && !c8 && next < size && subject[at] >= 0xD800 && subject[at] <= 0xDBFF &&
@@ -3434,19 +3440,19 @@ bool RegExp::split_all(const std::string& str, uint32_t lim, std::vector<SplitPi
         const size_t e = std::min<size_t>(ov[1], size);
         last_match_pairs.assign(ov, ov + ov_count * 2);
         if (e == p) { q = advance(ms); continue; }  // an empty match where the last piece ended
-        pieces.push_back({cut(p, ms), false});
+        pieces.push_back(piece(p, ms));
         if (pieces.size() == lim) { last_index_ = 0; record(); return true; }
         p = e;
         const uint32_t ncap = ov_count - 1;
         for (uint32_t ci = 1; ci <= ncap; ci++) {
             const size_t cs = ov[2 * ci], ce = ov[2 * ci + 1];
             if (cs == PCRE2_UNSET || ce == PCRE2_UNSET) pieces.push_back({std::string(), true});
-            else pieces.push_back({cut(cs, ce), false});
+            else pieces.push_back(piece(cs, ce));
             if (pieces.size() == lim) { last_index_ = 0; record(); return true; }
         }
         q = p;
     }
-    pieces.push_back({cut(p, size), false});
+    pieces.push_back(piece(p, size));
     last_index_ = 0;
     record();
     return true;
@@ -3545,8 +3551,9 @@ Value RegExp::exec_ascii(const std::string& sbytes, const std::string& str, cons
     Value values[kMaxGroups];
     for (uint32_t i = 0; i <= ncap; ++i)
         values[i] = pairs[2 * i] == PCRE2_UNSET ? Value() : ascii_piece(sbytes, cell, pairs[2 * i], pairs[2 * i + 1]);
+    // (fill_new_array sets the length: a set_length first would take away the new array's mark that it is dense, which the compiled code that reads
+    // the result then has to ask for again, once per match.)
     std::unique_ptr<Object> result_owner = ObjectFactory::create_array_with_room(ncap + 1, 3);   // (index, input, groups)
-    result_owner->set_length(ncap + 1);
     result_owner->reserve_elements(ncap + 1);
     result_owner->fill_new_array(values, ncap + 1);
     Engine::fixup_new_array_realm(result_owner.get(), realm_hint);
@@ -3704,8 +3711,7 @@ Value RegExp::exec(const std::string& str, const String* cell, const std::u16str
         for (uint32_t i = 1; i <= capture_count; ++i)
             bulk_values[i] = saved[2 * i] == PCRE2_UNSET ? Value() : piece(saved[2 * i], saved[2 * i + 1]);
         result_owner = ObjectFactory::create_array_with_room(capture_count + 1, 3);   // (index, input, groups)
-        result_owner->set_length(capture_count + 1);
-        result_owner->reserve_elements(capture_count + 1);
+        result_owner->reserve_elements(capture_count + 1);      // (fill_new_array sets the length, and the array stays marked dense)
         result_owner->fill_new_array(bulk_values, capture_count + 1);
     } else {
         result_owner = ObjectFactory::create_array(capture_count + 1);

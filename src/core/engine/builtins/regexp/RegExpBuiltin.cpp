@@ -511,6 +511,22 @@ static bool regexp_exec_abstract(Context& ctx, Object* r, const std::string& str
     return true;
 }
 
+// A piece split_all found, as a string value: its text, or the subject's bytes it names (ASCII: one shared cell for one character, a copy for a
+// short piece, a slice of the subject's own cell for a long one).
+static Value split_piece_value(const RegExp::SplitPiece& piece, const std::string& subject, const String* cell) {
+    if (piece.undefined) return Value();
+    if (!piece.ranged) return Value(piece.text);
+    const size_t n = piece.len;
+    if (n == 0) return Value(String::make_flat_known(std::string(), 0, true));
+    if (n == 1)
+        if (String* one = String::single_char(static_cast<unsigned char>(subject[piece.from]))) return Value(one);
+    if (n <= 256 || !cell) {
+        if (String* flat = String::make_flat_ascii(subject.data() + piece.from, n)) return Value(flat);
+        return Value(String::make_flat_known(subject.substr(piece.from, n), n, true));
+    }
+    return Value(String::make_slice(const_cast<String*>(cell), piece.from, n));
+}
+
 bool regexp_call_intrinsic(Context& ctx, Object* rx, const String* subject, bool test_only, Value& out) {
     if (!rx || !subject || rx->get_type() != Object::ObjectType::RegExp) return false;
     // ToLength(lastIndex) of a number runs nothing; any other value is the general path's.
@@ -1604,10 +1620,12 @@ void register_regexp_builtins(Context& ctx) {
             std::string str;
             if (arg0_sp.is_symbol()) { ctx.throw_type_error("Cannot convert Symbol to string"); return Value(); }
             else if (arg0_sp.is_object() || arg0_sp.is_function()) { str = arg0_sp.to_property_key(); if (ctx.has_exception()) return Value(); }
-            else { str = arg0_sp.to_string(); }
+            else if (!subject_cell) { str = arg0_sp.to_string(); }
+            // A string subject is read in place by the shortcut below (which runs no script); the general path after it takes a copy.
+            const std::string& subj_sp = subject_cell ? subject_cell->str() : str;
             // An ordinary pattern (the prototype the engine's, none of the watched entries shadowed, %RegExp%[Symbol.species] and RegExp.prototype.constructor as they were made):
             // flags, the species constructor and the splitter it would build say nothing the pattern itself does not, and the pieces are the ones the pattern's own split makes.
-            if (!str.empty() && Object::regexp_proto_protector_intact() && this_obj->get_prototype() == Object::watched_regexp_prototype() &&
+            if (!subj_sp.empty() && Object::regexp_proto_protector_intact() && this_obj->get_prototype() == Object::watched_regexp_prototype() &&
                 !regexp_has_shortcut_override(this_obj)) {
                 RegExpObject* reo = RegExpObject::from(this_obj);
                 const Value limit_fast = args.size() > 1 ? args[1] : Value();
@@ -1620,15 +1638,16 @@ void register_regexp_builtins(Context& ctx) {
                         if (std::isnan(lim_d) || std::isinf(lim_d)) lim_fast = 0;
                         else { double m = std::fmod(std::trunc(lim_d), 4294967296.0); if (m < 0) m += 4294967296.0; lim_fast = static_cast<uint32_t>(m); }
                     }
-                    std::vector<RegExp::SplitPiece> pieces;
-                    if (lim_fast != 0 && reo->impl()->split_all(str, lim_fast, pieces)) {
+                    static thread_local std::vector<RegExp::SplitPiece> pieces;     // (the thread's: its room stays from one split to the next)
+                    pieces.clear();
+                    if (lim_fast != 0 && reo->impl()->split_all(subj_sp, lim_fast, pieces, subject_cell)) {
                         auto result_fast = ObjectFactory::create_array();
                         Engine::fixup_new_array_realm(result_fast.get(), regexp_realm_hint(this_obj));
                         uint32_t n = 0;
                         // Appended to room made up front: set_element looked "length" up by name for each piece.
                         result_fast->reserve_elements(static_cast<uint32_t>(pieces.size()));
                         for (const RegExp::SplitPiece& piece : pieces) {
-                            const Value v = piece.undefined ? Value() : Value(piece.text);
+                            const Value v = split_piece_value(piece, subj_sp, subject_cell);
                             if (!result_fast->store_dense_element(n, v)) result_fast->set_element(n, v);
                             n++;
                         }
@@ -1637,6 +1656,7 @@ void register_regexp_builtins(Context& ctx) {
                     }
                 }
             }
+            if (subject_cell) str = subject_cell->str();     // (the general path below can run script, which could not change a string, but takes its own copy as before)
             // Step 5: flags = ToString(Get(rx, "flags"))
             std::string flags;
             const bool fast_flags = regexp_fast_flags(this_obj, flags);
@@ -1734,7 +1754,7 @@ void register_regexp_builtins(Context& ctx) {
                     std::vector<RegExp::SplitPiece> pieces;
                     if (reo->impl()->split_all(str, lim, pieces)) {
                         for (const RegExp::SplitPiece& piece : pieces) {
-                            result->set_element(length_a++, piece.undefined ? Value() : Value(piece.text));
+                            result->set_element(length_a++, split_piece_value(piece, str, nullptr));
                         }
                         result->set_length(length_a);
                         return Value(result.release());

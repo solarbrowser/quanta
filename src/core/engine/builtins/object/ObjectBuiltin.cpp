@@ -379,8 +379,7 @@ void register_object_builtins(Context& ctx) {
                 if (n) {
                     Value names[Shape::kMaxSlots];
                     for (uint32_t i = 0; i < n; i++) names[i] = kept->get_element_unchecked(i);
-                    copy->set_length(n);
-                    copy->reserve_elements(n);
+                    copy->reserve_elements(n);      // (fill_new_array sets the length, and the new array stays marked dense)
                     copy->fill_new_array(names, n);
                 }
                 return Value(copy.release());
@@ -405,14 +404,12 @@ void register_object_builtins(Context& ctx) {
                     if (fast_n) {
                         Value names[Shape::kMaxSlots];
                         for (uint32_t i = 0; i < fast_n; i++) names[i] = Value(*fast_names[i]);
-                        fast_array->set_length(fast_n);
-                        fast_array->reserve_elements(fast_n);
+                        fast_array->reserve_elements(fast_n);      // (fill_new_array sets the length, and the new array stays marked dense)
                         fast_array->fill_new_array(names, fast_n);
                         if (cache_shape) {
                             // (the kept copy: the result is the script's to change)
                             auto kept = ObjectFactory::create_array_with_room(fast_n);
-                            kept->set_length(fast_n);
-                            kept->reserve_elements(fast_n);
+                            kept->reserve_elements(fast_n);      // (fill_new_array sets the length, and the new array stays marked dense)
                             kept->fill_new_array(names, fast_n);
                             keys_cache.shapes[cache_slot] = cache_shape;
                             keys_cache.arrays[cache_slot] = Value(kept.release());
