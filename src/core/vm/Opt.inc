@@ -9781,17 +9781,23 @@ inline uint64_t concat_cache_store(const uint64_t* v, uint64_t n, uint64_t resul
     e->result = result;
     return result;
 }
+inline bool concat_cache_on() {
+    static const bool on = [] { const char* e = std::getenv("QUANTA_OPT_CONCAT_CACHE"); return !e || e[0] != '0'; }();
+    return on;
+}
+[[gnu::noinline]] inline uint64_t helper_str_concatn_slow(const uint64_t* v, uint64_t n) noexcept;
+// The entry the generated code calls: a hit in the cache answered here, with nothing saved (the pieces compared one by one, as many as there are), and
+// everything else in helper_str_concatn_slow.
 inline QUANTA_JIT_ABI uint64_t helper_str_concatn(const uint64_t* v, uint64_t n) noexcept {
-    static const bool cache_on = [] { const char* e = std::getenv("QUANTA_OPT_CONCAT_CACHE"); return !e || e[0] != '0'; }();
-    const bool cacheable = cache_on && n >= 2 && n <= 4;
-    if (cacheable) {
+    if (n - 2 <= 2) {
         const ConcatCacheEntry* e = concat_cache_slot(v, n);
-        if (e->gen == Collector::sweep_generation_ + 1 && e->n == n) {
-            bool same = true;
-            for (uint64_t i = 0; i < n; i++) same &= e->parts[i] == v[i];
-            if (same) return e->result;
-        }
+        if (e->gen == Collector::sweep_generation_ + 1 && e->n == n && e->parts[0] == v[0] && e->parts[1] == v[1] &&
+            (n < 3 || e->parts[2] == v[2]) && (n < 4 || e->parts[3] == v[3]) && concat_cache_on()) return e->result;
     }
+    return helper_str_concatn_slow(v, n);
+}
+[[gnu::noinline]] inline uint64_t helper_str_concatn_slow(const uint64_t* v, uint64_t n) noexcept {
+    const bool cacheable = concat_cache_on() && n >= 2 && n <= 4;
     // Flat pieces already known to be ASCII, joined into more than fits in the string itself and no more than a join flattens at once: the bytes
     // copied straight into a cell of their own (`'String for key ' + key + ' in leaf node'`), without the general join's questions.
     if (n <= 4) {
