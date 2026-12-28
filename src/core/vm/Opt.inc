@@ -19666,6 +19666,35 @@ inline bool compile_submit(const BytecodeChunk& chunk, uint32_t pc, const Frame*
     return true;
 }
 
+// A finished compile of another entry of `chunk` whose unit has an entry at `target` too (a unit made for one loop of a function has an entry at each of
+// its loops): taken here, as compile_poll takes it, 1 when `unit` is made. A program that has gone on from the loop that asked for it to another of the
+// function's loops never asks there again: its job stayed done and untaken while the loop it went on to asked for one more (Zlib's 57 KB function: eight
+// compiles in flight at once, each with its graph).
+inline int compile_poll(const BytecodeChunk& chunk, uint32_t pc, bool native, const Frame* peek, JitCode::OptUnit& unit, const Emitter::NativeInfo* native_info = nullptr);
+inline int compile_take_other(const BytecodeChunk& chunk, uint32_t target, const Frame* peek, JitCode::OptUnit& unit) {
+    for (auto it = g_pending_compiles.lower_bound({&chunk, 0u, false}); it != g_pending_compiles.end() && std::get<0>(it->first) == &chunk; ++it) {
+        if (std::get<2>(it->first) || std::get<1>(it->first) == target) continue;
+        const CompileJob& j = *it->second;
+        if (j.state.load(std::memory_order_acquire) != 2 || j.result != CompileJob::kOk) continue;
+        bool has = false;
+        for (const auto& [pc, off] : j.entries) if (pc == target) { has = true; break; }
+        if (!has) continue;
+        return compile_poll(chunk, std::get<1>(it->first), false, peek, unit, nullptr);
+    }
+    return -1;
+}
+// A running compile of another entry of `chunk` (a big function's: QUANTA_OPT_OTHER_WAIT, bytes of bytecode, 4096): the entry at `target` waits for it
+// rather than asking for one of its own, since what it makes has an entry at each of the function's loops.
+inline bool compile_running_other(const BytecodeChunk& chunk, uint32_t target) {
+    static const size_t min_bytes = [] { const char* e = std::getenv("QUANTA_OPT_OTHER_WAIT"); return e ? static_cast<size_t>(std::atol(e)) : size_t(4096); }();
+    if (chunk.code.size() < min_bytes) return false;
+    for (auto it = g_pending_compiles.lower_bound({&chunk, 0u, false}); it != g_pending_compiles.end() && std::get<0>(it->first) == &chunk; ++it) {
+        if (std::get<2>(it->first) || std::get<1>(it->first) == target) continue;
+        if (it->second->state.load(std::memory_order_acquire) != 2) return true;
+    }
+    return false;
+}
+
 // Whether the compile of (chunk, pc) is queued or running on the compile thread (one that is done is compile_poll's to take).
 inline bool compile_running(const BytecodeChunk& chunk, uint32_t pc, bool native) {
     auto it = g_pending_compiles.find({&chunk, pc, native});
@@ -19688,7 +19717,7 @@ inline void compile_dispose(std::unique_ptr<CompileJob> jp) {
 
 // The compile of (chunk, pc) handed over earlier: -1 none, 0 still running (g_compile_pending), 1 made into `unit`, 2 refused, 3 started again (a call site that needs
 // a step is left out: g_compile_pending).
-inline int compile_poll(const BytecodeChunk& chunk, uint32_t pc, bool native, const Frame* peek, JitCode::OptUnit& unit, const Emitter::NativeInfo* native_info = nullptr) {
+inline int compile_poll(const BytecodeChunk& chunk, uint32_t pc, bool native, const Frame* peek, JitCode::OptUnit& unit, const Emitter::NativeInfo* native_info) {
     auto it = g_pending_compiles.find({&chunk, pc, native});
     if (it == g_pending_compiles.end()) return -1;
     CompileJob& j = *it->second;

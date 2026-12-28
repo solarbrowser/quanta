@@ -3835,8 +3835,11 @@ int opt_osr(Frame& f, uint32_t target, const Value& acc) {
         if (!opt::g_pending_compiles.empty() && opt::compile_running(chunk, target, false)) { opt::g_compile_pending = true; return 0; }
         JitCode::OptUnit made;
         bool compiled;
+        // A finished compile of another of the function's loops, whose unit has an entry here too; else one of them still running, waited for.
+        int polled = opt::g_pending_compiles.empty() ? -1 : opt::compile_take_other(chunk, target, &f, made);
+        if (polled < 0 && !opt::g_pending_compiles.empty() && opt::compile_running_other(chunk, target)) { opt::g_compile_pending = true; return 0; }
         // A compile of this entry on the compile thread: taken when it is done, and the interpreter goes on until then.
-        const int polled = opt::g_pending_compiles.empty() ? -1 : opt::compile_poll(chunk, target, false, &f, made);
+        if (polled < 0) polled = opt::g_pending_compiles.empty() ? -1 : opt::compile_poll(chunk, target, false, &f, made);
         if (polled == 0 || polled == 3) return 0;
         if (polled >= 0) {
             compiled = polled == 1;
