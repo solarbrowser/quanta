@@ -485,6 +485,14 @@ private:
             for (;;) {
                 if (stop_) return;
                 if (!shared_.empty()) {
+                    // A long shared list (a round's whole frontier, handed in at its start) is taken whole, by a swap: a share of it copied out to each
+                    // participant at every round was a copy of the whole frontier per slice, and the others are fed from this one's list as they run dry.
+                    if (me.local.empty() && shared_.size() >= kSwapTake) {
+                        me.local.swap(shared_);
+                        shared_.clear();
+                        shared_count_.store(0, std::memory_order_relaxed);
+                        break;
+                    }
                     const size_t take = std::min(shared_.size(), std::max<size_t>(kBatch, shared_.size() / static_cast<size_t>(participants_)));
                     me.local.insert(me.local.end(), shared_.end() - static_cast<long>(take), shared_.end());
                     shared_.resize(shared_.size() - take);
@@ -513,6 +521,7 @@ private:
         }
     }
 
+    static constexpr size_t kSwapTake = 4096;
     static constexpr size_t kKeepEntries = 4096;
     // (A trim is a round of its own and walks the allocator's pages: only when a list is past half a megabyte, and only at the end of a major.)
     static constexpr size_t kWorthTrimming = 32768;
@@ -543,6 +552,8 @@ private:
     void give_back(ParMarker& me) {
         me.flush_ring();
         std::lock_guard<std::mutex> lock(m_);
+        // (The shorter list is the one copied: a participant that holds most of the frontier hands it over by a swap.)
+        if (me.local.size() > shared_.size()) shared_.swap(me.local);
         shared_.insert(shared_.end(), me.local.begin(), me.local.end());
         shared_count_.store(shared_.size(), std::memory_order_relaxed);
         me.local.clear();
@@ -2284,10 +2295,14 @@ void Collector::write_barrier_value(const void* cell, const Value& value) {
         !value.is_symbol() && !value.is_bigint()) {
         return;
     }
-    // Shade the target, and on every write rather than only the first one
-    // that dirties this container: this is the half that keeps an in-progress
-    // mark from losing the edge.
-    if (Collector::major_in_progress_) mark_visitor().visit(value);
+    // Shade the target, and on every write into a marked container rather than only the first one that dirties it: this is the half that keeps an
+    // in-progress mark from losing the edge. (Only a marked container can hide the new edge from the cycle: one not marked is traced when the cycle reaches it, with what it holds then, and one that
+    // nothing marks is garbage. A store into an object made a moment ago, most of them, shades nothing.)
+    if (Collector::major_in_progress_) {
+        const bool host_marked = __builtin_expect(!Heap::any_large_cell().load(std::memory_order_relaxed), 1)
+            ? HeapBlock::from_cell(cell)->test_mark(cell) : [&] { const Heap::ProbeResult hp = Heap::exact_cell_base(cell); return hp.cell && Heap::test_mark(hp); }();
+        if (host_marked) mark_visitor().visit(value);
+    }
     // A container already remembered is traced whole at the next minor, whatever is stored into it until then: nothing more to ask.
     else if (__builtin_expect(!Heap::any_large_cell().load(std::memory_order_relaxed), 1) && HeapBlock::from_cell(cell)->test_remembered(cell)) return;
     // A container in a block with no cell marked is not marked: nothing to record (the probe below would find that out the long way).
@@ -2367,7 +2382,40 @@ bool Collector::collect_if_pending() {
     return true;
 }
 
+namespace {
+// The pace of an open major. Every safepoint of the mutator ran a slice while one was open, so a cycle of forty half-millisecond slices was twenty milliseconds
+// with the mutator stopped all but a few microseconds of it: one long pause, cut into pieces (Splay's latency is the sum of the squares of its pauses). The
+// mutator now allocates QUANTA_GC_SLICE_GAP_KB (1 MB) between slices (0: no gap) on a heap of some size, until the cycle has let it allocate an eighth of what the last major left
+// live (QUANTA_GC_SLICE_SHARE_DIV, at least 16 MB): past that the cycle finishes without gaps, since what is allocated while it is open stays until the next.
+// Allocation, not time, sets the gap: a mutator that runs without allocating gives the heap nothing to grow by, and a program that allocates fast and keeps
+// little (a compiler) lost a tenth of its speed to gaps measured in time.
+thread_local size_t g_slice_end_bytes = 0;
+thread_local size_t g_cycle_start_bytes = 0;
+bool slice_due() {
+    static const size_t gap = [] { const char* e = std::getenv("QUANTA_GC_SLICE_GAP_KB"); return (e ? static_cast<size_t>(std::atol(e)) : size_t(1024)) << 10; }();
+    static const size_t share_div = [] { const char* e = std::getenv("QUANTA_GC_SLICE_SHARE_DIV"); return e ? static_cast<size_t>(std::atol(e)) : size_t(8); }();
+    // (A heap whose last major left less than QUANTA_GC_SLICE_PACE_MIN_MB live, 32 MB, has a cycle of a few milliseconds at most: run straight through. The
+    // mutator between slices costs something -- its garbage waits for the cycle to end -- and buys nothing there.)
+    static const size_t pace_min = [] { const char* e = std::getenv("QUANTA_GC_SLICE_PACE_MIN_MB"); return (e ? static_cast<size_t>(std::atol(e)) : size_t(32)) << 20; }();
+    const size_t live = Heap::live_after_major();
+    if (gap == 0 || (live != 0 && live < pace_min)) return true;      // (the first cycle, with no live size to go by yet, is paced)
+    const size_t now_bytes = Heap::bytes_since_major();
+    if (now_bytes < g_slice_end_bytes || now_bytes < g_cycle_start_bytes) return true;          // (the count started over: no pacing to go by)
+    if (share_div && now_bytes - g_cycle_start_bytes >= std::max<size_t>(Heap::live_after_major() / share_div, size_t(16) << 20)) return true;
+    return now_bytes - g_slice_end_bytes >= gap;
+}
+}
+
+void paced_major_slice() {
+    if (!Collector::major_in_progress()) g_cycle_start_bytes = Heap::bytes_since_major();
+    run_major_slice(next_slice_budget());
+    g_slice_end_bytes = Heap::bytes_since_major();
+}
+
 void Collector::safepoint_slow() {
+    // An open major whose next slice is not due yet: back to the mutator before the entry scope, which closes every allocation buffer (and the next
+    // allocation would open one again, at every safepoint the mutator passes while the cycle is open).
+    if (major_in_progress_ && !full_pending_ && stress_mode_ == 0 && no_collect_depth_ == 0 && !slice_due()) return;
     GcEntryScope gc_entry;
     // Inside a pause nothing is freed, and a request stays asked for until it is over.
     if (no_collect_depth_ != 0) return;
@@ -2410,7 +2458,7 @@ void Collector::safepoint_slow() {
     // considered: minor and major must never touch MarkVisitor's shared
     // worklists/mark-bit state in the same window.
     if (Collector::major_in_progress_) {
-        run_major_slice(next_slice_budget());
+        paced_major_slice();
         return;
     }
 
@@ -2447,7 +2495,7 @@ void Collector::safepoint_slow() {
                 std::fprintf(stderr, "[gc-prof] major: since_major=%zuKB live=%zuKB needed=%zuKB backoff=%zu\n",
                              Heap::bytes_since_major() / 1024, live / 1024, growth_needed / 1024, backoff);
             }
-            run_major_slice(next_slice_budget());
+            paced_major_slice();
         }
     }
 }

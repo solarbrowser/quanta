@@ -450,6 +450,27 @@ void Heap::close_all_labs() {
     for (Heap* heap : thread_heaps()) heap->close_labs();
 }
 
+void Heap::flush_lab_of(HeapBlock* block) {
+    if (!block->lab_open()) return;
+    const size_t k = static_cast<size_t>(block->cell_kind());
+    const size_t cls = size_class_index(block->cell_size());
+    const size_t first = cls < kNumSizeClasses ? cls + (block->pure_origin() ? kNumSizeClasses : 0) : 0;
+    for (size_t c = first; c < kLanes; c++) {
+        Lab& l = labs_[k][c];
+        if (l.block != block) continue;
+        const size_t cs = block->cell_size();
+        const size_t used = static_cast<size_t>(l.top - l.start) / cs;
+        if (used) {
+            const uint32_t s = block->index_at(l.start);
+            block->commit_run(s, s + static_cast<uint32_t>(used));
+            account_bytes(charged_bytes(static_cast<CellKind>(k), used * cs));
+            l.start = l.top;
+            l.start_idx = s + static_cast<uint32_t>(used);
+        }
+        return;
+    }
+}
+
 void Heap::close_lab_of(HeapBlock* block) {
     if (!block->lab_open()) return;
     const size_t k = static_cast<size_t>(block->cell_kind());

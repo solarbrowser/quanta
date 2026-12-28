@@ -85,6 +85,8 @@ public:
     static void close_all_labs();
     // The buffer open on `block`, if one is, closed.
     void close_lab_of(HeapBlock* block);
+    // The cells the buffer open on `block` has handed out made allocated, the buffer left open on the rest of its run.
+    void flush_lab_of(HeapBlock* block);
     static bool jit_pure_alloc(size_t size, CellKind kind, JitAlloc& out);
     // The same for code made on another thread than the one it allocates on: `base` holds the allocating thread's words (jit_alloc_base, taken on that thread).
     static void jit_alloc_base(JitAlloc& out);
