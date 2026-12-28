@@ -67,6 +67,9 @@ struct CodeSet {
     // pattern or one with a lookbehind, whose matches need not hold those bytes past the start.
     int16_t pre_first = -1;
     int16_t pre_req = -1;
+    // (PCRE2 reports a letter it found in either case, `[Jj]ava` as J, as that one letter: the other case of each, -1 for none, is looked for too.)
+    int16_t pre_first_alt = -1;
+    int16_t pre_req_alt = -1;
     bool pre_anchored = false;
     int8_t stale_any = -1;               // whether some group sits in a repeated group (see reset_stale_captures): -1 not worked out yet
     std::vector<int> stale_parent;       // and which, per group, when some does
@@ -2957,14 +2960,20 @@ int run_match8(const void* owner, pcre2_code_8* re, const std::string& subject, 
         if (start > subject.size()) return PCRE2_ERROR_NOMATCH;
         const char* from = subject.data() + start;
         const size_t left = subject.size() - start;
+        const auto absent = [&](int16_t c, int16_t alt) {
+            return !std::memchr(from, c, left) && (alt < 0 || !std::memchr(from, alt, left));
+        };
+        if (!left) return PCRE2_ERROR_NOMATCH;
         if (cs->pre_first >= 0) {
             if (cs->pre_anchored) {
-                if (!left || static_cast<unsigned char>(*from) != static_cast<unsigned char>(cs->pre_first)) return PCRE2_ERROR_NOMATCH;
-            } else if (!left || !std::memchr(from, cs->pre_first, left)) {
+                const unsigned char at = static_cast<unsigned char>(*from);
+                if (at != static_cast<unsigned char>(cs->pre_first) && (cs->pre_first_alt < 0 || at != static_cast<unsigned char>(cs->pre_first_alt)))
+                    return PCRE2_ERROR_NOMATCH;
+            } else if (absent(cs->pre_first, cs->pre_first_alt)) {
                 return PCRE2_ERROR_NOMATCH;
             }
         }
-        if (cs->pre_req >= 0 && (!left || !std::memchr(from, cs->pre_req, left))) return PCRE2_ERROR_NOMATCH;
+        if (cs->pre_req >= 0 && absent(cs->pre_req, cs->pre_req_alt)) return PCRE2_ERROR_NOMATCH;
     }
     pcre2_match_context_8* mc = match_context8();
     const auto* bytes = reinterpret_cast<PCRE2_SPTR8>(subject.data());
@@ -3035,6 +3044,13 @@ pcre2_code_8* eight_bit_code(void* owner, const std::string& str, const String* 
                     pcre2_pattern_info_8(c8, PCRE2_INFO_LASTCODEUNIT, &unit) == 0 && unit < 0x80)
                     cs->pre_req = static_cast<int16_t>(unit);
                 if (pcre2_pattern_info_8(c8, PCRE2_INFO_ALLOPTIONS, &opts) == 0 && (opts & PCRE2_ANCHORED)) cs->pre_anchored = true;
+                const auto other_case = [](int16_t c) -> int16_t {
+                    if (c >= 'a' && c <= 'z') return static_cast<int16_t>(c - 'a' + 'A');
+                    if (c >= 'A' && c <= 'Z') return static_cast<int16_t>(c - 'A' + 'a');
+                    return -1;
+                };
+                if (cs->pre_first >= 0) cs->pre_first_alt = other_case(cs->pre_first);
+                if (cs->pre_req >= 0) cs->pre_req_alt = other_case(cs->pre_req);
             }
             cs->c8 = c8;
             cs->md8 = md;
