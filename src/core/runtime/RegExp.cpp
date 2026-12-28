@@ -3556,6 +3556,11 @@ Value RegExp::exec_ascii(const std::string& sbytes, const std::string& str, cons
 
 Value RegExp::exec(const std::string& str, const String* cell, const std::u16string* precomputed_units, Context* realm_hint) {
     resource_exhausted_ = false;
+    // (The usual case first, asked in place: a flat ASCII subject cell and a pattern whose 8-bit program is already made.)
+    if (const CodeSet* cs = static_cast<const CodeSet*>(code_owner_.get());
+        cs && cs->c8 && cell && !precomputed_units && !backtrack_engine_ && named_groups_.empty() && !has_indices_ && cs->ncap8 < kMaxGroups)
+        if (const std::string* flat = cell->flat_bytes(); flat && cell->is_ascii())
+            return exec_ascii(*flat, str, cell, cs->c8, realm_hint);
     // orig holds the unsanitized units so capture text preserves lone surrogates.
     SubjectBuffer decode_buffer;
     std::u16string& decode_scratch = decode_buffer.get();

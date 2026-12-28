@@ -178,14 +178,18 @@ static Context* regexp_realm_hint(Object* r) {
 // literal and a hash probe, twice, on every exec -- which is what this replaces.
 static thread_local Shape* g_last_index_shape = nullptr;
 static thread_local int32_t g_last_index_slot = -1;
-static int32_t last_index_slot_of(Shape* s) {
+[[gnu::noinline]] static int32_t last_index_slot_of_slow(Shape* s) {
     static thread_local const bool registered = ShapeCaches::on_forget([] { g_last_index_shape = nullptr; g_last_index_slot = -1; });
-    if (s == g_last_index_shape) return g_last_index_slot;
+    (void)registered;
     int32_t idx = s->find_slot("lastIndex");
     if (idx >= 0 && s->is_accessor_slot("lastIndex")) idx = -1;
     g_last_index_shape = s;
     g_last_index_slot = idx;
     return idx;
+}
+static inline int32_t last_index_slot_of(Shape* s) {
+    if (s == g_last_index_shape) return g_last_index_slot;
+    return last_index_slot_of_slow(s);
 }
 
 static bool regexp_read_last_index(Object* r, Value& out) {
@@ -251,7 +255,7 @@ static bool regexp_set_last_index(Object* r, double value) {
 // it. Shared by RegExp.prototype.exec and by the abstract operation below,
 // which needs it when a user has replaced exec with something uncallable.
 Value regexp_builtin_exec(Context& ctx, Object* r, const std::string& str, const String* cell = nullptr,
-                          const std::u16string* precomputed_units = nullptr) {
+                          const std::u16string* precomputed_units = nullptr, const Value* known_last_index = nullptr) {
     RegExpObject* reo = RegExpObject::from(r);
     if (!reo || !reo->impl()) {
         ctx.throw_type_error("RegExp.prototype.exec called on incompatible receiver");
@@ -259,13 +263,18 @@ Value regexp_builtin_exec(Context& ctx, Object* r, const std::string& str, const
     }
     const std::shared_ptr<RegExp>& re = reo->impl();
 
-    Value lastIndex_val;
-    if (!regexp_read_last_index(r, lastIndex_val)) {
-        lastIndex_val = r->get_property("lastIndex");
+    double li;
+    if (known_last_index) {
+        li = known_last_index->as_number();      // (a number the caller read from the slot: ToLength runs nothing)
+    } else {
+        Value lastIndex_val;
+        if (!regexp_read_last_index(r, lastIndex_val)) {
+            lastIndex_val = r->get_property("lastIndex");
+            if (ctx.has_exception()) return Value();
+        }
+        li = lastIndex_val.to_number();
         if (ctx.has_exception()) return Value();
     }
-    double li = lastIndex_val.to_number();
-    if (ctx.has_exception()) return Value();
     if (std::isnan(li) || li < 0) li = 0;
     re->set_last_index(li > static_cast<double>(std::numeric_limits<int>::max())
                            ? std::numeric_limits<int>::max() : static_cast<int>(li));
@@ -305,7 +314,8 @@ Value regexp_builtin_exec(Context& ctx, Object* r, const std::string& str, const
 // descriptors were the whole cost of RegExp.prototype.test. RegExp::test and
 // RegExp::exec move last_index_ identically (both gate on global || sticky),
 // so the two paths cannot disagree about where the next match starts.
-bool regexp_builtin_test(Context& ctx, Object* r, const std::string& str, bool& ok, const String* cell = nullptr) {
+bool regexp_builtin_test(Context& ctx, Object* r, const std::string& str, bool& ok, const String* cell = nullptr,
+                         const Value* known_last_index = nullptr) {
     ok = false;
     RegExpObject* reo = RegExpObject::from(r);
     if (!reo || !reo->impl()) {
@@ -314,13 +324,18 @@ bool regexp_builtin_test(Context& ctx, Object* r, const std::string& str, bool& 
     }
     const std::shared_ptr<RegExp>& re = reo->impl();
 
-    Value lastIndex_val;
-    if (!regexp_read_last_index(r, lastIndex_val)) {
-        lastIndex_val = r->get_property("lastIndex");
+    double li;
+    if (known_last_index) {
+        li = known_last_index->as_number();
+    } else {
+        Value lastIndex_val;
+        if (!regexp_read_last_index(r, lastIndex_val)) {
+            lastIndex_val = r->get_property("lastIndex");
+            if (ctx.has_exception()) return false;
+        }
+        li = lastIndex_val.to_number();
         if (ctx.has_exception()) return false;
     }
-    double li = lastIndex_val.to_number();
-    if (ctx.has_exception()) return false;
     if (std::isnan(li) || li < 0) li = 0;
     re->set_last_index(li > static_cast<double>(std::numeric_limits<int>::max())
                            ? std::numeric_limits<int>::max() : static_cast<int>(li));
@@ -510,10 +525,10 @@ bool regexp_call_intrinsic(Context& ctx, Object* rx, const String* subject, bool
     Object::current_context_ = &ctx;
     if (test_only) {
         bool ok = false;
-        const bool found = regexp_builtin_test(ctx, rx, kNoBytes, ok, subject);
+        const bool found = regexp_builtin_test(ctx, rx, kNoBytes, ok, subject, &li);
         out = ok ? Value(found) : Value();
     } else {
-        out = regexp_builtin_exec(ctx, rx, kNoBytes, subject);
+        out = regexp_builtin_exec(ctx, rx, kNoBytes, subject, nullptr, &li);
     }
     Object::current_context_ = prev_context;
     return true;
