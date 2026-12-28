@@ -61,6 +61,9 @@ struct CodeSet {
     // its 8-bit match is a search for the bytes, with no call into PCRE2 (see run_match8). 0 none, 1 anywhere, 2 at the start.
     uint8_t atom_mode = 0;
     std::string atom;
+    uint32_t ncap8 = 0;                  // c8's capture groups (the same as c16's: c8 is not made otherwise)
+    int8_t stale_any = -1;               // whether some group sits in a repeated group (see reset_stale_captures): -1 not worked out yet
+    std::vector<int> stale_parent;       // and which, per group, when some does
     std::string pat;                     // c16's source, for c8
     uint32_t options = 0, extra = 0;
     ~CodeSet() {
@@ -3004,6 +3007,7 @@ pcre2_code_8* eight_bit_code(void* owner, const std::string& str, const String* 
             pcre2_jit_compile_8(c8, PCRE2_JIT_COMPLETE | PCRE2_JIT_PARTIAL_SOFT);
             cs->c8 = c8;
             cs->md8 = md;
+            cs->ncap8 = n8;
         }
     }
     return cs->c8;
@@ -3447,6 +3451,109 @@ bool RegExp::split_all(const std::string& str, uint32_t lim, std::vector<SplitPi
     return true;
 }
 
+// A match result's own properties, as RegExpBuiltinExec creates them (CreateDataProperty, not Set: own data properties outright, with no walk up
+// the prototype chain looking for a setter), in its order: index, input, groups. "index" then "input" then "groups" transition through the same
+// shapes on every match any pattern produces -- ArrayCreate's own shape never varies with the reserved element count, since elements never live in
+// shape slots -- so the shapes are remembered once and the later matches skip Shape::transition's own hash lookup entirely; a shape that does not
+// match (never, in practice) just falls back to the ordinary hashed path. groups_val is undefined or the groups object either way.
+static void add_match_result_fields(Object* result, size_t match_start, const Value& input_val, const Value& groups_val) {
+    static thread_local Shape* mr_from_shape = nullptr;
+    static thread_local Shape* mr_after_index = nullptr;
+    static thread_local Shape* mr_after_input = nullptr;
+    static thread_local Shape* mr_after_groups = nullptr;
+    static thread_local const bool registered = ShapeCaches::on_forget([] { mr_from_shape = mr_after_index = mr_after_input = mr_after_groups = nullptr; });
+    (void)registered;
+    const Value index_val(static_cast<double>(match_start));
+    if (result->get_shape() == mr_from_shape && mr_after_index && mr_after_input) {
+        result->add_shape_property_cached("index", index_val, mr_after_index);
+        result->add_shape_property_cached("input", input_val, mr_after_input);
+    } else {
+        mr_from_shape = result->get_shape();
+        result->create_own_data_property("index", index_val);
+        mr_after_index = result->get_shape();
+        result->create_own_data_property("input", input_val);
+        mr_after_input = result->get_shape();
+    }
+    if (result->get_shape() == mr_after_input && mr_after_groups) {
+        result->add_shape_property_cached("groups", groups_val, mr_after_groups);
+    } else {
+        result->create_own_data_property("groups", groups_val);
+        mr_after_groups = result->get_shape();
+    }
+}
+
+// The text of bytes[from, to) of an ASCII subject as a string value: one shared cell for one character, a copy for a short piece, and a slice of
+// the subject's own cell for a long one (a copy when there is no cell).
+static inline Value ascii_piece(const std::string& bytes, const String* cell, size_t from, size_t to) {
+    const size_t n = to - from;
+    if (n == 1)
+        if (String* one = String::single_char(static_cast<unsigned char>(bytes[from]))) return Value(one);
+    if (n <= 256) {
+        if (String* flat = String::make_flat_ascii(bytes.data() + from, n)) return Value(flat);
+        return Value(std::string(bytes.data() + from, n));
+    }
+    if (cell) return Value(String::make_slice(const_cast<String*>(cell), from, n));
+    return Value(String::make_flat_known(bytes.substr(from, n), n, true));
+}
+
+// exec for an ASCII subject matched in its bytes, a pattern without named groups and without `d`, and fewer than kMaxGroups groups: the same
+// steps as the general path below, with nothing decoded, nothing copied into a vector of offsets, and the group count and the repeated-group
+// table read off the compiled pattern.
+Value RegExp::exec_ascii(const std::string& sbytes, const std::string& str, const String* cell, void* c8_code, Context* realm_hint) {
+    auto* cs = static_cast<CodeSet*>(code_owner_.get());
+    pcre2_code_8* const c8 = static_cast<pcre2_code_8*>(c8_code);
+    const bool advances = global_ || sticky_;
+    size_t start = 0;
+    if (advances && last_index_ > 0) {
+        if (static_cast<size_t>(last_index_) > sbytes.size()) {
+            last_index_ = 0;
+            return Value::null();
+        }
+        start = static_cast<size_t>(last_index_);
+    }
+    pcre2_match_data_8* const md8 = cs->md8;
+    const int rc = run_match8(cs, c8, sbytes, start, md8, resource_exhausted_);
+    const PCRE2_SIZE* ov = pcre2_get_ovector_pointer_8(md8);
+    if (rc < 0 || (sticky_ && ov[0] != start)) {
+        if (advances) last_index_ = 0;
+        return Value::null();
+    }
+    const uint32_t ncap = cs->ncap8;
+    size_t pairs[2 * kMaxGroups];
+    std::memcpy(pairs, ov, (ncap + 1) * 2 * sizeof(size_t));
+    if (ncap) {
+        if (cs->stale_any < 0) {
+            cs->stale_parent = compute_stale_capture_parents(pattern_, ncap);
+            cs->stale_any = std::any_of(cs->stale_parent.begin(), cs->stale_parent.end(), [](int v) { return v > 0; }) ? 1 : 0;
+        }
+        if (cs->stale_any) {
+            for (uint32_t i = 1; i <= ncap; ++i) {
+                const int rp = cs->stale_parent[i - 1];
+                if (rp <= 0 || rp > static_cast<int>(ncap)) continue;
+                if (pairs[2 * i] == PCRE2_UNSET || pairs[2 * rp] == PCRE2_UNSET) continue;
+                if (pairs[2 * i] < pairs[2 * rp] || pairs[2 * i + 1] > pairs[2 * rp + 1]) pairs[2 * i] = pairs[2 * i + 1] = PCRE2_UNSET;
+            }
+        }
+    }
+    const size_t match_start = pairs[0];
+    if (advances) last_index_ = static_cast<int>(pairs[1]);
+    note_legacy_match(str, cell, pairs, ncap + 1);
+
+    // ArrayCreate(n): the match result is a genuine Array (RegExpBuiltinExec step 24). The elements are made first and put in all at once,
+    // on the native stack, where the collector sees them while the others are made.
+    Value values[kMaxGroups];
+    for (uint32_t i = 0; i <= ncap; ++i)
+        values[i] = pairs[2 * i] == PCRE2_UNSET ? Value() : ascii_piece(sbytes, cell, pairs[2 * i], pairs[2 * i + 1]);
+    std::unique_ptr<Object> result_owner = ObjectFactory::create_array_with_room(ncap + 1, 3);   // (index, input, groups)
+    result_owner->set_length(ncap + 1);
+    result_owner->reserve_elements(ncap + 1);
+    result_owner->fill_new_array(values, ncap + 1);
+    Engine::fixup_new_array_realm(result_owner.get(), realm_hint);
+    // The subject cell itself when there is one: building a fresh string from the bytes would ask a slice for them.
+    add_match_result_fields(result_owner.get(), match_start, cell ? Value(const_cast<String*>(cell)) : Value(str), Value());
+    return Value(result_owner.release());
+}
+
 Value RegExp::exec(const std::string& str, const String* cell, const std::u16string* precomputed_units, Context* realm_hint) {
     resource_exhausted_ = false;
     // orig holds the unsanitized units so capture text preserves lone surrogates.
@@ -3456,6 +3563,8 @@ Value RegExp::exec(const std::string& str, const String* cell, const std::u16str
     // An ASCII subject is matched in its bytes (c8): nothing is decoded, and the captures are cut from the bytes.
     const std::string* bytes8 = nullptr;
     pcre2_code_8* const c8 = (precomputed_units || backtrack_engine_) ? nullptr : eight_bit_code(code_owner_.get(), str, cell, bytes8);
+    if (c8 && named_groups_.empty() && !has_indices_ && static_cast<CodeSet*>(code_owner_.get())->ncap8 < kMaxGroups)
+        return exec_ascii(*bytes8, str, cell, c8, realm_hint);
     const std::string& sbytes = c8 ? *bytes8 : str;     // (what the captures are cut from)
     std::u16string_view orig = c8 ? std::u16string_view()
         : precomputed_units
@@ -3598,36 +3707,6 @@ Value RegExp::exec(const std::string& str, const String* cell, const std::u16str
     Engine::fixup_new_array_realm(result_owner.get(), realm_hint);
     Object* result = result_owner.get();
     if (!bulk) result->set_element(0, Value(slice(match_start, match_end)));
-    // RegExpBuiltinExec steps 25-26 are CreateDataProperty, not Set: an own data
-    // property outright, with no walk up the prototype chain looking for a setter.
-    // "index" then "input" transition through the same two shapes on every
-    // match a pattern with capture groups or not, subject cell or not ever
-    // produces -- ArrayCreate's own shape never varies with the reserved
-    // element count, since elements never live in shape slots. Remembered
-    // once so the second and every later match skip Shape::transition's own
-    // hash lookup entirely; a shape that does not match (never, in practice,
-    // since nothing between here and the read a session ago could change it)
-    // just falls back to the ordinary hashed path unchanged.
-    static thread_local Shape* mr_from_shape = nullptr;
-    static thread_local Shape* mr_after_index = nullptr;
-    static thread_local Shape* mr_after_input = nullptr;
-    static thread_local const bool registered = ShapeCaches::on_forget([] { mr_from_shape = mr_after_index = mr_after_input = nullptr; });
-    Value index_val(static_cast<double>(match_start));
-    Value input_val = cell ? Value(const_cast<String*>(cell)) : Value(str);
-    if (result->get_shape() == mr_from_shape && mr_after_index && mr_after_input) {
-        result->add_shape_property_cached("index", index_val, mr_after_index);
-        result->add_shape_property_cached("input", input_val, mr_after_input);
-    } else {
-        mr_from_shape = result->get_shape();
-        result->create_own_data_property("index", index_val);
-        mr_after_index = result->get_shape();
-        // The subject cell itself when there is one: building a fresh string
-        // from the bytes would ask a slice for them, which is the copy this
-        // whole path exists to avoid.
-        result->create_own_data_property("input", input_val);
-        mr_after_input = result->get_shape();
-    }
-
     if (!bulk) {
         for (uint32_t i = 1; i <= capture_count; ++i) {
             if (saved[2 * i] == PCRE2_UNSET)
@@ -3657,27 +3736,10 @@ Value RegExp::exec(const std::string& str, const String* cell, const std::u16str
             groups_owner->create_own_data_property(ng.first, gval);
         }
         groups_val = Value(groups_owner.release());
-    } else {
-        groups_val = Value();
     }
-    // CreateDataProperty: define directly on A, bypassing any inherited
-    // setter on Array.prototype["groups"] -- which is what
-    // create_own_data_property does, without the descriptor a
-    // default-attribute define through set_property_descriptor would
-    // leave behind. That descriptor was on every match result there is,
-    // and it takes the whole object off the shape-slot path for good:
-    // index and input, defined as ordinary properties just above, were
-    // then read back out of a hash map too. Same memoized-shape shortcut as
-    // index/input above; the key transitions to the identical shape whether
-    // groups_val ends up an object or undefined.
-    static thread_local Shape* mr_after_groups = nullptr;
-    static thread_local const bool groups_registered = ShapeCaches::on_forget([] { mr_after_groups = nullptr; });
-    if (result->get_shape() == mr_after_input && mr_after_groups) {
-        result->add_shape_property_cached("groups", groups_val, mr_after_groups);
-    } else {
-        result->create_own_data_property("groups", groups_val);
-        mr_after_groups = result->get_shape();
-    }
+    // The subject cell itself when there is one: building a fresh string from the bytes would ask a slice for them, which is the copy this whole
+    // path exists to avoid.
+    add_match_result_fields(result, match_start, cell ? Value(const_cast<String*>(cell)) : Value(str), groups_val);
 
     if (has_indices_) {
         // MakeMatchIndicesIndexPairArray: per-capture [start, end] in JS indices.
