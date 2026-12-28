@@ -86,6 +86,7 @@ namespace Quanta {
 
 constinit thread_local bool Collector::major_in_progress_ = false;
 constinit thread_local uint64_t Collector::sweep_generation_ = 0;
+constinit thread_local bool Collector::minors_off_ = false;
 constinit thread_local uint32_t Collector::atomic_trace_serial_ = 0;
 int Collector::stress_mode_ = -1;  // -1: not resolved yet, reads as armed
 
@@ -111,6 +112,10 @@ constinit thread_local size_t g_par_deferred_type[48] = {};
 constinit thread_local uint64_t g_env_ns = 0, g_ctx_ns = 0, g_env_n = 0, g_ctx_n = 0;
 // The cells the heap held after the last minor collection since the last major (0: none yet): the old generation, which only a major reclaims.
 thread_local size_t g_occupied_after_minor = 0;
+// Set by a minor that found nearly everything young still alive (a program building a structure it keeps: Splay's tree): until the next major,
+// the minors are left out. Each would only mark and promote what the major marks again anyway, and leave almost nothing to reclaim; the major
+// that comes when the allocation since the last one asks for it marks all of it once. Cleared by every major, so the first minor after it asks
+// again. QUANTA_GC_SKIP_MINORS=0 keeps every minor. (Collector::minors_off_: while it is set the barriers record nothing either, see there.)
 const bool g_trace_all_envs = std::getenv("QUANTA_GC_TRACE_ALL_ENVS") != nullptr;
 const bool g_prof_cost = std::getenv("QUANTA_GC_PROFILE_COST") != nullptr;
 const bool g_par_always = std::getenv("QUANTA_GC_PAR_ALWAYS") != nullptr;
@@ -1629,7 +1634,14 @@ void visit_retired_contexts(MarkVisitor& v) {
     }
 }
 
+Collector::SliceResult run_major_slice(std::chrono::microseconds budget);
 void run_minor_collection() {
+    // Minors are off (Collector::minors_off_): the barriers have recorded nothing since, so a minor asked for anyway (the host's collect_minor, a stress mode)
+    // would miss the young cells only an old one holds. A whole major instead.
+    if (Collector::minors_off_) {
+        run_major_slice(std::chrono::microseconds(-1));
+        return;
+    }
     prof_phase::Scope phase_scope(prof_phase::kGC);
     ++Collector::sweep_generation_;
     // (Survivors are marked and the remembered set emptied: what the table says of a container no longer holds.)
@@ -1809,6 +1821,12 @@ void run_minor_collection() {
         g_occupied_after_minor = live_after;
         Heap::reset_dirty_blocks();
         Heap::note_minor_marked(v.marked_cells);
+        {
+            static const bool skip = [] { const char* e = std::getenv("QUANTA_GC_SKIP_MINORS"); return !e || e[0] != '0'; }();
+            static const size_t survive_pct = [] { const char* e = std::getenv("QUANTA_GC_FUTILE_PCT"); return e ? static_cast<size_t>(std::atoi(e)) : size_t(90); }();
+            const size_t seen = v.marked_cells + g_last_cycle.swept_cells;
+            Collector::minors_off_ = skip && seen > 50000 && v.marked_cells * 100 >= seen * survive_pct;
+        }
         Heap::retune_budget(live_after, g_scanned_words * sizeof(uint64_t));
         v.release_excess_capacity();
     }
@@ -1996,6 +2014,7 @@ void finish_major_cycle(MarkVisitor& v) {
         Heap::retune_budget(live_after, g_scanned_words * sizeof(uint64_t));
         Heap::note_major_done(live_after);
         g_occupied_after_minor = 0;
+        Collector::minors_off_ = false;
         note_major_yield(g_last_cycle.marked_cells, g_last_cycle.swept_cells);
         g_expect_major = v.marked_cells;
         const auto fb = std::chrono::steady_clock::now();
@@ -2233,6 +2252,7 @@ Collector::SliceResult Collector::mark_step(std::chrono::microseconds budget) {
 }
 
 void Collector::write_barrier_slow(const void* cell) {
+    if (minors_off_ && !major_in_progress_) return;      // (nothing to record for a minor that will not come; an open major still shades)
     if (barriers_disabled() || !cell) return;
     // Every caller hands its own `this` -- a cell base, never a guessed word.
     Heap::ProbeResult p = Heap::exact_cell_base(cell);
@@ -2257,6 +2277,7 @@ void Collector::shade_string(String* s) {
 
 void Collector::write_barrier_value(const void* cell, const Value& value) {
     if (barriers_disabled() || !cell) return;
+    if (minors_off_ && !major_in_progress_) return;
     // Nothing but a cell can hide a reference, so nothing else is worth
     // recording or shading.
     if (!value.is_object() && !value.is_function() && !value.is_string() &&
@@ -2412,11 +2433,13 @@ void Collector::safepoint_slow() {
         static const bool old_trigger = [] { const char* e = std::getenv("QUANTA_GC_OLD_TRIGGER"); return !e || e[0] != '0'; }();
         const size_t since = Heap::bytes_since_major();
         bool minor_enough = since < growth_needed;
-        if (!minor_enough && old_trigger && g_occupied_after_minor && since < growth_needed * 4) {
+        if (!minor_enough && old_trigger && !Collector::minors_off_ && g_occupied_after_minor && since < growth_needed * 4) {
             const size_t old_growth = g_occupied_after_minor > live ? g_occupied_after_minor - live : 0;
             if (old_growth < std::max(live, size_t(32) << 20)) minor_enough = true;
         }
-        if (!barriers_disabled() && minor_enough) {
+        if (!barriers_disabled() && minor_enough && Collector::minors_off_) {
+            Heap::clear_gc_request();       // (the allocation goes on counting toward the major)
+        } else if (!barriers_disabled() && minor_enough) {
             run_minor_collection();
         } else {
             static const bool why = env_flag("QUANTA_GC_PROFILE");
