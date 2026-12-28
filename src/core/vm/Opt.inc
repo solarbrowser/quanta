@@ -9762,7 +9762,36 @@ inline uint64_t concat3_add(Value x, Value y, bool& fail) noexcept {
     fail = true;
     return 0;
 }
+// The joins of strings made since the last collection, by their pieces: a join of the same pieces again is the same string (`'String for key ' + tag + ' in
+// leaf node'` in a function that builds a tree of such leaves for one tag). A piece is a string a register held, so no cell it names is freed or made again
+// before a collection, which every entry is dropped at (Collector::sweep_generation); strings cannot be told apart by identity, so the earlier result serves.
+// QUANTA_OPT_CONCAT_CACHE=0 turns it off.
+struct ConcatCacheEntry { uint64_t gen; uint64_t n; uint64_t parts[4]; uint64_t result; };
+constinit thread_local ConcatCacheEntry g_concat_cache[32] = {};
+inline ConcatCacheEntry* concat_cache_slot(const uint64_t* v, uint64_t n) noexcept {
+    uint64_t h = n;
+    for (uint64_t i = 0; i < n; i++) h = (h ^ v[i]) * 0x9E3779B97F4A7C15ull;
+    return &g_concat_cache[(h >> 59) & 31];
+}
+inline uint64_t concat_cache_store(const uint64_t* v, uint64_t n, uint64_t result) noexcept {
+    ConcatCacheEntry* e = concat_cache_slot(v, n);
+    e->gen = Collector::sweep_generation_ + 1;
+    e->n = n;
+    for (uint64_t i = 0; i < n; i++) e->parts[i] = v[i];
+    e->result = result;
+    return result;
+}
 inline QUANTA_JIT_ABI uint64_t helper_str_concatn(const uint64_t* v, uint64_t n) noexcept {
+    static const bool cache_on = [] { const char* e = std::getenv("QUANTA_OPT_CONCAT_CACHE"); return !e || e[0] != '0'; }();
+    const bool cacheable = cache_on && n >= 2 && n <= 4;
+    if (cacheable) {
+        const ConcatCacheEntry* e = concat_cache_slot(v, n);
+        if (e->gen == Collector::sweep_generation_ + 1 && e->n == n) {
+            bool same = true;
+            for (uint64_t i = 0; i < n; i++) same &= e->parts[i] == v[i];
+            if (same) return e->result;
+        }
+    }
     // Flat pieces already known to be ASCII, joined into more than fits in the string itself and no more than a join flattens at once: the bytes
     // copied straight into a cell of their own (`'String for key ' + key + ' in leaf node'`), without the general join's questions.
     if (n <= 4) {
@@ -9780,7 +9809,7 @@ inline QUANTA_JIT_ABI uint64_t helper_str_concatn(const uint64_t* v, uint64_t n)
         if (i == n && total > 15) {
             if (String* s = String::make_flat_ascii_reserved(total, out)) {
                 for (uint64_t k = 0; k < n; k++) { std::memcpy(out, b[k]->data(), b[k]->size()); out += b[k]->size(); }
-                return std::bit_cast<uint64_t>(Value(s));
+                return cacheable ? concat_cache_store(v, n, std::bit_cast<uint64_t>(Value(s))) : std::bit_cast<uint64_t>(Value(s));
             }
         }
     }
@@ -9795,7 +9824,8 @@ inline QUANTA_JIT_ABI uint64_t helper_str_concatn(const uint64_t* v, uint64_t n)
         if (bytes > String::kMaxBytes) return kTdzBits;
         String* parts[kConcatMax];
         for (uint64_t i = 0; i < n; i++) parts[i] = std::bit_cast<Value>(v[i]).as_string();
-        return std::bit_cast<uint64_t>(Value(String::make_concat_n(parts, static_cast<size_t>(n))));
+        const uint64_t r = std::bit_cast<uint64_t>(Value(String::make_concat_n(parts, static_cast<size_t>(n))));
+        return cacheable ? concat_cache_store(v, n, r) : r;
     }
     bool fail = false;
     uint64_t acc = v[0];
@@ -10859,6 +10889,7 @@ inline QUANTA_JIT_ABI void helper_barrier_value(Object* obj, uint64_t bits) noex
     // The container nothing has marked, with no major cycle open and no large cell about (the usual store: into an object made a moment ago): there is nothing to
     // record or to shade, and the collector's own probe for the cell's block is not needed to say so.
     if (__builtin_expect(!Collector::major_in_progress() && !Heap::any_large_cell().load(std::memory_order_relaxed) && !HeapBlock::from_cell(obj)->test_mark(obj), 1)) return;
+    if (Collector::minors_off() && !Collector::major_in_progress()) return;     // (no minor before the next major: nothing to remember)
     Collector::write_barrier_value(obj, v);
     // (Remembered now: the next store into it, until the next cycle, has nothing to do. Only then: a store of a number, or of an old object, records
     // nothing, and the next one may be of a young object that has to be.)
