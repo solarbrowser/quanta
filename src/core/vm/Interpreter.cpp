@@ -1299,7 +1299,7 @@ struct MegaTransition {
     uint64_t epoch = 0;
     uint64_t generation = ~0ull;
 };
-constexpr size_t kMegaTransitions = 1024;
+constexpr size_t kMegaTransitions = 4096;
 constinit thread_local MegaTransition g_mega_trans[kMegaTransitions];
 
 inline MegaTransition& mega_transition_entry(const Shape* from, const std::string* name, const Object* proto) {
