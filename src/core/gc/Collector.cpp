@@ -2025,7 +2025,15 @@ void finish_major_cycle(MarkVisitor& v) {
         Heap::retune_budget(live_after, g_scanned_words * sizeof(uint64_t));
         Heap::note_major_done(live_after);
         g_occupied_after_minor = 0;
-        Collector::minors_off_ = false;
+        // Minors that found nearly everything alive stay off past this cycle for a few more (QUANTA_GC_FUTILE_KEEP, default 3): the program that made them
+        // futile (a long-lived structure rebuilt piece by piece, Splay's tree) is still running, and the first minor after each major found that out again
+        // by marking everything made since, a pause of its own each cycle. Then one is tried again.
+        {
+            static const int keep = [] { const char* e = std::getenv("QUANTA_GC_FUTILE_KEEP"); return e ? std::atoi(e) : 3; }();
+            static thread_local int kept = 0;
+            if (Collector::minors_off_ && kept < keep) kept++;
+            else { Collector::minors_off_ = false; kept = 0; }
+        }
         note_major_yield(g_last_cycle.marked_cells, g_last_cycle.swept_cells);
         g_expect_major = v.marked_cells;
         const auto fb = std::chrono::steady_clock::now();
@@ -2394,6 +2402,7 @@ namespace {
 // little (a compiler) lost a tenth of its speed to gaps measured in time.
 thread_local size_t g_slice_end_bytes = 0;
 thread_local size_t g_cycle_start_bytes = 0;
+thread_local size_t g_last_slice_cells = 0;      // (cells the last paced slice of the open cycle marked)
 bool slice_due() {
     static const size_t gap = [] { const char* e = std::getenv("QUANTA_GC_SLICE_GAP_KB"); return (e ? static_cast<size_t>(std::atol(e)) : size_t(1024)) << 10; }();
     static const size_t share_div = [] { const char* e = std::getenv("QUANTA_GC_SLICE_SHARE_DIV"); return e ? static_cast<size_t>(std::atol(e)) : size_t(8); }();
@@ -2404,14 +2413,37 @@ bool slice_due() {
     if (gap == 0 || (live != 0 && live < pace_min)) return true;      // (the first cycle, with no live size to go by yet, is paced)
     const size_t now_bytes = Heap::bytes_since_major();
     if (now_bytes < g_slice_end_bytes || now_bytes < g_cycle_start_bytes) return true;          // (the count started over: no pacing to go by)
-    if (share_div && now_bytes - g_cycle_start_bytes >= std::max<size_t>(Heap::live_after_major() / share_div, size_t(16) << 20)) return true;
-    return now_bytes - g_slice_end_bytes >= gap;
+    const size_t cap = share_div ? std::max<size_t>(Heap::live_after_major() / share_div, size_t(16) << 20) : SIZE_MAX / 4;
+    const size_t used = now_bytes - g_cycle_start_bytes;
+    // Past twice the share: straight through, so the heap stops growing.
+    if (used >= 2 * cap) return true;
+    // The gap that ends the marking within the share: what the last cycle marked, less what this one has, at the rate the last slice marked, spread over
+    // what is left of the share. Ending it there in steps, rather than running the rest straight through once the share is used up (a pause of tens of
+    // milliseconds on Splay's heap), keeps every pause one slice long. Past the share, a quarter of what the steps would be, at most an eighth of the gap.
+    size_t want = gap;
+    if (g_expect_major && g_last_slice_cells) {
+        const size_t done = mark_visitor().marked_cells;
+        const size_t left_cells = g_expect_major > done ? g_expect_major - done : g_last_slice_cells;
+        const size_t slices = left_cells / g_last_slice_cells + 1;
+        const size_t left_bytes = used < cap ? cap - used : 0;
+        want = left_bytes ? left_bytes / slices : 0;
+        if (!left_bytes) want = std::min(gap / 8, (2 * cap - used) / (4 * slices));
+    } else if (used >= cap) {
+        want = gap / 8;
+    }
+    want = std::clamp(want, size_t(32) << 10, gap);
+    return now_bytes - g_slice_end_bytes >= want;
 }
 }
 
 void paced_major_slice() {
     if (!Collector::major_in_progress()) g_cycle_start_bytes = Heap::bytes_since_major();
+    const size_t before = Collector::major_in_progress() ? mark_visitor().marked_cells : 0;
     run_major_slice(next_slice_budget());
+    if (Collector::major_in_progress()) {
+        const size_t after = mark_visitor().marked_cells;
+        if (after > before) g_last_slice_cells = after - before;
+    }
     g_slice_end_bytes = Heap::bytes_since_major();
 }
 
