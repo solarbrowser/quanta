@@ -9801,22 +9801,41 @@ inline QUANTA_JIT_ABI uint64_t helper_str_concatn(const uint64_t* v, uint64_t n)
     // Flat pieces already known to be ASCII, joined into more than fits in the string itself and no more than a join flattens at once: the bytes
     // copied straight into a cell of their own (`'String for key ' + key + ' in leaf node'`), without the general join's questions.
     if (n <= 4) {
-        const std::string* b[4];
+        // (A number among them is written out here, into the frame, once: its text is ASCII too. Only when one of the first two is a string: the join runs
+        // from the left, and two numbers first are added, not joined.)
+        const bool nums_ok = std::bit_cast<Value>(v[0]).is_string() || std::bit_cast<Value>(v[1]).is_string();
+        const char* bp[4];
+        size_t bl[4];
+        char nums[4][Value::kNumberCharsMax];
         size_t total = 0;
         uint64_t i = 0;
         for (; i < n; i++) {
             const Value x = std::bit_cast<Value>(v[i]);
-            if (!x.is_string()) break;
-            b[i] = x.as_string()->flat_ascii_bytes();
-            if (!b[i]) break;
-            total += b[i]->size();
+            if (x.is_number() && nums_ok) {
+                bl[i] = Value::number_to_chars(x.as_number(), nums[i]);
+                bp[i] = nums[i];
+            } else {
+                if (!x.is_string()) break;
+                const std::string* b = x.as_string()->flat_ascii_bytes();
+                if (!b) break;
+                bp[i] = b->data();
+                bl[i] = b->size();
+            }
+            total += bl[i];
         }
         char* out;
         if (i == n && total > 15) {
             if (String* s = String::make_flat_ascii_reserved(total, out)) {
-                for (uint64_t k = 0; k < n; k++) { std::memcpy(out, b[k]->data(), b[k]->size()); out += b[k]->size(); }
+                for (uint64_t k = 0; k < n; k++) { std::memcpy(out, bp[k], bl[k]); out += bl[k]; }
                 return cacheable ? concat_cache_store(v, n, std::bit_cast<uint64_t>(Value(s))) : std::bit_cast<uint64_t>(Value(s));
             }
+        }
+        if (i == n && total > 0 && total <= 15) {      // (`'item' + i`: the text lives in the string itself)
+            char small[16];
+            size_t at = 0;
+            for (uint64_t k = 0; k < n; k++) { if (bl[k]) std::memcpy(small + at, bp[k], bl[k]); at += bl[k]; }
+            if (String* s = String::make_flat_ascii(small, total))
+                return cacheable ? concat_cache_store(v, n, std::bit_cast<uint64_t>(Value(s))) : std::bit_cast<uint64_t>(Value(s));
         }
     }
     bool all_str = true;
@@ -9836,7 +9855,12 @@ inline QUANTA_JIT_ABI uint64_t helper_str_concatn(const uint64_t* v, uint64_t n)
     bool fail = false;
     uint64_t acc = v[0];
     for (uint64_t i = 1; i < n && !fail; i++) acc = concat3_add(std::bit_cast<Value>(acc), std::bit_cast<Value>(v[i]), fail);
-    return fail ? kTdzBits : acc;
+    if (fail) return kTdzBits;
+    // Strings and numbers only (nothing whose conversion runs a script): the same pieces make the same text, and the next join of them (the 32 leaves of a
+    // tree tagged with one number) is answered from the cache, without the number written out again.
+    bool plain = cacheable;
+    for (uint64_t i = 0; plain && i < n; i++) { const Value x = std::bit_cast<Value>(v[i]); plain = x.is_string() || x.is_number(); }
+    return plain ? concat_cache_store(v, n, acc) : acc;
 }
 // The unary operators the unit has no numbers for (kRtUnary; imm is the root pc above the kind): -x, +x, the numeric conversion, a template literal's piece.
 // As the interpreter's handlers do them.
