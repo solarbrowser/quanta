@@ -508,7 +508,7 @@ struct Config {
     bool poly_sets_miss = true;       // QUANTA_OPT_POLY_SETS_MISS=0: only a polymorphic read that leaves for any other shape vouches for the next one
     bool poly_sets = true;            // QUANTA_OPT_POLY_SETS=0: a polymorphic read after another of the same object still tests the shape
     bool cse_merge = true;            // QUANTA_OPT_CSE_MERGE=0: blocks where paths meet start with nothing known, and polymorphic reads stay so after a shape guard
-    uint32_t poly_retries = 2;        // QUANTA_OPT_POLY_RETRIES: builds made again for a polymorphic load that met a new receiver shape before the site is made generic
+    uint32_t poly_retries = 0;        // QUANTA_OPT_POLY_RETRIES: builds made again for a polymorphic load that met a new receiver shape before the site is made generic (0: generic at once; a compiler's node reads met shape after shape, and each rebuild spent code budget the rest of the program then lacked: TypeScript -1.6%, Box2D -1.8% at 0)
     uint32_t store_poly_retries = 0;  // QUANTA_OPT_STORE_POLY_RETRIES: the same for a polymorphic store of an inlined callee (a constructor's, as a rule: see the learning in Jit.inc)
     bool soft_env_store = true;       // QUANTA_OPT_SOFT_ENV_STORE=0: a store into the running scope that misses its slot leaves the unit instead of storing by name
     uint32_t soft_after = 2, soft_bytes = 1000;   // QUANTA_OPT_SOFT_AFTER, _BYTES: rebuilds of a chunk of this size before its units are made cautious
