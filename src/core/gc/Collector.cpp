@@ -1359,6 +1359,7 @@ static const uint32_t kMajorIntervalCap = kMajorIntervalFloor * 8;
 // Below this share of what it marked (one in eight), a major is starved even while the live set grows.
 constexpr size_t kMajorStarvedDivisor = 8;
 
+static bool grow_backoff() { static const bool b = [] { const char* e = std::getenv("QUANTA_GC_GROW_BACKOFF"); return e && e[0] == '1'; }(); return b; }
 void note_major_yield(size_t marked, size_t swept) {
     uint32_t& interval = major_interval_ref();
     // A major that freed little while the live set was still growing is not
@@ -1378,6 +1379,10 @@ void note_major_yield(size_t marked, size_t swept) {
     // proportionally more allocation, and one that finds garbage again resets
     // the interval to the floor above.
     else if (still_growing && swept * kMajorStarvedDivisor >= marked) return;
+    // A live set still growing that this major found next to nothing to free in (a tree being built) does not double it either: the trigger is a share
+    // of the live set already, so the marking stays in proportion to the allocation, and the doubling let Splay's heap reach five times its tree
+    // (500 MB) before the second major. (QUANTA_GC_GROW_BACKOFF=1: the doubling back.)
+    else if (still_growing && !grow_backoff()) return;
     else if (interval < kMajorIntervalCap) interval *= 2;
 }
 
