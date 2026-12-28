@@ -496,6 +496,76 @@ static bool regexp_exec_abstract(Context& ctx, Object* r, const std::string& str
     return true;
 }
 
+bool regexp_call_intrinsic(Context& ctx, Object* rx, const String* subject, bool test_only, Value& out) {
+    if (!rx || !subject || rx->get_type() != Object::ObjectType::RegExp) return false;
+    // ToLength(lastIndex) of a number runs nothing; any other value is the general path's.
+    Value li;
+    if (!regexp_read_last_index(rx, li) || !li.is_number()) return false;
+    // test calls this.exec: the engine's own only for an ordinary pattern.
+    if (test_only && !(Object::regexp_proto_protector_intact() && rx->get_prototype() == Object::watched_regexp_prototype() &&
+                       !regexp_has_shortcut_override(rx)))
+        return false;
+    static const std::string kNoBytes;
+    Context* const prev_context = Object::current_context_;
+    Object::current_context_ = &ctx;
+    if (test_only) {
+        bool ok = false;
+        const bool found = regexp_builtin_test(ctx, rx, kNoBytes, ok, subject);
+        out = ok ? Value(found) : Value();
+    } else {
+        out = regexp_builtin_exec(ctx, rx, kNoBytes, subject);
+    }
+    Object::current_context_ = prev_context;
+    return true;
+}
+
+// RegExp.prototype[Symbol.replace] for an ordinary pattern and a replacement string with no $ in it: the two
+// shortcuts that cut the result from the matches without building a match object for each. True with `out` set
+// when one applied; false when the caller takes the general path, or when an exception is pending (the caller
+// checks). String.prototype.replace comes here directly for such a pattern: GetMethod(rx, @@replace) is then the
+// engine's own function, and its ToString of the subject and of the replacement run nothing for string values,
+// so calling it would only add the call.
+bool regexp_literal_replace(Context& ctx, Object* this_obj, const std::string& subj, const String* subject_cell,
+                            const std::string& replace_str, Value& out) {
+    if (replace_str.find('$') != std::string::npos) return false;
+    // Everything below reads the match back out of an object it just built, one per match, with index/input/groups and their descriptors -- and for
+    // a literal replacement none of it is observable. Taking the shortcut needs the whole shape to be ordinary, so the conditions are listed rather
+    // than the exceptions ruled out: a real RegExp whose prototype is still the one the engine installed, with exec and flags still on it and no own
+    // copy of either, not sticky, and a replacement string with no $ substitution in it.
+    if (!Object::regexp_proto_protector_intact() || this_obj->get_prototype() != Object::watched_regexp_prototype() ||
+        regexp_has_shortcut_override(this_obj))
+        return false;
+    RegExpObject* reo = RegExpObject::from(this_obj);
+    if (!reo || !reo->impl() || reo->impl()->get_sticky()) return false;
+    RegExp& impl = *reo->impl();
+    const bool global = impl.get_global();
+    if (global) {
+        // Step 12 either way: the general path's own exec writes it back to zero when it finally fails to match.
+        bool li_ok = regexp_set_last_index(this_obj, 0.0);
+        if (ctx.has_exception()) return false;
+        if (!li_ok) {
+            ctx.throw_type_error("Cannot assign to read only property 'lastIndex' of regexp");
+            return false;
+        }
+    } else {
+        // The same for a pattern that is not global: one match from the start, the text before and after it around the replacement, with no match
+        // object made and the subject not decoded a second time. Its exec reads lastIndex (ToLength), which only a number answers without running anything.
+        Value li;
+        if (!regexp_read_last_index(this_obj, li) || !li.is_number()) return false;
+    }
+    std::string replaced;
+    size_t units = SIZE_MAX;
+    bool no_match = false;
+    if (!impl.replace_all_literal(subj, replace_str, replaced, subject_cell, &units, !global, subject_cell ? &no_match : nullptr)) return false;
+    if (!global && impl.last_match_exhausted()) { ctx.throw_range_error("Regular expression match exceeded the step limit"); return false; }
+    // Nothing matched: the result is the subject's text, which the subject's own cell already is.
+    if (no_match) { out = Value(const_cast<String*>(subject_cell)); return true; }
+    // (The result knows its length: `s.replace(re, '').length` does not walk it again.)
+    const bool ascii = units == replaced.size();   // (every byte one unit: none of them past 0x7F)
+    out = Value(String::make_flat_known(std::move(replaced), units, ascii));
+    return true;
+}
+
 void register_regexp_builtins(Context& ctx) {
     // A native accessor throws using ITS OWN realm (10.2.1 [[Call]]: calleeContext.Realm
     // = F.[[Realm]]), which can differ from both the caller's and the receiver's realm --
@@ -870,6 +940,7 @@ void register_regexp_builtins(Context& ctx) {
     // Kept for identity only, never dereferenced: RegExp.prototype.exec is
     // reachable from the prototype for as long as this realm lives, and test
     // below needs to tell "still the built-in" from "user replaced it".
+    regexp_exec_proto_fn->set_intrinsic(kRegExpExecIntrinsic);
     Function* builtin_regexp_exec = regexp_exec_proto_fn.get();
     regexp_prototype->set_property("exec", Value(regexp_exec_proto_fn.release()), PropertyAttributes::BuiltinFunction);
 
@@ -919,6 +990,7 @@ void register_regexp_builtins(Context& ctx) {
             if (!regexp_exec_abstract(ctx, this_obj, str, result, cell_t)) return Value();
             return Value(!result.is_null() && !result.is_undefined());
         }, 1);
+    regexp_test_fn->set_intrinsic(kRegExpTestIntrinsic);
     regexp_prototype->set_property("test", Value(regexp_test_fn.release()), PropertyAttributes::BuiltinFunction);
 
     // ES6: RegExp.prototype[Symbol.match/replace/search/split]
@@ -1096,53 +1168,10 @@ void register_regexp_builtins(Context& ctx) {
             }
             // A string subject's bytes are read in place by the two literal shortcuts below, which run no script; the paths after them, which can, take a copy.
             const std::string& subj = subject_cell ? subject_cell->str() : str;
-            // Everything below reads the match back out of an object it just
-            // built, one per match, with index/input/groups and their
-            // descriptors -- and for a literal replacement none of it is
-            // observable. Taking the shortcut needs the whole shape to be
-            // ordinary, so the conditions are listed rather than the exceptions
-            // ruled out: a real RegExp whose prototype is still the one the
-            // engine installed, with exec and flags still on it and no own copy
-            // of either, global and not sticky, and a replacement string with
-            // no $ substitution in it.
-            if (!is_fn_replace && replace_str.find('$') == std::string::npos &&
-                Object::regexp_proto_protector_intact() &&
-                this_obj->get_prototype() == Object::watched_regexp_prototype() &&
-                !regexp_has_shortcut_override(this_obj)) {
-                RegExpObject* reo = RegExpObject::from(this_obj);
-                if (reo && reo->impl() && reo->impl()->get_global() && !reo->impl()->get_sticky()) {
-                    // Step 12 either way: the general path's own exec writes it
-                    // back to zero when it finally fails to match.
-                    bool li_ok = regexp_set_last_index(this_obj, 0.0);
-                    if (ctx.has_exception()) return Value();
-                    if (!li_ok) {
-                        ctx.throw_type_error("Cannot assign to read only property 'lastIndex' of regexp");
-                        return Value();
-                    }
-                    std::string replaced;
-                    size_t units = SIZE_MAX;
-                    if (reo->impl()->replace_all_literal(subj, replace_str, replaced, subject_cell, &units)) {
-                        // (The result knows its length: `s.replace(re, '').length` does not walk it again.)
-                        const bool ascii = units == replaced.size();   // (every byte one unit: none of them past 0x7F)
-                        return Value(String::make_flat_known(std::move(replaced), units, ascii));
-                    }
-                }
-            }
-            // The same for a pattern that is not global (nor sticky): one match from the start, the text before and after it around the replacement, with no
-            // match object made and the subject not decoded a second time. Its exec reads lastIndex (ToLength), which only a number answers without running anything.
-            if (!is_fn_replace && replace_str.find('$') == std::string::npos && Object::regexp_proto_protector_intact() &&
-                this_obj->get_prototype() == Object::watched_regexp_prototype() && !regexp_has_shortcut_override(this_obj)) {
-                RegExpObject* reo1 = RegExpObject::from(this_obj);
-                Value li1;
-                if (reo1 && reo1->impl() && !reo1->impl()->get_global() && !reo1->impl()->get_sticky() && regexp_read_last_index(this_obj, li1) && li1.is_number()) {
-                    std::string replaced;
-                    size_t units = SIZE_MAX;
-                    if (reo1->impl()->replace_all_literal(subj, replace_str, replaced, subject_cell, &units, true)) {
-                        if (reo1->impl()->last_match_exhausted()) { ctx.throw_range_error("Regular expression match exceeded the step limit"); return Value(); }
-                        const bool ascii = units == replaced.size();
-                        return Value(String::make_flat_known(std::move(replaced), units, ascii));
-                    }
-                }
+            {
+                Value literal_result;
+                if (!is_fn_replace && regexp_literal_replace(ctx, this_obj, subj, subject_cell, replace_str, literal_result)) return literal_result;
+                if (ctx.has_exception()) return Value();
             }
             if (subject_cell) str = subject_cell->str();
             // An ordinary pattern without named groups, whose replacement has to be built (a template with $ in it, or a function): the matches are collected first, as the

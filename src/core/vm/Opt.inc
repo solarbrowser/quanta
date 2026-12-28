@@ -9188,6 +9188,23 @@ inline QUANTA_JIT_ABI uint64_t helper_call_fn(VM::Frame* f, uint64_t fn_bits, ui
             Context& ctx = *f->ctx;
             f->instr_pc = static_cast<uint32_t>(meta >> 8);
             Value r;
+            // `re.exec(s)` / `re.test(s)` with a string: the match, without the call around it, when nothing in it can run script (see regexp_call_intrinsic).
+            if (const uint8_t ik = nf->intrinsic(); (ik == kRegExpExecIntrinsic || ik == kRegExpTestIntrinsic) && (meta & 0x0F) >= 1 && th.is_object() &&
+                                                    std::bit_cast<Value>(argv[0]).is_string() && (!Engine::multi_engine() || !nf->runs_in_foreign_realm())) {
+                bool done = false;
+                try {
+                    done = regexp_call_intrinsic(ctx, th.as_object(), std::bit_cast<Value>(argv[0]).as_string(), ik == kRegExpTestIntrinsic, r);
+                } catch (...) {
+                    g_pending_exc = std::current_exception();
+                    return kRethrow;
+                }
+                if (done) {
+                    if (__builtin_expect(ctx.has_exception(), 0)) { f->acc = Value(); return kThrew; }
+                    Collector::safepoint();
+                    const uint64_t bits = std::bit_cast<uint64_t>(r);
+                    return bits >= kNotFn ? kNotFn - 1 : bits;
+                }
+            }
             try {
                 r = nf->call_register_args(ctx, std::span<const Value>(reinterpret_cast<const Value*>(argv), static_cast<uint32_t>(meta & 0x0F)), th);
             } catch (...) {

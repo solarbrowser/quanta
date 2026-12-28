@@ -843,6 +843,14 @@ void register_string_builtins(Context& ctx) {
             if (!search_value.is_null() && !search_value.is_undefined()) {
                 Object* sv_obj = search_value.is_function() ? static_cast<Object*>(search_value.as_function())
                     : (search_value.is_object() ? search_value.as_object() : nullptr);
+                // A string replaced with a string through an ordinary pattern: the engine's own @@replace, straight to its literal shortcut
+                // (ToString of both strings runs nothing, and the method is the engine's when the shortcut applies).
+                if (sv_obj && receiver.is_string() && replace_value.is_string()) {
+                    const String* subject_cell = receiver.as_string();
+                    Value out;
+                    if (regexp_literal_replace(ctx, sv_obj, subject_cell->str(), subject_cell, replace_value.as_string()->str(), out)) return out;
+                    if (ctx.has_exception()) return Value();
+                }
                 if (sv_obj) {
                     Value replacer = regexp_symbol_method(sv_obj, 2, Symbol::REPLACE);
                     if (ctx.has_exception()) return Value();
