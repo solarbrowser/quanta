@@ -19309,7 +19309,10 @@ inline bool compile_admit(const BytecodeChunk& chunk, uint32_t pc, bool native) 
     }
     static thread_local size_t g_budget_extra = 0;
     static thread_local std::unordered_map<const BytecodeChunk*, uint32_t> g_budget_offers;
-    if (g_cfg.opt_live_bytes >= config().code_budget + g_budget_extra && config().reclaim) opt_reclaim();
+    if (config().reclaim) {
+        if (g_cfg.opt_live_bytes >= config().code_budget + g_budget_extra) opt_reclaim();
+        else opt_reclaim(false);
+    }
     if (g_cfg.opt_live_bytes >= config().code_budget + g_budget_extra) {
         uint32_t& offers = g_budget_offers[&chunk];
         if (offers < config().budget_offers) {

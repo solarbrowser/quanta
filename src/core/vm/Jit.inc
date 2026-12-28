@@ -3330,7 +3330,7 @@ inline void forget_thunks_of(const Heap* heap) noexcept {
 inline QUANTA_JIT_ABI uint64_t native_exit(Frame* f, uint64_t status, JitRt* rt) noexcept;
 inline bool native_thunk_rebuild(Frame& caller, NativeThunk& t, Function* fn, const Value& this_value, const Value* argv, uint32_t argc);
 inline void native_thunk_poll(Frame& caller, NativeThunk& t, const Value& this_value, const Value* argv, uint32_t argc);
-bool opt_reclaim();
+bool opt_reclaim(bool give_up = true);
 // ---- patched epoch checks (Emitter::EpochSite) ----
 // Every unit's epoch check that was compiled to a five-byte no-op, with where its deoptimization is. When an epoch moves, each site expecting the old
 // value becomes `jmp rel32` to it: the units go on running until they reach such a site and leave there, as a failed check would have left.
@@ -3742,15 +3742,17 @@ bool opt_unit_dead(const BytecodeChunk* chunk, const JitCode::OptUnit& u, uint32
     return it != g_native_by_chunk.end() && it->second->ui != k;      // (a thunk's unit that a rebuild replaced)
 }
 
-bool opt_reclaim() {
-    static thread_local std::chrono::steady_clock::time_point last{};
+// give_up false: only the second half, which frees what nothing can enter any more (a unit a deoptimization or a newer unit retired, with its code and
+// its tables); asked on every compile, so that they go even while the budget has room (PdfJS kept a hundred and forty of them to its end).
+bool opt_reclaim(bool give_up) {
+    static thread_local std::chrono::steady_clock::time_point last[2]{};
     const auto now = std::chrono::steady_clock::now();
     static const long interval_ms = [] { const char* e = std::getenv("QUANTA_OPT_RECLAIM_MS"); return e ? std::atol(e) : 250l; }();
-    if (now - last < std::chrono::milliseconds(interval_ms)) return false;
-    last = now;
+    if (now - last[give_up] < std::chrono::milliseconds(interval_ms)) return false;
+    last[give_up] = now;
     size_t freed = 0, killed = 0;
     // 1. Give up the units that did not run since the last pass but one.
-    for (auto& [jc, chunk] : g_opt_codes) {
+    if (give_up) for (auto& [jc, chunk] : g_opt_codes) {
         if (jc->owner_thread != &g_thread_marker) continue;
         for (uint32_t k = 0; k < jc->opt_units.size(); k++) {
             JitCode::OptUnit& u = jc->opt_units[k];
