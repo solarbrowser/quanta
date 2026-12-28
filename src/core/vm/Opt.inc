@@ -9205,6 +9205,29 @@ inline QUANTA_JIT_ABI uint64_t helper_call_fn(VM::Frame* f, uint64_t fn_bits, ui
                     return bits >= kNotFn ? kNotFn - 1 : bits;
                 }
             }
+            // `s.replace(re, t)` with strings s and t and an ordinary pattern re: the literal replacement, without the two calls around it.
+            if (nf->intrinsic() == kStringReplaceIntrinsic && (meta & 0x0F) >= 2 && th.is_string() && std::bit_cast<Value>(argv[0]).is_object() &&
+                std::bit_cast<Value>(argv[1]).is_string() && (!Engine::multi_engine() || !nf->runs_in_foreign_realm())) {
+                bool done = false;
+                const String* subject = th.as_string();
+                Context* const prev_context = Object::current_context_;
+                Object::current_context_ = &ctx;
+                try {
+                    done = regexp_literal_replace(ctx, std::bit_cast<Value>(argv[0]).as_object(), subject->str(), subject,
+                                                  std::bit_cast<Value>(argv[1]).as_string()->str(), r);
+                } catch (...) {
+                    Object::current_context_ = prev_context;
+                    g_pending_exc = std::current_exception();
+                    return kRethrow;
+                }
+                Object::current_context_ = prev_context;
+                if (__builtin_expect(ctx.has_exception(), 0)) { f->acc = Value(); return kThrew; }
+                if (done) {
+                    Collector::safepoint();
+                    const uint64_t bits = std::bit_cast<uint64_t>(r);
+                    return bits >= kNotFn ? kNotFn - 1 : bits;
+                }
+            }
             try {
                 r = nf->call_register_args(ctx, std::span<const Value>(reinterpret_cast<const Value*>(argv), static_cast<uint32_t>(meta & 0x0F)), th);
             } catch (...) {

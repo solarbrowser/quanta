@@ -904,6 +904,7 @@ void register_string_builtins(Context& ctx) {
             if (string_too_long(ctx, str.size() + replacement.size())) return Value();
             return Value(str.substr(0, pos) + replacement + str.substr(pos + search.length()));
         }, 2);
+    replace_fn->set_intrinsic(kStringReplaceIntrinsic);
     PropertyDescriptor replace_desc(Value(replace_fn.release()),
         PropertyAttributes::BuiltinFunction);
     string_prototype->set_property_descriptor("replace", replace_desc);

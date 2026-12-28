@@ -3256,6 +3256,7 @@ bool RegExp::replace_all_literal(const std::string& str, const std::string& repl
         last_n = c8 ? pcre2_get_ovector_count_8(md8) : pcre2_get_ovector_count(md);
         if (last_n <= 8) std::memcpy(last_small, ov, last_n * 2 * sizeof(size_t));
         else last_match_pairs.assign(ov, ov + last_n * 2);
+        if (matches == 0) out.reserve(str.size() + replacement.size());   // (room for the result once, rather than as it grows)
         append_piece(copied, ms);
         out += replacement;
         matched_units += me - ms;
