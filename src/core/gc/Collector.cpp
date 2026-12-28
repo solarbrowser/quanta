@@ -274,10 +274,20 @@ class ParallelMarkPool {
 public:
     using Clock = std::chrono::steady_clock;
 
+    static ParallelMarkPool*& slot() { static ParallelMarkPool* pool = nullptr; return pool; }
     static ParallelMarkPool& instance() {
-        static ParallelMarkPool* pool = new ParallelMarkPool();  // never destroyed: helper threads outlive static destruction
+        ParallelMarkPool*& pool = slot();
+        if (!pool) pool = new ParallelMarkPool();  // never destroyed: helper threads outlive static destruction
         return *pool;
     }
+
+    // Before a fork: a trim the helpers were left to finish on their own is finished, so that they wait for work and hold nothing.
+    void quiesce_for_fork() {
+        std::unique_lock<std::mutex> round(round_mutex_);
+        finish_trim();
+    }
+    // After a fork, in the child, which has none of the parent's helpers: a pool of its own, whose helpers start at its first round.
+    static void forget_after_fork() { slot() = nullptr; }
 
     // Helper threads besides the collecting one. QUANTA_GC_THREADS=n sets it (0: marking stays on one thread); by default as many as the machine has cores to spare,
     // at most two (on Splay one helper gives +15%, two +26%, five +29%).
@@ -2176,6 +2186,13 @@ void Collector::retire_heap(Heap* heap) {
     collect();
     Heap::set_retiring(nullptr);
 }
+
+void Collector::prepare_for_fork() {
+    collect();
+    if (ParallelMarkPool::slot()) ParallelMarkPool::instance().quiesce_for_fork();
+}
+
+void Collector::after_fork_child() { ParallelMarkPool::forget_after_fork(); }
 
 void Collector::collect() {
     GcEntryScope gc_entry;

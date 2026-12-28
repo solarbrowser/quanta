@@ -98,6 +98,9 @@ public:
     // Unconditional full collection: the engine's own teardown paths, which must finish an open major whatever the
     // host is doing. Anything that collects because a script or the host asked to goes through collect_or_defer().
     static void collect();
+    // A fork (Embed::PrepareForFork): no collection is left half done and the helper threads are idle; in the child, a pool of helpers of its own.
+    static void prepare_for_fork();
+    static void after_fork_child();
 
     // A pause in collecting, for a host that is reading pointers to cells that must not be freed under it (a layout pass
     // over committed objects). Nests: the collector runs again when the outermost end_no_collect() has been reached.

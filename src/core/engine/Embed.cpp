@@ -703,7 +703,7 @@ Realm* Realm::FromContext(Context& ctx) {
 }
 
 }  // namespace Quanta::Embed
-namespace Quanta::VM { void opt_hold(int delta) noexcept; }
+namespace Quanta::VM { void opt_hold(int delta) noexcept; void opt_threads_quiesce_for_fork() noexcept; void opt_threads_after_fork_child() noexcept; }
 namespace Quanta::Embed {
 OptimizerHold::OptimizerHold() { VM::opt_hold(1); }
 OptimizerHold::~OptimizerHold() { VM::opt_hold(-1); }
@@ -892,6 +892,17 @@ void Isolate::SetSourcePositionTracking(bool on, bool exact_calls) {
 
 bool Isolate::JsStackEmpty() const {
     return HostHooks::js_stack_empty();
+}
+
+void Isolate::PrepareForFork() {
+    HeapScope heap_scope(isolate_->heap());
+    VM::opt_threads_quiesce_for_fork();
+    Collector::prepare_for_fork();
+}
+
+void Isolate::AfterForkInChild() {
+    VM::opt_threads_after_fork_child();
+    Collector::after_fork_child();
 }
 
 void Isolate::CollectGarbage() {

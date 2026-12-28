@@ -12252,6 +12252,14 @@ void bl_consider(const BytecodeChunk& chunk) noexcept { jit::consider(chunk); }
 QUANTA_HANDLER Value h_RunCompiledFrame(HANDLER_PARAMS) { [[clang::musttail]] return jit::run_compiled_frame(f, pc, acc, regs, code); }
 QUANTA_HANDLER Value h_JitResume(HANDLER_PARAMS) { [[clang::musttail]] return jit::resume_compiled_frame(f, pc, acc, regs, code); }
 #endif
+// See Embed::PrepareForFork.
+#ifdef QUANTA_JIT_ENABLED
+void opt_threads_quiesce_for_fork() noexcept { jit::opt::compile_threads_quiesce_for_fork(); }
+void opt_threads_after_fork_child() noexcept { jit::opt::compile_threads_after_fork_child(); }
+#else
+void opt_threads_quiesce_for_fork() noexcept {}
+void opt_threads_after_fork_child() noexcept {}
+#endif
 
 // Where a frame starts or resumes: in generated code when the chunk has any.
 [[gnu::always_inline]] inline Value run_entry(Frame& f) {

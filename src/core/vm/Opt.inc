@@ -19395,7 +19395,12 @@ inline int compile_thread_count() {
     }();
     return n;
 }
-inline CompileQueue& compile_queue() { static CompileQueue* q = new CompileQueue; return *q; }      // (never destroyed: the thread waits on it until the process ends)
+inline CompileQueue*& compile_queue_slot() { static CompileQueue* q = nullptr; return q; }
+inline CompileQueue& compile_queue() {      // (never destroyed: the thread waits on it until the process ends)
+    CompileQueue*& q = compile_queue_slot();
+    if (!q) q = new CompileQueue;
+    return *q;
+}
 inline thread_local std::atomic<int> t_compiles_inflight{0};       // this JS thread's jobs queued or running
 // The JS thread's jobs, by (chunk, pc, native thunk).
 inline thread_local std::map<std::tuple<const BytecodeChunk*, uint32_t, bool>, std::unique_ptr<CompileJob>> g_pending_compiles;
@@ -19454,6 +19459,15 @@ inline void compile_wait_all_at_exit() {
     // (The job the thread is running as well as the queued ones: the build reads the program's chunks and functions, which the exit then takes down.)
     Q.done.wait_for(lk, std::chrono::seconds(5), [&] { return Q.q.empty() && Q.running == 0; });
 }
+
+// Before a fork: every job queued or taken is done, so the threads wait for work and hold nothing. After it, in the child, which has none of the
+// parent's threads: a queue of its own, whose threads are started when it is first given a job (the parent's is left as it is).
+inline void compile_threads_quiesce_for_fork() {
+    CompileQueue& Q = compile_queue();
+    std::unique_lock<std::mutex> lk(Q.m);
+    Q.done.wait(lk, [&] { return Q.q.empty() && Q.running == 0; });
+}
+inline void compile_threads_after_fork_child() { compile_queue_slot() = nullptr; }
 
 inline bool compile_thread_start() {
     CompileQueue& Q = compile_queue();

@@ -511,6 +511,12 @@ public:
     // Full collection, now. Ordinary collections happen on their own at the
     // interpreter's safepoints. Inside a NoCollect pause it is asked for instead and runs when the outermost pause ends.
     void CollectGarbage();
+    // A process that runs the engine and forks, as a host does that makes each page's process from one it made ready ahead: PrepareForFork on the
+    // thread that runs the scripts, with none running, just before fork(), and AfterForkInChild first thing in the child. For the fork, the engine's own
+    // threads (the optimizing JIT's compile threads, the collector's helpers) are left with nothing to do and no collection half done; the child, which
+    // has none of them, starts its own when it needs them. The parent goes on as it was.
+    void PrepareForFork();
+    static void AfterForkInChild();
 
     // What the engine put off for a moment when nothing is running (the allocators' return of every idle page to the system, which costs milliseconds and so is
     // not done in the pause that ends a collection): true if there was some. Call it on the Isolate's thread, between frames. A program that never has such a
