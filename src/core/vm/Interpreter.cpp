@@ -575,9 +575,8 @@ inline Object* as_object_like(const Value& v) {
 // what that general path is for.
 inline bool try_spread_small_array(const Value& source, Value* buf, uint32_t max, uint32_t& out_count) {
     if (!source.is_object() && !source.is_function()) return false;
-    if (!Object::array_iterator_protector_intact()) return false;
     Object* obj = source.is_function() ? static_cast<Object*>(source.as_function()) : source.as_object();
-    if (!obj->is_array()) return false;
+    if (!Object::array_iterates_plainly(obj)) return false;
     const uint32_t length = obj->get_length();
     if (length > max) return false;
     for (uint32_t i = 0; i < length; i++) buf[i] = obj->get_element(i);

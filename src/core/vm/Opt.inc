@@ -10614,7 +10614,7 @@ inline QUANTA_JIT_ABI uint64_t helper_env_store_by(VM::Frame* f, uint64_t env_bi
 }
 inline QUANTA_JIT_ABI uint64_t helper_iter_array_ok(uint64_t arr_bits) noexcept {
     Object* a = reinterpret_cast<Object*>(arr_bits);
-    return (Object::array_iterator_protector_intact() && a->get_type() == Object::ObjectType::Array && a->has_only_dense_elements()) ? 1 : 0;
+    return (Object::array_iterates_plainly(a) && a->has_only_dense_elements()) ? 1 : 0;
 }
 inline QUANTA_JIT_ABI uint64_t helper_new_object(uint64_t fn_bits, const JitCode::OptUnit::NewDesc* d) noexcept {
     if (__builtin_expect(d && d->tmpl_bytes != 0, 1)) {

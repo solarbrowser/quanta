@@ -172,6 +172,9 @@ public:
     // through the iterator protocol (an iterator object plus a result object
     // and a next() call per element). See Object.cpp for what clears it.
     static bool array_iterator_protector_intact();
+    // An Array of the running realm whose iteration is the one it was made with: the protector holds, and its prototype is the realm's
+    // Array.prototype (one of a subclass, or of another realm, or given another prototype, may find another @@iterator).
+    static bool array_iterates_plainly(const Object* a);
     // Whether closing an iterator that is this array does nothing: true when it is an Array of the running realm whose
     // `return` is nowhere to be found, neither on it nor on the chain an Array Iterator would look it up on.
     static bool array_close_is_noop(const Object* a);

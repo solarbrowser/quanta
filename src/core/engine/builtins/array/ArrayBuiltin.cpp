@@ -704,7 +704,7 @@ void register_array_builtins(Context& ctx, Object* function_prototype) {
                     (realm_array.is_function() && realm_array.as_function() == ctor);
                 Object* src = items.is_function() ? static_cast<Object*>(items.as_function())
                                                   : items.as_object();
-                if (plain_ctor && dense_fast(src)) {
+                if (plain_ctor && Object::array_iterates_plainly(src) && dense_fast(src)) {
                     const uint32_t n = static_cast<uint32_t>(src->element_count());
                     auto out = ObjectFactory::create_array(n);
                     Engine::fixup_new_array_realm(out.get(), home_ctx);

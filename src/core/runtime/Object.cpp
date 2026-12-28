@@ -1660,6 +1660,10 @@ void note_watched_write(const Object* target, const std::string& key) {
         if (target == realm->watched_array_iterator_proto && key == "next") {
             g_array_iterator_intact = false;
         }
+        // Array.prototype's own @@iterator, replaced or removed (see note_protector_write).
+        if (target == realm->array_proto && key.size() == Symbol::ITERATOR.size() && key == Symbol::ITERATOR) {
+            g_array_iterator_intact = false;
+        }
         if (realm->string_iter_intact && target == realm->string_iterator_proto && (key == "next" || key == "return")) {
             realm->string_iter_intact = false;
         }
@@ -1697,7 +1701,11 @@ void note_watched_write(const Object* target, const std::string& key) {
 
 // Both checks lead with a length test so the common case costs a compare.
 inline void note_protector_write(const Object* target, const std::string& key) {
-    if (g_array_iterator_intact && key.size() == Symbol::ITERATOR.size() && key == Symbol::ITERATOR) {
+    // What the iteration of an array can find for @@iterator, while it is one whose prototype is its realm's Array.prototype (the fast paths ask that
+    // of it, see Object::array_iterates_plainly): an own one of its own, or Array.prototype's. So only a write of the name to an array, or to an
+    // Array.prototype (a watched object, see note_watched_write), is one. A write of it anywhere else -- the @@iterator of a class of a page, or
+    // of the bindings of an embedder (URLSearchParams.prototype), which every page has -- left every array of the thread on the slow path.
+    if (g_array_iterator_intact && target->get_type() == Object::ObjectType::Array && key.size() == Symbol::ITERATOR.size() && key == Symbol::ITERATOR) {
         g_array_iterator_intact = false;
     }
     // Symbol.hasInstance written anywhere -- own a specific function
@@ -1749,6 +1757,11 @@ Object::ProtectorInitScope::~ProtectorInitScope() {
 }
 
 bool Object::array_iterator_protector_intact() { return g_array_iterator_intact; }
+bool Object::array_iterates_plainly(const Object* a) {
+    if (!g_array_iterator_intact || a->get_type() != ObjectType::Array) return false;
+    const Realm* realm = g_current_realm;
+    return realm && realm->array_proto && a->get_prototype() == realm->array_proto;
+}
 
 // An array walked by index stands in for the Array Iterator that would have walked it, so closing it means looking `return`
 // up on that iterator: %ArrayIteratorPrototype%, %IteratorPrototype%, Object.prototype. Where the array itself is the

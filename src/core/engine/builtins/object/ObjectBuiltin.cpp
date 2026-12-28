@@ -689,7 +689,7 @@ void register_object_builtins(Context& ctx) {
 
             // A plain Array skips the iterator protocol only while the
             // protector holds, same fast path as spread (append_spread_values).
-            if (iterable->is_array() && Object::array_iterator_protector_intact()) {
+            if (Object::array_iterates_plainly(iterable)) {
                 uint32_t length = iterable->get_length();
                 for (uint32_t i = 0; i < length; i++) {
                     Value entry = iterable->get_element(i);
