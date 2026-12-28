@@ -2923,6 +2923,17 @@ inline uint8_t* take(size_t& n) {
 inline void give(void* rx, size_t n) {
     std::lock_guard<std::mutex> lock(mu());
     put_free(static_cast<uint8_t*>(rx), n);
+    // The whole pages of the free run this joined go back to the system (MADV_REMOVE on the memfd: out of both views, and out of the file). A unit given
+    // up kept its pages resident, twice over in the resident size, until code was copied over them again.
+    auto& byaddr = free_by_addr();
+    auto it = byaddr.upper_bound(static_cast<uint8_t*>(rx));
+    if (it == byaddr.begin()) return;
+    --it;
+    const uintptr_t page = 4096;
+    const uintptr_t lo = (reinterpret_cast<uintptr_t>(it->first) + page - 1) & ~(page - 1);
+    const uintptr_t hi = (reinterpret_cast<uintptr_t>(it->first) + it->second) & ~(page - 1);
+    if (hi <= lo || hi - lo < 4 * page) return;
+    if (uint8_t* w = writable(reinterpret_cast<const void*>(lo))) madvise(w, hi - lo, MADV_REMOVE);
 }
 // The writable view's pages are dropped from the page tables now and then (the code stays in the memfd): a page that is in both views is counted twice in
 // the resident size, and the writable one is touched only while code is copied in or patched. (A copy under way when this runs only faults its page back.)
