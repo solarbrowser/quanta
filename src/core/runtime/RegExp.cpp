@@ -62,6 +62,12 @@ struct CodeSet {
     uint8_t atom_mode = 0;
     std::string atom;
     uint32_t ncap8 = 0;                  // c8's capture groups (the same as c16's: c8 is not made otherwise)
+    // What PCRE2 knows every match of c8 holds, asked once, for a search that finds none to answer without the call: the byte each match starts with
+    // (-1: none fixed), whether it can only start where the search starts, and a byte that must come later in it (-1: none). Not kept for a caseless
+    // pattern or one with a lookbehind, whose matches need not hold those bytes past the start.
+    int16_t pre_first = -1;
+    int16_t pre_req = -1;
+    bool pre_anchored = false;
     int8_t stale_any = -1;               // whether some group sits in a repeated group (see reset_stale_captures): -1 not worked out yet
     std::vector<int> stale_parent;       // and which, per group, when some does
     std::string pat;                     // c16's source, for c8
@@ -2946,6 +2952,20 @@ int run_match8(const void* owner, pcre2_code_8* re, const std::string& subject, 
         ov[1] = at + m;
         return 1;
     }
+    if (const CodeSet* cs = static_cast<const CodeSet*>(owner); cs && (cs->pre_first >= 0 || cs->pre_req >= 0)) {
+        // (A search that cannot match is answered here: PCRE2's own call costs more than the look, before its compiled code looks for the same bytes.)
+        if (start > subject.size()) return PCRE2_ERROR_NOMATCH;
+        const char* from = subject.data() + start;
+        const size_t left = subject.size() - start;
+        if (cs->pre_first >= 0) {
+            if (cs->pre_anchored) {
+                if (!left || static_cast<unsigned char>(*from) != static_cast<unsigned char>(cs->pre_first)) return PCRE2_ERROR_NOMATCH;
+            } else if (!left || !std::memchr(from, cs->pre_first, left)) {
+                return PCRE2_ERROR_NOMATCH;
+            }
+        }
+        if (cs->pre_req >= 0 && (!left || !std::memchr(from, cs->pre_req, left))) return PCRE2_ERROR_NOMATCH;
+    }
     pcre2_match_context_8* mc = match_context8();
     const auto* bytes = reinterpret_cast<PCRE2_SPTR8>(subject.data());
     int rc = pcre2_jit_match_8(re, bytes, subject.size(), static_cast<PCRE2_SIZE>(start), PCRE2_NO_UTF_CHECK, md, mc);
@@ -2996,6 +3016,7 @@ pcre2_code_8* eight_bit_code(void* owner, const std::string& str, const String* 
         pcre2_code_8* c8 = pcre2_compile_8(reinterpret_cast<PCRE2_SPTR8>(cs->pat.data()), cs->pat.size(), cs->options | PCRE2_UTF,
                                            &errcode, &erroffset, cctx);
         if (cctx) pcre2_compile_context_free_8(cctx);
+        const bool has_lookbehind = cs->pat.find("(?<=") != std::string::npos || cs->pat.find("(?<!") != std::string::npos;
         std::string().swap(cs->pat);
         if (c8) {
             // The same groups, or not at all: every caller reads the groups by the UTF-16 program's numbers.
@@ -3005,6 +3026,16 @@ pcre2_code_8* eight_bit_code(void* owner, const std::string& str, const String* 
             pcre2_match_data_8* md = n16 == n8 ? pcre2_match_data_create_from_pattern_8(c8, nullptr) : nullptr;
             if (!md) { pcre2_code_free_8(c8); return nullptr; }
             pcre2_jit_compile_8(c8, PCRE2_JIT_COMPLETE | PCRE2_JIT_PARTIAL_SOFT);
+            if (!(cs->options & PCRE2_CASELESS) && !has_lookbehind) {
+                uint32_t type = 0, unit = 0, opts = 0;
+                if (pcre2_pattern_info_8(c8, PCRE2_INFO_FIRSTCODETYPE, &type) == 0 && type == 1 &&
+                    pcre2_pattern_info_8(c8, PCRE2_INFO_FIRSTCODEUNIT, &unit) == 0 && unit < 0x80)
+                    cs->pre_first = static_cast<int16_t>(unit);
+                if (pcre2_pattern_info_8(c8, PCRE2_INFO_LASTCODETYPE, &type) == 0 && type == 1 &&
+                    pcre2_pattern_info_8(c8, PCRE2_INFO_LASTCODEUNIT, &unit) == 0 && unit < 0x80)
+                    cs->pre_req = static_cast<int16_t>(unit);
+                if (pcre2_pattern_info_8(c8, PCRE2_INFO_ALLOPTIONS, &opts) == 0 && (opts & PCRE2_ANCHORED)) cs->pre_anchored = true;
+            }
             cs->c8 = c8;
             cs->md8 = md;
             cs->ncap8 = n8;
