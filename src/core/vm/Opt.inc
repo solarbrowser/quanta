@@ -10896,7 +10896,11 @@ inline QUANTA_JIT_ABI void helper_barrier_value(Object* obj, uint64_t bits) noex
     // record or to shade, and the collector's own probe for the cell's block is not needed to say so.
     // (The container nothing has marked asks nothing, a major open or not: see Collector::write_barrier_value.)
     if (__builtin_expect(!Heap::any_large_cell().load(std::memory_order_relaxed) && !HeapBlock::from_cell(obj)->test_mark(obj), 1)) return;
-    if (Collector::minors_off() && !Collector::major_in_progress()) return;     // (no minor before the next major: nothing to remember)
+    if (Collector::minors_off() && !Collector::major_in_progress()) {      // (no minor before the next major: nothing to remember)
+        // (Nor until the table is emptied, which the next major does when it opens and when it ends, the end being where minors come back.)
+        if (Collector::majors_open_addr()->load(std::memory_order_relaxed) == 0) Collector::note_barrier_seen(obj);
+        return;
+    }
     Collector::write_barrier_value(obj, v);
     // (Remembered now: the next store into it, until the next cycle, has nothing to do. Only then: a store of a number, or of an old object, records
     // nothing, and the next one may be of a young object that has to be.)
@@ -11773,7 +11777,7 @@ private:
         }
         return false;
     }
-    void emit_barrier_filter(Reg o, Reg v, Label& back);
+    void emit_barrier_filter(Reg o, Reg v, Label& back, bool value_helper = false);
     void emit_append_in_place(Reg o, Reg i, Reg v, int32_t val_node, Label& done);
     // The same for a store into the environment whose address is in RAX.
     void emit_env_barrier_check(int32_t val_node, Reg v, bool fresh = false);
@@ -12737,7 +12741,7 @@ inline void Emitter::emit_barrier_check(int32_t val_node, Reg o, Reg v, bool con
     a_.bind(back);
     cold_.push_back([this, o, v, container, &cold, &back]() {
         a_.bind(cold);
-        emit_barrier_filter(o, v, back);
+        emit_barrier_filter(o, v, back, !container);
         int32_t bytes;
         save_live(bytes);
         a_.push(o);
@@ -12753,7 +12757,7 @@ inline void Emitter::emit_barrier_check(int32_t val_node, Reg o, Reg v, bool con
 // helper_barrier_value's own filter, without the call: no major cycle open on any thread, no large cell about, and the container not marked (a cell no cycle has
 // kept, the usual store into an object made a moment ago) means there is nothing to record, and the code goes back to `back`. Anything else falls through to the
 // call, which looks again. RCX and R11 are free here; a third register (RAX or RDX, whichever holds neither operand) is kept on the stack around it.
-inline void Emitter::emit_barrier_filter(Reg o, Reg v, Label& back) {
+inline void Emitter::emit_barrier_filter(Reg o, Reg v, Label& back, bool value_helper) {
     // (Any register will do for the third, which is kept on the stack around it: one that holds neither operand. RCX and R11 are the filter's own.)
     Reg t = RAX;
     for (Reg c : {RAX, RDX, RSI, RDI}) if (c != o && c != v) { t = c; break; }
@@ -12772,16 +12776,22 @@ inline void Emitter::emit_barrier_filter(Reg o, Reg v, Label& back) {
     a_.mov_imm64(R11, reinterpret_cast<uint64_t>(&Heap::any_large_cell()));
     a_.cmp8_mem_imm(mem(R11), 0);
     a_.jcc(CC_NE, call);
-    a_.mov_imm64(R11, reinterpret_cast<uint64_t>(Collector::majors_open_addr()));
-    a_.cmp32_mem_imm(mem(R11), 0);
-    a_.jcc(CC_NE, call);
+    // (With value_helper, a major cycle open is asked only once the container is found marked: helper_barrier_value lets a container nothing has marked go, a
+    // cycle open or not, and so does this filter, without putting it in the table, which takes nothing while a cycle is open.)
+    Label& nomark = new_label();
+    Label& call_pop = new_label();
+    if (!value_helper) {
+        a_.mov_imm64(R11, reinterpret_cast<uint64_t>(Collector::majors_open_addr()));
+        a_.cmp32_mem_imm(mem(R11), 0);
+        a_.jcc(CC_NE, call);
+    }
     // A block none of whose cells is marked (made since the last major cycle, or that it found nothing live in): the container is not marked either, and the
     // table is told so (the next store into it is settled by the first test).
     if (config().barrier_block) {
         a_.mov(R11, o);
         a_.and_imm(R11, static_cast<int32_t>(~static_cast<int64_t>(HeapBlock::kBlockSize - 1)));
         a_.cmp8_mem_imm(mem(R11, static_cast<int32_t>(HeapBlock::jit_any_marked_offset())), 0);
-        a_.jcc(CC_E, seen);
+        a_.jcc(CC_E, nomark);
     }
     a_.push(t);
     a_.mov(R11, o);
@@ -12805,6 +12815,11 @@ inline void Emitter::emit_barrier_filter(Reg o, Reg v, Label& back) {
     a_.mov_load(RCX, mem(RCX, static_cast<int32_t>(HeapBlock::jit_mark_word_offset())));
     a_.bt(RCX, t);                                            // bt masks the index to the word's 64 bits
     a_.jcc(CC_AE, skip);                                      // not marked: nothing to record
+    if (value_helper) {                                       // marked, with a cycle open: the full barrier (it shades)
+        a_.mov_imm64(RCX, reinterpret_cast<uint64_t>(Collector::majors_open_addr()));
+        a_.cmp32_mem_imm(mem(RCX), 0);
+        a_.jcc(CC_NE, call_pop);
+    }
     // Marked, but already remembered (the next minor traces it whole, whatever it holds by then): nothing more either.
     a_.mov(RCX, t);
     a_.shr_imm(RCX, 6);
@@ -12821,7 +12836,15 @@ inline void Emitter::emit_barrier_filter(Reg o, Reg v, Label& back) {
     a_.jmp(back);
     a_.bind(skip);
     a_.pop(t);
+    a_.bind(nomark);
+    if (value_helper) {                                       // not marked: into the table only with no cycle open
+        a_.mov_imm64(R11, reinterpret_cast<uint64_t>(Collector::majors_open_addr()));
+        a_.cmp32_mem_imm(mem(R11), 0);
+        a_.jcc(CC_NE, back);
+    }
     a_.jmp(seen);
+    a_.bind(call_pop);
+    a_.pop(t);
     a_.bind(call);
 }
 
