@@ -479,6 +479,9 @@ public:
         return butterfly_ && (butterfly_core()->shape_capacity & kInlineButterflyBit);
     }
     // How many trailing bytes a cell needs to carry its own first butterfly.
+    // The most named slots a constructor's object is given in its own cell (Function::new_construct_object). Past it the slots were a block of
+    // their own, a second allocation of the same size with its own header: TypeScript's syntax nodes (thirteen fields and more) held 42 MB that way.
+    static constexpr uint32_t kInlineCtorSlots = 24;
     static constexpr size_t inline_butterfly_bytes(uint32_t slots) {
         return sizeof(ButterflyCore) + static_cast<size_t>(slots) * sizeof(Value);
     }

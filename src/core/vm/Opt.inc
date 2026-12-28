@@ -5583,7 +5583,7 @@ inline bool Builder::inline_define(const Insn& in, int32_t ci, int32_t fv_in, bo
             // (the bare object new_construct_object makes: room for the hint rounded to even, in its cell, which is what the template the first `new` leaves is)
             const uint32_t hint = C.fnp->get_construct_slot_hint();
             const uint32_t room = C.fnp->construct_room(hint);
-            if (hint <= 12 && room > 0) pd->guess_bytes = static_cast<uint32_t>(sizeof(Object) + sizeof(ButterflyCore) + room * sizeof(Value));
+            if (hint <= Object::kInlineCtorSlots && room > 0) pd->guess_bytes = static_cast<uint32_t>(sizeof(Object) + sizeof(ButterflyCore) + room * sizeof(Value));
         }
         JitCode::OptUnit::NewDesc* plain_desc = pd.get();
         g_.descs.push_back(std::move(pd));
@@ -5603,7 +5603,7 @@ inline bool Builder::inline_define(const Insn& in, int32_t ci, int32_t fv_in, bo
             // (new_construct_object makes the cell with room for the hint, rounded to even, and the template is that cell when the plan's slots fit in it)
             const uint32_t hint = C.fnp->get_construct_slot_hint();
             const uint32_t room = C.fnp->construct_room(hint);
-            if (hint <= 12 && room >= plan.desc->nslots) plan.desc->guess_bytes = static_cast<uint32_t>(sizeof(Object) + sizeof(ButterflyCore) + room * sizeof(Value));
+            if (hint <= Object::kInlineCtorSlots && room >= plan.desc->nslots) plan.desc->guess_bytes = static_cast<uint32_t>(sizeof(Object) + sizeof(ButterflyCore) + room * sizeof(Value));
         }
         thisv = guarded(K::NewObject, Rep::Tagged, fv, -1, 0, reinterpret_cast<uint64_t>(plan.desc));
         if (plan.inner) {
@@ -9527,7 +9527,7 @@ inline QUANTA_JIT_ABI uint64_t helper_call_fn(VM::Frame* f, uint64_t fn_bits, ui
                 if (apply_ok) {
                     const uint32_t hint = fn->get_construct_slot_hint();
                     std::unique_ptr<Object> made_obj;
-                    if (hint <= 12) made_obj = ObjectFactory::create_object_with_slots(fn->construct_room(hint));
+                    if (hint <= Object::kInlineCtorSlots) made_obj = ObjectFactory::create_object_with_slots(fn->construct_room(hint));
                     else { made_obj = ObjectFactory::create_object(); made_obj->reserve_property_slots(hint); }
                     made_obj->initialize_prototype_of_new(proto);
                     Object* const obj = made_obj.release();          // (the collector's from here: a method that throws may have kept it somewhere)
@@ -10552,7 +10552,7 @@ inline const void* const kRtHelpers[] = {reinterpret_cast<const void*>(&helper_r
     if (self->get_shape() != d->from) return 0;
     self->reserve_property_slots(d->nslots);
     self->adopt_literal_shape(d->to, d->nslots);
-    if (d->nslots <= 12) {
+    if (d->nslots <= Object::kInlineCtorSlots) {
         const size_t n = self->inline_cell_bytes(sizeof(d->tmpl));
         if (n && n % 8 == 0) {
             auto* wd = const_cast<JitCode::OptUnit::NewDesc*>(d);

@@ -232,7 +232,7 @@ struct JitCode {
             bool plain = false;           // a constructor of no plan: the object is the bare one `new` makes (copied while the constructor's slot hint is `hint`)
             uint32_t hint = 0;
             uint32_t guess_bytes = 0;     // the template's size the unit was built expecting (from the constructor's slot hint then): what an inline `new` allocates
-            uint64_t tmpl[(24 + 8 + 12 * 8) / 8] = {};
+            uint64_t tmpl[(24 + 8 + Object::kInlineCtorSlots * 8) / 8] = {};
         };
         std::vector<std::unique_ptr<NewDesc>> descs;
         // A native function a unit calls directly (helper_call_native): what it may be given, and how many arguments.
