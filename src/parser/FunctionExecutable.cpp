@@ -422,7 +422,7 @@ ASTNode* FunctionExecutable::ensure_body() const {
         // how much there is depends on where the call came from.
         return nullptr;
     }
-    if (share && unit_->note_body_read(share_key)) {
+    if (share) {
         owned_body_.reset();
         body_ = unit_->keep_shared_body(share_key, std::move(parsed));
         body_start_ = body_->get_start();
@@ -437,6 +437,10 @@ ASTNode* FunctionExecutable::ensure_body() const {
     body_deferred_ = false;
     rebuilt_from_range_ = true;
     return body_;
+}
+
+bool FunctionExecutable::body_in_shared_unit() const {
+    return body_ && !owned_body_ && unit_ && unit_->shared() && unit_->keeps_body(body_);
 }
 
 void FunctionExecutable::borrow_body(const ExecutableRef<ScriptUnit>& unit, ASTNode* node) {

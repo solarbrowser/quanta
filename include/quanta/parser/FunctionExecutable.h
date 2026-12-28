@@ -564,6 +564,9 @@ public:
     class Realm* owner_realm() const { return owner_realm_; }
     // The unit whose tree this function was written in; none for one built another way (eval, new Function).
     const ScriptUnit* script_unit() const { return unit_.get(); }
+    // The tree this function's body is read from belongs to a unit several realms run (the unit's own tree, or the one it keeps for a body
+    // read more than once): it lives as long as the unit, and every realm's executable of this function reads that same tree.
+    bool body_in_shared_unit() const;
 
     // Retraces this executable's chunks only if something could have changed
     // since the last time THIS METHOD traced them this major epoch: constants
@@ -735,6 +738,14 @@ struct ClosureTemplate {
     // the executable in instantiate_closure, since that is where compile()
     // is eventually invoked from.
     std::shared_ptr<const ClosureScopeChain> outer_scope_chain;
+    // How a chunk copied for another realm (BytecodeChunk::copy_unrun) makes this template's executable again, so each realm's closures
+    // get that realm's own. None: it cannot, and the chunk is not copied. Literal: closure_template_for(literal). ClassConstructor: the
+    // same, then given the class's text. DefaultConstructor: an empty one carrying the class's text. OwnedBody: a function of its own
+    // around a copy of `literal` (a field's initializer, a static block). `klass` is the class (a ClassDeclaration) for the last three.
+    enum class Remake : uint8_t { None, Literal, ClassConstructor, DefaultConstructor, OwnedBody };
+    Remake remake = Remake::None;
+    const ASTNode* literal = nullptr;
+    const ASTNode* klass = nullptr;
 
     // Whether the closure this describes has to hold the Context that created
     // it. A plain function, method or arrow reaches everything it needs through

@@ -359,15 +359,40 @@ public:
     bool lazy_records() const { return lazy_records_; }
     void set_lazy_records(bool on) { lazy_records_ = on; }
     // A body read back out of a shared unit (one more than one realm runs) is parsed by each realm's executable of its function, and by an executable
-    // whose tree was let go after its compile and is asked for again. From the second read of one body on, the tree is kept here and lent out:
-    // it is what its source says, whoever reads it (what a node keeps for an executable or a template object is checked against the realm asking).
-    // shared_body_at: the tree kept for the body that starts at `start`, or null; note_body_read: whether that body was read before (and now it has been).
+    // whose tree was let go after its compile and is asked for again. The tree is kept here from its first read and lent out: it is what its
+    // source says, whoever reads it (what a node keeps for an executable or a template object is checked against the realm asking). Kept from
+    // the first read rather than the second: a body is read again in the same realm often enough that keeping it costs less than reading it
+    // twice, and the chunk compiled from it can then be lent to the next realm (ChunkDonor).
+    // shared_body_at: the tree kept for the body that starts at `start`, or null.
     ASTNode* shared_body_at(uint32_t start);
-    bool note_body_read(uint32_t start);
     ASTNode* keep_shared_body(uint32_t start, std::unique_ptr<ASTNode> body);
     void mark_shared() { shared_ = true; }
+    // Whether `body` is one of the trees this unit keeps for a body read more than once (keep_shared_body): such a tree lives as long as the
+    // unit and is the one every realm's executable of its function reads.
+    bool keeps_body(const ASTNode* body);
+
+    // A compiled body other realms can copy instead of compiling it again (BytecodeChunk::copy_unrun). The bytecode a body compiles to does
+    // not depend on the realm: only what the chunk learns as it runs does, and a copy starts with none of it. Kept per kept tree (keeps_body),
+    // and checked against what the compile was given (`inputs`, and the chain of scopes around the function), which a copy must match.
+    struct ChunkDonor {
+        uint64_t realm_id = 0;
+        ExecutableRef<FunctionExecutable> exe;
+        std::string inputs;
+        std::shared_ptr<const ClosureScopeChain> chain;
+        bool uses_lookup_cache = false;
+    };
+    bool chunk_donor(const ASTNode* body, ChunkDonor& out);
+    void set_chunk_donor(const ASTNode* body, ChunkDonor donor);
+
     // A realm that is going: the executables made for it are let go.
     void drop_realm(uint64_t realm_id) {
+        {
+            std::lock_guard<std::mutex> lock(shared_bodies_mu_);
+            for (auto it = chunk_donors_.begin(); it != chunk_donors_.end();) {
+                if (it->second.realm_id == realm_id) it = chunk_donors_.erase(it);
+                else ++it;
+            }
+        }
         auto drop = [realm_id](auto& map) {
             for (auto it = map.begin(); it != map.end();) {
                 if ((it->first >> 32) == realm_id) it = map.erase(it);
@@ -401,8 +426,9 @@ private:
     std::unordered_map<uint32_t, BodyScopeInfo> body_scopes_;
     std::unordered_map<uint64_t, ExecutableRef<FunctionExecutable>> ctor_executables_;
     std::unordered_map<uint32_t, std::unique_ptr<ASTNode>> shared_bodies_;
-    std::unordered_set<uint32_t> bodies_read_;
     std::mutex shared_bodies_mu_;
+    std::unordered_set<const ASTNode*> kept_bodies_;
+    std::unordered_map<const ASTNode*, ChunkDonor> chunk_donors_;
     mutable uint32_t ref_count_ = 0;
     bool shared_ = false;
     bool lazy_records_ = false;

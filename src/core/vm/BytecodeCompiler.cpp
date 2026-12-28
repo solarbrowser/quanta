@@ -11989,6 +11989,8 @@ bool BytecodeCompiler::try_compile_plain_class(const ClassDeclaration* cls, bool
             if (cls->has_source_range()) {
                 tmpl.executable->set_source_range(cls->source_start(), cls->source_end());
             }
+            tmpl.remake = ClosureTemplate::Remake::ClassConstructor;
+            tmpl.klass = cls;
         } else {
             // No constructor written: an empty one, carrying the class's own
             // name and text like any other.
@@ -11997,6 +11999,8 @@ bool BytecodeCompiler::try_compile_plain_class(const ClassDeclaration* cls, bool
             tmpl.body_is_strict = true;
             // Nothing to cut from here: this body was made, not parsed.
             tmpl.executable->set_source_text(cls->get_source_text());
+            tmpl.remake = ClosureTemplate::Remake::DefaultConstructor;
+            tmpl.klass = cls;
         }
         tmpl.is_class_element = true;
         chunk_->ensure_closures().push_back(std::move(tmpl));
@@ -12104,6 +12108,9 @@ bool BytecodeCompiler::try_compile_plain_class(const ClassDeclaration* cls, bool
                     exe->adopt_body_from(e.init->clone(), unit);
                 }
                 tmpl.executable = std::move(exe);
+                tmpl.remake = ClosureTemplate::Remake::OwnedBody;
+                tmpl.literal = e.init;
+                tmpl.klass = cls;
                 tmpl.form = ClosureTemplate::Form::FunctionExpr;
                 tmpl.body_is_strict = true;
                 tmpl.is_method_shorthand = true;  // no .prototype, not a constructor
@@ -12227,6 +12234,9 @@ bool BytecodeCompiler::try_compile_plain_class(const ClassDeclaration* cls, bool
                 exe->adopt_body_from(se.body->clone(), unit);
             }
             tmpl.executable = std::move(exe);
+            tmpl.remake = ClosureTemplate::Remake::OwnedBody;
+            tmpl.literal = se.body;
+            tmpl.klass = cls;
             tmpl.form = ClosureTemplate::Form::FunctionExpr;
             tmpl.body_is_strict = true;
             tmpl.is_method_shorthand = true;
