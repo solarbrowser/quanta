@@ -754,7 +754,10 @@ struct Config {
     bool this_bindings = true;         // QUANTA_OPT_THIS_BINDINGS=0: value numbering forgets the frame's `this` at any store, as for memory
     bool no_cold_sites = true;         // QUANTA_OPT_NO_COLD_SITES=0: a call in a block translated as a trap is inlined all the same (its callee's blocks are reached only from the trap)
     bool slim_falls = true;            // QUANTA_OPT_SLIM_FALLS=0: a native entry's slim door jumps to the common part (the full door falls through)
-    bool entry_pairs = true;           // QUANTA_OPT_ENTRY_PAIRS=0: a native entry copies its arguments one at a time
+    // QUANTA_OPT_ENTRY_PAIRS=1: a native entry copies its arguments two at a time, a 16-byte load of what the caller has just stored 8 bytes at a time.
+    // The load cannot take the two stores still on their way (store forwarding fails) and waits for them to reach the cache: on EarleyBoyer's recursive
+    // calls that one load was 6.7% of the run, one at a time 5% faster in all.
+    bool entry_pairs = false;
     bool mega_pinned = true;           // QUANTA_OPT_MEGA_PINNED=0: every entry of the table of calls at sites of many callees lapses at the next collection
     bool mega_keep = true;             // QUANTA_OPT_MEGA_KEEP=0: making a thunk empties that table too (letting one go always does)
     bool new_thunk_by_fn = true;       // QUANTA_OPT_NEW_THUNK_BY_FN=0: a construction's native thunk is made for the constructor's code, as a call's is
