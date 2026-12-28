@@ -19574,8 +19574,13 @@ inline void* compile_thread_main(void*) {
         }
         if (j->dispose) {
             delete j;
-            { std::lock_guard<std::mutex> lk(Q.m); Q.running--; }
+            bool idle;
+            { std::lock_guard<std::mutex> lk(Q.m); Q.running--; idle = Q.q.empty(); }
             Q.done.notify_all();
+            // A graph, an emitter and their buffers come to megabytes for a large function, and freed they stayed resident for the allocator's purge
+            // delay (a second): two builds in flight kept Mandreel 40 MB above its live size. Once the queue is empty this thread's free pages go back.
+            static const bool collect = [] { const char* e = std::getenv("QUANTA_OPT_COLLECT"); return !(e && e[0] == '0'); }();
+            if (idle && collect) mi_collect(true);
             continue;
         }
         compile_back(*j);
