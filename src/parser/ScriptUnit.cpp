@@ -1,4 +1,6 @@
 #include "quanta/parser/ScriptUnit.h"
+#include "quanta/core/gc/Collector.h"
+#include "quanta/core/vm/Bytecode.h"
 #include "quanta/core/engine/Realm.h"
 #include "quanta/parser/Parser.h"
 #include "quanta/lexer/Lexer.h"
@@ -24,16 +26,37 @@ ASTNode* ScriptUnit::shared_body_at(uint32_t start) {
     return it == shared_bodies_.end() ? nullptr : it->second.get();
 }
 
-bool ScriptUnit::note_body_read(uint32_t start) {
-    std::lock_guard<std::mutex> lock(shared_bodies_mu_);
-    return !bodies_read_.insert(start).second;
-}
-
 ASTNode* ScriptUnit::keep_shared_body(uint32_t start, std::unique_ptr<ASTNode> body) {
     std::lock_guard<std::mutex> lock(shared_bodies_mu_);
     auto& slot = shared_bodies_[start];
-    if (!slot) slot = std::move(body);
+    if (!slot) {
+        slot = std::move(body);
+        kept_bodies_.insert(slot.get());
+    }
     return slot.get();
+}
+
+bool ScriptUnit::keeps_body(const ASTNode* body) {
+    std::lock_guard<std::mutex> lock(shared_bodies_mu_);
+    return body && kept_bodies_.count(body) != 0;
+}
+
+ScriptUnit::ChunkDonor::~ChunkDonor() {
+    if (chunk) Collector::pop_value_array(&chunk->constants);
+}
+
+const ScriptUnit::ChunkDonor* ScriptUnit::chunk_donor(const ASTNode* body) {
+    std::lock_guard<std::mutex> lock(shared_bodies_mu_);
+    auto it = chunk_donors_.find(body);
+    return it == chunk_donors_.end() ? nullptr : &it->second;
+}
+
+void ScriptUnit::set_chunk_donor(const ASTNode* body, ChunkDonor donor) {
+    if (!donor.chunk) return;
+    std::lock_guard<std::mutex> lock(shared_bodies_mu_);
+    if (chunk_donors_.count(body)) return;
+    Collector::push_value_array(&donor.chunk->constants);
+    chunk_donors_.emplace(body, std::move(donor));
 }
 
 void ScriptUnit::set_root(std::unique_ptr<ASTNode> root) {

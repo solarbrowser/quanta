@@ -10,6 +10,7 @@
 #include "quanta/parser/AST.h"
 #include "quanta/core/gc/Visitor.h"
 #include "quanta/parser/FunctionExecutable.h"
+#include "quanta/parser/ScriptUnit.h"
 #include <sstream>
 #include <cstdio>
 #include <cstdlib>
@@ -75,6 +76,133 @@ void BytecodeChunk::drop_feedback() const {
             for (auto& id : cs.ids) id = nullptr;
         }
     }
+}
+
+ClosureTemplate closure_template_for(const ASTNode* literal);
+
+bool BytecodeChunk::copyable() const {
+    for (const Value& c : constants) {
+        if (c.is_object() || c.is_function()) return false;
+    }
+    if (closures) {
+        for (const ClosureTemplate& t : *closures) {
+            if (t.remake == ClosureTemplate::Remake::None) return false;
+        }
+    }
+    if (side_tables && !side_tables->exports.empty()) return false;
+    return true;
+}
+
+std::unique_ptr<BytecodeChunk> BytecodeChunk::copy_unrun(bool lookup_cache_at_compile, bool make_executables) const {
+    if (!copyable()) return nullptr;
+    auto c = std::make_unique<BytecodeChunk>();
+    auto copy_array = [](const auto& from, auto& to) {
+        using T = std::remove_cv_t<std::remove_reference_t<decltype(from[0])>>;
+        std::vector<T> v(from.begin(), from.end());
+        to = std::remove_reference_t<decltype(to)>::from(std::move(v));
+    };
+    copy_array(positions, c->positions);
+    copy_array(names, c->names);
+    copy_array(code, c->code);
+    copy_array(constants, c->constants);
+    if (feedback.size()) {
+        std::vector<FeedbackSlot> fb(feedback.size());
+        c->feedback = FixedArray<FeedbackSlot>::from(std::move(fb));
+    }
+    if (lookup_cache.size()) c->lookup_cache = FixedArray<LookupCacheEntry>::filled(lookup_cache.size(), LookupCacheEntry{});
+    if (ic_feedback) {
+        auto& ic = c->ensure_ic_feedback();
+        ic.literal_templates.resize(ic_feedback->literal_templates.size());
+        for (size_t i = 0; i < ic.literal_templates.size(); i++) {
+            ic.literal_templates[i].count = ic_feedback->literal_templates[i].count;
+            ic.literal_templates[i].sites = ic_feedback->literal_templates[i].sites;
+        }
+        ic.private_feedback.resize(ic_feedback->private_feedback.size());
+        ic.keyed_feedback.resize(ic_feedback->keyed_feedback.size());
+    }
+    c->register_count = register_count;
+    c->parameter_count = parameter_count;
+    c->uses_lookup_cache = lookup_cache_at_compile;
+    c->shared_lookups = shared_lookups;
+    c->dynamic_scope = dynamic_scope;
+    c->env_mode = env_mode;
+    c->env_params_tdz = env_params_tdz;
+    c->lex_scope_split = lex_scope_split;
+    c->script_mode = script_mode;
+    c->needs_arguments = needs_arguments;
+    c->has_nested_closures = has_nested_closures;
+    c->needs_own_context = needs_own_context;
+    c->uses_this = uses_this;
+    c->uses_super = uses_super;
+    c->super_via_ctx = super_via_ctx;
+    c->has_await = has_await;
+    if (side_tables) c->ensure_side_tables().ast_nodes = side_tables->ast_nodes;
+    if (handlers) c->ensure_handlers() = *handlers;
+    if (env) {
+        auto& e = c->ensure_env();
+        e.env_params = env->env_params;
+        e.env_late_params = env->env_late_params;
+        e.env_locals = env->env_locals;
+        e.loop_envs = env->loop_envs;
+        e.env_slot_total = env->env_slot_total;
+    }
+    if (closures) {
+        auto& out = c->ensure_closures();
+        out.reserve(closures->size());
+        for (const ClosureTemplate& t : *closures) {
+            // Made again from the literal, as a compile would make it in this realm: the executable is this realm's, the rest is the
+            // literal's own and comes out the same.
+            ClosureTemplate n;
+            const auto* cls = static_cast<const ClassDeclaration*>(t.klass);
+            switch (make_executables ? t.remake : ClosureTemplate::Remake::None) {
+                case ClosureTemplate::Remake::Literal:
+                case ClosureTemplate::Remake::ClassConstructor: {
+                    n.executable = closure_template_for(t.literal).executable;
+                    if (n.executable && t.remake == ClosureTemplate::Remake::ClassConstructor && cls->has_source_range()) {
+                        n.executable->set_source_range(cls->source_start(), cls->source_end());
+                    }
+                    break;
+                }
+                case ClosureTemplate::Remake::DefaultConstructor:
+                    n.executable = make_default_class_constructor_executable();
+                    n.executable->set_source_text(cls->get_source_text());
+                    break;
+                case ClosureTemplate::Remake::OwnedBody: {
+                    auto exe = make_executable_ref();
+                    ExecutableRef<ScriptUnit> unit(cls->source_unit());
+                    {
+                        ast_detail::CloneSourceScope keep_source;
+                        exe->adopt_body_from(t.literal->clone(), unit);
+                    }
+                    n.executable = std::move(exe);
+                    break;
+                }
+                case ClosureTemplate::Remake::None:
+                    break;
+            }
+            if (make_executables && !n.executable) return nullptr;
+            n.name = t.name;
+            n.form = t.form;
+            n.is_async = t.is_async;
+            n.is_generator = t.is_generator;
+            n.is_arrow = t.is_arrow;
+            n.is_method_shorthand = t.is_method_shorthand;
+            n.needs_self_binding = t.needs_self_binding;
+            n.is_class_element = t.is_class_element;
+            n.capture_free = t.capture_free;
+            n.needs_outer_env = t.needs_outer_env;
+            n.body_is_strict = t.body_is_strict;
+            n.annexb = t.annexb;
+            n.has_direct_eval = t.has_direct_eval;
+            n.declared_length = t.declared_length;
+            n.outer_scope_chain = t.outer_scope_chain;
+            n.remake = t.remake;
+            n.literal = t.literal;
+            n.klass = t.klass;
+            out.push_back(std::move(n));
+        }
+    }
+    return c;
 }
 
 namespace {

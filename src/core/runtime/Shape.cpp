@@ -44,7 +44,9 @@ void* Shape::operator new(size_t size) {
     constexpr size_t kAlign = alignof(Shape);
     const size_t sz = (size + kAlign - 1) & ~(kAlign - 1);
 #if defined(__linux__) && defined(__x86_64__) && defined(MAP_32BIT)
-    if (sz == sizeof(Shape) && !std::getenv("QUANTA_NO_LOW_SHAPES")) {
+    // (Read once: each shape that was made looked it up in the environment, a seventieth of the instructions of setting up a realm.)
+    static const bool no_low_shapes = std::getenv("QUANTA_NO_LOW_SHAPES") != nullptr;
+    if (sz == sizeof(Shape) && !no_low_shapes) {
         LowShapeArena& a = low_shape_arena();
         std::lock_guard<std::mutex> g(a.lock);
         if (a.free_list) {

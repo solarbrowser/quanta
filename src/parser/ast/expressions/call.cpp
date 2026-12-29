@@ -57,8 +57,7 @@ void append_spread_values(Context& ctx, const Value& spread_value, std::vector<V
                 // Array.prototype[@@iterator], an own @@iterator on an
                 // instance, or a patched %ArrayIteratorPrototype%.next) every
                 // array falls back to the spec path, permanently.
-                if (iter_sym && spread_obj->is_array() &&
-                    Object::array_iterator_protector_intact()) {
+                if (iter_sym && Object::array_iterates_plainly(spread_obj)) {
                     uint32_t spread_length = spread_obj->get_length();
                     for (uint32_t j = 0; j < spread_length; ++j) {
                         arg_values.push_back(spread_obj->get_element(j));

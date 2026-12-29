@@ -130,6 +130,15 @@ static Value array_buffer_copy_and_detach(Context& ctx, Object* this_obj, std::s
     }
     size_t new_len = static_cast<size_t>(new_len_double);
 
+    // The whole of a fixed-length buffer whose bytes are its own goes over as it is (a byte stream transfers each chunk it is given, and the copy, made
+    // through a temporary, was three times the bytes for a moment and twice of them until the source was collected).
+    if (!ab->is_resizable() && new_len == ab->byte_length()) {
+        const std::shared_ptr<ArrayBuffer::BackingStore>& store = ab->backing_store();
+        if (store && !store->growable && store.use_count() == 1) {
+            return Value(new ArrayBuffer(ab->detach_taking_store()));
+        }
+    }
+
     std::unique_ptr<ArrayBuffer> new_buffer;
     if (preserve_resizability && ab->is_resizable()) {
         if (new_len > ab->max_byte_length()) { ctx.throw_range_error("ArrayBuffer size cannot exceed maxByteLength"); return Value(); }

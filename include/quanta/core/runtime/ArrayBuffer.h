@@ -110,6 +110,12 @@ public:
     std::unique_ptr<ArrayBuffer> slice(size_t start, size_t end = SIZE_MAX) const;
     bool resize(size_t new_byte_length);
     void detach();
+    // Detaches the buffer and hands its storage over whole: what a transfer of the whole of a buffer that is nobody else's gives the new buffer, instead of a copy.
+    std::shared_ptr<BackingStore> detach_taking_store() {
+        std::shared_ptr<BackingStore> store = std::move(store_);
+        detach();
+        return store;
+    }
     
     static std::unique_ptr<ArrayBuffer> allocate(size_t byte_length);
     static std::unique_ptr<ArrayBuffer> allocate_resizable(size_t byte_length, size_t max_byte_length);

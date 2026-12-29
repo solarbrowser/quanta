@@ -530,6 +530,8 @@ ClosureTemplate closure_template_for(const ASTNode* literal) {
         default:
             break;
     }
+    tpl.remake = ClosureTemplate::Remake::Literal;
+    tpl.literal = literal;
     return tpl;
 }
 

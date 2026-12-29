@@ -2903,6 +2903,41 @@ static void test_compiled_scripts() {
         CHECK(r->EvaluateScript(*lent.script).ok && text_of(*r, "lentReport") == "18,20,true,true,a,b");
     Embed::Set(b->GetContext(), Value(b->GetContext().get_global_object()), "siteA", Embed::Get(a->GetContext(), Value(a->GetContext().get_global_object()), "siteFn"));
     CHECK(b->Evaluate("globalThis.apart = siteA() !== siteFn() && Object.getPrototypeOf(siteA()) !== Array.prototype && siteA() === siteA()").ok && text_of(*b, "apart") == "true");
+    // A body compiled in one realm is copied to the next instead of compiled again (BytecodeChunk::copy_unrun): what the copy makes is still
+    // the realm's own -- its closures, its classes with their fields, static blocks and default constructors, and the state they keep.
+    Embed::CompileResult copied = isolate->CompileScript(
+        "function make() { class A { x = 1; static s = 2; static { A.t = 3; } m() { return this.x; } } class B extends A {}"
+        "  const f = () => 7; return [new B().m(), A.s, A.t, f(), Object.getPrototypeOf(f) === Function.prototype,"
+        "    Object.getPrototypeOf(new B()) === B.prototype, String(B).startsWith('class B')].join(); }"
+        "function counter() { let n = 0; return () => ++n; }"
+        "globalThis.copiedReport = [make(), make(), counter()(), counter()()].join('|'); globalThis.makeFn = make; globalThis.tick = counter();",
+        "copied.js");
+    CHECK(copied.script && copied.error.empty());
+    for (Embed::Realm* r : {a.get(), b.get(), third.get()}) {
+        CHECK(r->EvaluateScript(*copied.script).ok && text_of(*r, "copiedReport") == "1,2,3,7,true,true,true|1,2,3,7,true,true,true|1|1");
+        CHECK(r->Evaluate("globalThis.ticks = [tick(), tick()].join()").ok && text_of(*r, "ticks") == "1,2");
+    }
+    Embed::Set(third->GetContext(), Value(third->GetContext().get_global_object()), "makeB", Embed::Get(b->GetContext(), Value(b->GetContext().get_global_object()), "makeFn"));
+    CHECK(third->Evaluate("globalThis.ownMake = Object.getPrototypeOf(makeFn) === Function.prototype && Object.getPrototypeOf(makeB) !== Function.prototype").ok &&
+          text_of(*third, "ownMake") == "true");
+    // What is kept to copy belongs to no realm: once the realms that ran the script are gone and their cells collected, the next one
+    // still copies it, constants and all.
+    {
+        Embed::CompileResult strings = isolate->CompileScript(
+            "function words() { return ['zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz' + 'x'.repeat(3), '', 'q', 7.5, 10n].join('|'); }"
+            "globalThis.wordsReport = words();", "strings.js");
+        CHECK(strings.script && strings.error.empty());
+        {
+            std::unique_ptr<Embed::Realm> once = isolate->CreateRealm();
+            CHECK(once->EvaluateScript(*strings.script).ok);
+        }
+        isolate->CollectGarbage();
+        isolate->CollectGarbage();
+        std::unique_ptr<Embed::Realm> after = isolate->CreateRealm();
+        CHECK(after->EvaluateScript(*strings.script).ok && after->EvaluateScript(*copied.script).ok);
+        CHECK(text_of(*after, "wordsReport") == std::string(150, 'z') + "xxx||q|7.5|10");
+        CHECK(text_of(*after, "copiedReport") == "1,2,3,7,true,true,true|1,2,3,7,true,true,true|1|1");
+    }
 
     // A syntax error is in the result, placed.
     Embed::CompileResult bad = isolate->CompileScript("var ok = 1;\nvar = ;\n", "bad.js");

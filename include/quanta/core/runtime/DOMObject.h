@@ -62,6 +62,9 @@ struct DOMLegacyHooks {
     bool override_builtins = false;
     bool unenumerable_named = false;
     Object* (*subject)(DOMObject*) = nullptr;
+    // For a type that serves objects with named properties and objects without (an HTMLCollection and a NodeList): whether this one has them.
+    // Absent: every object of the type with a named getter has them.
+    bool (*has_named)(const DOMObject*) = nullptr;
 };
 
 // The internal methods of an exotic host object: one that decides for itself what each property operation
@@ -175,6 +178,9 @@ constexpr DOMLegacyHooks dom_make_legacy_hooks() {
     }
     if constexpr (requires(T& t) { { T::NamedPropertiesSubject(t) } -> std::convertible_to<Object*>; }) {
         h.subject = [](DOMObject* o) -> Object* { return T::NamedPropertiesSubject(*static_cast<T*>(o)); };
+    }
+    if constexpr (requires(const T& t) { { T::HasNamedProperties(t) } -> std::convertible_to<bool>; }) {
+        h.has_named = [](const DOMObject* o) -> bool { return T::HasNamedProperties(*static_cast<const T*>(o)); };
     }
     if constexpr (requires { T::LegacyOverrideBuiltIns; }) h.override_builtins = T::LegacyOverrideBuiltIns;
     if constexpr (requires { T::LegacyUnenumerableNamedProperties; }) h.unenumerable_named = T::LegacyUnenumerableNamedProperties;
@@ -295,6 +301,15 @@ public:
     bool answers_with_hooks() const;
     // Legacy hooks and no exotic ones: a read is [[GetOwnProperty]] and then the ordinary walk of the prototypes, so what the descriptor query found is the answer.
     bool answers_with_legacy_hooks_only() const;
+    // Legacy hooks only, and none for names (or none this object uses: HasNamedProperties): a name that is not an index is the plain object's,
+    // and a read of one can be cached against the object's shape and prototype like an ordinary object's.
+    bool legacy_names_plain() const;
+    // Legacy hooks only, and named properties that a prototype's own property of the same name hides (no [LegacyOverrideBuiltIns], not a
+    // named properties object): a name found on the prototype chain is read as the plain object reads it, whatever the named getter would say.
+    bool legacy_prototype_names_plain() const;
+    // [[HasProperty]] and [[Get]] of `index` together, for a legacy platform object whose indexed getter has it (a NodeList's item): true, with
+    // the item in `out`. False when the object has no indexed getter or the getter does not have the index; the caller then asks as usual.
+    bool legacy_indexed(uint32_t index, Value& out) const;
 
     // Collector entry points.
     void trace(Visitor& v);

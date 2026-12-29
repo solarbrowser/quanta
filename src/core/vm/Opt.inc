@@ -10643,9 +10643,9 @@ inline QUANTA_JIT_ABI uint64_t helper_frame_op(VM::Frame* f, uint64_t op_bits, u
         return 1;
     }
     if (op == Op::EnterLoopEnv) {
-        frame_push_block_scope(*f);
-        Environment* env = frame_lexical_env(*f);
         const auto& vars = chunk.env->loop_envs[idx];
+        frame_push_block_scope(*f, vars.size());
+        Environment* env = frame_lexical_env(*f);
         const auto& keys = loop_env_keys_for(chunk, static_cast<uint16_t>(idx));
         if (seed_scope_bindings(env, vars, keys, nullptr)) return 1;
         for (size_t i = 0; i < vars.size(); i++) {
@@ -10689,7 +10689,7 @@ inline QUANTA_JIT_ABI uint64_t helper_new_block_env(uint64_t cur_bits, const Byt
     Environment* outer = reinterpret_cast<Environment*>(cur_bits);
     const auto& vars = chunk->env->loop_envs[idx];
     const auto& keys = loop_env_keys_for(*chunk, static_cast<uint16_t>(idx));
-    Environment* e = Environment::create(Environment::Type::Declarative, outer, 0, 3);
+    Environment* e = Environment::create(Environment::Type::Declarative, outer, vars.size(), 3);
     if (!seed_scope_bindings(e, vars, keys, nullptr)) return 0;
     return reinterpret_cast<uint64_t>(e);
 }
@@ -10705,7 +10705,7 @@ inline QUANTA_JIT_ABI uint64_t helper_advance_env(uint64_t cur_bits, const Bytec
     Value carried[8];
     for (size_t i = 0; i < vars.size(); i++)
         if (vars[i].copy_forward) carried[i] = current->get_binding_direct_interned(keys[i], f->ctx);
-    Environment* e = Environment::create(Environment::Type::Declarative, current->get_outer(), 0, 3);
+    Environment* e = Environment::create(Environment::Type::Declarative, current->get_outer(), vars.size(), 3);
     if (!seed_scope_bindings(e, vars, keys, carried)) return 0;
     return reinterpret_cast<uint64_t>(e);
 }
@@ -10741,7 +10741,7 @@ inline QUANTA_JIT_ABI uint64_t helper_env_store_by(VM::Frame* f, uint64_t env_bi
 }
 inline QUANTA_JIT_ABI uint64_t helper_iter_array_ok(uint64_t arr_bits) noexcept {
     Object* a = reinterpret_cast<Object*>(arr_bits);
-    return (Object::array_iterator_protector_intact() && a->get_type() == Object::ObjectType::Array && a->has_only_dense_elements()) ? 1 : 0;
+    return (Object::array_iterates_plainly(a) && a->has_only_dense_elements()) ? 1 : 0;
 }
 inline QUANTA_JIT_ABI uint64_t helper_new_object(uint64_t fn_bits, const JitCode::OptUnit::NewDesc* d) noexcept {
     if (__builtin_expect(d && d->tmpl_bytes != 0, 1)) {
@@ -19550,7 +19550,12 @@ inline int compile_thread_count() {
     }();
     return n;
 }
-inline CompileQueue& compile_queue() { static CompileQueue* q = new CompileQueue; return *q; }      // (never destroyed: the thread waits on it until the process ends)
+inline CompileQueue*& compile_queue_slot() { static CompileQueue* q = nullptr; return q; }
+inline CompileQueue& compile_queue() {      // (never destroyed: the thread waits on it until the process ends)
+    CompileQueue*& q = compile_queue_slot();
+    if (!q) q = new CompileQueue;
+    return *q;
+}
 inline thread_local std::atomic<int> t_compiles_inflight{0};       // this JS thread's jobs queued or running
 // The JS thread's jobs, by (chunk, pc, native thunk).
 // (A chunk freed while the thread ends, after the map is gone, finds it gone: g_pending_compiles_gone, which is set as the map is destroyed and is never destroyed itself.)
@@ -19619,6 +19624,15 @@ inline void compile_wait_all_at_exit() {
     // (The job the thread is running as well as the queued ones: the build reads the program's chunks and functions, which the exit then takes down.)
     Q.done.wait_for(lk, std::chrono::seconds(5), [&] { return Q.q.empty() && Q.running == 0; });
 }
+
+// Before a fork: every job queued or taken is done, so the threads wait for work and hold nothing. After it, in the child, which has none of the
+// parent's threads: a queue of its own, whose threads are started when it is first given a job (the parent's is left as it is).
+inline void compile_threads_quiesce_for_fork() {
+    CompileQueue& Q = compile_queue();
+    std::unique_lock<std::mutex> lk(Q.m);
+    Q.done.wait(lk, [&] { return Q.q.empty() && Q.running == 0; });
+}
+inline void compile_threads_after_fork_child() { compile_queue_slot() = nullptr; }
 
 inline bool compile_thread_start() {
     CompileQueue& Q = compile_queue();

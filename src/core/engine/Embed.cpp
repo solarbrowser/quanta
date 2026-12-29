@@ -77,8 +77,13 @@ enum class Surrogates { Replace, Keep };
 // becoming U+FFFD, which is what a DOMString needs: it is a sequence of code units, not scalar
 // values. A high surrogate directly followed by a low one is still one code point.
 std::string to_scalar_values(std::string_view in, bool wtf8, Surrogates surrogates = Surrogates::Replace) {
+    // (ASCII is itself whatever else is asked: most text is only that, and it is copied, not decoded a byte at a time.)
+    size_t ascii = 0;
+    while (ascii < in.size() && static_cast<uint8_t>(in[ascii]) < 0x80) ascii++;
+    if (ascii == in.size()) return std::string(in);
     std::string out;
     out.reserve(in.size());
+    out.append(in.data(), ascii);
 
     uint32_t cp = 0;
     int needed = 0, seen = 0;
@@ -104,11 +109,18 @@ std::string to_scalar_values(std::string_view in, bool wtf8, Surrogates surrogat
         }
     };
 
-    for (size_t i = 0; i < in.size();) {
+    for (size_t i = ascii; i < in.size();) {
         uint8_t b = static_cast<uint8_t>(in[i]);
         if (needed == 0) {
             i++;
-            if (b <= 0x7F) {
+            if (b <= 0x7F && !pending_high) {
+                // (And so is a run of it between other characters.)
+                size_t end = i;
+                while (end < in.size() && static_cast<uint8_t>(in[end]) < 0x80) end++;
+                out.push_back(static_cast<char>(b));
+                out.append(in.data() + i, end - i);
+                i = end;
+            } else if (b <= 0x7F) {
                 emit(b);
             } else if (b >= 0xC2 && b <= 0xDF) {
                 needed = 1; cp = b & 0x1F;
@@ -474,7 +486,9 @@ void Task::Run() {
         RealmScope realm_scope(realm->engine_->realm());
         RunningContext running(ctx);
         const int saved = Quanta::timer_nesting_level();
-        Quanta::set_timer_nesting_level(impl->nesting);
+        // (The timer nesting level is a timer's: while another task runs, a message's or a fetch's, it is 0, so that a timer set there is not clamped for the tasks
+        // that posted that task one from another, as each message of a port does.)
+        Quanta::set_timer_nesting_level(impl->native ? 0 : impl->nesting);
         if (impl->native) {
             std::function<void()> fn = impl->native;
             fn();
@@ -688,6 +702,12 @@ Realm* Realm::FromContext(Context& ctx) {
     return engine ? static_cast<Realm*>(engine->host_realm()) : nullptr;
 }
 
+}  // namespace Quanta::Embed
+namespace Quanta::VM { void opt_hold(int delta) noexcept; void opt_threads_quiesce_for_fork() noexcept; void opt_threads_after_fork_child() noexcept; }
+namespace Quanta::Embed {
+OptimizerHold::OptimizerHold() { VM::opt_hold(1); }
+OptimizerHold::~OptimizerHold() { VM::opt_hold(-1); }
+
 EvaluateResult Realm::Evaluate(std::string_view source, const std::string& filename) {
     Engine::Result r = engine_->execute(std::string(source), filename);
     return describe(r, filename);
@@ -872,6 +892,17 @@ void Isolate::SetSourcePositionTracking(bool on, bool exact_calls) {
 
 bool Isolate::JsStackEmpty() const {
     return HostHooks::js_stack_empty();
+}
+
+void Isolate::PrepareForFork() {
+    HeapScope heap_scope(isolate_->heap());
+    VM::opt_threads_quiesce_for_fork();
+    Collector::prepare_for_fork();
+}
+
+void Isolate::AfterForkInChild() {
+    VM::opt_threads_after_fork_child();
+    Collector::after_fork_child();
 }
 
 void Isolate::CollectGarbage() {

@@ -1039,7 +1039,7 @@ bool ForOfStatement::get_iterator(Context& ctx, const Value& iterable, Value& ou
     // below tests for.
     if (iterable.is_object() && Object::array_iterator_protector_intact()) {
         Object* a = iterable.as_object();
-        if (a->get_type() == Object::ObjectType::Array && a->has_only_dense_elements()) {
+        if (Object::array_iterates_plainly(a) && a->has_only_dense_elements()) {
             out_iterator = iterable;
             out_next_fn = Value(0.0);
             return true;

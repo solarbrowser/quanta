@@ -1158,6 +1158,47 @@ bool Function::call_pure_native(Context& ctx, std::span<const Value> args, const
     return result;
 }
 
+namespace {
+// What a compile of a function body is given besides the tree and the scopes around it, written out so two compiles can be compared.
+std::string chunk_inputs_key(bool arrow, bool strict, bool outer_with, bool self_binding, size_t params,
+                             const EnvSlotHazards& h) {
+    std::string k;
+    k.reserve(16 + h.self_name.size());
+    k.push_back(static_cast<char>((arrow ? 1 : 0) | (strict ? 2 : 0) | (outer_with ? 4 : 0) | (self_binding ? 8 : 0) |
+                                  (h.home_object ? 16 : 0) | (h.super_ctor ? 32 : 0) | (h.is_static_method ? 64 : 0)));
+    k.push_back(static_cast<char>((h.super_is_null ? 1 : 0) | (h.private_brands ? 2 : 0) | (h.self_name_slot ? 4 : 0)));
+    k.append(std::to_string(params));
+    k.push_back(':');
+    k.append(std::to_string(h.closure_slot_count));
+    k.push_back(':');
+    k.append(h.self_name);
+    return k;
+}
+
+// Whether two chains of enclosing scopes say the same thing: the compile reads names, slots and hops out of them, never which object it is.
+bool same_scope_chain(const ClosureScopeChain* a, const ClosureScopeChain* b) {
+    while (a || b) {
+        if (a == b) return true;
+        if (!a || !b) return false;
+        if (a->entry_hop != b->entry_hop || a->child_has_self_name_wrapper != b->child_has_self_name_wrapper ||
+            a->owner_has_env != b->owner_has_env || a->dynamic != b->dynamic) return false;
+        const ClosureNameTable* na = a->names.get();
+        const ClosureNameTable* nb = b->names.get();
+        if (na != nb) {
+            if (!na || !nb || na->chars != nb->chars || na->entries.size() != nb->entries.size()) return false;
+            for (size_t i = 0; i < na->entries.size(); i++) {
+                const auto& x = na->entries[i];
+                const auto& y = nb->entries[i];
+                if (x.offset != y.offset || x.length != y.length || x.slot != y.slot || x.exposed != y.exposed || x.depth != y.depth) return false;
+            }
+        }
+        a = a->outer.get();
+        b = b->outer.get();
+    }
+    return true;
+}
+}  // namespace
+
 // A register-mode call never reaches this, so it is not part of that call's
 // function. Safe to split because it reads nothing the caller's prologue
 // produced: the frame guard and the argument root stay live there across it.
@@ -1383,15 +1424,42 @@ bool Function::call_pure_native(Context& ctx, std::span<const Value> args, const
                                       !function_context.has_binding(self_name) &&
                                       BytecodeCompiler::references_identifier(ast, self_name);
             if (executable_->needs_self_binding && self_name != "<anonymous>") hazards.self_name = self_name;
-            executable_->bytecode_chunk =
-                BytecodeCompiler::compile(ast, executable_->param_list(), /*suspendable=*/false, is_arrow_,
-                                          is_strict_ || executable_->fast_strict,
-                                          /*env_bound=*/nullptr, outer_with,
-                                          /*allow_arguments=*/false,
-                                          executable_->body_scope_info(),
-                                          executable_->outer_scope_chain,
-                                          executable_->needs_self_binding,
-                                          &hazards);
+            // A body several realms read from the same tree compiles to the same chunk in each: the first compile of it is kept, without
+            // anything of its realm (ScriptUnit::ChunkDonor), and the others copy it (BytecodeChunk::copy_unrun) when they would compile it
+            // from the same inputs.
+            static const bool share_chunks = [] { const char* e = std::getenv("QUANTA_SHARE_CHUNKS"); return !e || e[0] != '0'; }();
+            const bool is_strict_here = is_strict_ || executable_->fast_strict;
+            ScriptUnit* donor_unit = nullptr;
+            std::string inputs;
+            if (share_chunks && executable_->body_in_shared_unit()) {
+                donor_unit = const_cast<ScriptUnit*>(executable_->script_unit());
+                inputs = chunk_inputs_key(is_arrow_, is_strict_here, outer_with, executable_->needs_self_binding,
+                                          executable_->param_list().size(), hazards);
+                const ScriptUnit::ChunkDonor* donor = donor_unit->chunk_donor(ast);
+                if (donor && donor->inputs == inputs && same_scope_chain(donor->chain.get(), executable_->outer_scope_chain.get())) {
+                    executable_->bytecode_chunk = donor->chunk->copy_unrun(donor->chunk->uses_lookup_cache, /*make_executables=*/true);
+                    if (executable_->bytecode_chunk) donor_unit = nullptr;  // copied: nothing to lend
+                }
+            }
+            if (!executable_->bytecode_chunk) {
+                executable_->bytecode_chunk =
+                    BytecodeCompiler::compile(ast, executable_->param_list(), /*suspendable=*/false, is_arrow_,
+                                              is_strict_here,
+                                              /*env_bound=*/nullptr, outer_with,
+                                              /*allow_arguments=*/false,
+                                              executable_->body_scope_info(),
+                                              executable_->outer_scope_chain,
+                                              executable_->needs_self_binding,
+                                              &hazards);
+                if (donor_unit && executable_->bytecode_chunk && !donor_unit->chunk_donor(ast)) {
+                    ScriptUnit::ChunkDonor donor;
+                    donor.chunk = executable_->bytecode_chunk->copy_unrun(executable_->bytecode_chunk->uses_lookup_cache,
+                                                                          /*make_executables=*/false);
+                    donor.inputs = std::move(inputs);
+                    donor.chain = executable_->outer_scope_chain;
+                    donor_unit->set_chunk_donor(ast, std::move(donor));
+                }
+            }
             executable_->recompute_fast_gate();
             if (executable_->bytecode_chunk) {
                 // The chunk's constants (new, unmarked cells) are only reachable

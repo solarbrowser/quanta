@@ -577,9 +577,8 @@ inline Object* as_object_like(const Value& v) {
 // what that general path is for.
 inline bool try_spread_small_array(const Value& source, Value* buf, uint32_t max, uint32_t& out_count) {
     if (!source.is_object() && !source.is_function()) return false;
-    if (!Object::array_iterator_protector_intact()) return false;
     Object* obj = source.is_function() ? static_cast<Object*>(source.as_function()) : source.as_object();
-    if (!obj->is_array()) return false;
+    if (!Object::array_iterates_plainly(obj)) return false;
     const uint32_t length = obj->get_length();
     if (length > max) return false;
     for (uint32_t i = 0; i < length; i++) buf[i] = obj->get_element(i);
@@ -1037,6 +1036,20 @@ inline bool plain_custom_named(const Object* o) {
     }
 }
 
+// A host object whose hooks answer indices only (a NodeList): a name that is not an index is read as the plain object reads it.
+// A host object whose named properties a prototype's property hides (an HTMLCollection): a name found on its prototype chain, and not an index, is
+// read as the plain object reads it. (One found nowhere is not: the named getter may answer it.)
+inline bool host_prototype_names_plain(const Object* o) {
+    return o->get_type() == Object::ObjectType::Custom &&
+           static_cast<const CustomObjectBase*>(o)->get_custom_kind() == CustomObjectBase::CustomKind::Host &&
+           static_cast<const DOMObject*>(static_cast<const CustomObjectBase*>(o))->legacy_prototype_names_plain();
+}
+inline bool host_names_plain(const Object* o) {
+    return o->get_type() == Object::ObjectType::Custom &&
+           static_cast<const CustomObjectBase*>(o)->get_custom_kind() == CustomObjectBase::CustomKind::Host &&
+           static_cast<const DOMObject*>(static_cast<const CustomObjectBase*>(o))->legacy_names_plain();
+}
+
 // The property cache a megamorphic site falls back to. A site learns at most a few
 // shapes (see FeedbackSlot::kMaxEntries); past that it used to resolve every read
 // from scratch -- two hash lookups per object on the chain, about four hundred
@@ -1492,9 +1505,13 @@ Value get_named(Context& ctx, const Value& receiver, const std::string& name,
               recv_type == Object::ObjectType::Date ||
               recv_type == Object::ObjectType::Error ||
               recv_type == Object::ObjectType::Promise ||
-              (recv_type == Object::ObjectType::Custom && plain_custom_named(obj));
+              (recv_type == Object::ObjectType::Custom &&
+               (plain_custom_named(obj) || (host_names_plain(obj) && !(!name.empty() && name[0] >= '0' && name[0] <= '9'))));
+    // (Entries a host object of this kind learned are of names found on its chain: see the learning below.)
+    const bool host_found_ok = recv_type == Object::ObjectType::Custom && !exotic_proto_ok && host_prototype_names_plain(obj) &&
+                               !(!name.empty() && name[0] >= '0' && name[0] <= '9');
     if (rooted && fb && !fb->proto_mega &&
-        (obj->get_type() == Object::ObjectType::Ordinary || exotic_proto_ok) &&
+        (obj->get_type() == Object::ObjectType::Ordinary || exotic_proto_ok || host_found_ok) &&
         !obj->has_descriptor_override(name)) {
         Shape* shape = obj->get_shape();
         Object* proto0 = obj->get_prototype();
@@ -1506,7 +1523,10 @@ Value get_named(Context& ctx, const Value& receiver, const std::string& name,
                 // undefined. The gate above has already re-established the
                 // receiver's own side (its shape is the entry's key, and the
                 // descriptor map its shape cannot show has just been asked).
-                if (pe.absent) return Value();
+                if (pe.absent) {
+                    if (host_found_ok) break;
+                    return Value();
+                }
                 if (pe.is_getter) {
                     if (pe.desc_epoch == cur_epoch) {
                         Function* getter_fn = as_function(as_object_like(pe.cached_value));
@@ -1732,7 +1752,7 @@ Value get_named(Context& ctx, const Value& receiver, const std::string& name,
                     // desc_epoch retires the entry if the accessor is
                     // redefined.
                     if (rooted && fb_slot && !(fb && fb->proto_mega) && getter_fn && obj->get_shape() &&
-                        (fast_type_ok || (recv_type == Object::ObjectType::Custom && exotic_proto_ok)) &&
+                        (fast_type_ok || (recv_type == Object::ObjectType::Custom && (exotic_proto_ok || host_found_ok))) &&
                         shape_fast_path_ok(proto->get_type()) &&
                         !(!name.empty() && name[0] >= '0' && name[0] <= '9')) {
                         learn_proto(fb_slot, obj, obj->get_shape(), obj->get_prototype(), proto, 0,
@@ -1769,7 +1789,7 @@ Value get_named(Context& ctx, const Value& receiver, const std::string& name,
                         chain_learn(obj, name, ChainEntry::Desc, proto, 0, proto_desc.get_value());
                     }
                     if (rooted && fb_slot && !(fb && fb->proto_mega) &&
-                        (fast_type_ok || exotic_proto_ok) &&
+                        (fast_type_ok || exotic_proto_ok || host_found_ok) &&
                         holder_ok) {
                         Shape* hs = proto->get_shape();
                         int32_t hidx = proto->has_descriptor_override(name)
@@ -2921,11 +2941,11 @@ inline bool frame_is_in_tdz(Frame& f, const std::string& name) {
 // pass one -- frame_push_block_scope/frame_pop_block_scope are these two
 // closed over Frame's own fields, for every other call site, which already
 // has one.
-inline void push_block_scope_into(Context& ctx, const CallInfo* call_info, Environment*& cur_lex) {
+inline void push_block_scope_into(Context& ctx, const CallInfo* call_info, Environment*& cur_lex, size_t slots = 0) {
     if (call_info) {
-        cur_lex = Environment::create(Environment::Type::Declarative, cur_lex, 0, 3);
+        cur_lex = Environment::create(Environment::Type::Declarative, cur_lex, slots, 3);
     } else {
-        ctx.push_block_scope();
+        ctx.push_block_scope(slots);
         cur_lex = ctx.get_lexical_environment();
     }
 }
@@ -2945,8 +2965,8 @@ inline void pop_block_scope_into(Context& ctx, const CallInfo* call_info, Enviro
         cur_lex = ctx.get_lexical_environment();
     }
 }
-inline void frame_push_block_scope(Frame& f) {
-    push_block_scope_into(*f.ctx, f.call_info, f.current_lexical_env);
+inline void frame_push_block_scope(Frame& f, size_t slots = 0) {
+    push_block_scope_into(*f.ctx, f.call_info, f.current_lexical_env, slots);
 }
 inline void frame_pop_block_scope(Frame& f) {
     pop_block_scope_into(*f.ctx, f.call_info, f.current_lexical_env);
@@ -3595,6 +3615,10 @@ template <typename Plan>
 // A stackless call is a call the baseline JIT's counters would otherwise never see (they run in run()): the call of a chunk whose compile has not been decided is counted here.
 }  // namespace
 void bl_consider(const BytecodeChunk& chunk) noexcept;      // (defined with the JIT hooks below, in VM, not in the unnamed namespace)
+// While the host holds the optimizing tier back (Embed::OptimizerHold: a browser's own scripts as a window is made, each loop and function of which runs a few times and is
+// not seen again), no loop or function is offered to it: the interpreter goes on, and what is hot once the hold is let go is offered then.
+inline int g_opt_hold = 0;
+void opt_hold(int delta) noexcept { g_opt_hold += delta; }
 namespace {
 
 // Starts a stackless call of `fn` from `f` if everything allows it; true with the callee's
@@ -5144,6 +5168,16 @@ QUANTA_HANDLER Value h_gen_LdaLookup(HANDLER_PARAMS) {
                             }
                         }
                     } else if (entry.slot()) { acc = *entry.slot(); break; }
+                    else if (const PropertyDescriptor* gd = entry.getter_desc()) {
+                        // An accessor of the global object (document, location): its getter, on the global object.
+                        Object* bo = entry.env->get_binding_object();
+                        if (bo && !bo->get_shape() && entry.descriptor_epoch == Object::descriptor_epoch() &&
+                            gd->is_accessor_descriptor() && gd->get_getter() && gd->get_getter()->is_function()) {
+                            acc = static_cast<Function*>(gd->get_getter())->call_register_args(ctx, {}, Value(bo));
+                            CHECK_EXC();
+                            break;
+                        }
+                    }
                 }
                 // Mirrors Identifier::evaluate: TDZ first, then one scope-chain walk.
                 const std::string* key = chunk.names[name_idx];
@@ -5200,6 +5234,9 @@ QUANTA_HANDLER Value h_gen_LdaLookup(HANDLER_PARAMS) {
                             env->mark_referenced();
                             lookup_cache_data[name_idx] = BytecodeChunk::LookupCacheEntry::make_dict(env, dd, Object::descriptor_epoch(), dict_writable, Environment::binding_shadow_epoch());
                             if (chunk.uses_lookup_cache) chunk.lookup_cache.data()[name_idx] = lookup_cache_data[name_idx];
+                        } else if (const PropertyDescriptor* gd = env->cacheable_object_dictionary_getter(name)) {
+                            env->mark_referenced();
+                            lookup_cache_data[name_idx] = BytecodeChunk::LookupCacheEntry::make_getter(env, gd, Object::descriptor_epoch(), Environment::binding_shadow_epoch());
                         }
                     }
                 } else if (Environment* lex = frame_lexical_env(f); lex && lex->has_binding(name)) {
@@ -6718,9 +6755,9 @@ QUANTA_HANDLER Value h_gen_EnterLoopEnv(HANDLER_PARAMS) {
                 {
                 uint16_t idx = read_u16(code, pc);
                 pc += 2;
-                frame_push_block_scope(f);
-                Environment* env = frame_lexical_env(f);
                 const auto& vars = chunk.env->loop_envs[idx];
+                frame_push_block_scope(f, vars.size());
+                Environment* env = frame_lexical_env(f);
                 const auto& keys = loop_env_keys_for(chunk, idx);
                 if (seed_scope_bindings(env, vars, keys, nullptr)) break;
                 for (size_t i = 0; i < vars.size(); i++) {
@@ -6774,7 +6811,7 @@ QUANTA_HANDLER Value h_gen_AdvanceLoopEnv(HANDLER_PARAMS) {
                     if (vars[i].copy_forward) carried_ptr[i] = old_env->get_binding_direct_interned(keys[i], &ctx);
                 }
                 frame_pop_block_scope(f);
-                frame_push_block_scope(f);
+                frame_push_block_scope(f, vars.size());
                 Environment* new_env = frame_lexical_env(f);
                 if (seed_scope_bindings(new_env, vars, keys, carried_ptr)) break;
                 for (size_t i = 0; i < vars.size(); i++) {
@@ -12216,6 +12253,14 @@ void bl_consider(const BytecodeChunk& chunk) noexcept { jit::consider(chunk); }
 #ifdef QUANTA_JIT_ENABLED
 QUANTA_HANDLER Value h_RunCompiledFrame(HANDLER_PARAMS) { [[clang::musttail]] return jit::run_compiled_frame(f, pc, acc, regs, code); }
 QUANTA_HANDLER Value h_JitResume(HANDLER_PARAMS) { [[clang::musttail]] return jit::resume_compiled_frame(f, pc, acc, regs, code); }
+#endif
+// See Embed::PrepareForFork.
+#ifdef QUANTA_JIT_ENABLED
+void opt_threads_quiesce_for_fork() noexcept { jit::opt::compile_threads_quiesce_for_fork(); }
+void opt_threads_after_fork_child() noexcept { jit::opt::compile_threads_after_fork_child(); }
+#else
+void opt_threads_quiesce_for_fork() noexcept {}
+void opt_threads_after_fork_child() noexcept {}
 #endif
 
 // Where a frame starts or resumes: in generated code when the chunk has any.

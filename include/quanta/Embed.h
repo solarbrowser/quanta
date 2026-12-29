@@ -347,6 +347,17 @@ struct CompileResult {
     bool cacheUsed = false;            // a cache was given and was good for this text
 };
 
+// While one is held (on the thread that runs the scripts), the optimizing JIT is offered no loop and no function: for the host's own scripts that set up a realm, which
+// run once (the compiles they set off took as long as the scripts). The interpreter goes on, and the baseline tier for functions without a loop; what is hot after is offered
+// then. Holds nest.
+class OptimizerHold {
+public:
+    OptimizerHold();
+    ~OptimizerHold();
+    OptimizerHold(const OptimizerHold&) = delete;
+    OptimizerHold& operator=(const OptimizerHold&) = delete;
+};
+
 // One global environment: a document's, or a frame's. It has its own intrinsics
 // (its own Array.prototype, its own %ThrowTypeError%, ...), so an array made in one
 // is not `instanceof Array` in another, as between frames.
@@ -500,6 +511,12 @@ public:
     // Full collection, now. Ordinary collections happen on their own at the
     // interpreter's safepoints. Inside a NoCollect pause it is asked for instead and runs when the outermost pause ends.
     void CollectGarbage();
+    // A process that runs the engine and forks, as a host does that makes each page's process from one it made ready ahead: PrepareForFork on the
+    // thread that runs the scripts, with none running, just before fork(), and AfterForkInChild first thing in the child. For the fork, the engine's own
+    // threads (the optimizing JIT's compile threads, the collector's helpers) are left with nothing to do and no collection half done; the child, which
+    // has none of them, starts its own when it needs them. The parent goes on as it was.
+    void PrepareForFork();
+    static void AfterForkInChild();
 
     // What the engine put off for a moment when nothing is running (the allocators' return of every idle page to the system, which costs milliseconds and so is
     // not done in the pause that ends a collection): true if there was some. Call it on the Isolate's thread, between frames. A program that never has such a

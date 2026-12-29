@@ -172,6 +172,9 @@ public:
     // through the iterator protocol (an iterator object plus a result object
     // and a next() call per element). See Object.cpp for what clears it.
     static bool array_iterator_protector_intact();
+    // An Array of the running realm whose iteration is the one it was made with: the protector holds, and its prototype is the realm's
+    // Array.prototype (one of a subclass, or of another realm, or given another prototype, may find another @@iterator).
+    static bool array_iterates_plainly(const Object* a);
     // Whether closing an iterator that is this array does nothing: true when it is an Array of the running realm whose
     // `return` is nowhere to be found, neither on it nor on the chain an Array Iterator would look it up on.
     static bool array_close_is_noop(const Object* a);
@@ -1085,6 +1088,9 @@ public:
     // `writable`, when asked for, says whether a plain data write through the
     // slot is allowed: false for a property defined non-writable.
     const PropertyDescriptor* cacheable_dictionary_data(const std::string& key, bool* writable = nullptr) const;
+    // An accessor of a dictionary-mode ordinary object (a window's document) whose descriptor node stays where it is until the key is erased,
+    // which moves descriptor_epoch: what LdaLookup's KGetter form reads through. Null for anything else.
+    const PropertyDescriptor* cacheable_dictionary_getter(const std::string& key) const;
     bool cacheable_data_slot(const std::string& key, uint32_t& slot_index,
                              bool* writable = nullptr) const;
     // Single descriptors_ lookup shared by get_named's cacheable-gate and
