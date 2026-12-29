@@ -6320,7 +6320,9 @@ bool Parser::try_tape_call_or_member_inner(ExprTape& tape) {
     size_t start_idx = tape.size();
     if (!try_tape_primary(tape)) return false;
     for (;;) {
-        if (match(TokenType::DOT)) {
+        // Read once: the checks below are the loop's own, all on this token.
+        const TokenType next = current_token().get_type();
+        if (next == TokenType::DOT) {
             advance();
             // Bails on '#' (private). A keyword is a valid property name here,
             // as it is in the real suffix loop.
@@ -6332,7 +6334,7 @@ bool Parser::try_tape_call_or_member_inner(ExprTape& tape) {
                         TapeEntry::named(TapeTag::Member, span, name_id));
             continue;
         }
-        if (match(TokenType::LEFT_BRACKET)) {
+        if (next == TokenType::LEFT_BRACKET) {
             advance();
             const size_t key_idx = tape.size();
             if (!try_tape_assignment(tape)) return false;
@@ -6358,7 +6360,7 @@ bool Parser::try_tape_call_or_member_inner(ExprTape& tape) {
                         TapeEntry::with_argc(TapeTag::Member, span, /*computed=*/1));
             continue;
         }
-        if (match(TokenType::LEFT_PAREN)) {
+        if (next == TokenType::LEFT_PAREN) {
             if (tape[start_idx].tag == TapeTag::Identifier) {
                 const std::string& callee_name = NamePool::text(tape[start_idx].name_id);
                 if (callee_name == "super" || callee_name == "eval") return false;
@@ -6400,7 +6402,7 @@ bool Parser::try_tape_call_or_member_inner(ExprTape& tape) {
         // condition (Parser.cpp:1518-1520) -- a real continuation the tape
         // just doesn't represent, not "nothing more here." Must bail, not
         // silently stop.
-        if (match(TokenType::OPTIONAL_CHAINING) || match(TokenType::TEMPLATE_LITERAL)) {
+        if (next == TokenType::OPTIONAL_CHAINING || next == TokenType::TEMPLATE_LITERAL) {
             return false;
         }
         break;
@@ -6593,12 +6595,13 @@ bool Parser::try_tape_binary(ExprTape& tape, int min_precedence) {
     // expression) is checked here too rather than inside try_tape_unary,
     // since it applies to the whole unary-or-below result either way and
     // this is the one place both paths (prefix-wrapped or not) rejoin.
-    if (match(TokenType::INCREMENT) || match(TokenType::DECREMENT) ||
-        match(TokenType::EXPONENT)) {
+    TokenType op_token = current_token().get_type();
+    if (op_token == TokenType::INCREMENT || op_token == TokenType::DECREMENT ||
+        op_token == TokenType::EXPONENT) {
         return false;
     }
-    for (;;) {
-        const TokenType op_token = current_token().get_type();
+    for (bool first = true;; first = false) {
+        if (!first) op_token = current_token().get_type();
         const int precedence = binary_precedence(op_token);
         // Matches parse_binary_chain's own stopping condition exactly
         // (Parser.cpp:1066) -- genuinely nothing more at this precedence
