@@ -5,6 +5,7 @@
  */
 
 #include "quanta/core/gc/BlockAllocator.h"
+#include "quanta/core/gc/Heap.h"
 #include <algorithm>
 #include <atomic>
 #include <cstdlib>
@@ -147,13 +148,15 @@ void BlockAllocator::grow() {
         // kHugeHeapBytes a heap is large enough that a huge page held for a few live blocks costs more memory than it saves time.
 #ifdef MADV_HUGEPAGE
         constexpr size_t kHugeHeapBytes = size_t(128) << 20;
-        madvise(chunk, kChunkSize, chunks_.size() * kChunkSize < kHugeHeapBytes ? MADV_HUGEPAGE : MADV_NOHUGEPAGE);
+        // (Not in the lean way: a huge page is held whole for any block of it that is used, and its free blocks' pages are given back one by one.)
+        madvise(chunk, kChunkSize, !Heap::lean() && chunks_.size() * kChunkSize < kHugeHeapBytes ? MADV_HUGEPAGE : MADV_NOHUGEPAGE);
 #endif
     }
 #endif
     if (!chunk) std::abort();  // OOM on chunk map: no sane recovery path
     chunks_.push_back(chunk);
     used_.push_back({});
+    touched_.push_back({});
     by_address_.insert(std::upper_bound(by_address_.begin(), by_address_.end(), std::make_pair(reinterpret_cast<uintptr_t>(chunk), size_t(0))),
                        std::make_pair(reinterpret_cast<uintptr_t>(chunk), chunks_.size() - 1));
     registry().add(chunk);
@@ -187,6 +190,31 @@ void BlockAllocator::set_used(void* region, bool used) {
     uint64_t& w = used_[it->second][r / 64];
     if (used) w |= uint64_t(1) << (r % 64);
     else w &= ~(uint64_t(1) << (r % 64));
+    if (used) touched_[it->second][r / 64] |= uint64_t(1) << (r % 64);
+}
+
+void BlockAllocator::decommit_free_blocks() {
+    for (size_t i = 0; i < chunks_.size(); ++i) {
+        char* base = chunk_base(i);
+        for (size_t w = 0; w < kUsedWords; ++w) {
+            uint64_t candidates = touched_[i][w] & ~used_[i][w];
+            while (candidates) {
+                const int start = __builtin_ctzll(candidates);
+                const uint64_t from = candidates >> start;
+                const int length = ~from == 0 ? 64 - start : __builtin_ctzll(~from);
+                const uint64_t run = (length == 64 ? ~uint64_t(0) : ((uint64_t(1) << length) - 1)) << start;
+                char* at = base + (w * 64 + static_cast<size_t>(start)) * HeapBlock::kBlockSize;
+                const size_t bytes = static_cast<size_t>(length) * HeapBlock::kBlockSize;
+#ifdef _WIN32
+                DiscardVirtualMemory(at, bytes);
+#else
+                madvise(at, bytes, MADV_DONTNEED);
+#endif
+                candidates &= ~run;
+                touched_[i][w] &= ~run;
+            }
+        }
+    }
 }
 
 void BlockAllocator::decommit_idle_chunks() const {

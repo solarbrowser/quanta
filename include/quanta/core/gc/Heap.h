@@ -286,6 +286,11 @@ public:
     // Full idle-chunk scan (see BlockAllocator::decommit_idle_chunks) --
     // major-collection-only housekeeping, not part of the minor pause budget.
     static void decommit_idle_memory();
+    // Embed::SetMemoryMode: the lean way (a young budget from what is live, 8 MB at the least, and freed blocks' pages given back). QUANTA_MEMORY overrides it.
+    static void set_lean(bool lean);
+    static bool lean();
+    // In the lean way, the calling thread's allocator gives its idle pages back (a compile thread whose queue ran dry: what its passes used is otherwise held).
+    static void lean_thread_trim();
     // What decommit_idle_memory put off for a moment when nothing is running (the allocators' forced return of every idle page): true if there was any. Call it on the
     // thread of the heap, between frames.
     static bool run_deferred_trim();

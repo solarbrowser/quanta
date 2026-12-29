@@ -87,6 +87,8 @@ Heap::Heap() {
         return true;
     }();
     (void)stats_hook;
+    // (The young budget of the thread starts at the lean floor when that is the way: until the first major it is the floor.)
+    if (lean()) set_lean(true);
 }
 
 Heap::~Heap() {
@@ -161,12 +163,25 @@ constexpr size_t kGcBudgetFloor = 24 * 1024 * 1024;
 // for 8 % more peak RSS. Below 128 MB live the cap is not reached and nothing changes.
 constexpr size_t kGcBudgetCap = 24 * 1024 * 1024;
 constexpr size_t kLiveShareDivisor = 8;
+// The lean way (Embed::SetMemoryMode): its floor for the young budget, which is otherwise what is live divided by kLiveShareDivisor.
+constexpr size_t kLeanBudgetFloor = 8 * 1024 * 1024;
+std::atomic<int> g_lean_asked{0};  // 0 not asked, 1 speed, 2 lean
+bool lean_now() {
+    static const int env = [] {
+        const char* e = std::getenv("QUANTA_MEMORY");
+        if (!e) return 0;
+        return std::strcmp(e, "lean") == 0 ? 2 : std::strcmp(e, "speed") == 0 ? 1 : 0;
+    }();
+    return (env ? env : g_lean_asked.load(std::memory_order_relaxed)) == 2;
+}
 thread_local size_t g_gc_budget = kGcBudgetFloor;
 constexpr size_t kMinorTarget = 100000;
 constexpr size_t kMinorBudgetMin = 8 * 1024 * 1024;
 thread_local size_t g_minor_cap = kGcBudgetCap;      // (Heap::note_minor_marked)
 
 size_t gc_budget() { return g_gc_budget; }
+
+
 
 // The bytes since the last major are not counted twice per allocation: what the budget counter held is folded into them each time
 // it starts over (Heap::bytes_since_major adds what it holds now), so the allocation paths, the generated code's included, keep one counter.
@@ -213,7 +228,8 @@ void Heap::retune_budget(size_t live_bytes, size_t root_scan_bytes) {
     }();
     want = live_bytes / div;
     if (want < root_scan_bytes) want = root_scan_bytes;
-    if (want < floor) want = floor;
+    const size_t lean_floor = std::min(floor, kLeanBudgetFloor);
+    if (want < (lean_now() ? lean_floor : floor)) want = lean_now() ? lean_floor : floor;
     if (want > cap) want = cap;
     if (want > g_minor_cap) want = g_minor_cap;
     g_gc_budget = want;
@@ -960,9 +976,22 @@ bool Heap::run_deferred_trim() {
     return true;
 }
 
+void Heap::set_lean(bool lean) {
+    g_lean_asked.store(lean ? 2 : 1, std::memory_order_relaxed);
+    // (The budget before the first major is the floor: the thread that asks starts with the lean one.)
+    if (lean_now() && g_gc_budget > kLeanBudgetFloor) g_gc_budget = kLeanBudgetFloor;
+}
+
+bool Heap::lean() { return lean_now(); }
+
+void Heap::lean_thread_trim() {
+    if (lean_now()) mi_collect(true);
+}
+
 void Heap::decommit_idle_memory() {
     for (Heap* heap : thread_heaps()) {
         heap->block_allocator_.decommit_idle_chunks();
+        if (lean_now()) heap->block_allocator_.decommit_free_blocks();
     }
     // GC-managed cells are only part of the footprint: property storage
     // (shape_slots_/sparse_overflow_/descriptors_), array elements_, and

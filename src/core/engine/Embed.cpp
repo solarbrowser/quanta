@@ -860,6 +860,12 @@ void HideFromStackTraces(const std::string& filename) {
     CallStack::hide_script(filename);
 }
 
+bool MarkLazyStub(const Value& fn) {
+    if (!fn.is_function()) return false;
+    fn.as_function()->set_lazy_stub();
+    return true;
+}
+
 void Isolate::SetSourcePositionTracking(bool on, bool exact_calls) {
     VM::set_position_tracking(on, exact_calls);
 }
@@ -1920,11 +1926,19 @@ void PropertyList::Add(PropertyInfo info) {
     items_.push_back(std::move(info));
 }
 
-PropertyList InspectProperties(Context& ctx, const Value& value) {
+namespace {
+PropertyList inspect_properties(Context& ctx, const Value& value, bool with_indices);
+}
+
+PropertyList InspectProperties(Context& ctx, const Value& value) { return inspect_properties(ctx, value, true); }
+PropertyList InspectNamedProperties(Context& ctx, const Value& value) { return inspect_properties(ctx, value, false); }
+
+namespace {
+PropertyList inspect_properties(Context& ctx, const Value& value, bool with_indices) {
     PropertyList list;
     Object* object = value.as_object_or_null();
     if (!object || object->get_type() == Object::ObjectType::Proxy) return list;
-    std::vector<std::string> keys = object->get_own_property_keys();
+    std::vector<std::string> keys = with_indices ? object->get_own_property_keys() : object->get_own_named_property_keys();
     if (ctx.has_exception()) return list;
     // Strings first, then symbols, as [[OwnPropertyKeys]] orders them.
     std::vector<std::string> ordered;
@@ -1954,6 +1968,7 @@ PropertyList InspectProperties(Context& ctx, const Value& value) {
     }
     return list;
 }
+}  // namespace
 
 ValueList MapEntries(const Value& map) {
     ValueList out;
@@ -2087,6 +2102,10 @@ ErrorInfo InspectError(Context& ctx, const Value& thrown) {
 
 void ReportExternalAllocation(size_t bytes) {
     Heap::note_offheap_bytes(bytes);
+}
+
+void SetMemoryMode(MemoryMode mode) {
+    Heap::set_lean(mode == MemoryMode::Lean);
 }
 
 // ---- Errors ---------------------------------------------------------------

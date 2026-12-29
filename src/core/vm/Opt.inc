@@ -19425,14 +19425,18 @@ inline void* compile_thread_main(void*) {
         }
         compile_back(*j);
         j->b.reset();       // (what only the passes needed)
+        bool drained;
         {
             std::lock_guard<std::mutex> lk(Q.m);
             std::atomic<int>* inflight = j->inflight;
             j->state.store(2, std::memory_order_release);      // (the job is the JS thread's from here)
             inflight->fetch_sub(1, std::memory_order_release);
             Q.running--;
+            drained = Q.q.empty();
         }
         Q.done.notify_all();
+        // (Lean: once nothing waits, what the passes used goes back to the system rather than waiting in this thread's heap for the next build.)
+        if (drained) Heap::lean_thread_trim();
     }
     return nullptr;
 }

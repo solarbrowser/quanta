@@ -1456,6 +1456,7 @@ Value Reflect::reflect_prevent_extensions(Context& ctx, std::span<const Value> a
     if (!target) {
         return Value(false);
     }
+    if (!Function::materialize_lazy_stubs(ctx, target)) return Value();
 
     if (target->get_type() == Object::ObjectType::Proxy) {
         bool result = static_cast<Proxy*>(target)->prevent_extensions_trap();
@@ -1648,6 +1649,7 @@ Value Reflect::reflect_get_own_property_descriptor(Context& ctx, std::span<const
     std::string key = to_property_key(args[1]);
     if (ctx.has_exception()) return Value();
 
+    if (!Function::materialize_lazy_stub(ctx, target, key)) return Value();
     PropertyDescriptor desc = target->get_type() == Object::ObjectType::Proxy
         ? static_cast<Proxy*>(target)->get_own_property_descriptor_trap(trap_key(key))
         : target->get_property_descriptor(key);
@@ -1662,6 +1664,7 @@ Value Reflect::reflect_define_property(Context& ctx, std::span<const Value> args
 
     std::string key = to_property_key(args.size() > 1 ? args[1] : Value());
     if (ctx.has_exception()) return Value();
+    if (!Function::materialize_lazy_stub(ctx, target, key)) return Value();
 
     Value attrs_val = args.size() > 2 ? args[2] : Value();
     if (!attrs_val.is_object()) {

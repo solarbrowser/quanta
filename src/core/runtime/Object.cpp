@@ -2929,7 +2929,18 @@ std::vector<std::string> Object::get_own_property_keys() const {
     }
 }
 
-std::vector<std::string> Object::get_own_property_keys_default() const {
+std::vector<std::string> Object::get_own_named_property_keys() const {
+    switch (get_type()) {
+        case ObjectType::Function: case ObjectType::TypedArray: case ObjectType::Custom: {
+            std::vector<std::string> keys = get_own_property_keys();
+            keys.erase(std::remove_if(keys.begin(), keys.end(), [this](const std::string& k) { uint32_t idx; return is_array_index(k, &idx); }), keys.end());
+            return keys;
+        }
+        default: return get_own_property_keys_default(false);
+    }
+}
+
+std::vector<std::string> Object::get_own_property_keys_default(bool with_indices) const {
     // ES6 [[OwnPropertyKeys]]: indices ascending, then strings, then symbols, each in creation order.
     // Step 1: Collect ALL keys in their original storage order (preserves insertion order)
     std::vector<std::string> raw_keys;
@@ -2950,7 +2961,7 @@ std::vector<std::string> Object::get_own_property_keys_default() const {
         uint32_t idx;
         if (is_array_index(k, &idx)) named_indices.insert(idx);
     }
-    for (uint32_t i = 0; i < elements_length(); ++i) {
+    for (uint32_t i = 0; with_indices && i < elements_length(); ++i) {
         if (!(*element_ptr(i)).is_undefined() && !named_indices.count(i)) {
             raw_keys.push_back(std::to_string(i));
         }
@@ -2980,7 +2991,7 @@ std::vector<std::string> Object::get_own_property_keys_default() const {
     std::vector<std::string> keys;
     keys.reserve(index_keys.size() + string_keys.size() + symbol_keys.size());
     for (const auto& ik : index_keys) {
-        keys.push_back(ik.second);
+        if (with_indices) keys.push_back(ik.second);
     }
     for (const auto& sk : string_keys) {
         // "[[...]]" names simulate spec internal slots via regular properties
