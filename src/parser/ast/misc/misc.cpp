@@ -48,25 +48,52 @@ thread_local std::string g_literal_key;
 
 // The literal as a new object, or a null value when the fast path does not
 // apply (no realm prototype yet, or a source the constructor must report).
+// The literal a site evaluated last, found by the addresses of its pattern and flags strings (a chunk's constants, which do not move) before the
+// table above is asked: a literal in a loop asks the same thing every time, and building the key and hashing the pattern for it cost more than
+// the rest of making the object. The strings themselves are compared too, since an address can be a later chunk's.
+struct LiteralSiteEntry {
+    const std::string* pattern = nullptr;
+    const std::string* flags = nullptr;
+    std::string pattern_text, flags_text;     // (what the addresses held then: compared, never read through the addresses)
+    std::shared_ptr<const RegExp> built;
+};
+constexpr size_t kLiteralSiteWays = 64;
+thread_local LiteralSiteEntry g_literal_sites[kLiteralSiteWays];
+
 Value make_literal_fast(Context& ctx, const std::string& pattern, const std::string& flags) {
     Object* proto = ctx.regexp_prototype();
     if (!proto) return Value();
-    g_literal_key.assign(pattern);
-    g_literal_key.push_back('\0');
-    g_literal_key.append(flags);
-    auto it = g_literal_regexps.find(g_literal_key);
-    if (it == g_literal_regexps.end()) {
-        std::shared_ptr<const RegExp> built;
-        try {
-            built = std::make_shared<RegExp>(pattern, flags);
-        } catch (const std::exception&) {
-            return Value();
+    LiteralSiteEntry& site = g_literal_sites[((reinterpret_cast<uintptr_t>(&pattern) >> 4) ^ (reinterpret_cast<uintptr_t>(&flags) >> 6)) % kLiteralSiteWays];
+    const RegExp* source = nullptr;
+    if (site.pattern == &pattern && site.flags == &flags && site.built && site.pattern_text == pattern && site.flags_text == flags) {
+        source = site.built.get();
+    } else {
+        g_literal_key.assign(pattern);
+        g_literal_key.push_back('\0');
+        g_literal_key.append(flags);
+        auto it = g_literal_regexps.find(g_literal_key);
+        if (it == g_literal_regexps.end()) {
+            std::shared_ptr<const RegExp> built;
+            try {
+                built = std::make_shared<RegExp>(pattern, flags);
+            } catch (const std::exception&) {
+                return Value();
+            }
+            if (g_literal_regexps.size() >= kLiteralCacheCap) g_literal_regexps.clear();
+            it = g_literal_regexps.emplace(g_literal_key, std::move(built)).first;
         }
-        if (g_literal_regexps.size() >= kLiteralCacheCap) g_literal_regexps.clear();
-        it = g_literal_regexps.emplace(g_literal_key, std::move(built)).first;
+        site.pattern = &pattern;
+        site.flags = &flags;
+        site.pattern_text = pattern;
+        site.flags_text = flags;
+        site.built = it->second;
+        source = site.built.get();
     }
-    auto impl = std::make_shared<RegExp>(*it->second, RegExp::CloneTag{});
-    auto object = std::make_unique<RegExpObject>(std::move(impl));
+    auto impl = std::make_shared<RegExp>(*source, RegExp::CloneTag{});
+    // The cell carries room for its one property, so giving it lastIndex allocates nothing more.
+    void* cell = Object::operator new(sizeof(RegExpObject), Object::inline_butterfly_bytes(1));
+    std::unique_ptr<Object> object(::new (cell) RegExpObject(std::move(impl)));
+    object->adopt_inline_butterfly(sizeof(RegExpObject), 1);
     // Same as the constructor: lastIndex is the one own property, writable and
     // nothing else.
     object->init_regexp_last_index(Value(0.0));

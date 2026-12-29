@@ -85,6 +85,10 @@ void HeapBlock::close_open_lab() {
     if (h_.lab_open) h_.heap->close_lab_of(this);
 }
 
+void HeapBlock::flush_open_lab() {
+    if (h_.lab_open) h_.heap->flush_lab_of(this);
+}
+
 bool HeapBlock::carve_run(uint32_t max, uint32_t& s, uint32_t& e) {
     if (max == 0) max = 1;
     if (h_.free_count && !h_.no_reuse) {
@@ -181,7 +185,7 @@ bool HeapBlock::is_allocated(const void* p) const {
 }
 
 void* HeapBlock::cell_containing(const void* p) {
-    if (__builtin_expect(h_.lab_open, 0)) close_open_lab();
+    if (__builtin_expect(h_.lab_open, 0)) flush_open_lab();
     size_t idx = slot_index(p);
     if (idx == SIZE_MAX) return nullptr;
     if (!((h_.bm[idx / 64].alloc >> (idx % 64)) & 1)) return nullptr;

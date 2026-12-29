@@ -88,6 +88,10 @@ public:
     // be handed to an unrelated object and match an entry that no longer describes it.
     static uint64_t sweep_generation() { return sweep_generation_; }
     static constinit thread_local uint64_t sweep_generation_;
+    // Set by a minor that found nearly everything young still alive (a program building a structure it keeps), cleared by the next major: until then no minor
+    // runs, every collection is a major, and the barriers record nothing for a minor (an open major's shading still happens). QUANTA_GC_SKIP_MINORS=0: never set.
+    static constinit thread_local bool minors_off_;
+    static bool minors_off() { return minors_off_; }
 
     // QUANTA_GC_STRESS, resolved on the first safepoint_slow(). Starts at -1
     // ("not resolved yet"), which reads as armed, so the inline test above

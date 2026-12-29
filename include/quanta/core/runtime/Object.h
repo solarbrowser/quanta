@@ -479,6 +479,9 @@ public:
         return butterfly_ && (butterfly_core()->shape_capacity & kInlineButterflyBit);
     }
     // How many trailing bytes a cell needs to carry its own first butterfly.
+    // The most named slots a constructor's object is given in its own cell (Function::new_construct_object). Past it the slots were a block of
+    // their own, a second allocation of the same size with its own header: TypeScript's syntax nodes (thirteen fields and more) held 42 MB that way.
+    static constexpr uint32_t kInlineCtorSlots = 24;
     static constexpr size_t inline_butterfly_bytes(uint32_t slots) {
         return sizeof(ButterflyCore) + static_cast<size_t>(slots) * sizeof(Value);
     }
@@ -911,6 +914,13 @@ public:
     // The elements of an array that has just been made with room for them (ObjectFactory::create_array_with_room, then set_length and reserve_elements of the
     // same count): all `count` of them at once, with the length and the element count moved a single time, where store_dense_element does both for each.
     void fill_new_array(const Value* values, uint32_t count);
+    // For a builtin that makes many arrays of one kind (a match result): the bytes of this array, new and filled, whose cell holds `capacity` elements
+    // and its shape slots, copied to `out` with every value in them cleared; 0 (nothing written) when the cell is laid out otherwise or more than `room`.
+    size_t save_array_image(uint64_t* out, size_t room, uint32_t capacity) const;
+    // A new array as a copy of such an image (its shape, prototype, length and room); its values are then set with fill_copied_array.
+    static Object* copy_array_image(const uint64_t* image, size_t bytes, uint32_t capacity);
+    // Sets the `count` elements and the first `nslots` shape slots of an array copy_array_image just made.
+    void fill_copied_array(const Value* values, uint32_t count, const Value* slots, uint32_t nslots);
     // The in-place half of a splice of a dense array (has_only_dense_elements, so its length is its element count) whose length carries no attribute: `del`
     // elements from `start` are replaced with the `ins` items, the tail moved once, and the array stays known dense. The caller has checked, for growth,
     // that the array may grow (extensible, no index on its prototype chain). Returns false, having touched nothing, when the array is not such an array.

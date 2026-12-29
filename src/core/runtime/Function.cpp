@@ -1949,7 +1949,7 @@ bool Function::new_target_is_self_or_none(const Context& ctx) const {
 Object* Function::new_construct_object(Object* pending_proto) {
     const uint32_t construct_slot_hint = get_construct_slot_hint();
     std::unique_ptr<Object> new_object;
-    if (construct_slot_hint <= 12) {
+    if (construct_slot_hint <= Object::kInlineCtorSlots) {
         new_object = ObjectFactory::create_object_with_slots(construct_room(construct_slot_hint));
     } else {
         new_object = ObjectFactory::create_object();
@@ -1968,7 +1968,7 @@ bool Function::construct_plain(Context& ctx, std::span<const Value> args, Value&
     // See the general construct() for what the hint is.
     const uint32_t construct_slot_hint = get_construct_slot_hint();
     std::unique_ptr<Object> new_object;
-    if (construct_slot_hint <= 12) {
+    if (construct_slot_hint <= Object::kInlineCtorSlots) {
         new_object = ObjectFactory::create_object_with_slots(construct_room(construct_slot_hint));
     } else {
         new_object = ObjectFactory::create_object();
@@ -2097,7 +2097,7 @@ bool Function::has_empty_default_body() const {
     // construction, which is where the hint is learned.
     uint32_t construct_slot_hint = get_construct_slot_hint();
     std::unique_ptr<Object> new_object;
-    if (construct_slot_hint <= 12) {
+    if (construct_slot_hint <= Object::kInlineCtorSlots) {
         // Rounded to the cell size class the hint actually needs, not
         // straight to 4 -- see Op::CreateObject's own version of this for
         // the size-class math (this hint is adaptive, learned from the

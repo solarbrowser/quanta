@@ -57,6 +57,22 @@ struct CodeSet {
     pcre2_code_8* c8 = nullptr;
     pcre2_match_data_8* md8 = nullptr;   // (shared by every RegExp of the code: the ovector is read before anything else can match)
     bool tried8 = false;
+    // A pattern that is one run of ASCII characters to find (`/,/`, `/\./g`, `/NQ_VQ/g`), optionally only at the subject's start (`/^ba/`):
+    // its 8-bit match is a search for the bytes, with no call into PCRE2 (see run_match8). 0 none, 1 anywhere, 2 at the start.
+    uint8_t atom_mode = 0;
+    std::string atom;
+    uint32_t ncap8 = 0;                  // c8's capture groups (the same as c16's: c8 is not made otherwise)
+    // What PCRE2 knows every match of c8 holds, asked once, for a search that finds none to answer without the call: the byte each match starts with
+    // (-1: none fixed), whether it can only start where the search starts, and a byte that must come later in it (-1: none). Not kept for a caseless
+    // pattern or one with a lookbehind, whose matches need not hold those bytes past the start.
+    int16_t pre_first = -1;
+    int16_t pre_req = -1;
+    // (PCRE2 reports a letter it found in either case, `[Jj]ava` as J, as that one letter: the other case of each, -1 for none, is looked for too.)
+    int16_t pre_first_alt = -1;
+    int16_t pre_req_alt = -1;
+    bool pre_anchored = false;
+    int8_t stale_any = -1;               // whether some group sits in a repeated group (see reset_stale_captures): -1 not worked out yet
+    std::vector<int> stale_parent;       // and which, per group, when some does
     std::string pat;                     // c16's source, for c8
     uint32_t options = 0, extra = 0;
     ~CodeSet() {
@@ -2497,6 +2513,49 @@ static void validate_js_modifiers(const std::string& pat) {
     }
 }
 
+// The characters a JS pattern stands for when it is nothing but literal characters (identity escapes and \t \n \v \f \r included), all ASCII
+// and at least one of them: 1, with `out` the characters, or 2 when the pattern starts with `^` and is not multiline (found only at the start).
+// 0 for anything else -- a class, a group, a quantifier, an alternative, an assertion, an escape that is not one of those, a non-ASCII character.
+static uint8_t literal_atom(const std::string& pattern, bool multiline, std::string& out) {
+    out.clear();
+    size_t i = 0;
+    uint8_t mode = 1;
+    if (!pattern.empty() && pattern[0] == '^') {
+        if (multiline) return 0;
+        mode = 2;
+        i = 1;
+    }
+    for (; i < pattern.size(); i++) {
+        const unsigned char c = static_cast<unsigned char>(pattern[i]);
+        if (c >= 0x80) return 0;
+        switch (c) {
+            case '^': case '$': case '.': case '*': case '+': case '?': case '(': case ')':
+            case '[': case ']': case '{': case '}': case '|':
+                return 0;
+            case '\\': {
+                if (i + 1 >= pattern.size()) return 0;
+                const unsigned char e = static_cast<unsigned char>(pattern[++i]);
+                if (e >= 0x80) return 0;
+                switch (e) {
+                    case 't': out.push_back('\t'); continue;
+                    case 'n': out.push_back('\n'); continue;
+                    case 'v': out.push_back('\v'); continue;
+                    case 'f': out.push_back('\f'); continue;
+                    case 'r': out.push_back('\r'); continue;
+                    default: break;
+                }
+                if (std::isalnum(e) || e == '_') return 0;      // \d \w \b \u \x \c \k \0, back references, ...
+                out.push_back(static_cast<char>(e));            // an identity escape: the character itself
+                continue;
+            }
+            default:
+                out.push_back(static_cast<char>(c));
+        }
+    }
+    if (out.empty()) return 0;
+    return mode;
+}
+
 void RegExp::do_compile() {
     prof_phase::Scope phase_scope(prof_phase::kRegExp);
     // Whatever code_ ends up as below, any match_data_ sized for the old one
@@ -2653,6 +2712,8 @@ void RegExp::do_compile() {
 
     auto* set = new CodeSet;
     set->c16 = re;
+    if (!g_regexp_validation_only && !backtrack_engine_ && named_groups_.empty() && !ignore_case_)
+        set->atom_mode = literal_atom(pattern_, multiline_, set->atom);
     if (eight_ok && !g_regexp_validation_only) { set->pat = pat; set->options = used_options; set->extra = extra; }
     else set->tried8 = true;
     code_owner_ = std::shared_ptr<void>(set, [](void* p) { delete static_cast<CodeSet*>(p); });
@@ -2860,8 +2921,62 @@ pcre2_match_context_8* match_context8() {
     return mc;
 }
 
-// run_match over the bytes of an ASCII subject (valid UTF-8 by being ASCII: nothing to check).
-int run_match8(pcre2_code_8* re, const std::string& subject, size_t start, pcre2_match_data_8* md, bool& exhausted) {
+// Where `atom` first occurs in `hay` at or after `from`, or SIZE_MAX.
+inline size_t find_atom(const char* hay, size_t n, size_t from, const std::string& atom) {
+    const size_t m = atom.size();
+    if (from > n || n - from < m) return SIZE_MAX;
+    const char first = atom[0];
+    const char* p = hay + from;
+    const char* const last = hay + (n - m);          // (the last place a whole copy can start)
+    while (p <= last) {
+        p = static_cast<const char*>(std::memchr(p, first, static_cast<size_t>(last - p) + 1));
+        if (!p) return SIZE_MAX;
+        // (The second byte first, in place: most places the first byte turns up are not the atom, and that look costs no call.)
+        if (m == 1 || (p[1] == atom[1] && (m == 2 || std::memcmp(p + 2, atom.data() + 2, m - 2) == 0)))
+            return static_cast<size_t>(p - hay);
+        ++p;
+    }
+    return SIZE_MAX;
+}
+
+// run_match over the bytes of an ASCII subject (valid UTF-8 by being ASCII: nothing to check). `owner` is the pattern's CodeSet: a pattern that is
+// a plain run of characters is found by a search for its bytes, and the answer written where PCRE2 writes it (the pattern has no groups: one pair).
+int run_match8(const void* owner, pcre2_code_8* re, const std::string& subject, size_t start, pcre2_match_data_8* md, bool& exhausted) {
+    if (const CodeSet* cs = static_cast<const CodeSet*>(owner); cs && cs->atom_mode) {
+        const size_t m = cs->atom.size();
+        size_t at;
+        if (cs->atom_mode == 2) {
+            if (start != 0 || subject.size() < m || std::memcmp(subject.data(), cs->atom.data(), m) != 0) return PCRE2_ERROR_NOMATCH;
+            at = 0;
+        } else {
+            at = find_atom(subject.data(), subject.size(), start, cs->atom);
+            if (at == SIZE_MAX) return PCRE2_ERROR_NOMATCH;
+        }
+        PCRE2_SIZE* ov = pcre2_get_ovector_pointer_8(md);
+        ov[0] = at;
+        ov[1] = at + m;
+        return 1;
+    }
+    if (const CodeSet* cs = static_cast<const CodeSet*>(owner); cs && (cs->pre_first >= 0 || cs->pre_req >= 0)) {
+        // (A search that cannot match is answered here: PCRE2's own call costs more than the look, before its compiled code looks for the same bytes.)
+        if (start > subject.size()) return PCRE2_ERROR_NOMATCH;
+        const char* from = subject.data() + start;
+        const size_t left = subject.size() - start;
+        const auto absent = [&](int16_t c, int16_t alt) {
+            return !std::memchr(from, c, left) && (alt < 0 || !std::memchr(from, alt, left));
+        };
+        if (!left) return PCRE2_ERROR_NOMATCH;
+        if (cs->pre_first >= 0) {
+            if (cs->pre_anchored) {
+                const unsigned char at = static_cast<unsigned char>(*from);
+                if (at != static_cast<unsigned char>(cs->pre_first) && (cs->pre_first_alt < 0 || at != static_cast<unsigned char>(cs->pre_first_alt)))
+                    return PCRE2_ERROR_NOMATCH;
+            } else if (absent(cs->pre_first, cs->pre_first_alt)) {
+                return PCRE2_ERROR_NOMATCH;
+            }
+        }
+        if (cs->pre_req >= 0 && absent(cs->pre_req, cs->pre_req_alt)) return PCRE2_ERROR_NOMATCH;
+    }
     pcre2_match_context_8* mc = match_context8();
     const auto* bytes = reinterpret_cast<PCRE2_SPTR8>(subject.data());
     int rc = pcre2_jit_match_8(re, bytes, subject.size(), static_cast<PCRE2_SIZE>(start), PCRE2_NO_UTF_CHECK, md, mc);
@@ -2912,6 +3027,7 @@ pcre2_code_8* eight_bit_code(void* owner, const std::string& str, const String* 
         pcre2_code_8* c8 = pcre2_compile_8(reinterpret_cast<PCRE2_SPTR8>(cs->pat.data()), cs->pat.size(), cs->options | PCRE2_UTF,
                                            &errcode, &erroffset, cctx);
         if (cctx) pcre2_compile_context_free_8(cctx);
+        const bool has_lookbehind = cs->pat.find("(?<=") != std::string::npos || cs->pat.find("(?<!") != std::string::npos;
         std::string().swap(cs->pat);
         if (c8) {
             // The same groups, or not at all: every caller reads the groups by the UTF-16 program's numbers.
@@ -2921,8 +3037,26 @@ pcre2_code_8* eight_bit_code(void* owner, const std::string& str, const String* 
             pcre2_match_data_8* md = n16 == n8 ? pcre2_match_data_create_from_pattern_8(c8, nullptr) : nullptr;
             if (!md) { pcre2_code_free_8(c8); return nullptr; }
             pcre2_jit_compile_8(c8, PCRE2_JIT_COMPLETE | PCRE2_JIT_PARTIAL_SOFT);
+            if (!(cs->options & PCRE2_CASELESS) && !has_lookbehind) {
+                uint32_t type = 0, unit = 0, opts = 0;
+                if (pcre2_pattern_info_8(c8, PCRE2_INFO_FIRSTCODETYPE, &type) == 0 && type == 1 &&
+                    pcre2_pattern_info_8(c8, PCRE2_INFO_FIRSTCODEUNIT, &unit) == 0 && unit < 0x80)
+                    cs->pre_first = static_cast<int16_t>(unit);
+                if (pcre2_pattern_info_8(c8, PCRE2_INFO_LASTCODETYPE, &type) == 0 && type == 1 &&
+                    pcre2_pattern_info_8(c8, PCRE2_INFO_LASTCODEUNIT, &unit) == 0 && unit < 0x80)
+                    cs->pre_req = static_cast<int16_t>(unit);
+                if (pcre2_pattern_info_8(c8, PCRE2_INFO_ALLOPTIONS, &opts) == 0 && (opts & PCRE2_ANCHORED)) cs->pre_anchored = true;
+                const auto other_case = [](int16_t c) -> int16_t {
+                    if (c >= 'a' && c <= 'z') return static_cast<int16_t>(c - 'a' + 'A');
+                    if (c >= 'A' && c <= 'Z') return static_cast<int16_t>(c - 'A' + 'a');
+                    return -1;
+                };
+                if (cs->pre_first >= 0) cs->pre_first_alt = other_case(cs->pre_first);
+                if (cs->pre_req >= 0) cs->pre_req_alt = other_case(cs->pre_req);
+            }
             cs->c8 = c8;
             cs->md8 = md;
+            cs->ncap8 = n8;
         }
     }
     return cs->c8;
@@ -2976,7 +3110,7 @@ bool RegExp::test(const std::string& str, const String* cell) {
             if (static_cast<size_t>(last_index_) > bytes8->size()) { last_index_ = 0; return false; }
             start = static_cast<size_t>(last_index_);
         }
-        bool found = run_match8(c8, *bytes8, start, md, resource_exhausted_) >= 0;
+        bool found = run_match8(code_owner_.get(), c8, *bytes8, start, md, resource_exhausted_) >= 0;
         size_t match_end = 0;
         if (found) {
             PCRE2_SIZE* ov = pcre2_get_ovector_pointer_8(md);
@@ -3117,7 +3251,7 @@ struct UnitByteCursor {
 }  // namespace
 
 bool RegExp::replace_all_literal(const std::string& str, const std::string& replacement,
-                                 std::string& out, const String* cell, size_t* out_units, bool first_only) {
+                                 std::string& out, const String* cell, size_t* out_units, bool first_only, bool* no_match) {
     if (sticky_ || global_ == first_only) return false;
     if (backtrack_engine_) return false;   // PCRE2 path only; the fallback keeps exec's
     if (!code_) return false;
@@ -3150,8 +3284,8 @@ bool RegExp::replace_all_literal(const std::string& str, const std::string& repl
     };
 
     pcre2_code* re = static_cast<pcre2_code*>(code_);
-    pcre2_match_data* md = static_cast<pcre2_match_data*>(ensure_match_data());
-    if (!md) return false;
+    pcre2_match_data* md = c8 ? nullptr : static_cast<pcre2_match_data*>(ensure_match_data());
+    if (!c8 && !md) return false;
 
     out.clear();
     size_t matched_units = 0, matches = 0;     // (for out_units: the subject's units, less those matched, plus the replacement's for each match)
@@ -3162,7 +3296,7 @@ bool RegExp::replace_all_literal(const std::string& str, const std::string& repl
     size_t copied = 0;   // how much of `orig` is already in `out`
     size_t pos = 0;      // where the next search starts
     while (pos <= subject_size) {
-        int rc = c8 ? run_match8(c8, sbytes, pos, md8, resource_exhausted_)
+        int rc = c8 ? run_match8(code_owner_.get(), c8, sbytes, pos, md8, resource_exhausted_)
                     : run_match(re, reinterpret_cast<PCRE2_SPTR>(subject.data()), subject.size(),
                                 pos, kSubjectAlreadyChecked, md, resource_exhausted_);
         if (rc < 0) break;
@@ -3171,6 +3305,7 @@ bool RegExp::replace_all_literal(const std::string& str, const std::string& repl
         last_n = c8 ? pcre2_get_ovector_count_8(md8) : pcre2_get_ovector_count(md);
         if (last_n <= 8) std::memcpy(last_small, ov, last_n * 2 * sizeof(size_t));
         else last_match_pairs.assign(ov, ov + last_n * 2);
+        if (matches == 0) out.reserve(str.size() + replacement.size());   // (room for the result once, rather than as it grows)
         append_piece(copied, ms);
         out += replacement;
         matched_units += me - ms;
@@ -3192,7 +3327,8 @@ bool RegExp::replace_all_literal(const std::string& str, const std::string& repl
         }
     }
     const size_t orig_size = c8 ? sbytes.size() : orig.size();
-    append_piece(copied, orig_size);
+    if (no_match) *no_match = matches == 0;
+    if (matches || !no_match) append_piece(copied, orig_size);
     if (out_units) *out_units = orig_size - matched_units + (matches ? matches * Quanta::utf16_length(replacement) : 0);
     // (The subject cell when there is one, as exec gives it: the statics then keep the cell, not a copy of its bytes.)
     if (last_n) note_legacy_match(str, cell, last_n <= 8 ? last_small : last_match_pairs.data(), last_n);
@@ -3219,14 +3355,14 @@ bool RegExp::collect_matches(const std::string& str, std::vector<size_t>& pairs,
     std::u16string_view subject = sanitized.empty() ? orig : std::u16string_view(sanitized);
     const size_t subject_size = c8 ? str.size() : subject.size();
     pcre2_code* re = static_cast<pcre2_code*>(code_);
-    pcre2_match_data* md = static_cast<pcre2_match_data*>(ensure_match_data());
-    if (!md) return false;
+    pcre2_match_data* md = c8 ? nullptr : static_cast<pcre2_match_data*>(ensure_match_data());
+    if (!c8 && !md) return false;
     pcre2_pattern_info(re, PCRE2_INFO_CAPTURECOUNT, &captures);
     pairs.clear();
     std::vector<PCRE2_SIZE> cur;
     size_t pos = 0;
     while (pos <= subject_size) {
-        int rc = c8 ? run_match8(c8, str, pos, md8, resource_exhausted_)
+        int rc = c8 ? run_match8(code_owner_.get(), c8, str, pos, md8, resource_exhausted_)
                     : run_match(re, reinterpret_cast<PCRE2_SPTR>(subject.data()), subject.size(), pos, kSubjectAlreadyChecked, md, resource_exhausted_);
         if (rc < 0) break;
         PCRE2_SIZE* ov = c8 ? pcre2_get_ovector_pointer_8(md8) : pcre2_get_ovector_pointer(md);
@@ -3270,14 +3406,14 @@ bool RegExp::match_all_texts(const std::string& str, std::vector<std::string>& t
     const bool bytes_are_units = c8 || (sanitized.empty() && str.size() == orig.size());
 
     pcre2_code* re = static_cast<pcre2_code*>(code_);
-    pcre2_match_data* md = static_cast<pcre2_match_data*>(ensure_match_data());
-    if (!md) return false;
+    pcre2_match_data* md = c8 ? nullptr : static_cast<pcre2_match_data*>(ensure_match_data());
+    if (!c8 && !md) return false;
 
     texts.clear();
     std::vector<size_t> last_pairs;   // the last match with its captures, for the legacy statics
     size_t pos = 0;
     while (pos <= subject_size) {
-        int rc = c8 ? run_match8(c8, str, pos, md8, resource_exhausted_)
+        int rc = c8 ? run_match8(code_owner_.get(), c8, str, pos, md8, resource_exhausted_)
                     : run_match(re, reinterpret_cast<PCRE2_SPTR>(subject.data()), subject.size(), pos, kSubjectAlreadyChecked, md, resource_exhausted_);
         if (rc < 0) break;
         PCRE2_SIZE* ov = c8 ? pcre2_get_ovector_pointer_8(md8) : pcre2_get_ovector_pointer(md);
@@ -3293,14 +3429,16 @@ bool RegExp::match_all_texts(const std::string& str, std::vector<std::string>& t
     return true;
 }
 
-bool RegExp::split_all(const std::string& str, uint32_t lim, std::vector<SplitPiece>& pieces) {
+bool RegExp::split_all(const std::string& str, uint32_t lim, std::vector<SplitPiece>& pieces, const String* cell) {
     if (backtrack_engine_ || !code_ || lim == 0) return false;
     resource_exhausted_ = false;
     SubjectBuffer decode_buffer;
     std::u16string& decode_scratch = decode_buffer.get();
     uint64_t subject_id = 0;
-    const std::string* bytes8 = nullptr;     // (no cell: the bytes are str)
-    pcre2_code_8* const c8 = eight_bit_code(code_owner_.get(), str, nullptr, bytes8);
+    const std::string* bytes8 = nullptr;
+    // (with a cell, only one whose bytes are `str` itself: the pieces are cut from str)
+    if (cell && cell->flat_bytes() != &str) cell = nullptr;
+    pcre2_code_8* const c8 = eight_bit_code(code_owner_.get(), str, cell, bytes8);
     pcre2_match_data_8* const md8 = c8 ? eight_bit_data(code_owner_.get()) : nullptr;
     std::u16string_view orig = c8 ? std::u16string_view() : decode_subject(str, decode_scratch, &subject_id);
     std::u16string sanitized;
@@ -3320,13 +3458,17 @@ bool RegExp::split_all(const std::string& str, uint32_t lim, std::vector<SplitPi
     const size_t size = c8 ? str.size() : subject.size();
     if (size == 0) return false;
     pcre2_code* re = static_cast<pcre2_code*>(code_);
-    pcre2_match_data* md = static_cast<pcre2_match_data*>(ensure_match_data());
-    if (!md) return false;
+    pcre2_match_data* md = c8 ? nullptr : static_cast<pcre2_match_data*>(ensure_match_data());
+    if (!c8 && !md) return false;
     pieces.clear();
     size_t p = 0, q = 0;
     std::vector<size_t> last_match_pairs;   // the last match, for the legacy statics
     auto record = [&]() {
         if (!last_match_pairs.empty()) note_legacy_match(str, nullptr, last_match_pairs.data(), last_match_pairs.size() / 2);
+    };
+    auto piece = [&](size_t from, size_t to) -> SplitPiece {
+        if (bytes_are_units) return SplitPiece{std::string(), false, true, from, to - from};
+        return SplitPiece{cut(from, to), false};
     };
     auto advance = [&](size_t at) {
         size_t next = at + 1;
@@ -3335,7 +3477,7 @@ bool RegExp::split_all(const std::string& str, uint32_t lim, std::vector<SplitPi
         return next;
     };
     while (q < size) {
-        const int rc = c8 ? run_match8(c8, str, q, md8, resource_exhausted_)
+        const int rc = c8 ? run_match8(code_owner_.get(), c8, str, q, md8, resource_exhausted_)
                           : run_match(re, reinterpret_cast<PCRE2_SPTR>(subject.data()), size, q, kSubjectAlreadyChecked, md,
                                       resource_exhausted_);
         if (resource_exhausted_) return false;
@@ -3347,26 +3489,174 @@ bool RegExp::split_all(const std::string& str, uint32_t lim, std::vector<SplitPi
         const size_t e = std::min<size_t>(ov[1], size);
         last_match_pairs.assign(ov, ov + ov_count * 2);
         if (e == p) { q = advance(ms); continue; }  // an empty match where the last piece ended
-        pieces.push_back({cut(p, ms), false});
+        pieces.push_back(piece(p, ms));
         if (pieces.size() == lim) { last_index_ = 0; record(); return true; }
         p = e;
         const uint32_t ncap = ov_count - 1;
         for (uint32_t ci = 1; ci <= ncap; ci++) {
             const size_t cs = ov[2 * ci], ce = ov[2 * ci + 1];
             if (cs == PCRE2_UNSET || ce == PCRE2_UNSET) pieces.push_back({std::string(), true});
-            else pieces.push_back({cut(cs, ce), false});
+            else pieces.push_back(piece(cs, ce));
             if (pieces.size() == lim) { last_index_ = 0; record(); return true; }
         }
         q = p;
     }
-    pieces.push_back({cut(p, size), false});
+    pieces.push_back(piece(p, size));
     last_index_ = 0;
     record();
     return true;
 }
 
+// A match result's own properties, as RegExpBuiltinExec creates them (CreateDataProperty, not Set: own data properties outright, with no walk up
+// the prototype chain looking for a setter), in its order: index, input, groups. "index" then "input" then "groups" transition through the same
+// shapes on every match any pattern produces -- ArrayCreate's own shape never varies with the reserved element count, since elements never live in
+// shape slots -- so the shapes are remembered once and the later matches skip Shape::transition's own hash lookup entirely; a shape that does not
+// match (never, in practice) just falls back to the ordinary hashed path. groups_val is undefined or the groups object either way.
+static thread_local Shape* mr_from_shape = nullptr;
+static thread_local Shape* mr_after_index = nullptr;
+static thread_local Shape* mr_after_input = nullptr;
+static thread_local Shape* mr_after_groups = nullptr;
+
+// A match result of n elements (n <= kMatchImageMax) as its bytes, taken from one made the long way: the next is a copy, with its elements and its index,
+// input and groups written in, rather than a new array, three property additions and the element fill. Good while it was taken with the shape the
+// additions reach (mr_after_groups) and the running realm's Array.prototype.
+constexpr uint32_t kMatchImageMax = ObjectFactory::kInlineArrayMax;
+struct MatchResultImage {
+    size_t bytes = 0;
+    Shape* shape = nullptr;
+    Object* proto = nullptr;
+    alignas(16) uint64_t words[(sizeof(Object) + Object::inline_array_bytes(kMatchImageMax) + 3 * sizeof(Value) + 7) / 8];
+};
+static thread_local MatchResultImage mr_images[kMatchImageMax + 1];
+
+static void forget_match_result_shapes() {
+    mr_from_shape = mr_after_index = mr_after_input = mr_after_groups = nullptr;
+    for (MatchResultImage& im : mr_images) im.bytes = 0;
+}
+
+static void add_match_result_fields(Object* result, size_t match_start, const Value& input_val, const Value& groups_val) {
+    static thread_local const bool registered = ShapeCaches::on_forget(forget_match_result_shapes);
+    (void)registered;
+    const Value index_val(static_cast<double>(match_start));
+    if (result->get_shape() == mr_from_shape && mr_after_index && mr_after_input) {
+        result->add_shape_property_cached("index", index_val, mr_after_index);
+        result->add_shape_property_cached("input", input_val, mr_after_input);
+    } else {
+        mr_from_shape = result->get_shape();
+        result->create_own_data_property("index", index_val);
+        mr_after_index = result->get_shape();
+        result->create_own_data_property("input", input_val);
+        mr_after_input = result->get_shape();
+    }
+    if (result->get_shape() == mr_after_input && mr_after_groups) {
+        result->add_shape_property_cached("groups", groups_val, mr_after_groups);
+    } else {
+        result->create_own_data_property("groups", groups_val);
+        mr_after_groups = result->get_shape();
+    }
+}
+
+// The text of bytes[from, to) of an ASCII subject as a string value: one shared cell for one character, a copy for a short piece, and a slice of
+// the subject's own cell for a long one (a copy when there is no cell).
+static inline Value ascii_piece(const std::string& bytes, const String* cell, size_t from, size_t to) {
+    const size_t n = to - from;
+    if (n == 1)
+        if (String* one = String::single_char(static_cast<unsigned char>(bytes[from]))) return Value(one);
+    if (n <= 256) {
+        if (String* flat = String::make_flat_ascii(bytes.data() + from, n)) return Value(flat);
+        return Value(std::string(bytes.data() + from, n));
+    }
+    if (cell) return Value(String::make_slice(const_cast<String*>(cell), from, n));
+    return Value(String::make_flat_known(bytes.substr(from, n), n, true));
+}
+
+// exec for an ASCII subject matched in its bytes, a pattern without named groups and without `d`, and fewer than kMaxGroups groups: the same
+// steps as the general path below, with nothing decoded, nothing copied into a vector of offsets, and the group count and the repeated-group
+// table read off the compiled pattern.
+Value RegExp::exec_ascii(const std::string& sbytes, const std::string& str, const String* cell, void* c8_code, Context* realm_hint) {
+    auto* cs = static_cast<CodeSet*>(code_owner_.get());
+    pcre2_code_8* const c8 = static_cast<pcre2_code_8*>(c8_code);
+    const bool advances = global_ || sticky_;
+    size_t start = 0;
+    if (advances && last_index_ > 0) {
+        if (static_cast<size_t>(last_index_) > sbytes.size()) {
+            last_index_ = 0;
+            return Value::null();
+        }
+        start = static_cast<size_t>(last_index_);
+    }
+    pcre2_match_data_8* const md8 = cs->md8;
+    const int rc = run_match8(cs, c8, sbytes, start, md8, resource_exhausted_);
+    const PCRE2_SIZE* ov = pcre2_get_ovector_pointer_8(md8);
+    if (rc < 0 || (sticky_ && ov[0] != start)) {
+        if (advances) last_index_ = 0;
+        return Value::null();
+    }
+    const uint32_t ncap = cs->ncap8;
+    size_t pairs[2 * kMaxGroups];
+    std::memcpy(pairs, ov, (ncap + 1) * 2 * sizeof(size_t));
+    if (ncap) {
+        if (cs->stale_any < 0) {
+            cs->stale_parent = compute_stale_capture_parents(pattern_, ncap);
+            cs->stale_any = std::any_of(cs->stale_parent.begin(), cs->stale_parent.end(), [](int v) { return v > 0; }) ? 1 : 0;
+        }
+        if (cs->stale_any) {
+            for (uint32_t i = 1; i <= ncap; ++i) {
+                const int rp = cs->stale_parent[i - 1];
+                if (rp <= 0 || rp > static_cast<int>(ncap)) continue;
+                if (pairs[2 * i] == PCRE2_UNSET || pairs[2 * rp] == PCRE2_UNSET) continue;
+                if (pairs[2 * i] < pairs[2 * rp] || pairs[2 * i + 1] > pairs[2 * rp + 1]) pairs[2 * i] = pairs[2 * i + 1] = PCRE2_UNSET;
+            }
+        }
+    }
+    const size_t match_start = pairs[0];
+    if (advances) last_index_ = static_cast<int>(pairs[1]);
+    note_legacy_match(str, cell, pairs, ncap + 1);
+
+    // ArrayCreate(n): the match result is a genuine Array (RegExpBuiltinExec step 24). The elements are made first and put in all at once,
+    // on the native stack, where the collector sees them while the others are made.
+    Value values[kMaxGroups];
+    for (uint32_t i = 0; i <= ncap; ++i)
+        values[i] = pairs[2 * i] == PCRE2_UNSET ? Value() : ascii_piece(sbytes, cell, pairs[2 * i], pairs[2 * i + 1]);
+    const Value input_val = cell ? Value(const_cast<String*>(cell)) : Value(str);
+    const uint32_t n = ncap + 1;
+    if (n <= kMatchImageMax && !Engine::multi_heap()) {
+        MatchResultImage& im = mr_images[n];
+        if (im.bytes && im.shape == mr_after_groups && im.proto == ObjectFactory::get_array_prototype()) {
+            Object* result = Object::copy_array_image(im.words, im.bytes, n);
+            const Value slots[3] = {Value(static_cast<double>(match_start)), input_val, Value()};
+            result->fill_copied_array(values, n, slots, 3);
+            Engine::fixup_new_array_realm(result, realm_hint);
+            return Value(result);
+        }
+    }
+    // (fill_new_array sets the length: a set_length first would take away the new array's mark that it is dense, which the compiled code that reads
+    // the result then has to ask for again, once per match.)
+    std::unique_ptr<Object> result_owner = ObjectFactory::create_array_with_room(ncap + 1, 3);   // (index, input, groups)
+    result_owner->reserve_elements(ncap + 1);
+    result_owner->fill_new_array(values, ncap + 1);
+    Engine::fixup_new_array_realm(result_owner.get(), realm_hint);
+    // The subject cell itself when there is one: building a fresh string from the bytes would ask a slice for them.
+    add_match_result_fields(result_owner.get(), match_start, input_val, Value());
+    if (n <= kMatchImageMax && !Engine::multi_heap() && result_owner->get_shape() == mr_after_groups && mr_after_groups &&
+        result_owner->get_prototype() == ObjectFactory::get_array_prototype() && result_owner->get_prototype()) {
+        MatchResultImage& im = mr_images[n];
+        if (!im.bytes || im.shape != mr_after_groups) {
+            im.bytes = result_owner->save_array_image(im.words, sizeof(im.words), n);
+            im.shape = mr_after_groups;
+            im.proto = result_owner->get_prototype();
+        }
+    }
+    return Value(result_owner.release());
+}
+
 Value RegExp::exec(const std::string& str, const String* cell, const std::u16string* precomputed_units, Context* realm_hint) {
     resource_exhausted_ = false;
+    // (The usual case first, asked in place: a flat ASCII subject cell and a pattern whose 8-bit program is already made.)
+    if (const CodeSet* cs = static_cast<const CodeSet*>(code_owner_.get());
+        cs && cs->c8 && cell && !precomputed_units && !backtrack_engine_ && named_groups_.empty() && !has_indices_ && cs->ncap8 < kMaxGroups)
+        if (const std::string* flat = cell->flat_bytes(); flat && cell->is_ascii())
+            return exec_ascii(*flat, str, cell, cs->c8, realm_hint);
     // orig holds the unsanitized units so capture text preserves lone surrogates.
     SubjectBuffer decode_buffer;
     std::u16string& decode_scratch = decode_buffer.get();
@@ -3374,6 +3664,8 @@ Value RegExp::exec(const std::string& str, const String* cell, const std::u16str
     // An ASCII subject is matched in its bytes (c8): nothing is decoded, and the captures are cut from the bytes.
     const std::string* bytes8 = nullptr;
     pcre2_code_8* const c8 = (precomputed_units || backtrack_engine_) ? nullptr : eight_bit_code(code_owner_.get(), str, cell, bytes8);
+    if (c8 && named_groups_.empty() && !has_indices_ && static_cast<CodeSet*>(code_owner_.get())->ncap8 < kMaxGroups)
+        return exec_ascii(*bytes8, str, cell, c8, realm_hint);
     const std::string& sbytes = c8 ? *bytes8 : str;     // (what the captures are cut from)
     std::u16string_view orig = c8 ? std::u16string_view()
         : precomputed_units
@@ -3439,11 +3731,11 @@ Value RegExp::exec(const std::string& str, const String* cell, const std::u16str
     } else {
         if (!code_) return Value::null();
         pcre2_code* re = static_cast<pcre2_code*>(code_);
-        pcre2_match_data* md = static_cast<pcre2_match_data*>(ensure_match_data());
-        if (!md) return Value::null();
+        pcre2_match_data* md = c8 ? nullptr : static_cast<pcre2_match_data*>(ensure_match_data());
+        if (!c8 && !md) return Value::null();
 
         pcre2_match_data_8* const md8 = c8 ? eight_bit_data(code_owner_.get()) : nullptr;
-        int rc = c8 ? run_match8(c8, sbytes, start, md8, resource_exhausted_)
+        int rc = c8 ? run_match8(code_owner_.get(), c8, sbytes, start, md8, resource_exhausted_)
                     : run_match(re, reinterpret_cast<PCRE2_SPTR>(subject.data()), subject.size(),
                                 start, kSubjectAlreadyChecked, md, resource_exhausted_);
 
@@ -3507,8 +3799,7 @@ Value RegExp::exec(const std::string& str, const String* cell, const std::u16str
         for (uint32_t i = 1; i <= capture_count; ++i)
             bulk_values[i] = saved[2 * i] == PCRE2_UNSET ? Value() : piece(saved[2 * i], saved[2 * i + 1]);
         result_owner = ObjectFactory::create_array_with_room(capture_count + 1, 3);   // (index, input, groups)
-        result_owner->set_length(capture_count + 1);
-        result_owner->reserve_elements(capture_count + 1);
+        result_owner->reserve_elements(capture_count + 1);      // (fill_new_array sets the length, and the array stays marked dense)
         result_owner->fill_new_array(bulk_values, capture_count + 1);
     } else {
         result_owner = ObjectFactory::create_array(capture_count + 1);
@@ -3516,36 +3807,6 @@ Value RegExp::exec(const std::string& str, const String* cell, const std::u16str
     Engine::fixup_new_array_realm(result_owner.get(), realm_hint);
     Object* result = result_owner.get();
     if (!bulk) result->set_element(0, Value(slice(match_start, match_end)));
-    // RegExpBuiltinExec steps 25-26 are CreateDataProperty, not Set: an own data
-    // property outright, with no walk up the prototype chain looking for a setter.
-    // "index" then "input" transition through the same two shapes on every
-    // match a pattern with capture groups or not, subject cell or not ever
-    // produces -- ArrayCreate's own shape never varies with the reserved
-    // element count, since elements never live in shape slots. Remembered
-    // once so the second and every later match skip Shape::transition's own
-    // hash lookup entirely; a shape that does not match (never, in practice,
-    // since nothing between here and the read a session ago could change it)
-    // just falls back to the ordinary hashed path unchanged.
-    static thread_local Shape* mr_from_shape = nullptr;
-    static thread_local Shape* mr_after_index = nullptr;
-    static thread_local Shape* mr_after_input = nullptr;
-    static thread_local const bool registered = ShapeCaches::on_forget([] { mr_from_shape = mr_after_index = mr_after_input = nullptr; });
-    Value index_val(static_cast<double>(match_start));
-    Value input_val = cell ? Value(const_cast<String*>(cell)) : Value(str);
-    if (result->get_shape() == mr_from_shape && mr_after_index && mr_after_input) {
-        result->add_shape_property_cached("index", index_val, mr_after_index);
-        result->add_shape_property_cached("input", input_val, mr_after_input);
-    } else {
-        mr_from_shape = result->get_shape();
-        result->create_own_data_property("index", index_val);
-        mr_after_index = result->get_shape();
-        // The subject cell itself when there is one: building a fresh string
-        // from the bytes would ask a slice for them, which is the copy this
-        // whole path exists to avoid.
-        result->create_own_data_property("input", input_val);
-        mr_after_input = result->get_shape();
-    }
-
     if (!bulk) {
         for (uint32_t i = 1; i <= capture_count; ++i) {
             if (saved[2 * i] == PCRE2_UNSET)
@@ -3575,27 +3836,10 @@ Value RegExp::exec(const std::string& str, const String* cell, const std::u16str
             groups_owner->create_own_data_property(ng.first, gval);
         }
         groups_val = Value(groups_owner.release());
-    } else {
-        groups_val = Value();
     }
-    // CreateDataProperty: define directly on A, bypassing any inherited
-    // setter on Array.prototype["groups"] -- which is what
-    // create_own_data_property does, without the descriptor a
-    // default-attribute define through set_property_descriptor would
-    // leave behind. That descriptor was on every match result there is,
-    // and it takes the whole object off the shape-slot path for good:
-    // index and input, defined as ordinary properties just above, were
-    // then read back out of a hash map too. Same memoized-shape shortcut as
-    // index/input above; the key transitions to the identical shape whether
-    // groups_val ends up an object or undefined.
-    static thread_local Shape* mr_after_groups = nullptr;
-    static thread_local const bool groups_registered = ShapeCaches::on_forget([] { mr_after_groups = nullptr; });
-    if (result->get_shape() == mr_after_input && mr_after_groups) {
-        result->add_shape_property_cached("groups", groups_val, mr_after_groups);
-    } else {
-        result->create_own_data_property("groups", groups_val);
-        mr_after_groups = result->get_shape();
-    }
+    // The subject cell itself when there is one: building a fresh string from the bytes would ask a slice for them, which is the copy this whole
+    // path exists to avoid.
+    add_match_result_fields(result, match_start, cell ? Value(const_cast<String*>(cell)) : Value(str), groups_val);
 
     if (has_indices_) {
         // MakeMatchIndicesIndexPairArray: per-capture [start, end] in JS indices.

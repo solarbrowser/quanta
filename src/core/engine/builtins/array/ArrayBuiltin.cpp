@@ -3092,8 +3092,7 @@ void register_array_builtins(Context& ctx, Object* function_prototype) {
                     if (d) {
                         Value taken[kMaxDeleted];
                         for (uint32_t k = 0; k < d; k++) taken[k] = this_obj->get_element_unchecked(s + k);
-                        removed->set_length(d);
-                        removed->reserve_elements(d);
+                        removed->reserve_elements(d);      // (fill_new_array sets the length, and the new array stays marked dense)
                         removed->fill_new_array(taken, d);
                     }
                     Engine::fixup_new_array_realm(removed.get(), home_ctx);

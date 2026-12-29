@@ -95,8 +95,7 @@ namespace {
 std::unique_ptr<Object> make_entry_pair(const Value& first, const Value& second) {
     const Value both[2] = {first, second};   // (on the stack, where the collector sees them while the array is made)
     auto pair = ObjectFactory::create_array_with_room(2);
-    pair->set_length(2);
-    pair->reserve_elements(2);
+    pair->reserve_elements(2);      // (fill_new_array sets the length, and the new array stays marked dense)
     pair->fill_new_array(both, 2);
     return pair;
 }

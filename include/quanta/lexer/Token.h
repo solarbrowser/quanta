@@ -218,9 +218,15 @@ private:
     void set_flag(Flag f, bool on) { flags_ = static_cast<uint8_t>(on ? (flags_ | f) : (flags_ & ~f)); }
 
 public:
-    Token();
-    Token(TokenType type, const Position& pos);
-    Token(TokenType type, const Position& start, const Position& end);
+    Token()
+        : end_line_(0), end_offset_(0), value_off_(0), value_len_(0),
+          type_(TokenType::EOF_TOKEN), flags_(0) {}
+    Token(TokenType type, const Position& pos)
+        : start_(pos), end_line_(pos.line), end_offset_(pos.offset),
+          value_off_(0), value_len_(0), type_(type), flags_(0) {}
+    Token(TokenType type, const Position& start, const Position& end)
+        : start_(start), end_line_(end.line), end_offset_(end.offset),
+          value_off_(0), value_len_(0), type_(type), flags_(0) {}
 
     TokenType get_type() const { return type_; }
     const Position& get_start() const { return start_; }
@@ -462,6 +468,18 @@ public:
     bool skip_source_to(size_t brace);
     // Streaming only: takes ownership of the lexer that produces the rest.
     void stream_from(std::shared_ptr<Lexer> lexer);
+    // The parser's common step: true, with the type of the token at index,
+    // when that token is lexed, in the block the last read resolved, and no
+    // hand-back is due at it; then it also stands for advance_cursor(index).
+    // False, with nothing done, otherwise.
+    bool step_to(size_t index, TokenType& type) {
+        if (index - window_first_ < window_len_ && index < count_ && (index < release_check_at_ || !lexer_)) {
+            cursor_ = index;
+            type = window_[index - window_first_].get_type();
+            return true;
+        }
+        return false;
+    }
     // Where the parser is, so what it has passed can be handed back.
     void advance_cursor(size_t index) {
         if (!lexer_) return;

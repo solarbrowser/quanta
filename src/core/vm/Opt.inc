@@ -326,7 +326,7 @@ struct Graph {
     std::vector<ProtoPoly> proto_polys;
     // A named store of a few receiver shapes (K::StorePoly): for each, the shape word, and either the own slot (kind 0) or the transition (kind 1: the
     // prototype the object must have, the shape it goes to and its slot count, the new property's slot being the last).
-    struct StorePolyDesc { uint8_t n = 0; uint64_t word[4] = {}; uint8_t kind[4] = {}; uint32_t slot[4] = {}; uint64_t proto[4] = {}; uint64_t to[4] = {}; };
+    struct StorePolyDesc { uint8_t n = 0; uint64_t word[8] = {}; uint8_t kind[8] = {}; uint32_t slot[8] = {}; uint64_t proto[8] = {}; uint64_t to[8] = {}; };
     std::vector<StorePolyDesc> store_polys;
     struct KeyBytes { uint32_t len; uint64_t q1, q2; };
     std::vector<KeyBytes> keys;          // the keys CheckKey compares with
@@ -508,7 +508,7 @@ struct Config {
     bool poly_sets_miss = true;       // QUANTA_OPT_POLY_SETS_MISS=0: only a polymorphic read that leaves for any other shape vouches for the next one
     bool poly_sets = true;            // QUANTA_OPT_POLY_SETS=0: a polymorphic read after another of the same object still tests the shape
     bool cse_merge = true;            // QUANTA_OPT_CSE_MERGE=0: blocks where paths meet start with nothing known, and polymorphic reads stay so after a shape guard
-    uint32_t poly_retries = 2;        // QUANTA_OPT_POLY_RETRIES: builds made again for a polymorphic load that met a new receiver shape before the site is made generic
+    uint32_t poly_retries = 0;        // QUANTA_OPT_POLY_RETRIES: builds made again for a polymorphic load that met a new receiver shape before the site is made generic (0: generic at once; a compiler's node reads met shape after shape, and each rebuild spent code budget the rest of the program then lacked: TypeScript -1.6%, Box2D -1.8% at 0)
     uint32_t store_poly_retries = 0;  // QUANTA_OPT_STORE_POLY_RETRIES: the same for a polymorphic store of an inlined callee (a constructor's, as a rule: see the learning in Jit.inc)
     bool soft_env_store = true;       // QUANTA_OPT_SOFT_ENV_STORE=0: a store into the running scope that misses its slot leaves the unit instead of storing by name
     uint32_t soft_after = 2, soft_bytes = 1000;   // QUANTA_OPT_SOFT_AFTER, _BYTES: rebuilds of a chunk of this size before its units are made cautious
@@ -737,6 +737,7 @@ struct Config {
     bool unwrap_call = true;          // QUANTA_OPT_UNWRAPCALL=0: a call of Function.prototype.call known to the unit is made to call itself
     bool set_transition_rt = true;    // QUANTA_OPT_SETRT=0: a store site that adds and overwrites is compiled on its first entry
     bool store_poly = true;           // QUANTA_OPT_STOREPOLY=0: a store site of several shapes, or one that adds the property, goes through the runtime
+    uint32_t store_poly_max = 8;      // QUANTA_OPT_STOREPOLY_MAX=n: most shapes and transitions together a store site may have and still be made in the unit (at most 8)
     bool leaf = true;                 // QUANTA_OPT_LEAF=0: a unit that only reads is entered like any other
     bool gctor = true;                // QUANTA_OPT_GCTOR=0: a constructor of no plan is not inlined
     bool mixed_strict = true;         // QUANTA_OPT_MIXSTRICT=0: a callee of the other strictness (a class method called from sloppy code) is not inlined
@@ -753,7 +754,10 @@ struct Config {
     bool this_bindings = true;         // QUANTA_OPT_THIS_BINDINGS=0: value numbering forgets the frame's `this` at any store, as for memory
     bool no_cold_sites = true;         // QUANTA_OPT_NO_COLD_SITES=0: a call in a block translated as a trap is inlined all the same (its callee's blocks are reached only from the trap)
     bool slim_falls = true;            // QUANTA_OPT_SLIM_FALLS=0: a native entry's slim door jumps to the common part (the full door falls through)
-    bool entry_pairs = true;           // QUANTA_OPT_ENTRY_PAIRS=0: a native entry copies its arguments one at a time
+    // QUANTA_OPT_ENTRY_PAIRS=1: a native entry copies its arguments two at a time, a 16-byte load of what the caller has just stored 8 bytes at a time.
+    // The load cannot take the two stores still on their way (store forwarding fails) and waits for them to reach the cache: on EarleyBoyer's recursive
+    // calls that one load was 6.7% of the run, one at a time 5% faster in all.
+    bool entry_pairs = false;
     bool mega_pinned = true;           // QUANTA_OPT_MEGA_PINNED=0: every entry of the table of calls at sites of many callees lapses at the next collection
     bool mega_keep = true;             // QUANTA_OPT_MEGA_KEEP=0: making a thunk empties that table too (letting one go always does)
     bool new_thunk_by_fn = true;       // QUANTA_OPT_NEW_THUNK_BY_FN=0: a construction's native thunk is made for the constructor's code, as a call's is
@@ -912,6 +916,7 @@ inline void config_init() {
         if (const char* e = std::getenv("QUANTA_OPT_UNWRAPCALL")) c.unwrap_call = e[0] && e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_SETRT")) c.set_transition_rt = e[0] && e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_STOREPOLY")) c.store_poly = e[0] && e[0] != '0';
+        if (const char* e = std::getenv("QUANTA_OPT_STOREPOLY_MAX")) c.store_poly_max = std::min<uint32_t>(8, static_cast<uint32_t>(std::atoi(e)));
         if (const char* e = std::getenv("QUANTA_OPT_MIXSTRICT")) c.mixed_strict = e[0] && e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_LEAF")) c.leaf = e[0] && e[0] != '0';
         if (const char* e = std::getenv("QUANTA_OPT_DEOPT_RATIO")) c.deopt_ratio = static_cast<uint32_t>(std::atoi(e));
@@ -3406,7 +3411,8 @@ inline bool Builder::translate_fast(const Insn& in, bool& ended) {
             }
         }
         const FeedbackBody& fb = F().chunk->feedback[fbi].read();
-        if (config().store_poly && !fb.mega && !fb.transition_mega && (fb.transition_count > 0 || fb.count >= 2) && fb.count + fb.transition_count <= 4 &&
+        // (Up to eight cases: a tree's `node.left = x` meets nodes that have left of their own and nodes that are given it, each in a few orders of their fields.)
+        if (config().store_poly && !fb.mega && !fb.transition_mega && (fb.transition_count > 0 || fb.count >= 2) && fb.count + fb.transition_count <= config().store_poly_max &&
             object_value(value(rcv))) {
             // A store of a few receiver shapes (an object that has the property, or one it is added to along a learned transition), each by its own shape word
             // (K::StorePoly). Only ordinary objects: a function's or an array's header is other.
@@ -5577,7 +5583,7 @@ inline bool Builder::inline_define(const Insn& in, int32_t ci, int32_t fv_in, bo
             // (the bare object new_construct_object makes: room for the hint rounded to even, in its cell, which is what the template the first `new` leaves is)
             const uint32_t hint = C.fnp->get_construct_slot_hint();
             const uint32_t room = C.fnp->construct_room(hint);
-            if (hint <= 12 && room > 0) pd->guess_bytes = static_cast<uint32_t>(sizeof(Object) + sizeof(ButterflyCore) + room * sizeof(Value));
+            if (hint <= Object::kInlineCtorSlots && room > 0) pd->guess_bytes = static_cast<uint32_t>(sizeof(Object) + sizeof(ButterflyCore) + room * sizeof(Value));
         }
         JitCode::OptUnit::NewDesc* plain_desc = pd.get();
         g_.descs.push_back(std::move(pd));
@@ -5597,7 +5603,7 @@ inline bool Builder::inline_define(const Insn& in, int32_t ci, int32_t fv_in, bo
             // (new_construct_object makes the cell with room for the hint, rounded to even, and the template is that cell when the plan's slots fit in it)
             const uint32_t hint = C.fnp->get_construct_slot_hint();
             const uint32_t room = C.fnp->construct_room(hint);
-            if (hint <= 12 && room >= plan.desc->nslots) plan.desc->guess_bytes = static_cast<uint32_t>(sizeof(Object) + sizeof(ButterflyCore) + room * sizeof(Value));
+            if (hint <= Object::kInlineCtorSlots && room >= plan.desc->nslots) plan.desc->guess_bytes = static_cast<uint32_t>(sizeof(Object) + sizeof(ButterflyCore) + room * sizeof(Value));
         }
         thisv = guarded(K::NewObject, Rep::Tagged, fv, -1, 0, reinterpret_cast<uint64_t>(plan.desc));
         if (plan.inner) {
@@ -8463,7 +8469,7 @@ inline void Builder::cse() {
     // The few shapes a polymorphic read or store (with no road but leaving for any other) has left an object with, and under which guard epoch: a later
     // polymorphic read of it that finds the property in the same slot for every one of them is a plain slot read. (An index into shape_sets.)
     // src: a read that serves any other shape through the runtime (Poly::miss), which leaves instead from the first time a later read relies on its shapes.
-    struct ShapeSet { uint8_t n = 0; uint64_t word[4] = {}; int32_t src = -1; };
+    struct ShapeSet { uint8_t n = 0; uint64_t word[8] = {}; int32_t src = -1; };
     std::vector<ShapeSet> shape_sets;
     std::unordered_map<int32_t, std::pair<int32_t, uint64_t>> known_set;
     // A polymorphic store whose every case writes a slot the object has: it changes no shape, prototype or descriptor.
@@ -9188,6 +9194,46 @@ inline QUANTA_JIT_ABI uint64_t helper_call_fn(VM::Frame* f, uint64_t fn_bits, ui
             Context& ctx = *f->ctx;
             f->instr_pc = static_cast<uint32_t>(meta >> 8);
             Value r;
+            // `re.exec(s)` / `re.test(s)` with a string: the match, without the call around it, when nothing in it can run script (see regexp_call_intrinsic).
+            if (const uint8_t ik = nf->intrinsic(); (ik == kRegExpExecIntrinsic || ik == kRegExpTestIntrinsic) && (meta & 0x0F) >= 1 && th.is_object() &&
+                                                    std::bit_cast<Value>(argv[0]).is_string() && (!Engine::multi_engine() || !nf->runs_in_foreign_realm())) {
+                bool done = false;
+                try {
+                    done = regexp_call_intrinsic(ctx, th.as_object(), std::bit_cast<Value>(argv[0]).as_string(), ik == kRegExpTestIntrinsic, r);
+                } catch (...) {
+                    g_pending_exc = std::current_exception();
+                    return kRethrow;
+                }
+                if (done) {
+                    if (__builtin_expect(ctx.has_exception(), 0)) { f->acc = Value(); return kThrew; }
+                    Collector::safepoint();
+                    const uint64_t bits = std::bit_cast<uint64_t>(r);
+                    return bits >= kNotFn ? kNotFn - 1 : bits;
+                }
+            }
+            // `s.replace(re, t)` with strings s and t and an ordinary pattern re: the literal replacement, without the two calls around it.
+            if (nf->intrinsic() == kStringReplaceIntrinsic && (meta & 0x0F) >= 2 && th.is_string() && std::bit_cast<Value>(argv[0]).is_object() &&
+                std::bit_cast<Value>(argv[1]).is_string() && (!Engine::multi_engine() || !nf->runs_in_foreign_realm())) {
+                bool done = false;
+                const String* subject = th.as_string();
+                Context* const prev_context = Object::current_context_;
+                Object::current_context_ = &ctx;
+                try {
+                    done = regexp_literal_replace(ctx, std::bit_cast<Value>(argv[0]).as_object(), subject->str(), subject,
+                                                  std::bit_cast<Value>(argv[1]).as_string()->str(), r);
+                } catch (...) {
+                    Object::current_context_ = prev_context;
+                    g_pending_exc = std::current_exception();
+                    return kRethrow;
+                }
+                Object::current_context_ = prev_context;
+                if (__builtin_expect(ctx.has_exception(), 0)) { f->acc = Value(); return kThrew; }
+                if (done) {
+                    Collector::safepoint();
+                    const uint64_t bits = std::bit_cast<uint64_t>(r);
+                    return bits >= kNotFn ? kNotFn - 1 : bits;
+                }
+            }
             try {
                 r = nf->call_register_args(ctx, std::span<const Value>(reinterpret_cast<const Value*>(argv), static_cast<uint32_t>(meta & 0x0F)), th);
             } catch (...) {
@@ -9481,7 +9527,7 @@ inline QUANTA_JIT_ABI uint64_t helper_call_fn(VM::Frame* f, uint64_t fn_bits, ui
                 if (apply_ok) {
                     const uint32_t hint = fn->get_construct_slot_hint();
                     std::unique_ptr<Object> made_obj;
-                    if (hint <= 12) made_obj = ObjectFactory::create_object_with_slots(fn->construct_room(hint));
+                    if (hint <= Object::kInlineCtorSlots) made_obj = ObjectFactory::create_object_with_slots(fn->construct_room(hint));
                     else { made_obj = ObjectFactory::create_object(); made_obj->reserve_property_slots(hint); }
                     made_obj->initialize_prototype_of_new(proto);
                     Object* const obj = made_obj.release();          // (the collector's from here: a method that throws may have kept it somewhere)
@@ -9719,7 +9765,82 @@ inline uint64_t concat3_add(Value x, Value y, bool& fail) noexcept {
     fail = true;
     return 0;
 }
+// The joins of strings made since the last collection, by their pieces: a join of the same pieces again is the same string (`'String for key ' + tag + ' in
+// leaf node'` in a function that builds a tree of such leaves for one tag). A piece is a string a register held, so no cell it names is freed or made again
+// before a collection, which every entry is dropped at (Collector::sweep_generation); strings cannot be told apart by identity, so the earlier result serves.
+// QUANTA_OPT_CONCAT_CACHE=0 turns it off.
+struct ConcatCacheEntry { uint64_t gen; uint64_t n; uint64_t parts[4]; uint64_t result; };
+constinit thread_local ConcatCacheEntry g_concat_cache[32] = {};
+inline ConcatCacheEntry* concat_cache_slot(const uint64_t* v, uint64_t n) noexcept {
+    uint64_t h = n;
+    for (uint64_t i = 0; i < n; i++) h = (h ^ v[i]) * 0x9E3779B97F4A7C15ull;
+    return &g_concat_cache[(h >> 59) & 31];
+}
+inline uint64_t concat_cache_store(const uint64_t* v, uint64_t n, uint64_t result) noexcept {
+    ConcatCacheEntry* e = concat_cache_slot(v, n);
+    e->gen = Collector::sweep_generation_ + 1;
+    e->n = n;
+    for (uint64_t i = 0; i < n; i++) e->parts[i] = v[i];
+    e->result = result;
+    return result;
+}
+inline bool concat_cache_on() {
+    static const bool on = [] { const char* e = std::getenv("QUANTA_OPT_CONCAT_CACHE"); return !e || e[0] != '0'; }();
+    return on;
+}
+[[gnu::noinline]] inline uint64_t helper_str_concatn_slow(const uint64_t* v, uint64_t n) noexcept;
+// The entry the generated code calls: a hit in the cache answered here, with nothing saved (the pieces compared one by one, as many as there are), and
+// everything else in helper_str_concatn_slow.
 inline QUANTA_JIT_ABI uint64_t helper_str_concatn(const uint64_t* v, uint64_t n) noexcept {
+    if (n - 2 <= 2) {
+        const ConcatCacheEntry* e = concat_cache_slot(v, n);
+        if (e->gen == Collector::sweep_generation_ + 1 && e->n == n && e->parts[0] == v[0] && e->parts[1] == v[1] &&
+            (n < 3 || e->parts[2] == v[2]) && (n < 4 || e->parts[3] == v[3]) && concat_cache_on()) return e->result;
+    }
+    return helper_str_concatn_slow(v, n);
+}
+[[gnu::noinline]] inline uint64_t helper_str_concatn_slow(const uint64_t* v, uint64_t n) noexcept {
+    const bool cacheable = concat_cache_on() && n >= 2 && n <= 4;
+    // Flat pieces already known to be ASCII, joined into more than fits in the string itself and no more than a join flattens at once: the bytes
+    // copied straight into a cell of their own (`'String for key ' + key + ' in leaf node'`), without the general join's questions.
+    if (n <= 4) {
+        // (A number among them is written out here, into the frame, once: its text is ASCII too. Only when one of the first two is a string: the join runs
+        // from the left, and two numbers first are added, not joined.)
+        const bool nums_ok = std::bit_cast<Value>(v[0]).is_string() || std::bit_cast<Value>(v[1]).is_string();
+        const char* bp[4];
+        size_t bl[4];
+        char nums[4][Value::kNumberCharsMax];
+        size_t total = 0;
+        uint64_t i = 0;
+        for (; i < n; i++) {
+            const Value x = std::bit_cast<Value>(v[i]);
+            if (x.is_number() && nums_ok) {
+                bl[i] = Value::number_to_chars(x.as_number(), nums[i]);
+                bp[i] = nums[i];
+            } else {
+                if (!x.is_string()) break;
+                const std::string* b = x.as_string()->flat_ascii_bytes();
+                if (!b) break;
+                bp[i] = b->data();
+                bl[i] = b->size();
+            }
+            total += bl[i];
+        }
+        char* out;
+        if (i == n && total > 15) {
+            if (String* s = String::make_flat_ascii_reserved(total, out)) {
+                for (uint64_t k = 0; k < n; k++) { std::memcpy(out, bp[k], bl[k]); out += bl[k]; }
+                return cacheable ? concat_cache_store(v, n, std::bit_cast<uint64_t>(Value(s))) : std::bit_cast<uint64_t>(Value(s));
+            }
+        }
+        if (i == n && total > 0 && total <= 15) {      // (`'item' + i`: the text lives in the string itself)
+            char small[16];
+            size_t at = 0;
+            for (uint64_t k = 0; k < n; k++) { if (bl[k]) std::memcpy(small + at, bp[k], bl[k]); at += bl[k]; }
+            if (String* s = String::make_flat_ascii(small, total))
+                return cacheable ? concat_cache_store(v, n, std::bit_cast<uint64_t>(Value(s))) : std::bit_cast<uint64_t>(Value(s));
+        }
+    }
     bool all_str = true;
     size_t bytes = 0;
     for (uint64_t i = 0; i < n; i++) {
@@ -9731,12 +9852,18 @@ inline QUANTA_JIT_ABI uint64_t helper_str_concatn(const uint64_t* v, uint64_t n)
         if (bytes > String::kMaxBytes) return kTdzBits;
         String* parts[kConcatMax];
         for (uint64_t i = 0; i < n; i++) parts[i] = std::bit_cast<Value>(v[i]).as_string();
-        return std::bit_cast<uint64_t>(Value(String::make_concat_n(parts, static_cast<size_t>(n))));
+        const uint64_t r = std::bit_cast<uint64_t>(Value(String::make_concat_n(parts, static_cast<size_t>(n))));
+        return cacheable ? concat_cache_store(v, n, r) : r;
     }
     bool fail = false;
     uint64_t acc = v[0];
     for (uint64_t i = 1; i < n && !fail; i++) acc = concat3_add(std::bit_cast<Value>(acc), std::bit_cast<Value>(v[i]), fail);
-    return fail ? kTdzBits : acc;
+    if (fail) return kTdzBits;
+    // Strings and numbers only (nothing whose conversion runs a script): the same pieces make the same text, and the next join of them (the 32 leaves of a
+    // tree tagged with one number) is answered from the cache, without the number written out again.
+    bool plain = cacheable;
+    for (uint64_t i = 0; plain && i < n; i++) { const Value x = std::bit_cast<Value>(v[i]); plain = x.is_string() || x.is_number(); }
+    return plain ? concat_cache_store(v, n, acc) : acc;
 }
 // The unary operators the unit has no numbers for (kRtUnary; imm is the root pc above the kind): -x, +x, the numeric conversion, a template literal's piece.
 // As the interpreter's handlers do them.
@@ -10425,7 +10552,7 @@ inline const void* const kRtHelpers[] = {reinterpret_cast<const void*>(&helper_r
     if (self->get_shape() != d->from) return 0;
     self->reserve_property_slots(d->nslots);
     self->adopt_literal_shape(d->to, d->nslots);
-    if (d->nslots <= 12) {
+    if (d->nslots <= Object::kInlineCtorSlots) {
         const size_t n = self->inline_cell_bytes(sizeof(d->tmpl));
         if (n && n % 8 == 0) {
             auto* wd = const_cast<JitCode::OptUnit::NewDesc*>(d);
@@ -10794,7 +10921,13 @@ inline QUANTA_JIT_ABI void helper_barrier_value(Object* obj, uint64_t bits) noex
     std::memcpy(&v, &bits, 8);
     // The container nothing has marked, with no major cycle open and no large cell about (the usual store: into an object made a moment ago): there is nothing to
     // record or to shade, and the collector's own probe for the cell's block is not needed to say so.
-    if (__builtin_expect(!Collector::major_in_progress() && !Heap::any_large_cell().load(std::memory_order_relaxed) && !HeapBlock::from_cell(obj)->test_mark(obj), 1)) return;
+    // (The container nothing has marked asks nothing, a major open or not: see Collector::write_barrier_value.)
+    if (__builtin_expect(!Heap::any_large_cell().load(std::memory_order_relaxed) && !HeapBlock::from_cell(obj)->test_mark(obj), 1)) return;
+    if (Collector::minors_off() && !Collector::major_in_progress()) {      // (no minor before the next major: nothing to remember)
+        // (Nor until the table is emptied, which the next major does when it opens and when it ends, the end being where minors come back.)
+        if (Collector::majors_open_addr()->load(std::memory_order_relaxed) == 0) Collector::note_barrier_seen(obj);
+        return;
+    }
     Collector::write_barrier_value(obj, v);
     // (Remembered now: the next store into it, until the next cycle, has nothing to do. Only then: a store of a number, or of an old object, records
     // nothing, and the next one may be of a young object that has to be.)
@@ -11671,7 +11804,7 @@ private:
         }
         return false;
     }
-    void emit_barrier_filter(Reg o, Reg v, Label& back);
+    void emit_barrier_filter(Reg o, Reg v, Label& back, bool value_helper = false);
     void emit_append_in_place(Reg o, Reg i, Reg v, int32_t val_node, Label& done);
     // The same for a store into the environment whose address is in RAX.
     void emit_env_barrier_check(int32_t val_node, Reg v, bool fresh = false);
@@ -12635,7 +12768,7 @@ inline void Emitter::emit_barrier_check(int32_t val_node, Reg o, Reg v, bool con
     a_.bind(back);
     cold_.push_back([this, o, v, container, &cold, &back]() {
         a_.bind(cold);
-        emit_barrier_filter(o, v, back);
+        emit_barrier_filter(o, v, back, !container);
         int32_t bytes;
         save_live(bytes);
         a_.push(o);
@@ -12651,7 +12784,7 @@ inline void Emitter::emit_barrier_check(int32_t val_node, Reg o, Reg v, bool con
 // helper_barrier_value's own filter, without the call: no major cycle open on any thread, no large cell about, and the container not marked (a cell no cycle has
 // kept, the usual store into an object made a moment ago) means there is nothing to record, and the code goes back to `back`. Anything else falls through to the
 // call, which looks again. RCX and R11 are free here; a third register (RAX or RDX, whichever holds neither operand) is kept on the stack around it.
-inline void Emitter::emit_barrier_filter(Reg o, Reg v, Label& back) {
+inline void Emitter::emit_barrier_filter(Reg o, Reg v, Label& back, bool value_helper) {
     // (Any register will do for the third, which is kept on the stack around it: one that holds neither operand. RCX and R11 are the filter's own.)
     Reg t = RAX;
     for (Reg c : {RAX, RDX, RSI, RDI}) if (c != o && c != v) { t = c; break; }
@@ -12670,16 +12803,22 @@ inline void Emitter::emit_barrier_filter(Reg o, Reg v, Label& back) {
     a_.mov_imm64(R11, reinterpret_cast<uint64_t>(&Heap::any_large_cell()));
     a_.cmp8_mem_imm(mem(R11), 0);
     a_.jcc(CC_NE, call);
-    a_.mov_imm64(R11, reinterpret_cast<uint64_t>(Collector::majors_open_addr()));
-    a_.cmp32_mem_imm(mem(R11), 0);
-    a_.jcc(CC_NE, call);
+    // (With value_helper, a major cycle open is asked only once the container is found marked: helper_barrier_value lets a container nothing has marked go, a
+    // cycle open or not, and so does this filter, without putting it in the table, which takes nothing while a cycle is open.)
+    Label& nomark = new_label();
+    Label& call_pop = new_label();
+    if (!value_helper) {
+        a_.mov_imm64(R11, reinterpret_cast<uint64_t>(Collector::majors_open_addr()));
+        a_.cmp32_mem_imm(mem(R11), 0);
+        a_.jcc(CC_NE, call);
+    }
     // A block none of whose cells is marked (made since the last major cycle, or that it found nothing live in): the container is not marked either, and the
     // table is told so (the next store into it is settled by the first test).
     if (config().barrier_block) {
         a_.mov(R11, o);
         a_.and_imm(R11, static_cast<int32_t>(~static_cast<int64_t>(HeapBlock::kBlockSize - 1)));
         a_.cmp8_mem_imm(mem(R11, static_cast<int32_t>(HeapBlock::jit_any_marked_offset())), 0);
-        a_.jcc(CC_E, seen);
+        a_.jcc(CC_E, nomark);
     }
     a_.push(t);
     a_.mov(R11, o);
@@ -12703,6 +12842,11 @@ inline void Emitter::emit_barrier_filter(Reg o, Reg v, Label& back) {
     a_.mov_load(RCX, mem(RCX, static_cast<int32_t>(HeapBlock::jit_mark_word_offset())));
     a_.bt(RCX, t);                                            // bt masks the index to the word's 64 bits
     a_.jcc(CC_AE, skip);                                      // not marked: nothing to record
+    if (value_helper) {                                       // marked, with a cycle open: the full barrier (it shades)
+        a_.mov_imm64(RCX, reinterpret_cast<uint64_t>(Collector::majors_open_addr()));
+        a_.cmp32_mem_imm(mem(RCX), 0);
+        a_.jcc(CC_NE, call_pop);
+    }
     // Marked, but already remembered (the next minor traces it whole, whatever it holds by then): nothing more either.
     a_.mov(RCX, t);
     a_.shr_imm(RCX, 6);
@@ -12719,7 +12863,15 @@ inline void Emitter::emit_barrier_filter(Reg o, Reg v, Label& back) {
     a_.jmp(back);
     a_.bind(skip);
     a_.pop(t);
+    a_.bind(nomark);
+    if (value_helper) {                                       // not marked: into the table only with no cycle open
+        a_.mov_imm64(R11, reinterpret_cast<uint64_t>(Collector::majors_open_addr()));
+        a_.cmp32_mem_imm(mem(R11), 0);
+        a_.jcc(CC_NE, back);
+    }
     a_.jmp(seen);
+    a_.bind(call_pop);
+    a_.pop(t);
     a_.bind(call);
 }
 
@@ -19157,7 +19309,10 @@ inline bool compile_admit(const BytecodeChunk& chunk, uint32_t pc, bool native) 
     }
     static thread_local size_t g_budget_extra = 0;
     static thread_local std::unordered_map<const BytecodeChunk*, uint32_t> g_budget_offers;
-    if (g_cfg.opt_live_bytes >= config().code_budget + g_budget_extra && config().reclaim) opt_reclaim();
+    if (config().reclaim) {
+        if (g_cfg.opt_live_bytes >= config().code_budget + g_budget_extra) opt_reclaim();
+        else opt_reclaim(false);
+    }
     if (g_cfg.opt_live_bytes >= config().code_budget + g_budget_extra) {
         uint32_t& offers = g_budget_offers[&chunk];
         if (offers < config().budget_offers) {
@@ -19424,8 +19579,13 @@ inline void* compile_thread_main(void*) {
         }
         if (j->dispose) {
             delete j;
-            { std::lock_guard<std::mutex> lk(Q.m); Q.running--; }
+            bool idle;
+            { std::lock_guard<std::mutex> lk(Q.m); Q.running--; idle = Q.q.empty(); }
             Q.done.notify_all();
+            // A graph, an emitter and their buffers come to megabytes for a large function, and freed they stayed resident for the allocator's purge
+            // delay (a second): two builds in flight kept Mandreel 40 MB above its live size. Once the queue is empty this thread's free pages go back.
+            static const bool collect = [] { const char* e = std::getenv("QUANTA_OPT_COLLECT"); return !(e && e[0] == '0'); }();
+            if (idle && collect) mi_collect(true);
             continue;
         }
         compile_back(*j);
@@ -19523,6 +19683,35 @@ inline bool compile_submit(const BytecodeChunk& chunk, uint32_t pc, const Frame*
     return true;
 }
 
+// A finished compile of another entry of `chunk` whose unit has an entry at `target` too (a unit made for one loop of a function has an entry at each of
+// its loops): taken here, as compile_poll takes it, 1 when `unit` is made. A program that has gone on from the loop that asked for it to another of the
+// function's loops never asks there again: its job stayed done and untaken while the loop it went on to asked for one more (Zlib's 57 KB function: eight
+// compiles in flight at once, each with its graph).
+inline int compile_poll(const BytecodeChunk& chunk, uint32_t pc, bool native, const Frame* peek, JitCode::OptUnit& unit, const Emitter::NativeInfo* native_info = nullptr);
+inline int compile_take_other(const BytecodeChunk& chunk, uint32_t target, const Frame* peek, JitCode::OptUnit& unit) {
+    for (auto it = g_pending_compiles.lower_bound({&chunk, 0u, false}); it != g_pending_compiles.end() && std::get<0>(it->first) == &chunk; ++it) {
+        if (std::get<2>(it->first) || std::get<1>(it->first) == target) continue;
+        const CompileJob& j = *it->second;
+        if (j.state.load(std::memory_order_acquire) != 2 || j.result != CompileJob::kOk) continue;
+        bool has = false;
+        for (const auto& [pc, off] : j.entries) if (pc == target) { has = true; break; }
+        if (!has) continue;
+        return compile_poll(chunk, std::get<1>(it->first), false, peek, unit, nullptr);
+    }
+    return -1;
+}
+// A running compile of another entry of `chunk` (a big function's: QUANTA_OPT_OTHER_WAIT, bytes of bytecode, 4096): the entry at `target` waits for it
+// rather than asking for one of its own, since what it makes has an entry at each of the function's loops.
+inline bool compile_running_other(const BytecodeChunk& chunk, uint32_t target) {
+    static const size_t min_bytes = [] { const char* e = std::getenv("QUANTA_OPT_OTHER_WAIT"); return e ? static_cast<size_t>(std::atol(e)) : size_t(4096); }();
+    if (chunk.code.size() < min_bytes) return false;
+    for (auto it = g_pending_compiles.lower_bound({&chunk, 0u, false}); it != g_pending_compiles.end() && std::get<0>(it->first) == &chunk; ++it) {
+        if (std::get<2>(it->first) || std::get<1>(it->first) == target) continue;
+        if (it->second->state.load(std::memory_order_acquire) != 2) return true;
+    }
+    return false;
+}
+
 // Whether the compile of (chunk, pc) is queued or running on the compile thread (one that is done is compile_poll's to take).
 inline bool compile_running(const BytecodeChunk& chunk, uint32_t pc, bool native) {
     auto it = g_pending_compiles.find({&chunk, pc, native});
@@ -19571,7 +19760,7 @@ inline void forget_compiles_of(const BytecodeChunk* chunk) {
 
 // The compile of (chunk, pc) handed over earlier: -1 none, 0 still running (g_compile_pending), 1 made into `unit`, 2 refused, 3 started again (a call site that needs
 // a step is left out: g_compile_pending).
-inline int compile_poll(const BytecodeChunk& chunk, uint32_t pc, bool native, const Frame* peek, JitCode::OptUnit& unit, const Emitter::NativeInfo* native_info = nullptr) {
+inline int compile_poll(const BytecodeChunk& chunk, uint32_t pc, bool native, const Frame* peek, JitCode::OptUnit& unit, const Emitter::NativeInfo* native_info) {
     auto it = g_pending_compiles.find({&chunk, pc, native});
     if (it == g_pending_compiles.end()) return -1;
     CompileJob& j = *it->second;

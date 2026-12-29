@@ -87,6 +87,7 @@ namespace Quanta {
 
 constinit thread_local bool Collector::major_in_progress_ = false;
 constinit thread_local uint64_t Collector::sweep_generation_ = 0;
+constinit thread_local bool Collector::minors_off_ = false;
 constinit thread_local uint32_t Collector::atomic_trace_serial_ = 0;
 int Collector::stress_mode_ = -1;  // -1: not resolved yet, reads as armed
 
@@ -112,6 +113,10 @@ constinit thread_local size_t g_par_deferred_type[48] = {};
 constinit thread_local uint64_t g_env_ns = 0, g_ctx_ns = 0, g_env_n = 0, g_ctx_n = 0;
 // The cells the heap held after the last minor collection since the last major (0: none yet): the old generation, which only a major reclaims.
 thread_local size_t g_occupied_after_minor = 0;
+// Set by a minor that found nearly everything young still alive (a program building a structure it keeps: Splay's tree): until the next major,
+// the minors are left out. Each would only mark and promote what the major marks again anyway, and leave almost nothing to reclaim; the major
+// that comes when the allocation since the last one asks for it marks all of it once. Cleared by every major, so the first minor after it asks
+// again. QUANTA_GC_SKIP_MINORS=0 keeps every minor. (Collector::minors_off_: while it is set the barriers record nothing either, see there.)
 const bool g_trace_all_envs = std::getenv("QUANTA_GC_TRACE_ALL_ENVS") != nullptr;
 const bool g_prof_cost = std::getenv("QUANTA_GC_PROFILE_COST") != nullptr;
 const bool g_par_always = std::getenv("QUANTA_GC_PAR_ALWAYS") != nullptr;
@@ -481,6 +486,14 @@ private:
             for (;;) {
                 if (stop_) return;
                 if (!shared_.empty()) {
+                    // A long shared list (a round's whole frontier, handed in at its start) is taken whole, by a swap: a share of it copied out to each
+                    // participant at every round was a copy of the whole frontier per slice, and the others are fed from this one's list as they run dry.
+                    if (me.local.empty() && shared_.size() >= kSwapTake) {
+                        me.local.swap(shared_);
+                        shared_.clear();
+                        shared_count_.store(0, std::memory_order_relaxed);
+                        break;
+                    }
                     const size_t take = std::min(shared_.size(), std::max<size_t>(kBatch, shared_.size() / static_cast<size_t>(participants_)));
                     me.local.insert(me.local.end(), shared_.end() - static_cast<long>(take), shared_.end());
                     shared_.resize(shared_.size() - take);
@@ -509,6 +522,7 @@ private:
         }
     }
 
+    static constexpr size_t kSwapTake = 4096;
     static constexpr size_t kKeepEntries = 4096;
     // (A trim is a round of its own and walks the allocator's pages: only when a list is past half a megabyte, and only at the end of a major.)
     static constexpr size_t kWorthTrimming = 32768;
@@ -539,6 +553,8 @@ private:
     void give_back(ParMarker& me) {
         me.flush_ring();
         std::lock_guard<std::mutex> lock(m_);
+        // (The shorter list is the one copied: a participant that holds most of the frontier hands it over by a swap.)
+        if (me.local.size() > shared_.size()) shared_.swap(me.local);
         shared_.insert(shared_.end(), me.local.begin(), me.local.end());
         shared_count_.store(shared_.size(), std::memory_order_relaxed);
         me.local.clear();
@@ -1344,6 +1360,7 @@ static const uint32_t kMajorIntervalCap = kMajorIntervalFloor * 8;
 // Below this share of what it marked (one in eight), a major is starved even while the live set grows.
 constexpr size_t kMajorStarvedDivisor = 8;
 
+static bool grow_backoff() { static const bool b = [] { const char* e = std::getenv("QUANTA_GC_GROW_BACKOFF"); return e && e[0] == '1'; }(); return b; }
 void note_major_yield(size_t marked, size_t swept) {
     uint32_t& interval = major_interval_ref();
     // A major that freed little while the live set was still growing is not
@@ -1363,6 +1380,10 @@ void note_major_yield(size_t marked, size_t swept) {
     // proportionally more allocation, and one that finds garbage again resets
     // the interval to the floor above.
     else if (still_growing && swept * kMajorStarvedDivisor >= marked) return;
+    // A live set still growing that this major found next to nothing to free in (a tree being built) does not double it either: the trigger is a share
+    // of the live set already, so the marking stays in proportion to the allocation, and the doubling let Splay's heap reach five times its tree
+    // (500 MB) before the second major. (QUANTA_GC_GROW_BACKOFF=1: the doubling back.)
+    else if (still_growing && !grow_backoff()) return;
     else if (interval < kMajorIntervalCap) interval *= 2;
 }
 
@@ -1630,7 +1651,14 @@ void visit_retired_contexts(MarkVisitor& v) {
     }
 }
 
+Collector::SliceResult run_major_slice(std::chrono::microseconds budget);
 void run_minor_collection() {
+    // Minors are off (Collector::minors_off_): the barriers have recorded nothing since, so a minor asked for anyway (the host's collect_minor, a stress mode)
+    // would miss the young cells only an old one holds. A whole major instead.
+    if (Collector::minors_off_) {
+        run_major_slice(std::chrono::microseconds(-1));
+        return;
+    }
     prof_phase::Scope phase_scope(prof_phase::kGC);
     ++Collector::sweep_generation_;
     // (Survivors are marked and the remembered set emptied: what the table says of a container no longer holds.)
@@ -1810,6 +1838,12 @@ void run_minor_collection() {
         g_occupied_after_minor = live_after;
         Heap::reset_dirty_blocks();
         Heap::note_minor_marked(v.marked_cells);
+        {
+            static const bool skip = [] { const char* e = std::getenv("QUANTA_GC_SKIP_MINORS"); return !e || e[0] != '0'; }();
+            static const size_t survive_pct = [] { const char* e = std::getenv("QUANTA_GC_FUTILE_PCT"); return e ? static_cast<size_t>(std::atoi(e)) : size_t(90); }();
+            const size_t seen = v.marked_cells + g_last_cycle.swept_cells;
+            Collector::minors_off_ = skip && seen > 50000 && v.marked_cells * 100 >= seen * survive_pct;
+        }
         Heap::retune_budget(live_after, g_scanned_words * sizeof(uint64_t));
         v.release_excess_capacity();
     }
@@ -1997,6 +2031,15 @@ void finish_major_cycle(MarkVisitor& v) {
         Heap::retune_budget(live_after, g_scanned_words * sizeof(uint64_t));
         Heap::note_major_done(live_after);
         g_occupied_after_minor = 0;
+        // Minors that found nearly everything alive stay off past this cycle for a few more (QUANTA_GC_FUTILE_KEEP, default 3): the program that made them
+        // futile (a long-lived structure rebuilt piece by piece, Splay's tree) is still running, and the first minor after each major found that out again
+        // by marking everything made since, a pause of its own each cycle. Then one is tried again.
+        {
+            static const int keep = [] { const char* e = std::getenv("QUANTA_GC_FUTILE_KEEP"); return e ? std::atoi(e) : 3; }();
+            static thread_local int kept = 0;
+            if (Collector::minors_off_ && kept < keep) kept++;
+            else { Collector::minors_off_ = false; kept = 0; }
+        }
         note_major_yield(g_last_cycle.marked_cells, g_last_cycle.swept_cells);
         g_expect_major = v.marked_cells;
         const auto fb = std::chrono::steady_clock::now();
@@ -2236,6 +2279,7 @@ Collector::SliceResult Collector::mark_step(std::chrono::microseconds budget) {
 }
 
 void Collector::write_barrier_slow(const void* cell) {
+    if (minors_off_ && !major_in_progress_) return;      // (nothing to record for a minor that will not come; an open major still shades)
     if (barriers_disabled() || !cell) return;
     // Every caller hands its own `this` -- a cell base, never a guessed word.
     Heap::ProbeResult p = Heap::exact_cell_base(cell);
@@ -2260,16 +2304,24 @@ void Collector::shade_string(String* s) {
 
 void Collector::write_barrier_value(const void* cell, const Value& value) {
     if (barriers_disabled() || !cell) return;
+    if (minors_off_ && !major_in_progress_) return;
     // Nothing but a cell can hide a reference, so nothing else is worth
     // recording or shading.
     if (!value.is_object() && !value.is_function() && !value.is_string() &&
         !value.is_symbol() && !value.is_bigint()) {
         return;
     }
-    // Shade the target, and on every write rather than only the first one
-    // that dirties this container: this is the half that keeps an in-progress
-    // mark from losing the edge.
-    if (Collector::major_in_progress_) mark_visitor().visit(value);
+    // A container not marked asks nothing, with a major open or not: it is young (a minor reaches it from the roots), or the open cycle traces it when it
+    // reaches it, with what it holds then. Most stores are into an object made a moment ago.
+    if (__builtin_expect(!Heap::any_large_cell().load(std::memory_order_relaxed), 1) && !HeapBlock::from_cell(cell)->test_mark(cell)) return;
+    // Shade the target, and on every write into a marked container rather than only the first one that dirties it: this is the half that keeps an
+    // in-progress mark from losing the edge. (Only a marked container can hide the new edge from the cycle: one not marked is traced when the cycle reaches it, with what it holds then, and one that
+    // nothing marks is garbage. A store into an object made a moment ago, most of them, shades nothing.)
+    if (Collector::major_in_progress_) {
+        const bool host_marked = __builtin_expect(!Heap::any_large_cell().load(std::memory_order_relaxed), 1)
+            ? HeapBlock::from_cell(cell)->test_mark(cell) : [&] { const Heap::ProbeResult hp = Heap::exact_cell_base(cell); return hp.cell && Heap::test_mark(hp); }();
+        if (host_marked) mark_visitor().visit(value);
+    }
     // A container already remembered is traced whole at the next minor, whatever is stored into it until then: nothing more to ask.
     else if (__builtin_expect(!Heap::any_large_cell().load(std::memory_order_relaxed), 1) && HeapBlock::from_cell(cell)->test_remembered(cell)) return;
     // A container in a block with no cell marked is not marked: nothing to record (the probe below would find that out the long way).
@@ -2349,7 +2401,64 @@ bool Collector::collect_if_pending() {
     return true;
 }
 
+namespace {
+// The pace of an open major. Every safepoint of the mutator ran a slice while one was open, so a cycle of forty half-millisecond slices was twenty milliseconds
+// with the mutator stopped all but a few microseconds of it: one long pause, cut into pieces (Splay's latency is the sum of the squares of its pauses). The
+// mutator now allocates QUANTA_GC_SLICE_GAP_KB (1 MB) between slices (0: no gap) on a heap of some size, until the cycle has let it allocate an eighth of what the last major left
+// live (QUANTA_GC_SLICE_SHARE_DIV, at least 16 MB): past that the cycle finishes without gaps, since what is allocated while it is open stays until the next.
+// Allocation, not time, sets the gap: a mutator that runs without allocating gives the heap nothing to grow by, and a program that allocates fast and keeps
+// little (a compiler) lost a tenth of its speed to gaps measured in time.
+thread_local size_t g_slice_end_bytes = 0;
+thread_local size_t g_cycle_start_bytes = 0;
+thread_local size_t g_last_slice_cells = 0;      // (cells the last paced slice of the open cycle marked)
+bool slice_due() {
+    static const size_t gap = [] { const char* e = std::getenv("QUANTA_GC_SLICE_GAP_KB"); return (e ? static_cast<size_t>(std::atol(e)) : size_t(1024)) << 10; }();
+    static const size_t share_div = [] { const char* e = std::getenv("QUANTA_GC_SLICE_SHARE_DIV"); return e ? static_cast<size_t>(std::atol(e)) : size_t(8); }();
+    // (A heap whose last major left less than QUANTA_GC_SLICE_PACE_MIN_MB live, 32 MB, has a cycle of a few milliseconds at most: run straight through. The
+    // mutator between slices costs something -- its garbage waits for the cycle to end -- and buys nothing there.)
+    static const size_t pace_min = [] { const char* e = std::getenv("QUANTA_GC_SLICE_PACE_MIN_MB"); return (e ? static_cast<size_t>(std::atol(e)) : size_t(32)) << 20; }();
+    const size_t live = Heap::live_after_major();
+    if (gap == 0 || (live != 0 && live < pace_min)) return true;      // (the first cycle, with no live size to go by yet, is paced)
+    const size_t now_bytes = Heap::bytes_since_major();
+    if (now_bytes < g_slice_end_bytes || now_bytes < g_cycle_start_bytes) return true;          // (the count started over: no pacing to go by)
+    const size_t cap = share_div ? std::max<size_t>(Heap::live_after_major() / share_div, size_t(16) << 20) : SIZE_MAX / 4;
+    const size_t used = now_bytes - g_cycle_start_bytes;
+    // Past twice the share: straight through, so the heap stops growing.
+    if (used >= 2 * cap) return true;
+    // The gap that ends the marking within the share: what the last cycle marked, less what this one has, at the rate the last slice marked, spread over
+    // what is left of the share. Ending it there in steps, rather than running the rest straight through once the share is used up (a pause of tens of
+    // milliseconds on Splay's heap), keeps every pause one slice long. Past the share, a quarter of what the steps would be, at most an eighth of the gap.
+    size_t want = gap;
+    if (g_expect_major && g_last_slice_cells) {
+        const size_t done = mark_visitor().marked_cells;
+        const size_t left_cells = g_expect_major > done ? g_expect_major - done : g_last_slice_cells;
+        const size_t slices = left_cells / g_last_slice_cells + 1;
+        const size_t left_bytes = used < cap ? cap - used : 0;
+        want = left_bytes ? left_bytes / slices : 0;
+        if (!left_bytes) want = std::min(gap / 8, (2 * cap - used) / (4 * slices));
+    } else if (used >= cap) {
+        want = gap / 8;
+    }
+    want = std::clamp(want, size_t(32) << 10, gap);
+    return now_bytes - g_slice_end_bytes >= want;
+}
+}
+
+void paced_major_slice() {
+    if (!Collector::major_in_progress()) g_cycle_start_bytes = Heap::bytes_since_major();
+    const size_t before = Collector::major_in_progress() ? mark_visitor().marked_cells : 0;
+    run_major_slice(next_slice_budget());
+    if (Collector::major_in_progress()) {
+        const size_t after = mark_visitor().marked_cells;
+        if (after > before) g_last_slice_cells = after - before;
+    }
+    g_slice_end_bytes = Heap::bytes_since_major();
+}
+
 void Collector::safepoint_slow() {
+    // An open major whose next slice is not due yet: back to the mutator before the entry scope, which closes every allocation buffer (and the next
+    // allocation would open one again, at every safepoint the mutator passes while the cycle is open).
+    if (major_in_progress_ && !full_pending_ && stress_mode_ == 0 && no_collect_depth_ == 0 && !slice_due()) return;
     GcEntryScope gc_entry;
     // Inside a pause nothing is freed, and a request stays asked for until it is over.
     if (no_collect_depth_ != 0) return;
@@ -2392,7 +2501,7 @@ void Collector::safepoint_slow() {
     // considered: minor and major must never touch MarkVisitor's shared
     // worklists/mark-bit state in the same window.
     if (Collector::major_in_progress_) {
-        run_major_slice(next_slice_budget());
+        paced_major_slice();
         return;
     }
 
@@ -2415,11 +2524,13 @@ void Collector::safepoint_slow() {
         static const bool old_trigger = [] { const char* e = std::getenv("QUANTA_GC_OLD_TRIGGER"); return !e || e[0] != '0'; }();
         const size_t since = Heap::bytes_since_major();
         bool minor_enough = since < growth_needed;
-        if (!minor_enough && old_trigger && g_occupied_after_minor && since < growth_needed * 4) {
+        if (!minor_enough && old_trigger && !Collector::minors_off_ && g_occupied_after_minor && since < growth_needed * 4) {
             const size_t old_growth = g_occupied_after_minor > live ? g_occupied_after_minor - live : 0;
             if (old_growth < std::max(live, size_t(32) << 20)) minor_enough = true;
         }
-        if (!barriers_disabled() && minor_enough) {
+        if (!barriers_disabled() && minor_enough && Collector::minors_off_) {
+            Heap::clear_gc_request();       // (the allocation goes on counting toward the major)
+        } else if (!barriers_disabled() && minor_enough) {
             run_minor_collection();
         } else {
             static const bool why = env_flag("QUANTA_GC_PROFILE");
@@ -2427,7 +2538,7 @@ void Collector::safepoint_slow() {
                 std::fprintf(stderr, "[gc-prof] major: since_major=%zuKB live=%zuKB needed=%zuKB backoff=%zu\n",
                              Heap::bytes_since_major() / 1024, live / 1024, growth_needed / 1024, backoff);
             }
-            run_major_slice(next_slice_budget());
+            paced_major_slice();
         }
     }
 }

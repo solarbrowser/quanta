@@ -13,6 +13,7 @@
 #include "quanta/parser/ScriptUnit.h"
 #include "quanta/lexer/Token.h"
 #include "quanta/lexer/Lexer.h"
+#include <deque>
 #include <memory>
 #include <unordered_map>
 #include <vector>
@@ -363,13 +364,16 @@ private:
             info.free_saw_class = free_saw_class;
             info.method_super_valid = method_super_valid;
             info.method_references_super = method_references_super;
-            info.eval_anywhere = mine.all.count(NamePool::intern("eval")) != 0;
+            // The pool is per thread, so the two ids are too.
+            static thread_local const uint32_t eval_id = NamePool::intern("eval");
+            static thread_local const uint32_t super_id = NamePool::intern("super");
+            info.eval_anywhere = mine.all.count(eval_id) != 0;
             // Folds up through every nested scope (arrow or not) the same way
             // all_names does, so it sees a `super` however deep an arrow
             // chain carries it -- unlike captures_outer, this needs no
             // separate per-form opt-in: whatever named `super` at all is
             // already in `mine.all` before this reads it.
-            info.super_anywhere = mine.all.count(NamePool::intern("super")) != 0;
+            info.super_anywhere = mine.all.count(super_id) != 0;
             info.eval_in_nested = mine.eval_in_nested;
             info.class_expression = mine.class_expression;
             info.body_end = body_end;
@@ -546,8 +550,12 @@ public:
     // instead of carrying a growth vector's spare capacity. An attempt that
     // starts while another is running (inside a function the first one is
     // parsing) uses a buffer of its own.
-    ExprTape tape_scratch_;
-    bool tape_scratch_in_use_ = false;
+    // One tape per level of nested attempt (a function expression inside an
+    // expression starts attempts of its own while the outer one is open),
+    // kept with their capacity so a statement does not allocate its tape. A
+    // deque, so a level added does not move the tapes outer levels hold.
+    std::deque<ExprTape> tape_pool_;
+    size_t tape_depth_ = 0;
 
     // A function, arrow or class parsed while a tape attempt is running,
     // waiting to be embedded in the tape or, if the attempt gives up, to be
@@ -648,7 +656,7 @@ public:
     // bare identifier target too (Parser.cpp:1904-1912, :2925-2932). Does
     // NOT check has_escaped_keyword() -- callers check that themselves
     // against the actual Token, since this takes just the decoded name.
-    bool try_tape_identifier_ref_ok(const std::string& name) const;
+    bool try_tape_identifier_ref_ok(std::string_view name) const;
     bool try_tape_primary(ExprTape& tape);
     bool try_tape_call_or_member(ExprTape& tape);
     // Mirrors parse_unary_expression's own recursive structure
@@ -732,7 +740,20 @@ public:
     const Token& current_token() const;
     const Token& peek_token(size_t offset = 1) const;
     const Token& previous_token() const;
-    void advance();
+    // The step past one token: the next one is nearly always lexed already,
+    // in the block the last read used, and not a line break, so that case is
+    // a few compares here and the rest is advance_slow's.
+    void advance() {
+        const size_t i = current_token_index_ + 1;
+        TokenType t;
+        if (tokens_.step_to(i, t) && t != TokenType::NEWLINE && t != TokenType::WHITESPACE &&
+            t != TokenType::COMMENT) {
+            current_token_index_ = i;
+            return;
+        }
+        advance_slow();
+    }
+    void advance_slow();
     bool match(TokenType type);
     bool match_any(const std::vector<TokenType>& types);
     bool consume(TokenType type);

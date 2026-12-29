@@ -344,6 +344,11 @@ public:
     static String* make_flat(const char* bytes, size_t len);
     // The same of bytes the caller knows to be ASCII: the cell starts out knowing it (its length in UTF-16 units is its size, with no scan).
     static String* make_flat_ascii(const char* bytes, size_t len) { return make_flat_parts(bytes, len, nullptr, 0, true); }
+    // A flat ASCII string of `len` (16 to CONS_THRESHOLD) bytes in its own cell, whose bytes the caller writes at `bytes` before anything else is
+    // made; null when no such cell can be made.
+    static String* make_flat_ascii_reserved(size_t len, char*& bytes);
+    // The bytes of a flat string already known to be ASCII; null for a rope or a string not (yet) known to be.
+    [[nodiscard]] const std::string* flat_ascii_bytes() const noexcept { return (!is_cons_ && ascii_ == 1) ? &data_ : nullptr; }
     static String* make_flat_string(std::string&& s);
     // The same for text whose length in UTF-16 units the caller already counted (a replace that cut it out of a subject it had decoded): the cell starts
     // out knowing it, so the first `.length` read does not walk the bytes. `ascii` when the caller knows every byte is below 0x80.
