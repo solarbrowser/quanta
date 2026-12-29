@@ -72,6 +72,9 @@ public:
     // for the life of the program.
     TokenSequence tokenize_range(const Position& from, size_t end_offset);
     Token next_token();
+    // Everything but a plain ASCII name: the rest of next_token, kept out of
+    // line so the common case does not pay for its frame.
+    Token next_token_general();
     // For a sequence that pulls its tokens as they are asked for rather than
     // taking them all at once (see TokenSequence's streaming mode).
     const LexerOptions& options() const { return options_; }
@@ -135,6 +138,9 @@ private:
     Token create_token(TokenType type, double numeric_value, const Position& start);
     
     Token read_identifier();
+    // The plain ASCII name, scanned in place; false (nothing consumed) when
+    // the name needs the escape- or Unicode-aware path.
+    bool read_plain_identifier(Token& out);
     Token read_number();
     Token read_string(char quote);
     Token read_template_literal();
