@@ -2931,7 +2931,9 @@ inline size_t find_atom(const char* hay, size_t n, size_t from, const std::strin
     while (p <= last) {
         p = static_cast<const char*>(std::memchr(p, first, static_cast<size_t>(last - p) + 1));
         if (!p) return SIZE_MAX;
-        if (m == 1 || std::memcmp(p + 1, atom.data() + 1, m - 1) == 0) return static_cast<size_t>(p - hay);
+        // (The second byte first, in place: most places the first byte turns up are not the atom, and that look costs no call.)
+        if (m == 1 || (p[1] == atom[1] && (m == 2 || std::memcmp(p + 2, atom.data() + 2, m - 2) == 0)))
+            return static_cast<size_t>(p - hay);
         ++p;
     }
     return SIZE_MAX;
