@@ -379,8 +379,7 @@ void register_object_builtins(Context& ctx) {
                 if (n) {
                     Value names[Shape::kMaxSlots];
                     for (uint32_t i = 0; i < n; i++) names[i] = kept->get_element_unchecked(i);
-                    copy->set_length(n);
-                    copy->reserve_elements(n);
+                    copy->reserve_elements(n);      // (fill_new_array sets the length, and the new array stays marked dense)
                     copy->fill_new_array(names, n);
                 }
                 return Value(copy.release());
@@ -405,14 +404,12 @@ void register_object_builtins(Context& ctx) {
                     if (fast_n) {
                         Value names[Shape::kMaxSlots];
                         for (uint32_t i = 0; i < fast_n; i++) names[i] = Value(*fast_names[i]);
-                        fast_array->set_length(fast_n);
-                        fast_array->reserve_elements(fast_n);
+                        fast_array->reserve_elements(fast_n);      // (fill_new_array sets the length, and the new array stays marked dense)
                         fast_array->fill_new_array(names, fast_n);
                         if (cache_shape) {
                             // (the kept copy: the result is the script's to change)
                             auto kept = ObjectFactory::create_array_with_room(fast_n);
-                            kept->set_length(fast_n);
-                            kept->reserve_elements(fast_n);
+                            kept->reserve_elements(fast_n);      // (fill_new_array sets the length, and the new array stays marked dense)
                             kept->fill_new_array(names, fast_n);
                             keys_cache.shapes[cache_slot] = cache_shape;
                             keys_cache.arrays[cache_slot] = Value(kept.release());
@@ -1104,6 +1101,12 @@ void register_object_builtins(Context& ctx) {
                 desc = static_cast<Proxy*>(obj)->get_own_property_descriptor_trap(from_prop_key(prop_name));
             } else {
                 desc = obj->get_property_descriptor(prop_name);
+                // (A host's stand-in for a property it makes when first used: the descriptor is the real one's.)
+                if (desc.is_accessor_descriptor() && desc.get_getter() && desc.get_getter()->is_function() &&
+                    static_cast<Function*>(desc.get_getter())->is_lazy_stub()) {
+                    if (!Function::materialize_lazy_stub(ctx, obj, prop_name)) return Value();
+                    desc = obj->get_property_descriptor(prop_name);
+                }
             }
 
             if (!desc.is_data_descriptor() && !desc.is_accessor_descriptor()) {
@@ -1182,6 +1185,7 @@ void register_object_builtins(Context& ctx) {
             Object* obj = args[0].is_object() ? args[0].as_object() : args[0].as_function();
             std::string prop_name = args[1].to_property_key();
             if (ctx.has_exception()) return Value();
+            if (!Function::materialize_lazy_stub(ctx, obj, prop_name)) return Value();
 
             // Descriptor must be an object per spec step 3 ToPropertyDescriptor
             if (!args[2].is_object() && !args[2].is_function()) {
@@ -1431,6 +1435,7 @@ void register_object_builtins(Context& ctx) {
             }
 
             Object* obj = args[0].is_function() ? static_cast<Object*>(args[0].as_function()) : args[0].as_object();
+            if (!Function::materialize_lazy_stubs(ctx, obj)) return Value();
 
             // ToObject only throws for null/undefined; other primitives box into a wrapper
             // with no own enumerable properties, so the loop below just does nothing.
@@ -1539,6 +1544,7 @@ void register_object_builtins(Context& ctx) {
         [home_ctx](Context& ctx, std::span<const Value> args, Value receiver) -> Value {
             Object* obj = to_object_or_throw(ctx, args.empty() ? Value() : args[0]);
             if (!obj) return Value();
+            if (!Function::materialize_lazy_stubs(ctx, obj)) return Value();
             auto result = ObjectFactory::create_object();
             Engine::fixup_new_object_realm(result.get(), home_ctx);
 
@@ -1621,6 +1627,7 @@ void register_object_builtins(Context& ctx) {
                 ctx.throw_type_error("Cannot seal a typed array backed by a resizable buffer");
                 return Value();
             }
+            if (!Function::materialize_lazy_stubs(ctx, obj)) return Value();
             if (obj->get_type() == Object::ObjectType::Proxy) {
                 Proxy* proxy = static_cast<Proxy*>(obj);
                 bool ok = proxy->prevent_extensions_trap();
@@ -1651,6 +1658,7 @@ void register_object_builtins(Context& ctx) {
                 ctx.throw_type_error("Cannot freeze this object");
                 return Value();
             }
+            if (!Function::materialize_lazy_stubs(ctx, obj)) return Value();
             if (obj->get_type() == Object::ObjectType::Proxy) {
                 Proxy* proxy = static_cast<Proxy*>(obj);
                 bool ok = proxy->prevent_extensions_trap();
@@ -1706,6 +1714,7 @@ void register_object_builtins(Context& ctx) {
                 ctx.throw_type_error("Cannot prevent extensions on this object");
                 return Value();
             }
+            if (!Function::materialize_lazy_stubs(ctx, obj)) return Value();
             if (obj->get_type() == Object::ObjectType::Proxy) {
                 bool ok = static_cast<Proxy*>(obj)->prevent_extensions_trap();
                 if (ctx.has_exception()) return Value();
@@ -2195,6 +2204,7 @@ void register_object_builtins(Context& ctx) {
             if (!key.empty() && key[0] == '#') return Value();  // private names: never observable via Annex B lookup
             Object* cur = obj;
             while (cur) {
+                if (!Function::materialize_lazy_stub(ctx, cur, key)) return Value();
                 PropertyDescriptor d = (cur->get_type() == Object::ObjectType::Proxy)
                     ? static_cast<Proxy*>(cur)->get_own_property_descriptor_trap(from_prop_key(key))
                     : cur->get_property_descriptor(key);
@@ -2219,6 +2229,7 @@ void register_object_builtins(Context& ctx) {
             if (!key.empty() && key[0] == '#') return Value();  // private names: never observable via Annex B lookup
             Object* cur = obj;
             while (cur) {
+                if (!Function::materialize_lazy_stub(ctx, cur, key)) return Value();
                 PropertyDescriptor d = (cur->get_type() == Object::ObjectType::Proxy)
                     ? static_cast<Proxy*>(cur)->get_own_property_descriptor_trap(from_prop_key(key))
                     : cur->get_property_descriptor(key);

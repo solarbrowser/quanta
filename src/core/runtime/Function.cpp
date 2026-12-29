@@ -1949,7 +1949,7 @@ bool Function::new_target_is_self_or_none(const Context& ctx) const {
 Object* Function::new_construct_object(Object* pending_proto) {
     const uint32_t construct_slot_hint = get_construct_slot_hint();
     std::unique_ptr<Object> new_object;
-    if (construct_slot_hint <= 12) {
+    if (construct_slot_hint <= Object::kInlineCtorSlots) {
         new_object = ObjectFactory::create_object_with_slots(construct_room(construct_slot_hint));
     } else {
         new_object = ObjectFactory::create_object();
@@ -1968,7 +1968,7 @@ bool Function::construct_plain(Context& ctx, std::span<const Value> args, Value&
     // See the general construct() for what the hint is.
     const uint32_t construct_slot_hint = get_construct_slot_hint();
     std::unique_ptr<Object> new_object;
-    if (construct_slot_hint <= 12) {
+    if (construct_slot_hint <= Object::kInlineCtorSlots) {
         new_object = ObjectFactory::create_object_with_slots(construct_room(construct_slot_hint));
     } else {
         new_object = ObjectFactory::create_object();
@@ -2097,7 +2097,7 @@ bool Function::has_empty_default_body() const {
     // construction, which is where the hint is learned.
     uint32_t construct_slot_hint = get_construct_slot_hint();
     std::unique_ptr<Object> new_object;
-    if (construct_slot_hint <= 12) {
+    if (construct_slot_hint <= Object::kInlineCtorSlots) {
         // Rounded to the cell size class the hint actually needs, not
         // straight to 4 -- see Op::CreateObject's own version of this for
         // the size-class math (this hint is adaptive, learned from the
@@ -2578,3 +2578,42 @@ Position Function::body_start_position() const {
 }
 
 }
+
+namespace Quanta {
+
+namespace {
+// Where a host's stand-in can be: an ordinary object or one of the host's own. Not a proxy, whose traps are the script's, nor a module
+// namespace (a deferred one is evaluated by having its keys or properties looked at, which preventExtensions and the others here must not do),
+// nor any other exotic object of the engine's.
+bool may_hold_lazy_stub(const Object* obj) {
+    if (!obj || !Function::any_lazy_stub()) return false;
+    const Object::ObjectType type = obj->get_type();
+    if (type == Object::ObjectType::Proxy) return false;
+    if (type == Object::ObjectType::Custom)
+        return static_cast<const CustomObjectBase*>(obj)->get_custom_kind() == CustomObjectBase::CustomKind::Host;
+    return true;
+}
+}
+
+bool Function::materialize_lazy_stub(Context& ctx, Object* obj, const std::string& key) {
+    if (!may_hold_lazy_stub(obj)) return true;
+    PropertyDescriptor d = obj->get_property_descriptor(key);
+    if (!d.is_accessor_descriptor()) return true;
+    Object* getter = d.get_getter();
+    if (!getter || !getter->is_function() || !static_cast<Function*>(getter)->is_lazy_stub()) return true;
+    // (Given itself as its one argument, which a [[Get]] never passes: the stand-in makes the real property and reads nothing, whose getter might
+    // not accept `obj` as its receiver.)
+    Function* stub = static_cast<Function*>(getter);
+    stub->call(ctx, {Value(stub)}, Value(obj));
+    return !ctx.has_exception();
+}
+
+bool Function::materialize_lazy_stubs(Context& ctx, Object* obj) {
+    if (!may_hold_lazy_stub(obj)) return true;
+    for (const std::string& key : obj->get_own_property_keys()) {
+        if (!materialize_lazy_stub(ctx, obj, key)) return false;
+    }
+    return true;
+}
+
+}  // namespace Quanta

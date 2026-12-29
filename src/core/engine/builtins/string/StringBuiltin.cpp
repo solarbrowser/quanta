@@ -843,6 +843,14 @@ void register_string_builtins(Context& ctx) {
             if (!search_value.is_null() && !search_value.is_undefined()) {
                 Object* sv_obj = search_value.is_function() ? static_cast<Object*>(search_value.as_function())
                     : (search_value.is_object() ? search_value.as_object() : nullptr);
+                // A string replaced with a string through an ordinary pattern: the engine's own @@replace, straight to its literal shortcut
+                // (ToString of both strings runs nothing, and the method is the engine's when the shortcut applies).
+                if (sv_obj && receiver.is_string() && replace_value.is_string()) {
+                    const String* subject_cell = receiver.as_string();
+                    Value out;
+                    if (regexp_literal_replace(ctx, sv_obj, subject_cell->str(), subject_cell, replace_value.as_string()->str(), out)) return out;
+                    if (ctx.has_exception()) return Value();
+                }
                 if (sv_obj) {
                     Value replacer = regexp_symbol_method(sv_obj, 2, Symbol::REPLACE);
                     if (ctx.has_exception()) return Value();
@@ -896,6 +904,7 @@ void register_string_builtins(Context& ctx) {
             if (string_too_long(ctx, str.size() + replacement.size())) return Value();
             return Value(str.substr(0, pos) + replacement + str.substr(pos + search.length()));
         }, 2);
+    replace_fn->set_intrinsic(kStringReplaceIntrinsic);
     PropertyDescriptor replace_desc(Value(replace_fn.release()),
         PropertyAttributes::BuiltinFunction);
     string_prototype->set_property_descriptor("replace", replace_desc);
@@ -1387,8 +1396,7 @@ void register_string_builtins(Context& ctx) {
                     }
                     auto sized = ObjectFactory::create_array_with_room(pieces);
                     Engine::fixup_new_array_realm(sized.get(), home_ctx);
-                    sized->set_length(pieces);
-                    sized->reserve_elements(pieces);
+                    sized->reserve_elements(pieces);      // (fill_new_array sets the length, and the new array stays marked dense)
                     sized->fill_new_array(cuts, pieces);
                     // (The empty array made above is left to the collector: freeing a cell by hand closes the allocation buffer of its block, and
                     // the next allocation opens another.)

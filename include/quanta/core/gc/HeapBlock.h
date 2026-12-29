@@ -118,6 +118,9 @@ public:
     bool lab_open() const { return h_.lab_open; }
     // Closes the buffer open on this block (Heap::close_lab_of).
     [[gnu::noinline, gnu::cold]] void close_open_lab();
+    // The cells handed out of the buffer open on this block made allocated in it, the buffer left open for the rest of its run (Heap::flush_lab_of): what a
+    // mark from the mutator (an open major's barrier) or a probe needs, without the next allocation having to carve a new buffer.
+    [[gnu::noinline, gnu::cold]] void flush_open_lab();
     void set_lab_open(bool v) { h_.lab_open = v; }
     bool        is_full() const     { return !h_.free_count && h_.bump_cursor == h_.capacity; }
 
@@ -144,7 +147,7 @@ public:
 
     bool mark_if_unmarked(const void* p) {
         // (Marked from the mutator, by the barrier of an open major: the cells of an open allocation buffer are made allocated first, or the mark would not take.)
-        if (__builtin_expect(h_.lab_open, 0)) close_open_lab();
+        if (__builtin_expect(h_.lab_open, 0)) flush_open_lab();
         const size_t idx = slot_index(p);
         if (idx == SIZE_MAX) return false;
         const size_t word = idx / 64;
@@ -160,7 +163,7 @@ public:
     // thread whose or turned it on says it was unmarked. The allocated bits do not change while marking, so they are read as they are.
     bool mark_if_unmarked_atomic(const void* p) {
         // (Marked from the mutator, by the barrier of an open major: the cells of an open allocation buffer are made allocated first, or the mark would not take.)
-        if (__builtin_expect(h_.lab_open, 0)) close_open_lab();
+        if (__builtin_expect(h_.lab_open, 0)) flush_open_lab();
         const size_t idx = slot_index(p);
         if (idx == SIZE_MAX) return false;
         const size_t word = idx / 64;

@@ -45,6 +45,10 @@ public:
     ~Heap();
     // Collector::retire_heap has been run on it: everything in it is dead.
     [[nodiscard]] bool retired() const { return retired_; }
+    // A number no other heap of the process has had (from 1), for what has to say which heap it was made in without holding a pointer.
+    [[nodiscard]] uint32_t id() const { return id_; }
+    // The heap a cell (a cell's base, of a block or a large one) was allocated in.
+    static const Heap* heap_of(const void* cell);
 
     Heap(const Heap&) = delete;
     Heap& operator=(const Heap&) = delete;
@@ -85,6 +89,8 @@ public:
     static void close_all_labs();
     // The buffer open on `block`, if one is, closed.
     void close_lab_of(HeapBlock* block);
+    // The cells the buffer open on `block` has handed out made allocated, the buffer left open on the rest of its run.
+    void flush_lab_of(HeapBlock* block);
     static bool jit_pure_alloc(size_t size, CellKind kind, JitAlloc& out);
     // The same for code made on another thread than the one it allocates on: `base` holds the allocating thread's words (jit_alloc_base, taken on that thread).
     static void jit_alloc_base(JitAlloc& out);
@@ -286,6 +292,11 @@ public:
     // Full idle-chunk scan (see BlockAllocator::decommit_idle_chunks) --
     // major-collection-only housekeeping, not part of the minor pause budget.
     static void decommit_idle_memory();
+    // Embed::SetMemoryMode: the lean way (a young budget from what is live, 8 MB at the least, and freed blocks' pages given back). QUANTA_MEMORY overrides it.
+    static void set_lean(bool lean);
+    static bool lean();
+    // In the lean way, the calling thread's allocator gives its idle pages back (a compile thread whose queue ran dry: what its passes used is otherwise held).
+    static void lean_thread_trim();
     // What decommit_idle_memory put off for a moment when nothing is running (the allocators' forced return of every idle page): true if there was any. Call it on the
     // thread of the heap, between frames.
     static bool run_deferred_trim();
@@ -369,6 +380,8 @@ private:
     static constinit thread_local Heap* retiring_;
     static constinit thread_local bool any_retired_;
     bool retired_ = false;
+    static inline std::atomic<uint32_t> next_id_{1};
+    uint32_t id_ = next_id_.fetch_add(1, std::memory_order_relaxed);
     static constinit thread_local bool gc_requested_;
     static constinit thread_local size_t bytes_since_major_;
     static constinit thread_local size_t live_after_major_;

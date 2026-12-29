@@ -97,6 +97,21 @@ constexpr std::array<uint8_t, 256> make_ident_table() {
     return table;
 }
 constexpr std::array<uint8_t, 256> kIdentTable = make_ident_table();
+
+// The characters that are a whole token by themselves, whatever follows them,
+// mapped to that token; INVALID for every other byte.
+constexpr std::array<TokenType, 256> make_single_table() {
+    std::array<TokenType, 256> t{};
+    for (auto& e : t) e = TokenType::INVALID;
+    t['('] = TokenType::LEFT_PAREN;    t[')'] = TokenType::RIGHT_PAREN;
+    t['{'] = TokenType::LEFT_BRACE;    t['}'] = TokenType::RIGHT_BRACE;
+    t['['] = TokenType::LEFT_BRACKET;  t[']'] = TokenType::RIGHT_BRACKET;
+    t[';'] = TokenType::SEMICOLON;     t[','] = TokenType::COMMA;
+    t[':'] = TokenType::COLON;         t['~'] = TokenType::BITWISE_NOT;
+    t['@'] = TokenType::AT;
+    return t;
+}
+constexpr std::array<TokenType, 256> kSingleTable = make_single_table();
 }  // namespace
 
 
@@ -264,14 +279,41 @@ TokenSequence Lexer::tokenize() {
 }
 
 Token Lexer::next_token() {
+    // A name is most of what a script is made of, and an ASCII letter, `$` or
+    // `_` can start nothing else, so it goes straight to the scan -- here,
+    // before the frame the rest of the lexer needs.
+    Token token;
+    if (read_plain_identifier(token)) return token;
+    // Likewise a delimiter that is a token by itself.
+    const std::string& src = source();
+    if (position_ < stop_offset_ && position_ < src.size()) {
+        const char ch = src[position_];
+        TokenType single = kSingleTable[static_cast<unsigned char>(ch)];
+        // A `.` or `=` is a token of one character unless the next one makes
+        // it more (`...`, `.5`, `==`, `=>`); anything else is left below.
+        if (ch == '.' || ch == '=') {
+            const char next = position_ + 1 < src.size() ? src[position_ + 1] : '\0';
+            if (ch == '.' && next != '.' && !(next >= '0' && next <= '9')) single = TokenType::DOT;
+            else if (ch == '=' && next != '=' && next != '>') single = TokenType::ASSIGN;
+        }
+        if (single != TokenType::INVALID) {
+            const Position start = current_position_;
+            position_++;
+            current_position_.offset = static_cast<uint32_t>(position_);
+            current_position_.column += 1;
+            return Token(single, start, current_position_);
+        }
+    }
+    return next_token_general();
+}
+
+Token Lexer::next_token_general() {
   for (;;) {
     if (at_end()) {
         return Token(TokenType::EOF_TOKEN, current_position_);
     }
 
     const char ch = source()[position_];
-    // A name is most of what a script is made of, and an ASCII letter, `$` or
-    // `_` can start nothing else, so it goes straight to the scan.
     if (kIdentTable[static_cast<unsigned char>(ch)] & kIdStart) {
         return read_identifier();
     }
@@ -513,36 +555,42 @@ static bool is_unicode_id_start(uint32_t cp);
 static bool is_invalid_id_start_cp(uint32_t cp);
 static bool is_invalid_id_continue_cp(uint32_t cp);
 
-Token Lexer::read_identifier() {
-    Position start = current_position_;
-
-    // A plain ASCII name -- nearly every identifier in real code -- is scanned
-    // in place and never copied: its text is exactly its source span, so the
-    // token points at the span and the keyword lookup reads it as a view. A
-    // backslash or a non-ASCII byte right after the run may continue the name
-    // as an escape or a Unicode letter, and those are the slow path's job.
-    {
-        const std::string& src = source();
-        const char* base = src.data();
-        const size_t limit = std::min(stop_offset_, src.size());
-        size_t end = position_;
-        if (end < limit && (kIdentTable[static_cast<unsigned char>(base[end])] & kIdStart)) {
-            do {
-                end++;
-            } while (end < limit && (kIdentTable[static_cast<unsigned char>(base[end])] & kIdPart));
-            const unsigned char after = end < limit ? static_cast<unsigned char>(base[end]) : 0;
-            if (after < 0x80 && after != '\\') {
-                const size_t length = end - position_;
-                position_ = end;
-                current_position_.offset = static_cast<uint32_t>(end);
-                current_position_.column += static_cast<uint32_t>(length);
-                Token token(keyword_type(std::string_view(base + start.offset, length)),
-                            start, current_position_);
-                token.set_source_value(start.offset, static_cast<uint32_t>(length));
-                return token;
-            }
+// A plain ASCII name -- nearly every identifier in real code -- is scanned
+// in place and never copied: its text is exactly its source span, so the
+// token points at the span and the keyword lookup reads it as a view. A
+// backslash or a non-ASCII byte right after the run may continue the name
+// as an escape or a Unicode letter, and those are the slow path's job.
+bool Lexer::read_plain_identifier(Token& out) {
+    const std::string& src = source();
+    const char* base = src.data();
+    const size_t limit = std::min(stop_offset_, src.size());
+    const size_t begin = position_;
+    size_t end = begin;
+    if (end < limit && (kIdentTable[static_cast<unsigned char>(base[end])] & kIdStart)) {
+        do {
+            end++;
+        } while (end < limit && (kIdentTable[static_cast<unsigned char>(base[end])] & kIdPart));
+        const unsigned char after = end < limit ? static_cast<unsigned char>(base[end]) : 0;
+        if (after < 0x80 && after != '\\') {
+            const Position start = current_position_;
+            const size_t length = end - begin;
+            position_ = end;
+            current_position_.offset = static_cast<uint32_t>(end);
+            current_position_.column += static_cast<uint32_t>(length);
+            out = Token(keyword_type(std::string_view(base + begin, length)), start, current_position_);
+            out.set_source_value(start.offset, static_cast<uint32_t>(length));
+            return true;
         }
     }
+    return false;
+}
+
+Token Lexer::read_identifier() {
+    {
+        Token token;
+        if (read_plain_identifier(token)) return token;
+    }
+    Position start = current_position_;
 
     std::string value;
     bool contains_unicode_escapes = false;

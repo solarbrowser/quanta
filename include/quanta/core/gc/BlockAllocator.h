@@ -41,6 +41,9 @@ public:
     // physical pages back to the OS. Call once per major collection, not
     // per allocation: it is a full scan, not an incremental check.
     void decommit_idle_chunks() const;
+    // The lean way (Embed::SetMemoryMode): the pages of every block that was handed out since this was last done and is free now go back to the system,
+    // in runs of neighbouring blocks. A block given out again faults in zero pages, which HeapBlock::init overwrites as it does any.
+    void decommit_free_blocks();
 
     size_t chunk_count() const { return chunks_.size(); }
     size_t block_capacity() const { return chunks_.size() * kBlocksPerChunk; }
@@ -62,6 +65,7 @@ private:
     std::vector<void*> chunks_;
     std::vector<void*> free_regions_;
     std::vector<std::array<uint64_t, kUsedWords>> used_;   // (by chunk index, as chunks_)
+    std::vector<std::array<uint64_t, kUsedWords>> touched_;   // handed out since decommit_free_blocks last gave its pages back (by chunk index)
     std::vector<std::pair<uintptr_t, size_t>> by_address_;   // chunk bases in order, with their index
 };
 

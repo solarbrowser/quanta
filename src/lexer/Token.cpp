@@ -23,21 +23,6 @@ std::string Position::to_string() const {
 }
 
 
-Token::Token()
-    : end_line_(0), end_offset_(0), value_off_(0), value_len_(0),
-      type_(TokenType::EOF_TOKEN), flags_(0) {
-}
-
-Token::Token(TokenType type, const Position& pos)
-    : start_(pos), end_line_(pos.line), end_offset_(pos.offset),
-      value_off_(0), value_len_(0), type_(type), flags_(0) {
-}
-
-Token::Token(TokenType type, const Position& start, const Position& end)
-    : start_(start), end_line_(end.line), end_offset_(end.offset),
-      value_off_(0), value_len_(0), type_(type), flags_(0) {
-}
-
 bool Token::is_keyword() const {
     return type_ >= TokenType::BREAK && type_ <= TokenType::STATIC;
 }

@@ -449,6 +449,7 @@ public:
     // object, which is what lets a tag cache against its argument's identity.
     Value cached_template_object() const;
     void cache_template_object(const Value& obj);
+    static void forget_template_objects_of(const class Heap& heap);
     
     const std::vector<Element>& get_elements() const { return elements_; }
 

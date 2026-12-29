@@ -479,6 +479,9 @@ public:
         return butterfly_ && (butterfly_core()->shape_capacity & kInlineButterflyBit);
     }
     // How many trailing bytes a cell needs to carry its own first butterfly.
+    // The most named slots a constructor's object is given in its own cell (Function::new_construct_object). Past it the slots were a block of
+    // their own, a second allocation of the same size with its own header: TypeScript's syntax nodes (thirteen fields and more) held 42 MB that way.
+    static constexpr uint32_t kInlineCtorSlots = 24;
     static constexpr size_t inline_butterfly_bytes(uint32_t slots) {
         return sizeof(ButterflyCore) + static_cast<size_t>(slots) * sizeof(Value);
     }
@@ -792,6 +795,9 @@ public:
     bool delete_element(uint32_t index);
     
     std::vector<std::string> get_own_property_keys() const;
+    // The same without the integer indices: a host that shows an array's elements on its own and the rest of its keys (a console) does not make a string of
+    // each of ten million elements to throw them away.
+    std::vector<std::string> get_own_named_property_keys() const;
     std::vector<std::string> get_enumerable_keys() const;
     // Only Function overrides this -- out-of-line in Object.cpp.
     std::vector<std::string> get_internal_property_keys() const;
@@ -908,6 +914,13 @@ public:
     // The elements of an array that has just been made with room for them (ObjectFactory::create_array_with_room, then set_length and reserve_elements of the
     // same count): all `count` of them at once, with the length and the element count moved a single time, where store_dense_element does both for each.
     void fill_new_array(const Value* values, uint32_t count);
+    // For a builtin that makes many arrays of one kind (a match result): the bytes of this array, new and filled, whose cell holds `capacity` elements
+    // and its shape slots, copied to `out` with every value in them cleared; 0 (nothing written) when the cell is laid out otherwise or more than `room`.
+    size_t save_array_image(uint64_t* out, size_t room, uint32_t capacity) const;
+    // A new array as a copy of such an image (its shape, prototype, length and room); its values are then set with fill_copied_array.
+    static Object* copy_array_image(const uint64_t* image, size_t bytes, uint32_t capacity);
+    // Sets the `count` elements and the first `nslots` shape slots of an array copy_array_image just made.
+    void fill_copied_array(const Value* values, uint32_t count, const Value* slots, uint32_t nslots);
     // The in-place half of a splice of a dense array (has_only_dense_elements, so its length is its element count) whose length carries no attribute: `del`
     // elements from `start` are replaced with the `ins` items, the tail moved once, and the array stays known dense. The caller has checked, for growth,
     // that the array may grow (extensible, no index on its prototype chain). Returns false, having touched nothing, when the array is not such an array.
@@ -1154,7 +1167,7 @@ protected:
     Value get_property_default(const std::string& key) const;
     bool set_property_default(const std::string& key, const Value& value, PropertyAttributes attrs = PropertyAttributes::Default);
     bool delete_property_default(const std::string& key);
-    std::vector<std::string> get_own_property_keys_default() const;
+    std::vector<std::string> get_own_property_keys_default(bool with_indices = true) const;
     std::vector<std::string> get_enumerable_keys_default() const;
     PropertyDescriptor get_property_descriptor_default(const std::string& key) const;
     bool set_property_descriptor_default(const std::string& key, const PropertyDescriptor& desc);
@@ -1890,6 +1903,11 @@ private:
     // neither. It lives in arrow_this_ below instead; this says it was
     // captured at all.
     bool has_arrow_this_ : 1 = false;
+    // The getter (or setter) of a property a host put in place of one it defines when it is first used (Embed::MarkLazyStub): what a script
+    // asks about the property itself rather than its value (its descriptor, a redefinition, freeze, seal) is about the real one, which running
+    // the getter makes. See materialize_lazy_stub.
+    bool is_lazy_stub_ : 1 = false;
+    static inline bool any_lazy_stub_ = false;
     // Set eagerly the moment a genuine (non-const-marker) __closure_ property
     // is installed (see Function::set_property) -- has_closure_props()
     // becomes an O(1) check instead of scanning every own property key on
@@ -2273,6 +2291,14 @@ public:
     bool is_param_default() const { return is_param_default_; }
     void set_is_param_default(bool v) { is_param_default_ = v; }
     bool is_mapped_arguments_accessor() const { return is_mapped_arguments_accessor_; }
+    bool is_lazy_stub() const { return is_lazy_stub_; }
+    void set_lazy_stub() { is_lazy_stub_ = true; any_lazy_stub_ = true; }
+    // Whether a host has made a stand-in at all: an engine without one (test262, a plain script) never looks for them.
+    static bool any_lazy_stub() { return any_lazy_stub_; }
+    // If `key` of `obj` is a host's stand-in (see is_lazy_stub_), runs its getter, which puts the real property there. False if that threw.
+    static bool materialize_lazy_stub(Context& ctx, Object* obj, const std::string& key);
+    // The same for every own property of `obj`.
+    static bool materialize_lazy_stubs(Context& ctx, Object* obj);
     bool is_eval_native() const { return is_eval_native_; }
     void mark_eval_native() { is_eval_native_ = true; }
     bool has_construct_native() const { return has_construct_native_; }

@@ -2752,6 +2752,43 @@ void Object::fill_new_array(const Value* values, uint32_t count) {
     if (was_dense && header.array_length == count) mark_dense_verified();
 }
 
+size_t Object::save_array_image(uint64_t* out, size_t room, uint32_t capacity) const {
+    if (!butterfly_is_inline() || get_type() != ObjectType::Array) return 0;
+    const char* base = reinterpret_cast<const char*>(this);
+    const Value* expect = reinterpret_cast<const Value*>(base + sizeof(Object)) + capacity + kFullHeaderWidths;
+    if (butterfly_ != expect || elements_capacity() != capacity) return 0;
+    const uint32_t nslots = shape_capacity();
+    const size_t bytes = sizeof(Object) + inline_array_bytes(capacity) + static_cast<size_t>(nslots) * sizeof(Value);
+    if (bytes > room || bytes % 8) return 0;
+    std::memcpy(out, this, bytes);
+    char* image = reinterpret_cast<char*>(out);
+    for (uint32_t i = 0; i < capacity; i++)
+        ::new (image + (reinterpret_cast<const char*>(element_ptr(i)) - base)) Value();
+    for (uint32_t i = 0; i < nslots; i++)
+        ::new (image + (reinterpret_cast<const char*>(shape_slot_ptr(i)) - base)) Value();
+    return bytes;
+}
+
+Object* Object::copy_array_image(const uint64_t* image, size_t bytes, uint32_t capacity) {
+    void* cell = Object::operator new(sizeof(Object), bytes - sizeof(Object), Object::PureTag{});
+    std::memcpy(cell, image, bytes);
+    Object* copy = static_cast<Object*>(cell);
+    copy->adopt_copied_inline_array_butterfly(sizeof(Object), capacity);
+    return copy;
+}
+
+void Object::fill_copied_array(const Value* values, uint32_t count, const Value* slots, uint32_t nslots) {
+    const bool young = Collector::young_container(this);
+    for (uint32_t i = 0; i < count; i++) {
+        if (!young && !values[i].is_finite_double()) Collector::write_barrier_value(this, values[i]);
+        *element_ptr(i) = values[i];
+    }
+    for (uint32_t i = 0; i < nslots; i++) {
+        if (!young && !slots[i].is_finite_double()) Collector::write_barrier_value(this, slots[i]);
+        *shape_slot_ptr(i) = slots[i];
+    }
+}
+
 bool Object::delete_element(uint32_t index) {
     if (get_type() == ObjectType::Custom &&
         static_cast<const CustomObjectBase*>(this)->get_custom_kind() == CustomObjectBase::CustomKind::Host) {
@@ -2929,7 +2966,18 @@ std::vector<std::string> Object::get_own_property_keys() const {
     }
 }
 
-std::vector<std::string> Object::get_own_property_keys_default() const {
+std::vector<std::string> Object::get_own_named_property_keys() const {
+    switch (get_type()) {
+        case ObjectType::Function: case ObjectType::TypedArray: case ObjectType::Custom: {
+            std::vector<std::string> keys = get_own_property_keys();
+            keys.erase(std::remove_if(keys.begin(), keys.end(), [this](const std::string& k) { uint32_t idx; return is_array_index(k, &idx); }), keys.end());
+            return keys;
+        }
+        default: return get_own_property_keys_default(false);
+    }
+}
+
+std::vector<std::string> Object::get_own_property_keys_default(bool with_indices) const {
     // ES6 [[OwnPropertyKeys]]: indices ascending, then strings, then symbols, each in creation order.
     // Step 1: Collect ALL keys in their original storage order (preserves insertion order)
     std::vector<std::string> raw_keys;
@@ -2950,7 +2998,7 @@ std::vector<std::string> Object::get_own_property_keys_default() const {
         uint32_t idx;
         if (is_array_index(k, &idx)) named_indices.insert(idx);
     }
-    for (uint32_t i = 0; i < elements_length(); ++i) {
+    for (uint32_t i = 0; with_indices && i < elements_length(); ++i) {
         if (!(*element_ptr(i)).is_undefined() && !named_indices.count(i)) {
             raw_keys.push_back(std::to_string(i));
         }
@@ -2980,7 +3028,7 @@ std::vector<std::string> Object::get_own_property_keys_default() const {
     std::vector<std::string> keys;
     keys.reserve(index_keys.size() + string_keys.size() + symbol_keys.size());
     for (const auto& ik : index_keys) {
-        keys.push_back(ik.second);
+        if (with_indices) keys.push_back(ik.second);
     }
     for (const auto& sk : string_keys) {
         // "[[...]]" names simulate spec internal slots via regular properties

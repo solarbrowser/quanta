@@ -4,6 +4,7 @@
  * file, You can obtain one at http://mozilla.org/MPL/2.0/.
  */
 
+#include <mimalloc.h>
 #include "quanta/core/vm/ProfPhase.h"
 #include "quanta/core/runtime/ShapeCaches.h"
 #include "quanta/core/runtime/MapSet.h"
@@ -48,6 +49,7 @@
 #include "quanta/core/runtime/Symbol.h"
 #include "quanta/core/runtime/TypedArray.h"
 #include "quanta/parser/AST.h"
+#include "quanta/core/engine/builtins/RegExpBuiltin.h"
 #include <climits>
 #include <cmath>
 #include <charconv>
@@ -1298,7 +1300,7 @@ struct MegaTransition {
     uint64_t epoch = 0;
     uint64_t generation = ~0ull;
 };
-constexpr size_t kMegaTransitions = 1024;
+constexpr size_t kMegaTransitions = 4096;
 constinit thread_local MegaTransition g_mega_trans[kMegaTransitions];
 
 inline MegaTransition& mega_transition_entry(const Shape* from, const std::string* name, const Object* proto) {
@@ -13148,7 +13150,8 @@ void jit_forget_cells(JitCode* code) noexcept {
     for (JitIC& ic : code->ics) ic = JitIC{};
 }
 
-void jit_forget_heap(const Heap* heap) noexcept { VM::jit::forget_thunks_of(heap); }
+void jit_forget_heap(const Heap* heap) noexcept { VM::jit::forget_thunks_of(heap); VM::jit::opt::forget_compiles(); }
+void jit_forget_chunk(const BytecodeChunk* chunk) noexcept { VM::jit::opt::forget_compiles_of(chunk); }
 
 void jit_trace(const JitCode* code, Visitor& v) {
     for (const JitIC& ic : code->ics) {

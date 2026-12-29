@@ -2812,6 +2812,60 @@ static std::string big_script(int functions) {
     return src;
 }
 
+// A property a host defines when it is first used: an accessor stands in for it, and what a script asks about the property itself is about the
+// real one (Embed::MarkLazyStub).
+static void test_lazy_stubs() {
+    std::unique_ptr<Embed::Isolate> isolate = Embed::Isolate::Create();
+    std::unique_ptr<Embed::Realm> a = isolate->CreateRealm();
+    Context& ctx = a->GetContext();
+    Embed::DefineGlobalFunction(ctx, "__mark", [](Context&, Value, Embed::Args args, Value) -> Value {
+        CHECK(args.size() == 1 && Embed::MarkLazyStub(args[0]));
+        return Value();
+    }, 1);
+    auto text_of = [&](const char* name) { return Embed::ToWtf8(ctx, Embed::Get(ctx, Value(ctx.get_global_object()), name)); };
+    CHECK(a->Evaluate(R"JS(
+      var runs = 0;
+      // stand(target, name, real): the stand-in for `name`, which real() defines.
+      function stand(target, name, real) {
+        const ensure = () => { if (target.__done) return; target.__done = true; runs++; delete target[name]; real(); };
+        const get = function (probe) { ensure(); if (probe !== get) return Reflect.get(target, name, this); };
+        const set = function (v) { ensure(); Reflect.set(target, name, v, this); };
+        __mark(get); __mark(set);
+        Object.defineProperty(target, name, { get, set, enumerable: false, configurable: true });
+      }
+      const out = [];
+      // A data property: its descriptor, with the getter run once and given itself.
+      const a = {};
+      stand(a, "x", () => Object.defineProperty(a, "x", { value: 42, writable: true, configurable: true }));
+      const d = Object.getOwnPropertyDescriptor(a, "x");
+      out.push(d.value, "get" in d, d.writable, runs);
+      // An accessor whose getter wants a receiver of its own kind: asking for the descriptor reads nothing.
+      class K { get v() { if (!(this instanceof K)) throw new TypeError("receiver"); return 7; } }
+      const proto = {};
+      stand(proto, "v", () => Object.defineProperty(proto, "v", Object.getOwnPropertyDescriptor(K.prototype, "v")));
+      const dv = Reflect.getOwnPropertyDescriptor(proto, "v");
+      out.push(typeof dv.get, dv.get.call(new K()), runs);
+      // __lookupGetter__, defineProperty over one, getOwnPropertyDescriptors, freeze.
+      const b = {}; stand(b, "g", () => Object.defineProperty(b, "g", { get() { return "real"; }, configurable: true }));
+      out.push(b.__lookupGetter__("g")(), runs);
+      const c = {}; stand(c, "y", () => Object.defineProperty(c, "y", { value: "theirs", writable: true, configurable: true }));
+      Object.defineProperty(c, "y", { value: "mine", writable: true, configurable: true });
+      out.push(c.y, runs);
+      const e = {}; stand(e, "z", () => Object.defineProperty(e, "z", { value: 1, writable: true, enumerable: true, configurable: true }));
+      out.push(Object.getOwnPropertyDescriptors(e).z.value, runs);
+      const f = {}; stand(f, "w", () => Object.defineProperty(f, "w", { value: 2, writable: true, configurable: true }));
+      Object.freeze(f);
+      out.push(f.w, Object.isFrozen(f), runs);
+      // A read is a read; an unmarked accessor is left as it is.
+      const g = {}; stand(g, "q", () => Object.defineProperty(g, "q", { value: 3, writable: true, configurable: true }));
+      out.push(g.q, runs);
+      const h = {}; Object.defineProperty(h, "u", { get() { return 5; }, configurable: true });
+      out.push(typeof Object.getOwnPropertyDescriptor(h, "u").get, runs);
+      globalThis.lazyReport = out.join();
+    )JS").ok);
+    CHECK(text_of("lazyReport") == "42,false,true,1,function,7,2,real,3,mine,4,1,5,2,true,6,3,7,function,7");
+}
+
 static void test_compiled_scripts() {
     std::unique_ptr<Embed::Isolate> isolate = Embed::Isolate::Create();
     std::unique_ptr<Embed::Realm> a = isolate->CreateRealm();
@@ -3122,6 +3176,7 @@ int main() {
     test_named_properties_object();
     test_exotic_objects();
     test_compiled_scripts();
+    test_lazy_stubs();
     test_frame_files_and_module_promises();
 
     std::printf("embed-test: %d checks, %d failed\n", g_checks, g_failures);

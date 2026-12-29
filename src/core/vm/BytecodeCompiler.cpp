@@ -17,6 +17,7 @@
 #include <climits>
 #include <cmath>
 #include <sstream>
+#include <cstring>
 
 namespace Quanta {
 static InlineArrayMethod inline_array_method(const std::string& method, uint8_t argc, const ASTNode* first);
@@ -8554,38 +8555,52 @@ void BytecodeCompiler::fuse_store_pairs() {
         }
     }
 
-    std::vector<uint8_t> out;
-    out.reserve(n);
+    // Nothing to fuse means nothing to rewrite: look before building the
+    // new layout, since most chunks have no such pair at all.
+    bool any = false;
+    for (size_t i = 0; i + 1 < starts.size(); i++) {
+        if (fused_store_form(static_cast<Op>(code_[starts[i]])) != Op::kCount &&
+            static_cast<Op>(code_[starts[i + 1]]) == Op::Star && !pinned[starts[i + 1]]) {
+            any = true;
+            break;
+        }
+    }
+    if (!any) return;
+
+    // Fusing only ever shrinks, so the old size bounds the new one.
+    std::vector<uint8_t> out(n);
+    uint8_t* w = out.data();
+    const uint8_t* src = code_.data();
     // Old offset -> new offset, for every instruction start plus the end.
     std::vector<uint32_t> moved(n + 1, 0);
     // Where each instruction ended up, paired with where it came from, so the
     // jump pass does not have to re-derive which pairs were fused.
     std::vector<std::pair<uint32_t, uint32_t>> placed;  // {new_pc, old_pc}
     placed.reserve(starts.size());
-    bool changed = false;
 
     for (size_t i = 0; i < starts.size(); i++) {
         const uint32_t s = starts[i];
-        moved[s] = static_cast<uint32_t>(out.size());
-        placed.push_back({static_cast<uint32_t>(out.size()), s});
-        const Op op = static_cast<Op>(code_[s]);
+        const uint32_t at = static_cast<uint32_t>(w - out.data());
+        moved[s] = at;
+        placed.push_back({at, s});
+        const Op op = static_cast<Op>(src[s]);
         const int operands = op_operand_bytes(op);
         const Op fused = fused_store_form(op);
         if (fused != Op::kCount && i + 1 < starts.size() &&
-            static_cast<Op>(code_[starts[i + 1]]) == Op::Star && !pinned[starts[i + 1]]) {
-            out.push_back(static_cast<uint8_t>(fused));
-            for (int k = 0; k < operands; k++) out.push_back(code_[s + 1 + k]);
-            out.push_back(code_[starts[i + 1] + 1]);   // the Star's register
-            moved[starts[i + 1]] = static_cast<uint32_t>(out.size());
+            static_cast<Op>(src[starts[i + 1]]) == Op::Star && !pinned[starts[i + 1]]) {
+            *w++ = static_cast<uint8_t>(fused);
+            std::memcpy(w, src + s + 1, static_cast<size_t>(operands));
+            w += operands;
+            *w++ = src[starts[i + 1] + 1];   // the Star's register
+            moved[starts[i + 1]] = static_cast<uint32_t>(w - out.data());
             i++;
-            changed = true;
             continue;
         }
-        out.push_back(static_cast<uint8_t>(op));
-        for (int k = 0; k < operands; k++) out.push_back(code_[s + 1 + k]);
+        std::memcpy(w, src + s, 1 + static_cast<size_t>(operands));
+        w += 1 + operands;
     }
+    out.resize(static_cast<size_t>(w - out.data()));
     moved[n] = static_cast<uint32_t>(out.size());
-    if (!changed) return;
 
     // Every jump was measured against the old layout; re-measure it against
     // the new one. Only shrinking happens here, so an offset that fit before

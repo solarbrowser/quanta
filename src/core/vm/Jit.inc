@@ -2923,6 +2923,17 @@ inline uint8_t* take(size_t& n) {
 inline void give(void* rx, size_t n) {
     std::lock_guard<std::mutex> lock(mu());
     put_free(static_cast<uint8_t*>(rx), n);
+    // The whole pages of the free run this joined go back to the system (MADV_REMOVE on the memfd: out of both views, and out of the file). A unit given
+    // up kept its pages resident, twice over in the resident size, until code was copied over them again.
+    auto& byaddr = free_by_addr();
+    auto it = byaddr.upper_bound(static_cast<uint8_t*>(rx));
+    if (it == byaddr.begin()) return;
+    --it;
+    const uintptr_t page = 4096;
+    const uintptr_t lo = (reinterpret_cast<uintptr_t>(it->first) + page - 1) & ~(page - 1);
+    const uintptr_t hi = (reinterpret_cast<uintptr_t>(it->first) + it->second) & ~(page - 1);
+    if (hi <= lo || hi - lo < 4 * page) return;
+    if (uint8_t* w = writable(reinterpret_cast<const void*>(lo))) madvise(w, hi - lo, MADV_REMOVE);
 }
 // The writable view's pages are dropped from the page tables now and then (the code stays in the memfd): a page that is in both views is counted twice in
 // the resident size, and the writable one is touched only while code is copied in or patched. (A copy under way when this runs only faults its page back.)
@@ -2984,9 +2995,22 @@ bool seal_code(void* mem, size_t size) {
 #if defined(__linux__) && defined(__x86_64__)
     if (code_arena::owns(mem)) {
         if (g_cfg.mapped_bytes + size > g_cfg.max_mapped_bytes) { code_arena::give(mem, size); return false; }
-        // (Written by another thread, in room that may have held code this one ran: a serializing instruction before it runs any of it.)
-        unsigned a = 0, b, c = 0, d;
-        __asm__ __volatile__("cpuid" : "+a"(a), "=b"(b), "+c"(c), "=d"(d) : : "memory");
+        // (Written by another thread, in room that may have held code this one ran: a serializing instruction before it runs any of it. SERIALIZE where the
+        // processor has it (CPUID.(7,0):EDX bit 14): CPUID serializes too, but under a hypervisor it leaves the guest, 7.6 us each on this one against 28 ns.)
+        static const bool has_serialize = [] {
+            unsigned a = 0, b = 0, c = 0, d = 0;
+            __asm__ __volatile__("cpuid" : "+a"(a), "=b"(b), "+c"(c), "=d"(d));
+            if (a < 7) return false;      // (no leaf 7: what it would answer is another leaf's)
+            a = 7; c = 0;
+            __asm__ __volatile__("cpuid" : "+a"(a), "=b"(b), "+c"(c), "=d"(d));
+            return (d & (1u << 14)) != 0;
+        }();
+        if (has_serialize) {
+            __asm__ __volatile__(".byte 0x0f, 0x01, 0xe8" : : : "memory");      // SERIALIZE
+        } else {
+            unsigned a = 0, b, c = 0, d;
+            __asm__ __volatile__("cpuid" : "+a"(a), "=b"(b), "+c"(c), "=d"(d) : : "memory");
+        }
         g_cfg.mapped_bytes += size;
         prof::note_code(mem, size);
         return true;
@@ -3317,7 +3341,7 @@ inline void forget_thunks_of(const Heap* heap) noexcept {
 inline QUANTA_JIT_ABI uint64_t native_exit(Frame* f, uint64_t status, JitRt* rt) noexcept;
 inline bool native_thunk_rebuild(Frame& caller, NativeThunk& t, Function* fn, const Value& this_value, const Value* argv, uint32_t argc);
 inline void native_thunk_poll(Frame& caller, NativeThunk& t, const Value& this_value, const Value* argv, uint32_t argc);
-bool opt_reclaim();
+bool opt_reclaim(bool give_up = true);
 // ---- patched epoch checks (Emitter::EpochSite) ----
 // Every unit's epoch check that was compiled to a five-byte no-op, with where its deoptimization is. When an epoch moves, each site expecting the old
 // value becomes `jmp rel32` to it: the units go on running until they reach such a site and leave there, as a failed check would have left.
@@ -3729,15 +3753,17 @@ bool opt_unit_dead(const BytecodeChunk* chunk, const JitCode::OptUnit& u, uint32
     return it != g_native_by_chunk.end() && it->second->ui != k;      // (a thunk's unit that a rebuild replaced)
 }
 
-bool opt_reclaim() {
-    static thread_local std::chrono::steady_clock::time_point last{};
+// give_up false: only the second half, which frees what nothing can enter any more (a unit a deoptimization or a newer unit retired, with its code and
+// its tables); asked on every compile, so that they go even while the budget has room (PdfJS kept a hundred and forty of them to its end).
+bool opt_reclaim(bool give_up) {
+    static thread_local std::chrono::steady_clock::time_point last[2]{};
     const auto now = std::chrono::steady_clock::now();
     static const long interval_ms = [] { const char* e = std::getenv("QUANTA_OPT_RECLAIM_MS"); return e ? std::atol(e) : 250l; }();
-    if (now - last < std::chrono::milliseconds(interval_ms)) return false;
-    last = now;
+    if (now - last[give_up] < std::chrono::milliseconds(interval_ms)) return false;
+    last[give_up] = now;
     size_t freed = 0, killed = 0;
     // 1. Give up the units that did not run since the last pass but one.
-    for (auto& [jc, chunk] : g_opt_codes) {
+    if (give_up) for (auto& [jc, chunk] : g_opt_codes) {
         if (jc->owner_thread != &g_thread_marker) continue;
         for (uint32_t k = 0; k < jc->opt_units.size(); k++) {
             JitCode::OptUnit& u = jc->opt_units[k];
@@ -3822,8 +3848,11 @@ int opt_osr(Frame& f, uint32_t target, const Value& acc) {
         if (!opt::g_pending_compiles.empty() && opt::compile_running(chunk, target, false)) { opt::g_compile_pending = true; return 0; }
         JitCode::OptUnit made;
         bool compiled;
+        // A finished compile of another of the function's loops, whose unit has an entry here too; else one of them still running, waited for.
+        int polled = opt::g_pending_compiles.empty() ? -1 : opt::compile_take_other(chunk, target, &f, made);
+        if (polled < 0 && !opt::g_pending_compiles.empty() && opt::compile_running_other(chunk, target)) { opt::g_compile_pending = true; return 0; }
         // A compile of this entry on the compile thread: taken when it is done, and the interpreter goes on until then.
-        const int polled = opt::g_pending_compiles.empty() ? -1 : opt::compile_poll(chunk, target, false, &f, made);
+        if (polled < 0) polled = opt::g_pending_compiles.empty() ? -1 : opt::compile_poll(chunk, target, false, &f, made);
         if (polled == 0 || polled == 3) return 0;
         if (polled >= 0) {
             compiled = polled == 1;

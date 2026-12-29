@@ -87,6 +87,8 @@ Heap::Heap() {
         return true;
     }();
     (void)stats_hook;
+    // (The young budget of the thread starts at the lean floor when that is the way: until the first major it is the floor.)
+    if (lean()) set_lean(true);
 }
 
 Heap::~Heap() {
@@ -161,12 +163,25 @@ constexpr size_t kGcBudgetFloor = 24 * 1024 * 1024;
 // for 8 % more peak RSS. Below 128 MB live the cap is not reached and nothing changes.
 constexpr size_t kGcBudgetCap = 24 * 1024 * 1024;
 constexpr size_t kLiveShareDivisor = 8;
+// The lean way (Embed::SetMemoryMode): its floor for the young budget, which is otherwise what is live divided by kLiveShareDivisor.
+constexpr size_t kLeanBudgetFloor = 8 * 1024 * 1024;
+std::atomic<int> g_lean_asked{0};  // 0 not asked, 1 speed, 2 lean
+bool lean_now() {
+    static const int env = [] {
+        const char* e = std::getenv("QUANTA_MEMORY");
+        if (!e) return 0;
+        return std::strcmp(e, "lean") == 0 ? 2 : std::strcmp(e, "speed") == 0 ? 1 : 0;
+    }();
+    return (env ? env : g_lean_asked.load(std::memory_order_relaxed)) == 2;
+}
 thread_local size_t g_gc_budget = kGcBudgetFloor;
 constexpr size_t kMinorTarget = 100000;
 constexpr size_t kMinorBudgetMin = 8 * 1024 * 1024;
 thread_local size_t g_minor_cap = kGcBudgetCap;      // (Heap::note_minor_marked)
 
 size_t gc_budget() { return g_gc_budget; }
+
+
 
 // The bytes since the last major are not counted twice per allocation: what the budget counter held is folded into them each time
 // it starts over (Heap::bytes_since_major adds what it holds now), so the allocation paths, the generated code's included, keep one counter.
@@ -213,7 +228,8 @@ void Heap::retune_budget(size_t live_bytes, size_t root_scan_bytes) {
     }();
     want = live_bytes / div;
     if (want < root_scan_bytes) want = root_scan_bytes;
-    if (want < floor) want = floor;
+    const size_t lean_floor = std::min(floor, kLeanBudgetFloor);
+    if (want < (lean_now() ? lean_floor : floor)) want = lean_now() ? lean_floor : floor;
     if (want > cap) want = cap;
     if (want > g_minor_cap) want = g_minor_cap;
     g_gc_budget = want;
@@ -448,6 +464,27 @@ void Heap::close_labs() {
 
 void Heap::close_all_labs() {
     for (Heap* heap : thread_heaps()) heap->close_labs();
+}
+
+void Heap::flush_lab_of(HeapBlock* block) {
+    if (!block->lab_open()) return;
+    const size_t k = static_cast<size_t>(block->cell_kind());
+    const size_t cls = size_class_index(block->cell_size());
+    const size_t first = cls < kNumSizeClasses ? cls + (block->pure_origin() ? kNumSizeClasses : 0) : 0;
+    for (size_t c = first; c < kLanes; c++) {
+        Lab& l = labs_[k][c];
+        if (l.block != block) continue;
+        const size_t cs = block->cell_size();
+        const size_t used = static_cast<size_t>(l.top - l.start) / cs;
+        if (used) {
+            const uint32_t s = block->index_at(l.start);
+            block->commit_run(s, s + static_cast<uint32_t>(used));
+            account_bytes(charged_bytes(static_cast<CellKind>(k), used * cs));
+            l.start = l.top;
+            l.start_idx = s + static_cast<uint32_t>(used);
+        }
+        return;
+    }
 }
 
 void Heap::close_lab_of(HeapBlock* block) {
@@ -960,9 +997,22 @@ bool Heap::run_deferred_trim() {
     return true;
 }
 
+void Heap::set_lean(bool lean) {
+    g_lean_asked.store(lean ? 2 : 1, std::memory_order_relaxed);
+    // (The budget before the first major is the floor: the thread that asks starts with the lean one.)
+    if (lean_now() && g_gc_budget > kLeanBudgetFloor) g_gc_budget = kLeanBudgetFloor;
+}
+
+bool Heap::lean() { return lean_now(); }
+
+void Heap::lean_thread_trim() {
+    if (lean_now()) mi_collect(true);
+}
+
 void Heap::decommit_idle_memory() {
     for (Heap* heap : thread_heaps()) {
         heap->block_allocator_.decommit_idle_chunks();
+        if (lean_now()) heap->block_allocator_.decommit_free_blocks();
     }
     // GC-managed cells are only part of the footprint: property storage
     // (shape_slots_/sparse_overflow_/descriptors_), array elements_, and
@@ -991,6 +1041,11 @@ void Heap::decommit_idle_memory() {
     // still being discovered -- sets a floor every class holds onto for the
     // rest of the run otherwise.
     SmallMapPool::trim();
+}
+
+const Heap* Heap::heap_of(const void* cell) {
+    if (!any_large_cell().load(std::memory_order_relaxed) || BlockAllocator::owns_address(cell)) return HeapBlock::from_cell(cell)->heap();
+    return reinterpret_cast<const LargeCell*>(static_cast<const char*>(cell) - kLargeHeaderSize)->heap;
 }
 
 void Heap::clear_all_marks() {

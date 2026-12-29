@@ -516,6 +516,18 @@ String* String::make_flat_parts(const char* a, size_t alen, const char* b, size_
     return s;
 }
 
+String* String::make_flat_ascii_reserved(size_t n, char*& bytes) {
+    if (n <= 15 || n > CONS_THRESHOLD) return nullptr;
+    const StrLayout layout = detect_std_string_layout();
+    if (layout == StrLayout::None) return nullptr;
+    void* mem = String::operator new(sizeof(String) + n + 1, PureTag{});
+    String* s = ::new (mem) String(InlineTag{}, 1);
+    bytes = reinterpret_cast<char*>(mem) + sizeof(String);
+    bytes[n] = '\0';
+    fill_std_string(layout, static_cast<void*>(&s->data_), bytes, n);
+    return s;
+}
+
 String* String::make_flat_concat(const std::string& a, const std::string& b) {
     return make_flat_parts(a.data(), a.size(), b.data(), b.size());
 }

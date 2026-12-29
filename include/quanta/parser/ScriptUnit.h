@@ -54,6 +54,9 @@ public:
     void insert(uint32_t id) {
         if (overflow_) { overflow_->insert(id); return; }
         for (uint32_t v : small_) { if (v == id) return; }
+        // Straight to a few slots: growing one at a time through 1, 2 and 4
+        // is three allocations for what is nearly always a handful of names.
+        if (small_.capacity() == 0) small_.reserve(8);
         small_.push_back(id);
         if (small_.size() > kInlineCapacity) {
             // Moves in, not copies: past this point small_ holds nothing --

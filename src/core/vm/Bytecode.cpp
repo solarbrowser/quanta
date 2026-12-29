@@ -35,6 +35,7 @@ BytecodeChunk::BytecodeChunk() = default;
 // wait for in the common case: an atomic load. The collector's own entry waits the same way, so a chunk freed by a sweep never waits here.)
 BytecodeChunk::~BytecodeChunk() {
     if (Collector::quiesce_hook_) Collector::quiesce_hook_();
+    jit_forget_chunk(this);
 }
 
 std::vector<ClosureTemplate>& BytecodeChunk::ensure_closures() {

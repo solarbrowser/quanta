@@ -3632,7 +3632,7 @@ bool Parser::previous_token_is_dot() const {
     return false;
 }
 
-void Parser::advance() {
+void Parser::advance_slow() {
     if (current_token_index_ < tokens_.size() - 1) {
         size_t i = current_token_index_ + 1;
         current_token_index_ = i;
@@ -6012,7 +6012,7 @@ std::unique_ptr<ASTNode> Parser::parse_with_statement() {
 // Every stopping point below is checked against the same condition the real
 // function it mirrors uses to decide "nothing more," never against "not one
 // of the forms I implemented."
-bool Parser::try_tape_identifier_ref_ok(const std::string& name) const {
+bool Parser::try_tape_identifier_ref_ok(std::string_view name) const {
     // Mirrors parse_primary_expression's own strict-mode future-reserved-
     // word check (Parser.cpp:1904-1912) -- these six names lex as plain
     // IDENTIFIER (unlike yield/let/static/async/from/of, which have their
@@ -6046,9 +6046,9 @@ bool Parser::try_tape_primary(ExprTape& tape) {
         case TokenType::BIGINT_LITERAL:
             return try_tape_embed(tape, &Parser::parse_primary_expression, CacheKind::Primary);
         case TokenType::UNDEFINED: {
-            uint32_t name_id = NamePool::intern("undefined");
+            static thread_local const uint32_t name_id = NamePool::intern("undefined");
             tape.push_back(TapeEntry::named(TapeTag::Identifier, 1, name_id));
-            note_name("undefined");
+            note_name_id(name_id);
             advance();
             return true;
         }
@@ -6199,7 +6199,7 @@ bool Parser::try_tape_primary(ExprTape& tape) {
             while (match(TokenType::DOT)) {
                 advance();
                 if (!match(TokenType::IDENTIFIER) && !is_keyword_token(current_token().get_type())) return false;
-                uint32_t prop_id = NamePool::intern(token_string(current_token()));
+                uint32_t prop_id = NamePool::intern(token_text(current_token()));
                 advance();
                 uint32_t span = static_cast<uint32_t>(tape.size() - start_idx + 1);
                 tape.insert(tape.begin() + start_idx,
@@ -6259,9 +6259,9 @@ bool Parser::try_tape_primary(ExprTape& tape) {
             // An Identifier entry named "this", exactly as parse_this_
             // expression builds an Identifier node, so every name-based
             // analysis treats the two alike.
-            uint32_t name_id = NamePool::intern("this");
+            static thread_local const uint32_t name_id = NamePool::intern("this");
             tape.push_back(TapeEntry::named(TapeTag::Identifier, 1, name_id));
-            note_name("this");
+            note_name_id(name_id);
             advance();
             return true;
         }
@@ -6286,7 +6286,9 @@ bool Parser::try_tape_primary(ExprTape& tape) {
             // unconditionally here, straight to that real logic, is
             // simplest and exactly as correct.
             if (token.has_escaped_keyword()) return false;
-            std::string name = token_string(token);
+            // A view: the name is interned before the step past the token,
+            // and nothing reads it after.
+            const std::string_view name = token_text(token);
             if (!try_tape_identifier_ref_ok(name)) return false;
             // Never a property name here -- try_tape_call_or_member reads a
             // Member's property directly off the DOT token, never through
@@ -6318,20 +6320,21 @@ bool Parser::try_tape_call_or_member_inner(ExprTape& tape) {
     size_t start_idx = tape.size();
     if (!try_tape_primary(tape)) return false;
     for (;;) {
-        if (match(TokenType::DOT)) {
+        // Read once: the checks below are the loop's own, all on this token.
+        const TokenType next = current_token().get_type();
+        if (next == TokenType::DOT) {
             advance();
             // Bails on '#' (private). A keyword is a valid property name here,
             // as it is in the real suffix loop.
             if (!match(TokenType::IDENTIFIER) && !is_keyword_token(current_token().get_type())) return false;
-            std::string prop = token_string(current_token());
+            const uint32_t name_id = NamePool::intern(token_text(current_token()));
             advance();
-            uint32_t name_id = NamePool::intern(prop);
             uint32_t span = static_cast<uint32_t>(tape.size() - start_idx + 1);
             tape.insert(tape.begin() + start_idx,
                         TapeEntry::named(TapeTag::Member, span, name_id));
             continue;
         }
-        if (match(TokenType::LEFT_BRACKET)) {
+        if (next == TokenType::LEFT_BRACKET) {
             advance();
             const size_t key_idx = tape.size();
             if (!try_tape_assignment(tape)) return false;
@@ -6357,7 +6360,7 @@ bool Parser::try_tape_call_or_member_inner(ExprTape& tape) {
                         TapeEntry::with_argc(TapeTag::Member, span, /*computed=*/1));
             continue;
         }
-        if (match(TokenType::LEFT_PAREN)) {
+        if (next == TokenType::LEFT_PAREN) {
             if (tape[start_idx].tag == TapeTag::Identifier) {
                 const std::string& callee_name = NamePool::text(tape[start_idx].name_id);
                 if (callee_name == "super" || callee_name == "eval") return false;
@@ -6399,7 +6402,7 @@ bool Parser::try_tape_call_or_member_inner(ExprTape& tape) {
         // condition (Parser.cpp:1518-1520) -- a real continuation the tape
         // just doesn't represent, not "nothing more here." Must bail, not
         // silently stop.
-        if (match(TokenType::OPTIONAL_CHAINING) || match(TokenType::TEMPLATE_LITERAL)) {
+        if (next == TokenType::OPTIONAL_CHAINING || next == TokenType::TEMPLATE_LITERAL) {
             return false;
         }
         break;
@@ -6592,12 +6595,13 @@ bool Parser::try_tape_binary(ExprTape& tape, int min_precedence) {
     // expression) is checked here too rather than inside try_tape_unary,
     // since it applies to the whole unary-or-below result either way and
     // this is the one place both paths (prefix-wrapped or not) rejoin.
-    if (match(TokenType::INCREMENT) || match(TokenType::DECREMENT) ||
-        match(TokenType::EXPONENT)) {
+    TokenType op_token = current_token().get_type();
+    if (op_token == TokenType::INCREMENT || op_token == TokenType::DECREMENT ||
+        op_token == TokenType::EXPONENT) {
         return false;
     }
-    for (;;) {
-        const TokenType op_token = current_token().get_type();
+    for (bool first = true;; first = false) {
+        if (!first) op_token = current_token().get_type();
         const int precedence = binary_precedence(op_token);
         // Matches parse_binary_chain's own stopping condition exactly
         // (Parser.cpp:1066) -- genuinely nothing more at this precedence
@@ -6732,7 +6736,8 @@ bool Parser::try_tape_assignment(ExprTape& tape) {
         // against the Token since try_tape_identifier_ref_ok only takes the
         // already-decoded name.
         if (current_token().has_escaped_keyword()) return false;
-        std::string name = token_string(current_token());
+        // A view, read only before the steps below can lex more.
+        const std::string_view name = token_text(current_token());
         if (!try_tape_identifier_ref_ok(name)) return false;
         // Mirrors parse_assignment_expression's own static check
         // (Parser.cpp:779-785) -- assigning to `eval`/`arguments` in strict
@@ -6744,10 +6749,11 @@ bool Parser::try_tape_assignment(ExprTape& tape) {
         if (options_.strict_mode && (name == "eval" || name == "arguments")) return false;
         size_t start_idx = tape.size();
         uint32_t name_id = NamePool::intern(name);
+        const bool is_arguments = name.size() == 9 && name == "arguments";
         advance();  // past the identifier
         advance();  // past the operator
         note_name_id(name_id);
-        if (name.size() == 9 && name == "arguments") subtree_acc_ |= kSubtreeArguments;
+        if (is_arguments) subtree_acc_ |= kSubtreeArguments;
         if (!try_tape_assignment(tape)) return false;  // rhs, right-associative
         uint32_t span = static_cast<uint32_t>(tape.size() - start_idx + 1);
         TapeEntry entry = TapeEntry::named(TapeTag::Assign, span, name_id);
@@ -7066,18 +7072,18 @@ std::unique_ptr<ASTNode> Parser::parse_tape_or_tree(bool sequence, bool for_init
     const size_t saved_pos = current_token_index_;
     const Position tape_start = get_current_position();
 
-    ExprTape nested_buffer;
-    const bool use_scratch = !tape_scratch_in_use_;
-    ExprTape& tape = use_scratch ? tape_scratch_ : nested_buffer;
+    if (tape_depth_ == tape_pool_.size()) tape_pool_.emplace_back();
+    ExprTape& tape = tape_pool_[tape_depth_];
     tape.clear();
-    tape_scratch_in_use_ = true;
+    struct DepthGuard { size_t& depth; explicit DepthGuard(size_t& d) : depth(d) { ++depth; } ~DepthGuard() { --depth; } } depth_guard{tape_depth_};
 
     TapeAttempt attempt;
     attempt.gap_start = saved_pos;
     // The real parse that follows a failed attempt starts from these tokens again, and an attempt that read a function of tens of thousands of
     // tokens has moved the window of a streamed sequence far past them: they stay until the real parse has taken what the attempt made.
     tokens_.pin(saved_pos, saved_pos + 4);
-    attempt.pinned.emplace_back(saved_pos, saved_pos + 4);
+    // (Not in attempt.pinned: every attempt has this one, and keeping it out
+    // spares the list an allocation each time.)
     TapeAttempt* outer_attempt = tape_attempt_;
     tape_attempt_ = &attempt;
     // try_tape_assignment mirrors parse_assignment_expression, not
@@ -7099,6 +7105,7 @@ std::unique_ptr<ASTNode> Parser::parse_tape_or_tree(bool sequence, bool for_init
     tape_attempt_ = outer_attempt;
 
     if (ok) {
+        tokens_.unpin(saved_pos, saved_pos + 4);
         for (const auto& range : attempt.pinned) tokens_.unpin(range.first, range.second);
         std::vector<std::unique_ptr<ASTNode>> embedded;
         embedded.reserve(attempt.embedded.size());
@@ -7106,7 +7113,6 @@ std::unique_ptr<ASTNode> Parser::parse_tape_or_tree(bool sequence, bool for_init
         Position tape_end = last_consumed_token_end(tape_start);
         auto taped = TapedExpression::make(TapeView(tape.data(), tape.size()), tape_start, tape_end,
                                            source_, options_.strict_mode, std::move(embedded));
-        if (use_scratch) tape_scratch_in_use_ = false;
         return taped;
     }
 
@@ -7116,8 +7122,8 @@ std::unique_ptr<ASTNode> Parser::parse_tape_or_tree(bool sequence, bool for_init
         tape_node_cache_[tape_cache_key(e.start_token, e.kind)] = CachedNode{std::move(e.node), e.end_token};
     }
     current_token_index_ = saved_pos;
-    if (use_scratch) tape_scratch_in_use_ = false;
     auto result = real_parse();
+    tokens_.unpin(saved_pos, saved_pos + 4);
     for (const auto& range : attempt.pinned) tokens_.unpin(range.first, range.second);
     return result;
 }

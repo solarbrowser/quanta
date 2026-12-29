@@ -273,7 +273,7 @@ static ExecutableRef<FunctionExecutable> ensure_shared_executable(
         uint32_t src_start,
         uint32_t src_end,
         ScriptUnit* owning_unit = nullptr) {
-    if (cached) return cached;
+    if (cached) { cached->note_used_by_current_heap(); return cached; }
     if (exe_count_enabled()) {
         static size_t n = 0;
         if ((++n % 500) == 0) std::fprintf(stderr, "[ese] ensure_shared_executable=%zu\n", n);
