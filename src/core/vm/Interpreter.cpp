@@ -13148,7 +13148,8 @@ void jit_forget_cells(JitCode* code) noexcept {
     for (JitIC& ic : code->ics) ic = JitIC{};
 }
 
-void jit_forget_heap(const Heap* heap) noexcept { VM::jit::forget_thunks_of(heap); }
+void jit_forget_heap(const Heap* heap) noexcept { VM::jit::forget_thunks_of(heap); VM::jit::opt::forget_compiles(); }
+void jit_forget_chunk(const BytecodeChunk* chunk) noexcept { VM::jit::opt::forget_compiles_of(chunk); }
 
 void jit_trace(const JitCode* code, Visitor& v) {
     for (const JitIC& ic : code->ics) {

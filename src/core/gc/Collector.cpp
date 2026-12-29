@@ -29,6 +29,7 @@
 #include "quanta/core/runtime/Generator.h"
 #include "quanta/core/modules/ModuleLoader.h"
 #include "quanta/parser/FunctionExecutable.h"
+#include "quanta/parser/AST.h"
 #include "quanta/core/vm/Bytecode.h"
 #include "quanta/core/runtime/MapSet.h"
 #include "quanta/core/runtime/Promise.h"
@@ -2173,6 +2174,8 @@ void Collector::retire_heap(Heap* heap) {
     ++sweep_generation_;
     Heap::set_retiring(heap);
     jit_forget_heap(heap);
+    FunctionExecutable::detach_heap(*heap);
+    TemplateLiteral::forget_template_objects_of(*heap);
     collect();
     Heap::set_retiring(nullptr);
 }

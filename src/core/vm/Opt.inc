@@ -19398,7 +19398,12 @@ inline int compile_thread_count() {
 inline CompileQueue& compile_queue() { static CompileQueue* q = new CompileQueue; return *q; }      // (never destroyed: the thread waits on it until the process ends)
 inline thread_local std::atomic<int> t_compiles_inflight{0};       // this JS thread's jobs queued or running
 // The JS thread's jobs, by (chunk, pc, native thunk).
-inline thread_local std::map<std::tuple<const BytecodeChunk*, uint32_t, bool>, std::unique_ptr<CompileJob>> g_pending_compiles;
+// (A chunk freed while the thread ends, after the map is gone, finds it gone: g_pending_compiles_gone, which is set as the map is destroyed and is never destroyed itself.)
+inline thread_local bool g_pending_compiles_gone = false;
+struct PendingCompiles : std::map<std::tuple<const BytecodeChunk*, uint32_t, bool>, std::unique_ptr<CompileJob>> {
+    ~PendingCompiles() { g_pending_compiles_gone = true; }
+};
+inline thread_local PendingCompiles g_pending_compiles;
 
 inline bool concurrent_compiles() {
     static const bool on = [] { const char* e = std::getenv("QUANTA_OPT_CONCURRENT"); return !(e && e[0] == '0'); }();
@@ -19536,6 +19541,32 @@ inline void compile_dispose(std::unique_ptr<CompileJob> jp) {
         Q.q.push_back(jp.release());
     }
     Q.work.notify_one();
+}
+
+// A heap that is retired (its Isolate is closing): the builds this thread handed over that are not installed yet go with it. A job roots the functions and objects
+// its graph names until a call takes it (compile_poll), and that call never comes for a realm that is gone: the job kept the realm's closures alive into every
+// later collection on the thread, where they still named the Context the Isolate had freed (Embed's sequential runtimes crashed in the next runtime's last
+// collection). A job is found by its chunk's address, and a chunk made later at the same address (the next runtime's script) took a job built from the freed one,
+// with its literal templates. So every job of this thread's interpreter goes, whatever heap its graph names: a build that is dropped is asked for again. A native
+// thunk's job is the thunk's (forget_thunks_of drops those of the heap's functions). The builds are waited for first; what they made is let go as compile_dispose
+// lets it go.
+inline void forget_compiles() {
+    if (g_pending_compiles_gone || g_pending_compiles.empty()) return;
+    compile_quiesce();
+    for (auto it = g_pending_compiles.begin(); it != g_pending_compiles.end();) {
+        if (std::get<2>(it->first)) { ++it; continue; }
+        compile_dispose(std::move(it->second));
+        it = g_pending_compiles.erase(it);
+    }
+}
+
+// A chunk that goes away (~BytecodeChunk, which has waited for the builds): its jobs go with it, as forget_compiles' do.
+inline void forget_compiles_of(const BytecodeChunk* chunk) {
+    if (g_pending_compiles_gone || g_pending_compiles.empty()) return;
+    for (auto it = g_pending_compiles.lower_bound({chunk, 0u, false}); it != g_pending_compiles.end() && std::get<0>(it->first) == chunk;) {
+        compile_dispose(std::move(it->second));
+        it = g_pending_compiles.erase(it);
+    }
 }
 
 // The compile of (chunk, pc) handed over earlier: -1 none, 0 still running (g_compile_pending), 1 made into `unit`, 2 refused, 3 started again (a call site that needs

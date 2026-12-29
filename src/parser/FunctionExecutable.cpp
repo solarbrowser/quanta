@@ -15,6 +15,7 @@
 #include "quanta/core/vm/Bytecode.h"
 #include "quanta/core/engine/Realm.h"
 #include "quanta/core/gc/Collector.h"
+#include "quanta/core/gc/Heap.h"
 
 namespace Quanta {
 
@@ -66,6 +67,7 @@ constinit thread_local FunctionExecutable* FunctionExecutable::walk_cursor_ = nu
 constinit thread_local bool FunctionExecutable::walk_active_ = false;
 
 void FunctionExecutable::unlink_live() const {
+    if (gc_detached_) return;
     if (walk_cursor_ == this) walk_cursor_ = live_next_;
     if (live_prev_) live_prev_->live_next_ = live_next_;
     else (gc_in_pending_ ? live_head_ : settled_head_) = live_next_;
@@ -81,12 +83,14 @@ void FunctionExecutable::link_live(FunctionExecutable*& head) const {
 }
 
 void FunctionExecutable::move_to_pending() const {
+    if (gc_detached_) return;
     unlink_live();
     gc_in_pending_ = true;
     link_live(live_head_);
 }
 
 void FunctionExecutable::move_to_settled() const {
+    if (gc_detached_) return;
     unlink_live();
     gc_in_pending_ = false;
     link_live(settled_head_);
@@ -113,6 +117,7 @@ bool FunctionExecutable::has_parameter_chunks() const {
 }
 
 FunctionExecutable::FunctionExecutable() : owner_realm_(g_current_realm) {
+    if (const Heap* heap = Heap::active_or_null()) owner_heap_id_ = heap->id();
     gc_in_pending_ = true;
     link_live(live_head_);
 }
@@ -196,6 +201,26 @@ void FunctionExecutable::add_parameter(const Parameter& p, bool copy) {
     if (parameter_nodes_) {
         parameter_nodes_->push_back(keep && copy ? std::unique_ptr<Parameter>(static_cast<Parameter*>(p.clone().release())) : std::unique_ptr<Parameter>());
     }
+}
+
+void FunctionExecutable::detach_heap(const Heap& heap) {
+    const uint32_t id = heap.id();
+    for (FunctionExecutable** head : {&live_head_, &settled_head_}) {
+        for (FunctionExecutable* exe = *head; exe;) {
+            FunctionExecutable* next = exe->live_next_;
+            if (exe->owner_heap_id_ == id) {
+                exe->unlink_live();
+                exe->gc_detached_ = true;
+            }
+            exe = next;
+        }
+    }
+}
+
+void FunctionExecutable::note_used_by_current_heap() const {
+    if (!owner_heap_id_) return;
+    const Heap* heap = Heap::active_or_null();
+    if (!heap || heap->id() != owner_heap_id_) owner_heap_id_ = 0;
 }
 
 void FunctionExecutable::drop_feedback_of(const Realm* realm) {

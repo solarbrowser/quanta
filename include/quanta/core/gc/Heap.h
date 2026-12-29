@@ -45,6 +45,10 @@ public:
     ~Heap();
     // Collector::retire_heap has been run on it: everything in it is dead.
     [[nodiscard]] bool retired() const { return retired_; }
+    // A number no other heap of the process has had (from 1), for what has to say which heap it was made in without holding a pointer.
+    [[nodiscard]] uint32_t id() const { return id_; }
+    // The heap a cell (a cell's base, of a block or a large one) was allocated in.
+    static const Heap* heap_of(const void* cell);
 
     Heap(const Heap&) = delete;
     Heap& operator=(const Heap&) = delete;
@@ -374,6 +378,8 @@ private:
     static constinit thread_local Heap* retiring_;
     static constinit thread_local bool any_retired_;
     bool retired_ = false;
+    static inline std::atomic<uint32_t> next_id_{1};
+    uint32_t id_ = next_id_.fetch_add(1, std::memory_order_relaxed);
     static constinit thread_local bool gc_requested_;
     static constinit thread_local size_t bytes_since_major_;
     static constinit thread_local size_t live_after_major_;

@@ -30,10 +30,12 @@ struct JitCode;
 void jit_free_code(JitCode* code) noexcept;
 // Empties the inline caches the generated code keeps (see BytecodeChunk::drop_feedback).
 void jit_forget_cells(JitCode* code) noexcept;
-// A heap is being retired: the compiled calls that hold one of its functions are dropped.
+// A heap is being retired: the compiled calls that hold one of its functions are dropped, and the builds handed to the compile thread that are not installed yet.
 void jit_forget_heap(const class Heap* heap) noexcept;
 
 struct BytecodeChunk;
+// A chunk is going away: the builds of it handed to the compile thread that are not installed yet go too (they are found by its address, which a later chunk may have).
+void jit_forget_chunk(const BytecodeChunk* chunk) noexcept;
 namespace VM {
 // Whether the chunk is a bare `return <constant | this | this.name>` (see try_leaf_call
 // in Interpreter.h). Looks at the bytes the first time and remembers the answer.
