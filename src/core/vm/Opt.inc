@@ -18694,12 +18694,14 @@ inline void Emitter::emit_node(int32_t id) {
 #endif
         cold_.push_back([this, word, dead = std::move(dead), &cold, &back]() {
             a_.bind(cold);
+#ifndef QUANTA_JIT_ARCH_A64
             if (!dead.empty()) a_.xorpd(XMM15, XMM15);
             for (const auto& [from, to] : dead) {
                 int32_t at = from;
                 for (; at + 16 <= to; at += 16) a_.movups_store(mem(RSP, at), XMM15);
                 if (at < to) a_.movsd_store(mem(RSP, at), XMM15);
             }
+#endif
             int32_t bytes;
             save_live(bytes);
             a_.mov(abi::A0, R14);
