@@ -118,6 +118,22 @@ struct JitRt {
     const uint32_t* table = nullptr;   // bytecode pc -> offset of its native code (0 = none)
     uint8_t* base = nullptr;           // start of the executable mapping
     JitIC* ics = nullptr;              // r15 while generated code runs: the sites' caches
+    // The words optimized code compares and combines values with, within a one-byte displacement of r14: each access is four bytes instead of seven, and
+    // instead of ten for the word in the code. (What is hot of a program's code is about what the first-level instruction cache holds.)
+    double one = 1.0;                  // Inc/Dec add +-one from memory instead of building it in a register
+    double minus_one = -1.0;
+    // The least tagged value as a signed integer (undefined, 0x7FF0...: a value at or above it is not a double; a negative double is below it), for the
+    // optimizing tier's number check: one compare with memory.
+    int64_t tag_floor = 0x7FF0000000000000ll;
+    int64_t cell_floor = 0x7FF4000000000000ll;      // the first tag of a value that can hold a cell: as signed words, every number, undefined, null and boolean is below it
+    // A double's bits doubled (the sign shifted out) are at or above this exactly when its exponent is all ones (a NaN or an infinity): the optimizing
+    // tier's boxing check, one unsigned compare with memory.
+    uint64_t box_floor = 0xFFE0000000000000ull;
+    // null's bits, for a same-bits comparison with it from memory (Emitter, K::EqTag).
+    static constexpr uint64_t kNullWord = 0x7FF1000000000000ull;
+    uint64_t null_word = kNullWord;
+    uint64_t object_tag = 0x7FF7000000000000ull;    // an object value's tag: taken off with one xor
+    const uint32_t* poll_word = nullptr;            // Heap::poll_word_ of the unit's thread, when set (K::Poll)
     // The thread's shared stubs (Jit.inc, StubBuilder): the inline-cache logic
     // that every site would otherwise carry its own copy of. Generated code
     // calls them through this table.
@@ -132,18 +148,6 @@ struct JitRt {
     // Optimizing tier: where a deoptimization inside an inlined callee leaves the variables that have no
     // register bank of their own (the interpreter frames are built from them right after).
     uint64_t* inl_scratch = nullptr;
-    double one = 1.0;                  // Inc/Dec add +-one from memory instead of building it in a register
-    double minus_one = -1.0;
-    // The least tagged value as a signed integer (undefined, 0x7FF0...: a value at or above it is not a double; a negative double is below it), for the
-    // optimizing tier's number check: one compare with memory.
-    int64_t tag_floor = 0x7FF0000000000000ll;
-    int64_t cell_floor = 0x7FF4000000000000ll;      // the first tag of a value that can hold a cell: as signed words, every number, undefined, null and boolean is below it
-    // A double's bits doubled (the sign shifted out) are at or above this exactly when its exponent is all ones (a NaN or an infinity): the optimizing
-    // tier's boxing check, one unsigned compare with memory.
-    uint64_t box_floor = 0xFFE0000000000000ull;
-    // null's bits, for a same-bits comparison with it from memory (Emitter, K::EqTag).
-    static constexpr uint64_t kNullWord = 0x7FF1000000000000ull;
-    uint64_t null_word = kNullWord;
     uint32_t last_origin = 0;          // 1 + the index in the unit's guard_origins of the instruction the failed guard checks for (0: not known)
     uint32_t bail_exit = 0;            // set by an exit into a block the unit left out (T::Bail), read and cleared by opt_unit_exit
     uint64_t cmp_scratch = 0;          // optimizing tier: one word of a string compared inline (Emitter::str_bytes_eq), held while the other is read
@@ -247,6 +251,10 @@ struct JitCode {
                 return true;
             }
             bool fits_claim() const { return !claimed || claimed == tmpl_bytes; }
+            // A constructor of no plan whose object the unit takes to be bare: this shape word (the root's, its slots in its cell) and room for so many slots, or the
+            // `new` leaves (helper_new_object_slow). 0: nothing is taken for granted.
+            uint64_t bare_word = 0;
+            uint32_t bare_room = 0;
             uint32_t guess_bytes = 0;     // the template's size the unit was built expecting (from the constructor's slot hint then): what an inline `new` allocates
             uint64_t tmpl[(24 + 8 + Object::kInlineCtorSlots * 8) / 8] = {};
         };

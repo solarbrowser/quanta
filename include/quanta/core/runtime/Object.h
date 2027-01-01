@@ -512,6 +512,7 @@ public:
         butterfly_ = reinterpret_cast<Value*>(reinterpret_cast<char*>(this) + object_bytes) + capacity + kFullHeaderWidths;
     }
     // The bytes a copy of this object needs to be made from (the object, the core, the slots): 0 when its butterfly is not the cell's own, or is too big for `room` bytes.
+    uint32_t shape_capacity_now() const { return shape_capacity(); }
     size_t inline_cell_bytes(size_t room) const {
         if (!butterfly_is_inline()) return 0;
         const size_t n = sizeof(Object) + sizeof(ButterflyCore) + static_cast<size_t>(shape_capacity()) * sizeof(Value);

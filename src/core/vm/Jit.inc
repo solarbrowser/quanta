@@ -4117,6 +4117,9 @@ int opt_unit_exit(Frame& f, const BytecodeChunk& chunk, JitCode* jc, long ui, ui
             if (++av.global_split_fails >= opt::config().split_retries + 1) av.no_global_split = true;
         } else if (evar == -2) {
             learned = av.epoch_rebuilds++ < opt::config().max_epoch_rebuilds;      // a global epoch moved: the next build reads the new one
+        } else if ((!std::strcmp(kind, "CheckShape") || !std::strcmp(kind, "StoreTrans")) && site_in_sc < sc->code.size() &&
+                   static_cast<Op>(sc->code[site_in_sc]) == Op::SetNamed && av.fresh_failed.insert({sc, site_in_sc}).second) {
+            learned = true;      // (a store to an object made in the unit met another shape than it was taken to have: what the site has met decides from now on)
         } else if (!std::strcmp(kind, "Rt")) {
             learned = av.prim_failed.insert({sc, site_in_sc}).second;      // (a generic operation met an object: the next build lets it run script)
         } else if ((!std::strcmp(kind, "EqTag") || !std::strcmp(kind, "NeTag")) && site_in_sc < sc->code.size() &&

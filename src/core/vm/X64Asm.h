@@ -184,10 +184,10 @@ public:
     void cmp_load(Reg a, Mem m) { const Keep keep(*this); rex_rm(true, a, m); byte(0x3B); modrm_mem(a, m); }       // cmp a, [m]
     void cmp32_load(Reg a, Mem m) { const Keep keep(*this); rex_rm(false, a, m); byte(0x3B); modrm_mem(a, m); }
     void cmp_mem_imm(Mem m, int32_t imm) { const Keep keep(*this);                                                   // cmp qword [m], imm32
-        rex_rm(true, RAX, m); byte(0x81); modrm_mem(static_cast<Reg>(7), m); u32(static_cast<uint32_t>(imm));
+        rex_rm(true, RAX, m); cmp_imm_tail(m, imm);
     }
     void cmp32_mem_imm(Mem m, int32_t imm) { const Keep keep(*this);                                                 // cmp dword [m], imm32
-        rex_rm(false, RAX, m); byte(0x81); modrm_mem(static_cast<Reg>(7), m); u32(static_cast<uint32_t>(imm));
+        rex_rm(false, RAX, m); cmp_imm_tail(m, imm);
     }
     void cmp8_mem_imm(Mem m, uint8_t imm) { const Keep keep(*this);
         rex_rm(false, RAX, m); byte(0x80); modrm_mem(static_cast<Reg>(7), m); byte(imm);
@@ -345,6 +345,10 @@ public:
     void mov_store64_imm32(Mem m, int32_t imm) { const Keep keep(*this); rex_rm(true, RAX, m); byte(0xC7); modrm_mem(RAX, m); u32(static_cast<uint32_t>(imm)); }   // mov qword [m], sign-extended imm32
 
 private:
+    void cmp_imm_tail(const Mem& m, int32_t imm) {
+        if (imm >= -128 && imm <= 127) { byte(0x83); modrm_mem(static_cast<Reg>(7), m); byte(static_cast<uint8_t>(imm)); }
+        else { byte(0x81); modrm_mem(static_cast<Reg>(7), m); u32(static_cast<uint32_t>(imm)); }
+    }
     void rex(bool w, int r, int x, int b) {
         uint8_t v = static_cast<uint8_t>(0x40 | (w ? 8 : 0) | (r ? 4 : 0) | (x ? 2 : 0) | (b ? 1 : 0));
         if (v != 0x40 || w) byte(v);
