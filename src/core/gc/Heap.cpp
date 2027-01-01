@@ -6,6 +6,7 @@
 
 #include <chrono>
 #include "quanta/core/gc/Heap.h"
+#include "quanta/core/gc/Collector.h"
 #include "quanta/core/runtime/SmallMapPool.h"
 #include "quanta/core/runtime/Value.h"
 #include <algorithm>
@@ -27,6 +28,7 @@ constinit thread_local Heap* Heap::active_ = nullptr;
 constinit thread_local Heap* Heap::retiring_ = nullptr;
 constinit thread_local bool Heap::any_retired_ = false;
 constinit thread_local bool Heap::gc_requested_ = false;
+constinit thread_local uint32_t Heap::poll_word_ = 1;      // (armed until the first poll has looked)
 constinit thread_local size_t Heap::bytes_since_major_ = 0;
 constinit thread_local size_t Heap::live_after_major_ = 0;
 constinit thread_local size_t Heap::offheap_since_major_ = 0;
@@ -516,6 +518,7 @@ void Heap::close_lab_of(HeapBlock* block) {
     const size_t k = static_cast<size_t>(kind);
     Lab& l = labs_[k][lane];
     close_lab(l, kind);
+    if (Collector::major_in_progress_) poll_word_ = 1;      // (its next slice may have come due: refresh_poll)
     const size_t cs = kSizeClasses[cls];
     const size_t charge = charged_bytes(kind, cs, cs) ? charged_bytes(kind, cs, cs) : 1;
     const size_t budget = gc_budget();
@@ -559,7 +562,19 @@ void Heap::close_lab_of(HeapBlock* block) {
     l.limit = block->cell_at(e);
     l.top = l.start + cs;
     l.start_idx = s; l.end_idx = e;
+    // The first lines of the run, which the store that fills its first cell would wait for, and the header of the block the lane moves to after this one (a
+    // block of 16KB is used up every couple of hundred cells, and its bitmaps are the first thing read of it).
+    __builtin_prefetch(l.start, 1, 3);
+    __builtin_prefetch(l.start + 64, 1, 3);
+    __builtin_prefetch(l.start + 128, 1, 3);
+    __builtin_prefetch(l.start + 192, 1, 3);
     __builtin_prefetch(l.start + 256, 1, 3);
+    if (const auto& partial = partial_blocks_[k][lane]; !partial.empty()) {
+        const char* const next = reinterpret_cast<const char*>(partial.back());
+        __builtin_prefetch(next, 1, 3);
+        __builtin_prefetch(next + 64, 1, 3);
+        __builtin_prefetch(next + 128, 1, 3);
+    }
     return l.start;
 }
 

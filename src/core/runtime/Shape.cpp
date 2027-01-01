@@ -125,7 +125,14 @@ Shape* Shape::create_root() {
     // alignas(32), Object.h's TaggedShapePtr tag bits), while `new` does
     // (C++17 over-aligned dynamic allocation).
     if (!root_instance_) {
+        // (Nearly every array has this shape, and generated code tells an array by the low byte of its shape word: an address with that byte clear is the one it
+        // asks for first, so another is taken when the first has bit 7 set.)
         root_instance_ = new Shape();
+        if (reinterpret_cast<uintptr_t>(root_instance_) & 0x80) {
+            Shape* const odd = root_instance_;
+            root_instance_ = new Shape();
+            delete odd;
+        }
         // (Every object starts here, some before anything notes them: nothing is promised of the objects of the root.)
         root_instance_->set_facts(kFactDesc | kFactProto | kFactMixed | kFactHinted, nullptr);
     }

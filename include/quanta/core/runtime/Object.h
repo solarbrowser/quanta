@@ -322,21 +322,31 @@ private:
         operator Shape*() const { return get(); }
         Shape* operator->() const { return get(); }
         TaggedShapePtr& operator=(Shape* s) {
-            bits_ = (reinterpret_cast<uintptr_t>(s) & ~kMask) | (bits_ & kMask);
+            bits_ = (reinterpret_cast<uintptr_t>(s) & ~kMask) | (bits_ & kMask);      // (the type stays, and where the slots are)
             return *this;
         }
         uint64_t raw() const { return bits_; }
-        ObjectType type() const { return static_cast<ObjectType>(bits_ & kMask); }
-        void set_type(ObjectType t) { bits_ = (bits_ & ~kMask) | static_cast<uintptr_t>(t); }
+        ObjectType type() const { return static_cast<ObjectType>(bits_ & kTypeMask); }
+        void set_type(ObjectType t) { bits_ = (bits_ & ~kTypeMask) | static_cast<uintptr_t>(t); }
+        void set_apart(bool on) { bits_ = on ? bits_ | kApart : bits_ & ~kApart; }
     private:
-        static constexpr uintptr_t kMask = 0x1F;
+        static constexpr uintptr_t kTypeMask = 0x1F;
+        // An ordinary object whose named slots are not right behind its header in its own cell (at sizeof(Object) + sizeof(ButterflyCore)): they are in a block
+        // of their own, or behind a larger class's fields. Without the bit, code that has compared the word reads a slot from the object's address with
+        // nothing more to ask. (Object::note_slots_place keeps it.)
+        static constexpr uintptr_t kApart = 0x20;
+        static constexpr uintptr_t kMask = kTypeMask | kApart;
         uintptr_t bits_ = 0;
     };
     TaggedShapePtr shape_ = Shape::root();
     // Shape.h hardcodes alignas(32) as a literal (deliberately standalone,
     // no Object.h dependency) -- this keeps the two files' coupling
     // compiler-enforced instead of just commented.
-    static_assert(alignof(Shape) >= 32, "TaggedShapePtr needs 5 spare low bits from Shape's alignment");
+    static_assert(alignof(Shape) >= 128, "TaggedShapePtr needs 6 spare low bits from Shape's alignment, and generated code a seventh that is clear");
+    void note_slots_place() {
+        shape_.set_apart(get_type() == ObjectType::Ordinary && butterfly_ &&
+                         reinterpret_cast<const char*>(butterfly_) != reinterpret_cast<const char*>(this) + sizeof(Object) + sizeof(ButterflyCore));
+    }
 
     // is_extensible()/prevent_extensions()/reopen_extensible()'s bit in proto_.
     static constexpr uintptr_t kNotExtensible = 0x1;
@@ -411,7 +421,8 @@ private:
         return butterfly_ && (butterfly_core()->shape_capacity & kDenseVerifiedBit);
     }
     void mark_dense_verified() const {
-        if (butterfly_) butterfly_core()->shape_capacity |= kDenseVerifiedBit;
+        // (Only with the extras, where the counts are: generated code asks for this bit alone. Nothing takes the extras off again.)
+        if (butterfly_ && has_butterfly_extras()) butterfly_core()->shape_capacity |= kDenseVerifiedBit;
     }
     void mark_dense_prefix() const {
         if (butterfly_ && has_butterfly_extras()) butterfly_core()->shape_capacity |= kDensePrefixBit;
@@ -494,6 +505,7 @@ public:
     // The cell is a byte copy of one that had an inline butterfly: only the pointer to it is the new cell's own.
     void adopt_copied_inline_butterfly(size_t object_bytes) {
         butterfly_ = reinterpret_cast<Value*>(reinterpret_cast<char*>(this) + object_bytes + sizeof(ButterflyCore));
+        note_slots_place();
     }
     // The same for a byte copy of an array whose first butterfly was the cell's own (adopt_inline_array_butterfly with `capacity`).
     void adopt_copied_inline_array_butterfly(size_t object_bytes, uint32_t capacity) {
@@ -586,7 +598,7 @@ public:
     Object& operator=(Object&& other) = delete;
 
     ObjectType get_type() const { return shape_.type(); }
-    void set_type(ObjectType type) { shape_.set_type(type); }
+    void set_type(ObjectType type) { shape_.set_type(type); note_slots_place(); }
     bool is_array() const { return get_type() == ObjectType::Array; }
     // Few enough elements and properties that tracing all of them costs next to nothing (see Collector::write_barrier_value).
     bool holds_few() const;
@@ -1925,6 +1937,11 @@ private:
     // stays stale-true, which only costs one redundant scan in
     // Function::call's own install-check below, not a correctness issue.
     bool has_closure_props_hint_ : 1 = false;
+    // It holds its executable without a reference of its own (FunctionExecutable::pin_for_closures).
+    bool executable_uncounted_ : 1 = false;
+    // How many named slots the objects this very function constructed have ended up with (0: none finished yet). The executable keeps the most any closure of
+    // the literal made: a library whose classes are all closures of one wrapper (Prototype's Class.create) gave every small object the room of its largest.
+    uint8_t own_slot_hint_ = 0;
     // Per-instance IC state, used in place of BytecodeChunk::lookup_cache/
     // private_feedback when the executable's bytecode_chunk is shared --
     // instances differ in captured environment/declaring brand, so a
@@ -2048,15 +2065,16 @@ private:
     // constructors); ensure_instance_data() only when executable_ is
     // non-null (which already implies !is_native_, see the class-header
     // comment on executable_).
+    void note_owns_data() const;      // (its cell may be one the sweep frees unseen: Heap::note_impure)
     NativeFunctionData& ensure_native_data() const {
-        if (!instance_data_) instance_data_ = new NativeFunctionData();
+        if (!instance_data_) { instance_data_ = new NativeFunctionData(); note_owns_data(); }
         return *static_cast<NativeFunctionData*>(instance_data_);
     }
     NativeFunctionData* native_data() const {
         return (is_native_ && instance_data_) ? static_cast<NativeFunctionData*>(instance_data_) : nullptr;
     }
     NonNativeInstanceData& ensure_instance_data() const {
-        if (!instance_data_) instance_data_ = new NonNativeInstanceData();
+        if (!instance_data_) { instance_data_ = new NonNativeInstanceData(); note_owns_data(); }
         return *static_cast<NonNativeInstanceData*>(instance_data_);
     }
     NonNativeInstanceData* instance_data() const {
@@ -2131,7 +2149,7 @@ public:
     static bool any_private_brands() { return any_private_brands_; }
 private:
     struct PlainClosureTag {};
-    Function(PlainClosureTag, ExecutableRef<const FunctionExecutable> executable, class Context* closure_context,
+    Function(PlainClosureTag, const FunctionExecutable* executable, class Context* closure_context,
              class Environment* closure_environment, bool create_prototype);
 public:
 
@@ -2311,8 +2329,9 @@ public:
     // Decl-site-invariant class field count -- see FunctionExecutable::
     // construct_slot_hint's own doc comment. No-op for native functions
     // (never class constructors with instance fields).
-    void set_construct_slot_hint(uint32_t count) { if (executable_) executable_->construct_slot_hint = count; }
-    uint32_t get_construct_slot_hint() const { return executable_ ? executable_->construct_slot_hint : 0; }
+    void set_construct_slot_hint(uint32_t count) { if (executable_) executable_->construct_slot_hint = static_cast<uint16_t>(count < 0xFFFF ? count : 0xFFFF); }
+    uint32_t get_construct_slot_hint() const { return own_slot_hint_ ? own_slot_hint_ : executable_ ? executable_->construct_slot_hint : 0; }
+    uint32_t own_slot_hint() const { return own_slot_hint_; }
     // The slots a constructed object's cell is given room for, from the hint: rounded to even, with slack for a property or two added after the constructor
     // (a tree node's links, set by the code that inserts it) when objects this constructor made have had to grow, so that adding them does not move the
     // slots to a block of their own. An object nothing is added to stays as small as its fields.

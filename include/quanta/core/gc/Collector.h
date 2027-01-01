@@ -87,6 +87,10 @@ public:
     // and treats a different value as empty, because an address freed in between can
     // be handed to an unrelated object and match an entry that no longer describes it.
     static uint64_t sweep_generation() { return sweep_generation_; }
+    // Asked where compiled code is entered in the middle of a loop, which may then run for long: the stack below is cleared, at
+    // most once in 20 microseconds (the clearing takes a quarter of one). The frames the loop's calls make over and over in the same place have slots they never write,
+    // and one that held a node of a tree taken apart since kept every node taken out after it (Splay after its set-up: 300 MB live in place of 72).
+    static void clean_dead_stack();
     static constinit thread_local uint64_t sweep_generation_;
     // Set by a minor that found nearly everything young still alive (a program building a structure it keeps), cleared by the next major: until then no minor
     // runs, every collection is a major, and the barriers record nothing for a minor (an open major's shading still happens). QUANTA_GC_SKIP_MINORS=0: never set.

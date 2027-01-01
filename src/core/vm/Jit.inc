@@ -492,7 +492,7 @@ void learn_ic(Frame* f, JitCode* jc, uint32_t pc, uint32_t block) noexcept {
         for (uint8_t k = 0; k < fb->count && n < JitIC::kWays; k++) {
             const FeedbackSlot::Entry& e = fb->entries[k];
             if (!e.shape() || e.is_accessor) continue;
-            fresh[n].shape_word = reinterpret_cast<uint64_t>(e.shape()) | JitObjectLayout::kOrdinaryType;
+            fresh[n].shape_word = reinterpret_cast<uint64_t>(e.shape()) | JitObjectLayout::kOrdinaryType | (e.word & JitObjectLayout::kApartBit);
             fresh[n].slot = e.slot_index;
             fresh[n].kind = JitIC::Own;
             n++;
@@ -504,7 +504,7 @@ void learn_ic(Frame* f, JitCode* jc, uint32_t pc, uint32_t block) noexcept {
             if (!pe.receiver_shape || !pe.prototype || pe.is_getter || pe.is_setter ||
                 pe.proto_epoch != Object::proto_epoch()) continue;
             JitIC& ic = fresh[n];
-            ic.shape_word = reinterpret_cast<uint64_t>(pe.receiver_shape) | JitObjectLayout::kOrdinaryType;
+            ic.shape_word = reinterpret_cast<uint64_t>(pe.receiver_shape) | JitObjectLayout::kOrdinaryType | (pe.receiver_word & JitObjectLayout::kApartBit);
             ic.proto_word = reinterpret_cast<uint64_t>(pe.prototype);
             ic.proto_epoch = pe.proto_epoch;
             if (pe.absent) {
@@ -805,6 +805,7 @@ int fast_get_named_impl(Frame* f, uint32_t pc, uint32_t ic_index) noexcept {
             for (uint8_t k = 0; k < fb.count; k++) {
                 const FeedbackSlot::Entry& cand = fb.entries[k];
                 if (cand.shape() != own_shape) continue;
+                cand.met(obj->raw_shape_word());
                 if (obj->has_any_descriptor_override()) break;
                 if (const Value* slot = obj->get_shape_slot_unchecked(cand.slot_index)) {
                     if (!cand.is_accessor) { f->acc = *slot; return 1; }
@@ -908,6 +909,7 @@ int fast_set_named_impl(Frame* f, uint32_t pc) noexcept {
     for (uint8_t k = 0; k < fb.count; k++) {
         const FeedbackSlot::Entry& e = fb.entries[k];
         if (e.shape() != own_shape || e.is_accessor) continue;
+        e.met(obj->raw_shape_word());
         if (obj->has_any_descriptor_override()) break;
         if (Value* slot = obj->get_shape_slot_unchecked(e.slot_index)) {
             write_barrier_for(obj, acc);
@@ -1571,7 +1573,7 @@ bool build_stubs() {
         a.test(RCX, RCX);
         a.jcc(CC_E, miss);
         a.mov_load(RSI, mem(RCX, static_cast<int32_t>(JitObjectLayout::shape())));
-        a.and_imm(RSI, -static_cast<int32_t>(JitObjectLayout::kShapeTypeMask + 1));   // Shape* without the type bits
+        a.and_imm(RSI, -static_cast<int32_t>(JitObjectLayout::kShapeLowBits + 1));   // Shape* without the type bits
         a.cmp(RSI, RDX);
         a.jcc(CC_NE, miss);
         a.mov_imm64(RSI, reinterpret_cast<uint64_t>(JitObjectLayout::descriptor_epoch_addr()));
@@ -1594,7 +1596,7 @@ bool build_stubs() {
         a.test(RCX, RCX);
         a.jcc(CC_E, miss);
         a.mov_load(RSI, mem(RCX, static_cast<int32_t>(JitObjectLayout::shape())));
-        a.and_imm(RSI, -static_cast<int32_t>(JitObjectLayout::kShapeTypeMask + 1));
+        a.and_imm(RSI, -static_cast<int32_t>(JitObjectLayout::kShapeLowBits + 1));
         a.test(RSI, RSI);
         a.jcc(CC_NE, miss);             // it must still have no shape
         a.mov_imm64(RSI, reinterpret_cast<uint64_t>(JitObjectLayout::descriptor_epoch_addr()));
@@ -2463,13 +2465,15 @@ void Compiler::emit_env_slot(const Insn& in, size_t idx, bool store, bool fused)
         disp = static_cast<int32_t>(e * JitEnvLayout::kEntrySize);
     }
     // The compiler predicted this slot; the key says whether the prediction holds here.
-    a_.mov_imm64(RCX, reinterpret_cast<uint64_t>(key));
-    a_.cmp_load(RCX, mem(RAX, disp + static_cast<int32_t>(JitEnvLayout::key())));
+    a_.mov_load(RCX, mem(RAX, disp + static_cast<int32_t>(JitEnvLayout::key())));
+    a_.shl_imm(RCX, 16);
+    a_.mov_imm64(R11, JitEnvLayout::key_shifted(reinterpret_cast<uint64_t>(key)));
+    a_.cmp(RCX, R11);
     a_.jcc(CC_NE, slow);
-    a_.cmp8_mem_imm(mem(RAX, disp + static_cast<int32_t>(JitEnvLayout::initialized())), 0);
+    a_.test8_mem_imm(mem(RAX, disp + static_cast<int32_t>(JitEnvLayout::flags())), JitEnvLayout::kInitialized);
     a_.jcc(CC_E, slow);
     if (store) {
-        a_.cmp8_mem_imm(mem(RAX, disp + static_cast<int32_t>(JitEnvLayout::mutable_flag())), 0);
+        a_.test8_mem_imm(mem(RAX, disp + static_cast<int32_t>(JitEnvLayout::flags())), JitEnvLayout::kMutable);
         a_.jcc(CC_E, slow);
         a_.mov_store(mem(RAX, disp + static_cast<int32_t>(JitEnvLayout::value())), R13);
     } else {
@@ -3281,6 +3285,19 @@ struct NativeThunk {
     // The functions the unit stands on (the callee, and the ones its runtime accesses learn into) stay alive as long as the thunk does: nothing else traces it.
     std::vector<Value> held;
     ValueVectorRoot root{&held};
+    // How many of `held` are functions the call sites' caches name (at most 64). What the unit itself keeps alive is not among them: a unit with many functions
+    // inlined into it holds more than that by itself, and its sites then bound nothing, every call going the helper's way past the whole list.
+    uint32_t site_held = 0;
+    // What a unit just made keeps alive, each once.
+    template <class Made> void hold_unit(Function* fn, const Made& made) {
+        std::unordered_set<uint64_t> have;
+        for (const Value& h : held) have.insert(std::bit_cast<uint64_t>(h));
+        auto hold = [&](const Value& v) { if (have.insert(std::bit_cast<uint64_t>(v)).second) held.push_back(v); };
+        hold(Value(fn));
+        for (const auto& d : made.rtdescs) if (d->owner) hold(Value(d->owner));
+        for (Function* k : made.inl_keep) hold(Value(k));
+        for (Object* o : made.obj_keep) hold(Value(o));
+    }
     std::unique_ptr<BytecodeChunk> chunk;
     std::unique_ptr<Frame> tmpl;      // the frame of a call, but for what the call decides
     uint64_t (QUANTA_JIT_ABI *entry)(Frame*, uint64_t, uint64_t, const uint64_t*) noexcept = nullptr;      // for C++ (keeps every callee-saved register)
@@ -5131,10 +5148,7 @@ inline void native_thunk_hold(NativeThunk& t, Function* fn) {
 
 // A unit made for a thunk becomes its current one.
 inline void native_thunk_take(NativeThunk& t, Function* fn, JitCode* jc, JitCode::OptUnit& made, bool rebuild) {
-    t.held.push_back(Value(fn));
-    for (const auto& d : made.rtdescs) if (d->owner) t.held.push_back(Value(d->owner));
-    for (Function* k : made.inl_keep) t.held.push_back(Value(k));
-    for (Object* o : made.obj_keep) t.held.push_back(Value(o));
+    t.hold_unit(fn, made);
     t.entry = reinterpret_cast<decltype(t.entry)>(made.base + made.native_off);
     t.slim = made.base + made.native_slim_off;
     jc->opt_units.push_back(std::move(made));
@@ -5211,10 +5225,7 @@ inline NativeThunk* native_thunk_make(Frame& caller, Function* fn, const Value& 
     }
     if (opt::config().log) std::fprintf(stderr, "[native] thunk for \"%s\" argc %u: %s\n", fn->get_name().c_str(), argc, t->building ? "handed to the compile thread" : compiled ? "compiled" : "refused");
     if (compiled && made.native_off) {
-        t->held.push_back(Value(fn));
-        for (const auto& d : made.rtdescs) if (d->owner) t->held.push_back(Value(d->owner));
-        for (Function* k : made.inl_keep) t->held.push_back(Value(k));
-        for (Object* o : made.obj_keep) t->held.push_back(Value(o));
+        t->hold_unit(fn, made);
 
         t->entry = reinterpret_cast<decltype(t->entry)>(made.base + made.native_off);
         t->slim = made.base + made.native_slim_off;
@@ -5576,6 +5587,7 @@ int osr_try(Frame& f, uint32_t target_pc, const Value& acc) {
     // place: a loop it took would not be offered to the optimizing tier after.)
     if (g_opt_hold > 0 && jit::g_cfg.opt && jit::opt::config().enabled) { f.osr_budget = g_osr_budget_init; return 0; }
     if (jit::g_cfg.opt && jit::opt::config().enabled) {
+        Collector::clean_dead_stack();      // (before the frame that will stand under the loop is made: it has slots it does not write either)
         const int r = jit::opt_osr(f, target_pc, acc);
         if (r == 1) return 1;
         if (r == 2) { f.osr_budget = g_osr_budget_init; return 2; }

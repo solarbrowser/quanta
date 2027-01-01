@@ -790,7 +790,8 @@ void learn_feedback(FeedbackSlot* fb_slot, Shape* shape, uint32_t slot_index, bo
     for (uint8_t i = 0; i < fb.count; i++) {
         if (fb.entries[i].shape() == shape) {
             fb.entries[i].is_accessor = is_accessor;
-            fb.entries[i].set(shape, fast_word);
+            if (fast_word && ((fb.entries[i].word ^ fast_word) & ~FeedbackBody::Entry::kApart) == 0) fb.entries[i].met(fast_word);
+            else fb.entries[i].set(shape, fast_word);
             return;
         }
     }
@@ -926,7 +927,7 @@ void learn_proto(FeedbackSlot* fb_slot, const Object* receiver, Shape* receiver_
     // the shape from before the call), so the word is rebuilt from it rather
     // than read off the object.
     fresh.receiver_word = reinterpret_cast<uint64_t>(receiver_shape) |
-                          (receiver->raw_shape_word() & FeedbackBody::Entry::kTypeBits);
+                          (receiver->raw_shape_word() & (FeedbackBody::Entry::kTypeBits | FeedbackBody::Entry::kApart));
     fresh.prototype = prototype;
     fresh.proto_epoch = epoch;
     fresh.holder = holder;
@@ -1568,6 +1569,7 @@ Value get_named(Context& ctx, const Value& receiver, const std::string& name,
     if (fb && !fb->mega && fast_type_ok && obj_shape) {
         for (uint8_t i = 0; i < fb->count; i++) {
             if (fb->entries[i].shape() == obj_shape) {
+                fb->entries[i].met(obj->raw_shape_word());
                 if (!obj->has_any_descriptor_override()) {
                     const Value* slot = obj->get_shape_slot_unchecked(fb->entries[i].slot_index);
                     if (slot) {
@@ -1925,6 +1927,7 @@ void set_named(Context& ctx, const Value& receiver, const std::string& name,
         Shape* shape = obj->get_shape();
         for (uint8_t i = 0; i < fb->count; i++) {
             if (fb->entries[i].shape() == shape) {
+                fb->entries[i].met(obj->raw_shape_word());
                 // See get_named's own guard: a receiver with no descriptor map
                 // cannot shadow the slot, whatever the global stamp says.
                 if (!obj->has_any_descriptor_override()) {
@@ -1957,6 +1960,7 @@ void set_named(Context& ctx, const Value& receiver, const std::string& name,
         Shape* shape = obj->get_shape();
         for (uint8_t i = 0; i < fb->count; i++) {
             if (fb->entries[i].shape() == shape) {
+                fb->entries[i].met(obj->raw_shape_word());
                 if (fb->entries[i].is_accessor) break;
                 Value* slot = obj->get_shape_slot_unchecked(fb->entries[i].slot_index);
                 if (slot) { obj->note_slot_store(slot, value); *slot = value; return; }
@@ -9641,6 +9645,7 @@ QUANTA_HANDLER Value h_GetNamedRest(HANDLER_PARAMS) {
             for (uint8_t k = 0; k < fb.count; k++) {
                 const FeedbackSlot::Entry& cand = fb.entries[k];
                 if (cand.shape() != own_shape) continue;
+                cand.met(obj->raw_shape_word());
                 if (obj->has_any_descriptor_override()) break;
                 if (const Value* slot = obj->get_shape_slot_unchecked(cand.slot_index)) {
                     if (!cand.is_accessor) {
@@ -9783,6 +9788,7 @@ QUANTA_HANDLER Value h_GetNamedRest(HANDLER_PARAMS) {
                 for (uint8_t k = 0; k < ffb.count; k++) {
                     const FeedbackSlot::Entry& cand = ffb.entries[k];
                     if (cand.shape() != own_shape) continue;
+                    cand.met(fo->raw_shape_word());
                     if (fo->has_any_descriptor_override() || cand.is_accessor) break;
                     if (const Value* slot = fo->get_shape_slot_unchecked(cand.slot_index)) {
                         acc = *slot;
@@ -10057,6 +10063,7 @@ QUANTA_HANDLER Value h_SetNamedFast(HANDLER_PARAMS) {
             for (uint8_t k = 0; k < ffb.count; k++) {
                 const FeedbackSlot::Entry& cand = ffb.entries[k];
                 if (cand.shape() != own_shape) continue;
+                cand.met(fo->raw_shape_word());
                 if (fo->has_any_descriptor_override() || cand.is_accessor) break;
                 if (Value* slot = fo->get_shape_slot_unchecked(cand.slot_index)) {
                     write_barrier_for(fo, acc);
@@ -10087,6 +10094,7 @@ QUANTA_HANDLER Value h_SetNamedRest(HANDLER_PARAMS) {
             for (uint8_t k = 1; k < fb.count; k++) {
                 const FeedbackSlot::Entry& e = fb.entries[k];
                 if (e.shape() != own_shape || e.is_accessor) continue;
+                e.met(obj->raw_shape_word());
                 if (obj->has_any_descriptor_override()) break;
                 if (Value* slot = obj->get_shape_slot_unchecked(e.slot_index)) {
                     write_barrier_for(obj, acc);
@@ -12315,6 +12323,16 @@ template <bool Fast>
         Environment* env = cur_lex;
         // Intern the chunk's binding names once instead of once per call; the
         // pointers are stable for the thread's lifetime.
+        // The first call's scope was made before its chunk was compiled, with no count: one made again with the room it needs is laid out as every later call's
+        // (its entries after it in its cell), and a closure it makes, which lives as long as the program does, finds its variables as fast. Nothing holds the
+        // one it replaces but the context.
+        if (!call_info && env == ctx.get_owned_env() && env == ctx.get_variable_environment() && !env->is_escaped() && env->needs_room_apart(chunk.env->env_slot_total)) {
+            env = Environment::create(Environment::Type::Function, env->get_outer(), chunk.env->env_slot_total, 9);
+            ctx.set_lexical_environment(env);
+            ctx.set_variable_environment(env);
+            ctx.set_owned_env(env);
+            cur_lex = env;
+        }
         env->reserve_slots(chunk.env->env_slot_total);
         if (!chunk.env->env_keys_ready) {
             auto& b = const_cast<BytecodeChunk::EnvBundle&>(*chunk.env);

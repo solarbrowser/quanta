@@ -3251,7 +3251,7 @@ struct UnitByteCursor {
 }  // namespace
 
 bool RegExp::replace_all_literal(const std::string& str, const std::string& replacement,
-                                 std::string& out, const String* cell, size_t* out_units, bool first_only, bool* no_match) {
+                                 std::string& out, const String* cell, size_t* out_units, bool first_only, bool* no_match, bool discard) {
     if (sticky_ || global_ == first_only) return false;
     if (backtrack_engine_) return false;   // PCRE2 path only; the fallback keeps exec's
     if (!code_) return false;
@@ -3277,6 +3277,7 @@ bool RegExp::replace_all_literal(const std::string& str, const std::string& repl
     const bool bytes_are_units = c8 || (sanitized.empty() && str.size() == orig.size());
     UnitByteCursor cursor{reinterpret_cast<const unsigned char*>(str.data()), str.size()};
     auto append_piece = [&](size_t from, size_t to) {
+        if (discard) return;
         if (bytes_are_units) { out.append(sbytes, from, to - from); return; }
         size_t bf = 0, bt = 0;
         if (cursor.seek(from, bf) && cursor.seek(to, bt)) out.append(str, bf, bt - bf);
@@ -3305,9 +3306,9 @@ bool RegExp::replace_all_literal(const std::string& str, const std::string& repl
         last_n = c8 ? pcre2_get_ovector_count_8(md8) : pcre2_get_ovector_count(md);
         if (last_n <= 8) std::memcpy(last_small, ov, last_n * 2 * sizeof(size_t));
         else last_match_pairs.assign(ov, ov + last_n * 2);
-        if (matches == 0) out.reserve(str.size() + replacement.size());   // (room for the result once, rather than as it grows)
+        if (matches == 0 && !discard) out.reserve(str.size() + replacement.size());   // (room for the result once, rather than as it grows)
         append_piece(copied, ms);
-        out += replacement;
+        if (!discard) out += replacement;
         matched_units += me - ms;
         matches++;
         copied = me;
@@ -3573,7 +3574,7 @@ static inline Value ascii_piece(const std::string& bytes, const String* cell, si
 // exec for an ASCII subject matched in its bytes, a pattern without named groups and without `d`, and fewer than kMaxGroups groups: the same
 // steps as the general path below, with nothing decoded, nothing copied into a vector of offsets, and the group count and the repeated-group
 // table read off the compiled pattern.
-Value RegExp::exec_ascii(const std::string& sbytes, const std::string& str, const String* cell, void* c8_code, Context* realm_hint) {
+Value RegExp::exec_ascii(const std::string& sbytes, const std::string& str, const String* cell, void* c8_code, Context* realm_hint, bool discard) {
     auto* cs = static_cast<CodeSet*>(code_owner_.get());
     pcre2_code_8* const c8 = static_cast<pcre2_code_8*>(c8_code);
     const bool advances = global_ || sticky_;
@@ -3612,6 +3613,7 @@ Value RegExp::exec_ascii(const std::string& sbytes, const std::string& str, cons
     const size_t match_start = pairs[0];
     if (advances) last_index_ = static_cast<int>(pairs[1]);
     note_legacy_match(str, cell, pairs, ncap + 1);
+    if (discard) return Value(true);
 
     // ArrayCreate(n): the match result is a genuine Array (RegExpBuiltinExec step 24). The elements are made first and put in all at once,
     // on the native stack, where the collector sees them while the others are made.
@@ -3650,13 +3652,13 @@ Value RegExp::exec_ascii(const std::string& sbytes, const std::string& str, cons
     return Value(result_owner.release());
 }
 
-Value RegExp::exec(const std::string& str, const String* cell, const std::u16string* precomputed_units, Context* realm_hint) {
+Value RegExp::exec(const std::string& str, const String* cell, const std::u16string* precomputed_units, Context* realm_hint, bool discard) {
     resource_exhausted_ = false;
     // (The usual case first, asked in place: a flat ASCII subject cell and a pattern whose 8-bit program is already made.)
     if (const CodeSet* cs = static_cast<const CodeSet*>(code_owner_.get());
         cs && cs->c8 && cell && !precomputed_units && !backtrack_engine_ && named_groups_.empty() && !has_indices_ && cs->ncap8 < kMaxGroups)
         if (const std::string* flat = cell->flat_bytes(); flat && cell->is_ascii())
-            return exec_ascii(*flat, str, cell, cs->c8, realm_hint);
+            return exec_ascii(*flat, str, cell, cs->c8, realm_hint, discard);
     // orig holds the unsanitized units so capture text preserves lone surrogates.
     SubjectBuffer decode_buffer;
     std::u16string& decode_scratch = decode_buffer.get();
@@ -3665,7 +3667,7 @@ Value RegExp::exec(const std::string& str, const String* cell, const std::u16str
     const std::string* bytes8 = nullptr;
     pcre2_code_8* const c8 = (precomputed_units || backtrack_engine_) ? nullptr : eight_bit_code(code_owner_.get(), str, cell, bytes8);
     if (c8 && named_groups_.empty() && !has_indices_ && static_cast<CodeSet*>(code_owner_.get())->ncap8 < kMaxGroups)
-        return exec_ascii(*bytes8, str, cell, c8, realm_hint);
+        return exec_ascii(*bytes8, str, cell, c8, realm_hint, discard);
     const std::string& sbytes = c8 ? *bytes8 : str;     // (what the captures are cut from)
     std::u16string_view orig = c8 ? std::u16string_view()
         : precomputed_units
@@ -3758,6 +3760,7 @@ Value RegExp::exec(const std::string& str, const String* cell, const std::u16str
     }
     if (advances) last_index_ = static_cast<int>(match_end);
     note_legacy_match(str, cell, saved.data(), saved.size() / 2);
+    if (discard) return Value(true);
 
     auto slice = [&](size_t from, size_t to) -> std::string {
         if (c8) return sbytes.substr(from, to - from);

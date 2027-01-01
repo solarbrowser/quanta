@@ -98,7 +98,13 @@ struct DeoptTable {
     enum Where : uint8_t { Gpr, Xmm, Stack, Const };                    // index: into the saved registers, the spill slots, or `constants`
     enum Rep : uint8_t { Tagged, F64, I32, Bool };
     struct Slot { uint16_t var; uint16_t index; Where where; Rep rep; };
-    struct State { uint32_t pc = 0, first = 0, count = 0; };
+    struct State { uint32_t pc = 0, first = 0, count = 0; uint32_t virt_first = 0, virt_count = 0; };
+    // An object the unit never made (Builder::scalar_replace), made when a state that names it is left by: the description it would have been made from, and its
+    // slots' values, in the variables from kHidden + first on. `refs` are the places (variables, or other such objects' slots) that hold it. Inner ones come first.
+    static constexpr uint32_t kHidden = 0x8000, kMaxHidden = 192;
+    struct Virt { const void* desc = nullptr; uint16_t first = 0, n = 0; uint32_t ref_first = 0, ref_count = 0; };
+    std::vector<Virt> virts;
+    std::vector<uint16_t> refs;
     std::vector<State> states;                                          // by deoptimization state id (those without a stub are empty)
     std::vector<Slot> slots;
     std::vector<uint64_t> constants;
@@ -131,6 +137,7 @@ struct JitRt {
     // The least tagged value as a signed integer (undefined, 0x7FF0...: a value at or above it is not a double; a negative double is below it), for the
     // optimizing tier's number check: one compare with memory.
     int64_t tag_floor = 0x7FF0000000000000ll;
+    int64_t cell_floor = 0x7FF4000000000000ll;      // the first tag of a value that can hold a cell: as signed words, every number, undefined, null and boolean is below it
     // A double's bits doubled (the sign shifted out) are at or above this exactly when its exponent is all ones (a NaN or an infinity): the optimizing
     // tier's boxing check, one unsigned compare with memory.
     uint64_t box_floor = 0xFFE0000000000000ull;
@@ -157,6 +164,7 @@ struct JitCallIC {
     const void* code_chunk[kCodeWays] = {};       // a code way's bytecode chunk (jit::forget_code_ways empties the ways of a chunk whose entry comes to need the closure)
     uint32_t any = 0;                 // nonzero once a way is bound: a site that never found a native entry skips the compares
     uint32_t code_any = 0;            // nonzero once a code way is bound
+    uint32_t result_dead = 0;         // nobody reads what the call answers (a native whose result is all there is of it need not make one)
 };
 
 struct JitCode {
@@ -231,6 +239,14 @@ struct JitCode {
             uint64_t proto_raw = ~0ull;   // the same as the object's address when it is an object (what the constructor's slot holds), else none (~0: never matched)
             bool plain = false;           // a constructor of no plan: the object is the bare one `new` makes (copied while the constructor's slot hint is `hint`)
             uint32_t hint = 0;
+            uint32_t claimed = 0;         // the size of template emitted code takes for granted once proto_raw matches (0: none does)
+            // The code being emitted takes `n` for the size: false when other code of the desc took another, or its template is of another.
+            bool claim_bytes(uint32_t n) {
+                if ((claimed && claimed != n) || (tmpl_bytes && tmpl_bytes != n)) return false;
+                claimed = n;
+                return true;
+            }
+            bool fits_claim() const { return !claimed || claimed == tmpl_bytes; }
             uint32_t guess_bytes = 0;     // the template's size the unit was built expecting (from the constructor's slot hint then): what an inline `new` allocates
             uint64_t tmpl[(24 + 8 + Object::kInlineCtorSlots * 8) / 8] = {};
         };
@@ -365,6 +381,7 @@ struct JitObjectLayout {
     static size_t function_closure_environment() { return offsetof(Function, closure_environment_); }
     static size_t function_closure_context() { return offsetof(Function, closure_context_); }
     static size_t function_executable() { return offsetof(Function, executable_); }
+    static size_t function_own_slot_hint() { return offsetof(Function, own_slot_hint_); }
     static size_t function_prototype() { return offsetof(Function, prototype_); }       // Object*: the `prototype` object, null while it is pending or not an object   // FunctionExecutable* (the ref holds only it)
     // The instance's name caches, as compiled_call_lookup finds them: instance_data_ (a NonNativeInstanceData* for a function with bytecode, or null), then the
     // lookup_cache vector in it (begin, end, capacity).
@@ -376,6 +393,8 @@ struct JitObjectLayout {
     static constexpr uint64_t kHasDescriptors = Object::kHasDescriptors;
     static constexpr uint64_t kHasIndexDescriptor = Object::kHasIndexDescriptor;
     static constexpr uint64_t kProtoFlagMask = 0x7;                    // flag bits below kHasDescriptors
+    static constexpr uint64_t kApartBit = 0x20;                        // an ordinary object's slots are not right behind its header (TaggedShapePtr::kApart)
+    static constexpr uint64_t kShapeLowBits = 0x3F;                    // all that is not the Shape's address
     static constexpr uint64_t kShapeTypeMask = 0x1F;                   // ObjectType lives in the shape word's low bits
     // ButterflyCore sits one Value below the butterfly pointer; its first
     // word is shape_capacity with three flag bits on top.
@@ -440,10 +459,12 @@ struct JitEnvLayout {
     static size_t entry(uint32_t index) {
         return offsetof(Environment, slots_) + offsetof(Environment::SlotMap, inline_entries) + index * sizeof(Entry);
     }
-    static size_t key() { return offsetof(Entry, key); }
+    // (The word that holds the name in its low 48 bits and the flags above them.)
+    static size_t key() { return offsetof(Entry, slot) + sizeof(Value); }
+    static uint64_t key_shifted(uint64_t key) { return key << 16; }      // (the word shifted left by 16, for a slot of this name)
     static size_t value() { return offsetof(Entry, slot) + offsetof(Environment::BindingSlot, value); }
-    static size_t initialized() { return offsetof(Entry, slot) + offsetof(Environment::BindingSlot, initialized); }
-    static size_t mutable_flag() { return offsetof(Entry, slot) + offsetof(Environment::BindingSlot, mutable_flag); }
+    static size_t flags() { return offsetof(Entry, slot) + Environment::BindingSlot::kFlagByte; }
+    static constexpr uint8_t kInitialized = Environment::BindingSlot::kInitializedBit, kMutable = Environment::BindingSlot::kMutableBit;
     static size_t binding_object() { return offsetof(Environment, binding_object_); }
     static size_t escaped() { return offsetof(Environment, escaped_); }
     static size_t outer() { return offsetof(Environment, outer_environment_); }

@@ -556,10 +556,20 @@ struct FeedbackBody {
         // receiver's word has; the general handlers recover the shape with shape().
         static constexpr uint64_t kSlow = uint64_t{1} << 62;
         static constexpr uint64_t kTypeBits = 31;
+        static constexpr uint64_t kApart = 32;      // (Object::TaggedShapePtr::kApart: the slots are not behind the header; part of the word an entry compares)
         uint64_t word = kSlow;     // empty: no shape, and never a match
         uint32_t slot_index = 0;
         bool is_accessor = false;
-        Shape* shape() const { return reinterpret_cast<Shape*>(word & ~(kSlow | kTypeBits)); }
+        // Objects of the shape were met both with their slots in their cell (what `word` then says) and with them apart: a compiled guard asks the shape alone.
+        bool both_places = false;
+        // An object of this entry's shape, met by a handler that matches the shape alone: where its slots are is noted. The first objects of a constructor have
+        // theirs apart, before it is known how many to make room for, and no other does: the word goes over to the ones in the cell when they come.
+        void met(uint64_t raw) const {
+            if ((word & kSlow) || !((word ^ raw) & kApart)) return;
+            Entry* const self = const_cast<Entry*>(this);
+            if (raw & kApart) self->both_places = true; else self->word = raw;
+        }
+        Shape* shape() const { return reinterpret_cast<Shape*>(word & ~(kSlow | kTypeBits | kApart)); }
         void set(Shape* s, uint64_t fast_word) {
             word = fast_word ? fast_word : (reinterpret_cast<uint64_t>(s) | kSlow);
         }

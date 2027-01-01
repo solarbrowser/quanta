@@ -39,7 +39,7 @@ namespace Quanta {
 // 32-byte aligned so Object can tag ObjectType (5 bits) into a Shape*'s
 // low bits -- see Object::kTypeTagMask. Cheap here since shapes are shared
 // across every object with the same layout, not allocated per-object.
-class alignas(32) Shape {
+class alignas(128) Shape {
 public:
     // Shapes come from a region low in the address space where the platform gives one (x86-64 Linux, MAP_32BIT): a shape word then fits a
     // sign-extended 32-bit immediate, and generated code compares an object's shape with one instruction instead of loading the word first.
@@ -109,13 +109,14 @@ public:
     int32_t find_data_slot(const std::string& key) const { return slots_.find_data(key, slot_count_); }
 
     uint32_t slot_count() const { return slot_count_; }
-    // Whether objects that had this shape went on to need more slot room than they had (a constructor's objects given properties later): a constructor
-    // whose objects end at such a shape makes them with a little room to spare. note_growth() marks the shape an object grew from and the ones above it.
-    bool grew_after() const { return grew_after_; }
+    // How many slots objects that had this shape went on to need, past the room they had (a constructor's objects given properties later; 0: none did): a
+    // constructor whose objects end at such a shape makes them with that room. note_growth() tells the shape an object grew from and the ones above it.
+    uint32_t grown_to() const { return grown_to_; }
     const Shape* parent_shape() const { return parent_; }
-    void note_growth() const {
+    void note_growth(uint32_t slots) const {
+        const uint8_t to = static_cast<uint8_t>(slots < 0xFF ? slots : 0xFF);
         int n = 0;
-        for (const Shape* s = this; s && !s->grew_after_ && n < 16; s = s->parent_, n++) s->grew_after_ = true;
+        for (const Shape* s = this; s && s->grown_to_ < to && n < 16; s = s->parent_, n++) s->grown_to_ = to;
     }
 
     // Keys in insertion order (root-to-here), for Object.keys()/for-in over
@@ -231,8 +232,8 @@ private:
     // has_descriptor_override's guard), so answering from a bit spares those
     // hits a keyed probe of the slot table.
     bool has_any_accessor_ : 1 = false;
-    // An object of this shape, or of one below it, had to grow its slots to take a property: see grew_after().
-    mutable bool grew_after_ : 1 = false;
+    // An object of this shape, or of one below it, had to grow its slots to this many to take a property: see grown_to().
+    mutable uint8_t grown_to_ = 0;
     mutable uint8_t facts_ = 0;             // (facts(): in the padding after the bits)
 
     // Slot table (key -> flattened slot index), same inline+overflow idiom

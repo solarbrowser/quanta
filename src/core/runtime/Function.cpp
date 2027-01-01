@@ -328,7 +328,7 @@ Function* Function::make_self_named_closure(Context& ctx, const ClosureTemplate&
     env->mark_referenced();
     if (tpl.needs_outer_env) env->mark_escaped();
     Environment* own = Environment::create(Environment::Type::Declarative, env, 0, 5);
-    Function* fn = new Function(PlainClosureTag{}, ExecutableRef<const FunctionExecutable>(tpl.executable), cc, own, true);
+    Function* fn = new (Object::PureTag{}) Function(PlainClosureTag{}, tpl.executable.get(), cc, own, true);
     fn->name_is_empty_ = false;
     own->create_binding(tpl.name, Value(fn), false, false, false);
     if (ctx.is_strict_mode() || tpl.body_is_strict) fn->is_strict_ = true;
@@ -386,7 +386,7 @@ Function* Function::make_plain_closure(Context& ctx, const ClosureTemplate& tpl,
         while (ce->get_outer()) ce = ce->get_outer();
     }
     ce->mark_referenced();
-    Function* fn = new Function(PlainClosureTag{}, ExecutableRef<const FunctionExecutable>(tpl.executable), cc, ce,
+    Function* fn = new (Object::PureTag{}) Function(PlainClosureTag{}, tpl.executable.get(), cc, ce,
                                 !tpl.is_method_shorthand);
     fn->name_is_empty_ = name_empty;
     if (tpl.needs_outer_env) ce->mark_escaped();
@@ -433,7 +433,7 @@ Function* Function::make_plain_arrow(Context& ctx, const ClosureTemplate& tpl, E
         while (ce->get_outer()) ce = ce->get_outer();
     }
     ce->mark_referenced();
-    Function* fn = new Function(PlainClosureTag{}, ExecutableRef<const FunctionExecutable>(tpl.executable), cc, ce, false);
+    Function* fn = new (Object::PureTag{}) Function(PlainClosureTag{}, tpl.executable.get(), cc, ce, false);
     fn->name_is_empty_ = name_empty;
     if (tpl.needs_outer_env) ce->mark_escaped();
     fn->is_arrow_ = true;
@@ -458,12 +458,15 @@ Function* Function::make_plain_arrow(Context& ctx, const ClosureTemplate& tpl, E
     return fn;
 }
 
-Function::Function(PlainClosureTag, ExecutableRef<const FunctionExecutable> executable, Context* closure_context,
+Function::Function(PlainClosureTag, const FunctionExecutable* executable, Context* closure_context,
                    Environment* closure_environment, bool create_prototype)
-    : Object(ObjectType::Function), executable_(std::move(executable)), closure_context_(closure_context),
+    : Object(ObjectType::Function), closure_context_(closure_context),
       closure_environment_(closure_environment), prototype_(nullptr), is_native_(false),
       is_constructor_(create_prototype), is_arrow_(false), is_class_constructor_(false), is_strict_(false),
       is_param_default_(false) {
+    executable->pin_for_closures();
+    executable_.adopt_uncounted(executable);
+    executable_uncounted_ = true;
     prototype_pending_ = create_prototype;
     if (Object* func_proto = ObjectFactory::get_function_prototype()) initialize_prototype_of_new(func_proto);
 }
@@ -528,7 +531,10 @@ Function::Function(const std::string& name,
     // "name"/"length" are lazy -- see the class-header comment.
 }
 
+void Function::note_owns_data() const { Heap::note_impure(this); }
+
 Function::~Function() {
+    if (executable_uncounted_) executable_.forget_uncounted();
     if (!instance_data_) return;
     if (is_native_) delete static_cast<NativeFunctionData*>(instance_data_);
     else delete static_cast<NonNativeInstanceData*>(instance_data_);
@@ -2371,15 +2377,18 @@ void Function::learn_construct_slot_hint(const Object* built) {
     if (!built) return;
     Shape* shape = built->get_shape();
     if (!shape) return;
-    const uint32_t slots = shape->slot_count();
-    if (slots > get_construct_slot_hint()) set_construct_slot_hint(slots);
-    if (executable_ && shape->grew_after()) executable_->construct_grows = true;
+    uint32_t slots = shape->slot_count();
+    // (Properties its objects are given later, by the code that made them, past the room they had: room for those too, up to what a cell carries.)
+    if (const uint32_t to = shape->grown_to(); to > slots && slots < Object::kInlineCtorSlots) slots = std::min({to, slots + 8, static_cast<uint32_t>(Object::kInlineCtorSlots)});
+    if (executable_) executable_->construct_seen = true;
+    if (executable_ && slots > executable_->construct_slot_hint) set_construct_slot_hint(slots);
+    if (slots > own_slot_hint_ && slots <= 0xFF) own_slot_hint_ = static_cast<uint8_t>(slots);
 }
 
 uint32_t Function::construct_room(uint32_t hint) const {
-    static const uint32_t slack = [] { const char* e = std::getenv("QUANTA_CTOR_SLACK"); return e ? static_cast<uint32_t>(std::atoi(e)) : 2u; }();
-    const bool grows = executable_ && executable_->construct_grows;
-    return (hint + (hint && grows ? slack : 0) + 1) & ~1u;
+    // (The first one of all, of which nothing is known: room in its cell for a few, so that it is laid out as the ones after it will be.)
+    if (hint == 0 && executable_ && !executable_->construct_seen) return 8;
+    return (hint + 1) & ~1u;
 }
 
 // Whether `name` can stand in the text of a NativeFunction: nothing, a bracketed computed name, or an IdentifierName,

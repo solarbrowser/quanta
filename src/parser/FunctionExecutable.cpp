@@ -203,6 +203,37 @@ void FunctionExecutable::add_parameter(const Parameter& p, bool copy) {
     }
 }
 
+namespace {
+std::vector<const FunctionExecutable*>& pinned_executables() {
+    static thread_local auto* list = new std::vector<const FunctionExecutable*>();      // (never destroyed: the thread's heaps may still be closing)
+    return *list;
+}
+}
+
+void FunctionExecutable::pin_for_closures() const {
+    if (pinned_) return;
+    pinned_ = true;
+    closure_reached_ = true;      // (made while a major is open, it is kept to the next)
+    ref();
+    pinned_executables().push_back(this);
+}
+
+void FunctionExecutable::forget_reached_pins() {
+    for (const FunctionExecutable* exe : pinned_executables()) exe->closure_reached_ = false;
+}
+
+void FunctionExecutable::release_unreached_pins() {
+    auto& list = pinned_executables();
+    std::vector<const FunctionExecutable*> gone;
+    std::erase_if(list, [&](const FunctionExecutable* exe) {
+        if (exe->closure_reached_) return false;
+        exe->pinned_ = false;
+        gone.push_back(exe);
+        return true;
+    });
+    for (const FunctionExecutable* exe : gone) exe->unref();      // (which can delete it, and with it others' templates)
+}
+
 void FunctionExecutable::detach_heap(const Heap& heap) {
     const uint32_t id = heap.id();
     for (FunctionExecutable** head : {&live_head_, &settled_head_}) {

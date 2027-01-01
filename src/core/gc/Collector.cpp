@@ -415,7 +415,8 @@ private:
             helpers_ = std::atoi(env);
         } else {
             const unsigned cores = std::thread::hardware_concurrency();
-            helpers_ = cores > 2 ? static_cast<int>(std::min<unsigned>(2, cores - 2)) : 0;
+            // (Half the machine at most, and four: Splay +4% over two. They sleep between rounds.)
+            helpers_ = cores > 2 ? static_cast<int>(std::min<unsigned>(4, std::max<unsigned>((cores - 2) / 2, 1))) : 0;
         }
         if (helpers_ < 0) helpers_ = 0;
         if (helpers_ > 15) helpers_ = 15;
@@ -1501,7 +1502,10 @@ size_t run_sweep(bool minor) {
         DOMObject::finalize_dead(dead);
     }
     bool prototype_died = false;
+    // (Each cell's header is asked for a few cells ahead: most died long after they were last touched, and the list does not go by address in even steps.)
+    const Heap::DeadCell* const dead_end = dead.data() + dead.size();
     for (const Heap::DeadCell& d : dead) {
+        if (dead_end - &d > 12) __builtin_prefetch((&d + 12)->cell, 1, 3);
         switch (d.kind) {
             case CellKind::Object: {
                 Object* obj = static_cast<Object*>(d.cell);
@@ -2031,6 +2035,7 @@ void finish_major_cycle(MarkVisitor& v) {
     std::chrono::steady_clock::time_point fm5 = fm4, fm6 = fm4, fm7 = fm4;
     if (!mark_only) {
         g_last_cycle.swept_cells = run_sweep(/*minor=*/false);
+        FunctionExecutable::release_unreached_pins();
         fm5 = std::chrono::steady_clock::now();
         // See the minor path for why the two halves of the cost are handed
         // over separately, and why the live figure comes from the rebuild.
@@ -2091,6 +2096,7 @@ void finish_major_cycle(MarkVisitor& v) {
 
     if (Collector::major_in_progress_) Collector::majors_open_.fetch_sub(1, std::memory_order_relaxed);
     Collector::major_in_progress_ = false;
+    Heap::refresh_poll();
     Collector::clear_barrier_seen();
 }
 
@@ -2132,7 +2138,9 @@ Collector::SliceResult run_major_slice(std::chrono::microseconds budget) {
         // from scratch, so every Context's "a real edge reached me" stamp goes
         // stale at the same instant and is re-set by this cycle's own tracing.
         if (++g_major_epoch == 0) ++g_major_epoch;
+        FunctionExecutable::forget_reached_pins();
         Collector::major_in_progress_ = true;
+        Heap::refresh_poll();
         Collector::majors_open_.fetch_add(1, std::memory_order_relaxed);
         Collector::clear_barrier_seen();
         g_major_cycle_start = std::chrono::steady_clock::now();
@@ -2472,6 +2480,26 @@ void paced_major_slice() {
     g_slice_end_bytes = Heap::bytes_since_major();
 }
 
+void Collector::clean_dead_stack() {
+    static thread_local std::chrono::steady_clock::time_point last{};
+    const auto now = std::chrono::steady_clock::now();
+    if (now - last < std::chrono::microseconds(20)) return;
+    last = now;
+    char here;
+    const char* const sp = &here;
+    const char* lo;
+    const char* hi;
+    main_thread_stack_bounds(&lo, &hi);
+    if (sp > lo + 2 * kGcStackClear && sp < hi) clear_stack_below(kGcStackClear);
+}
+
+// (An open major whose next slice is not due asks nothing of a loop: what makes it due is allocation, and refill_lab sets the word again. Left set, a loop that
+// allocates nothing took its back edge's slow side at every turn for as long as it ran: NavierStokes after Splay, at a third of its speed.)
+void Heap::refresh_poll() {
+    // (A request made while a major is open is the open cycle's to answer, at its next slice: safepoint_slow.)
+    poll_word_ = Collector::stress_mode_ != 0 || Collector::full_pending_ || (Collector::major_in_progress_ ? slice_due() : gc_requested_) ? 1 : 0;
+}
+
 void Collector::safepoint_slow() {
     // An open major whose next slice is not due yet: back to the mutator before the entry scope, which closes every allocation buffer (and the next
     // allocation would open one again, at every safepoint the mutator passes while the cycle is open).
@@ -2530,7 +2558,9 @@ void Collector::safepoint_slow() {
         // only that marking's own timing decided. A major that freed little while the live set stood still raises the share (note_major_yield), and the floor
         // only twice over, so a heap that has backed off does not sit on garbage many times its size.
         const size_t live = Heap::live_after_major();
-        static const size_t growth_percent = [] { const char* e = std::getenv("QUANTA_GC_GROWTH"); return e ? static_cast<size_t>(std::atoi(e)) : size_t(200); }();
+        // (Three times the live set: Splay +7% over twice, its peak 290 -> 370 MB, under V8's 420. The lean way keeps twice.)
+        static const size_t growth_env = [] { const char* e = std::getenv("QUANTA_GC_GROWTH"); return e ? static_cast<size_t>(std::atoi(e)) : size_t(0); }();
+        const size_t growth_percent = growth_env ? growth_env : Heap::lean() ? 200 : 300;
         static const size_t min_growth = [] { const char* e = std::getenv("QUANTA_GC_MIN_GROWTH_KB"); return (e ? static_cast<size_t>(std::atoi(e)) : size_t(65536)) * 1024; }();
         const size_t backoff = major_interval() / kMajorIntervalFloor;
         const size_t growth_needed = std::max(live / 100 * growth_percent * backoff, min_growth * std::min<size_t>(backoff, 2));

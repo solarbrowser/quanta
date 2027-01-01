@@ -55,7 +55,7 @@ namespace Quanta {
 
 #if defined(__GLIBCXX__)
 static_assert(sizeof(Context) == 192);
-static_assert(sizeof(Environment) == 88);  // (one entry of its own: the rest follow it, see Environment::create)
+static_assert(sizeof(Environment) == 80);  // (one entry of its own: the rest follow it, see Environment::create)
 #else
 static_assert(sizeof(Context) <= 896);
 static_assert(sizeof(Environment) <= 512);
@@ -174,7 +174,7 @@ void Environment::SlotMap::index_build() {
     ensure_overflow();      // (the index lives in the overflow map's allocation, which tells the sweep to destroy the cell)
     overflow->index.reset(new uint16_t[size]());
     overflow->index_mask = size - 1;
-    for (uint16_t i = 0; i < ext_capacity; i++) if (ext[i].key) index_insert(&ext[i]);
+    for (uint16_t i = 0; i < ext_capacity; i++) if (ext[i].key()) index_insert(&ext[i]);
 }
 
 void Environment::SlotMap::ensure_overflow() {
@@ -220,11 +220,12 @@ std::deque<Environment::LayoutRecord>& layout_registry() { static auto* r = new 
 uint32_t Environment::register_layout(std::vector<const std::string*> keys, std::vector<uint8_t> flags) {
     std::lock_guard<std::mutex> lock(layout_registry_mutex());
     auto& r = layout_registry();
-    if (r.size() >= 0xFFFFFFF0u) return 0;
+    if (r.size() >= 0x7FFFFFF0u) return 0;
     r.push_back(LayoutRecord{std::move(keys), std::move(flags)});
     return static_cast<uint32_t>(r.size());
 }
 const Environment::LayoutRecord* Environment::layout_record(uint32_t id) {
+    id &= ~kFarEntries;
     if (id == 0) return nullptr;
     std::lock_guard<std::mutex> lock(layout_registry_mutex());
     auto& r = layout_registry();

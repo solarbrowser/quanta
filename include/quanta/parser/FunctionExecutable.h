@@ -71,6 +71,9 @@ public:
     explicit operator bool() const { return ptr_ != nullptr; }
     bool operator==(std::nullptr_t) const { return ptr_ == nullptr; }
     bool operator!=(std::nullptr_t) const { return ptr_ != nullptr; }
+    // A pointer that takes no reference, and letting go of one without giving any back (FunctionExecutable::pin_for_closures).
+    void adopt_uncounted(T* p) { ptr_ = p; }
+    void forget_uncounted() { ptr_ = nullptr; }
 
 private:
     T* ptr_ = nullptr;
@@ -194,6 +197,15 @@ public:
     // (Where generated code finds the count: the optimizing tier takes a reference for each closure it makes in place.)
     static size_t jit_ref_count_offset() { return offsetof(FunctionExecutable, ref_count_); }
     void unref() const { if (--ref_count_ == 0) delete this; }
+    // The closures a template makes one after another take no reference each: a dead one would have to be found and destroyed for the count alone, where a cell
+    // that owns nothing is freed by its block's bitmap. One reference stands for all of them, taken by the first (pin_for_closures) and given back by the
+    // first major collection that traces none (release_unreached_pins, after its sweep; what Function::trace_default reaches is noted here).
+    void pin_for_closures() const;
+    bool pinned() const { return pinned_; }
+    void note_closure_reached() const { if (pinned_ && !__atomic_load_n(&closure_reached_, __ATOMIC_RELAXED)) __atomic_store_n(&closure_reached_, true, __ATOMIC_RELAXED); }
+    static void forget_reached_pins();       // (a major cycle opens)
+    static void release_unreached_pins();    // (and ends)
+    static size_t jit_pinned_offset() { return offsetof(FunctionExecutable, pinned_); }
 
     // Field order below is deliberately grouped widest-first (pointers and
     // containers, then 4-byte counters, then the 1-byte flags last) so the
@@ -407,10 +419,11 @@ public:
     // the class body, so identical for every evaluation of the same class
     // declaration/expression (only ever set on a class constructor's own
     // executable; plain functions leave this at 0).
-    mutable uint32_t construct_slot_hint = 0;
+    mutable uint16_t construct_slot_hint = 0;
+    mutable bool pinned_ = false;              // (see pin_for_closures)
+    mutable bool closure_reached_ = false;
+    mutable bool construct_seen = false;       // one object of it has been finished: a hint of 0 means that they have no properties
     mutable bool vm_incompatible = false;
-    // Objects this constructor made have been given properties after it returned, past the room they had (their shape at its end says so: Shape::grew_after).
-    mutable bool construct_grows = false;
     mutable bool suspendable_incompatible = false;
     // Set together with the token range below, describing the context the body
     // was originally parsed in -- a body's grammar depends on it, since yield

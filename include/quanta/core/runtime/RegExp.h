@@ -129,10 +129,12 @@ public:
     // single/no-realm case.
     Value exec(const std::string& str, const class String* cell = nullptr,
                const std::u16string* precomputed_units = nullptr,
-               Context* realm_hint = nullptr);
+               Context* realm_hint = nullptr, bool discard = false);
+    // `discard` (here and below): nobody reads the result, as the optimizing tier knows of a call whose value is dead. Everything observable is done -- lastIndex,
+    // the legacy statics, running out of what the limits allow -- and true answers for a match, with no array and no strings made.
     // exec's path for an ASCII subject matched in its bytes by `c8_code` (see RegExp.cpp).
     static constexpr uint32_t kMaxGroups = 24;
-    Value exec_ascii(const std::string& sbytes, const std::string& str, const class String* cell, void* c8_code, Context* realm_hint);
+    Value exec_ascii(const std::string& sbytes, const std::string& str, const class String* cell, void* c8_code, Context* realm_hint, bool discard = false);
     // A global replace whose replacement is a literal, done without building
     // anything JS-visible. exec's own matching half is all this needs, and the
     // result array it goes on to build -- one object per match, with index,
@@ -143,7 +145,7 @@ public:
     // `out_units`, when given, is told the result's length in UTF-16 units (counted from the pieces, with no walk of the result).
     bool replace_all_literal(const std::string& str, const std::string& replacement,
                              std::string& out, const String* cell = nullptr, size_t* out_units = nullptr, bool first_only = false,
-                             bool* no_match = nullptr);   // (given: when nothing matched, true, and `out` is left empty -- the result is the subject)
+                             bool* no_match = nullptr, bool discard = false);   // (given: when nothing matched, true, and `out` is left empty -- the result is the subject)
     // What String.prototype.split(regexp) produces, with the pattern searched for rather than tried at every index
     // (the same pieces: the spec's sticky attempts at q = p, p+1, ... find the leftmost match from p, which is what a
     // search from p returns). `lim` caps the number of elements. False, with nothing to use, when the pattern is not

@@ -197,6 +197,7 @@ void Object::adopt_inline_butterfly(size_t object_bytes, uint32_t slots) {
     Value* slot_base = reinterpret_cast<Value*>(core + 1);
     for (uint32_t i = 0; i < slots; i++) slot_base[i] = Value();
     butterfly_ = slot_base;
+    note_slots_place();
 }
 
 void Object::adopt_inline_array_butterfly(size_t object_bytes, uint32_t capacity, uint32_t shape_slots) {
@@ -711,6 +712,7 @@ void Object::realloc_butterfly(uint32_t new_elements_capacity, uint32_t new_shap
         new_extras->extras = old_extras;
     }
     butterfly_ = new_butterfly;
+    note_slots_place();
 }
 
 void Object::free_butterfly() {
@@ -747,7 +749,7 @@ void Object::ensure_shape_capacity(uint32_t needed) {
     uint32_t cur = shape_capacity();
     if (needed <= cur) return;
     // (The object's shape is already the one it grows into: the one it had, and those above it, learn that their objects grow.)
-    if (cur && shape_ && shape_->parent_shape()) shape_->parent_shape()->note_growth();
+    if (cur && shape_ && shape_->parent_shape()) shape_->parent_shape()->note_growth(needed);
     uint32_t new_cap = cur == 0 ? 4 : cur;
     while (new_cap < needed) new_cap *= 2;
     realloc_butterfly(elements_capacity(), new_cap);
@@ -989,7 +991,10 @@ void Function::trace_default(Visitor& v) {
     // literal re-created on every call of a hot recursive function, would
     // race to consume one shared stamp and starve each other's chance to
     // individually re-affirm reachability).
-    if (executable_) executable_->trace_chunks_unconditional(v);
+    if (executable_) {
+        executable_->note_closure_reached();
+        executable_->trace_chunks_unconditional(v);
+    }
     if (NonNativeInstanceData* d = instance_data()) {
         // A cached name resolution points into the environment it was found in, and keeps it as long as the cache lives.
         for (const auto& e : d->feedback.lookup_cache) v.visit_environment(e.env);

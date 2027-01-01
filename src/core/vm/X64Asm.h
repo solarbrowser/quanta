@@ -36,6 +36,8 @@ struct Label {
     std::vector<uint32_t> fixups;     // positions of rel32 fields waiting for the bind
 };
 
+// A constant kept after a unit's code (bind_pool), read relative to the instruction that wants it.
+struct PoolLabel { std::vector<uint32_t> fixups; };
 // [base + index*scale + disp]; index < 0 means no index.
 struct Mem {
     Reg base;
@@ -101,131 +103,143 @@ public:
     }
     void patch32(uint32_t at, int32_t v) { std::memcpy(&buf[at], &v, 4); }
 
+    // What the general scratch registers (rax, rcx, rdx) still hold: the place in the code up to which nothing has written each since the unit noted it there
+    // (Emitter::use_g, a spilled value's reload). An instruction that says what it writes moves the others' places past itself; any other leaves them
+    // behind, and what was noted no longer stands.
+    size_t held_at[3] = {SIZE_MAX, SIZE_MAX, SIZE_MAX};
+    struct Keep {
+        Assembler& a;
+        const size_t at;
+        const int writes;
+        explicit Keep(Assembler& as, int reg = -1) : a(as), at(as.buf.size()), writes(reg) {}
+        ~Keep() { for (int i = 0; i < 3; i++) if (i != writes && a.held_at[i] == at) a.held_at[i] = a.buf.size(); }
+    };
+
     // ---- moves ---------------------------------------------------------
-    void mov(Reg dst, Reg src) { rex_rr(true, src, dst); byte(0x89); modrm_rr(src, dst); }
-    void mov32(Reg dst, Reg src) { rex_rr(false, src, dst); byte(0x89); modrm_rr(src, dst); }
-    void mov_imm64(Reg dst, uint64_t imm) {
+    void mov(Reg dst, Reg src) { const Keep keep(*this, dst); rex_rr(true, src, dst); byte(0x89); modrm_rr(src, dst); }
+    void mov32(Reg dst, Reg src) { const Keep keep(*this, dst); rex_rr(false, src, dst); byte(0x89); modrm_rr(src, dst); }
+    void mov_imm64(Reg dst, uint64_t imm) { const Keep keep(*this, dst);
         if (imm <= 0xFFFFFFFFull) { mov_imm32(dst, static_cast<uint32_t>(imm)); return; }
         rex(true, 0, 0, dst >> 3); byte(0xB8 + (dst & 7)); u64(imm);
     }
-    void mov_imm32(Reg dst, uint32_t imm) {   // zero-extends into the full register
+    void mov_imm32(Reg dst, uint32_t imm) { const Keep keep(*this, dst);   // zero-extends into the full register
         if (dst >> 3) byte(0x41);
         byte(0xB8 + (dst & 7)); u32(imm);
     }
-    void mov_load(Reg dst, Mem m) { rex_rm(true, dst, m); byte(0x8B); modrm_mem(dst, m); }
-    void mov_store(Mem m, Reg src) { rex_rm(true, src, m); byte(0x89); modrm_mem(src, m); }
-    void mov_load32(Reg dst, Mem m) { rex_rm(false, dst, m); byte(0x8B); modrm_mem(dst, m); }
-    void mov_store32(Mem m, Reg src) { rex_rm(false, src, m); byte(0x89); modrm_mem(src, m); }
-    void mov_store8_imm(Mem m, uint8_t imm) { rex_rm(false, RAX, m); byte(0xC6); modrm_mem(RAX, m); byte(imm); }
-    void mov_store32_imm(Mem m, uint32_t imm) { rex_rm(false, RAX, m); byte(0xC7); modrm_mem(RAX, m); u32(imm); }
-    void movzx8_load(Reg dst, Mem m) { rex_rm(false, dst, m); byte(0x0F); byte(0xB6); modrm_mem(dst, m); }
-    void movsx8_load(Reg dst, Mem m) { rex_rm(false, dst, m); byte(0x0F); byte(0xBE); modrm_mem(dst, m); }
-    void movzx16_load(Reg dst, Mem m) { rex_rm(false, dst, m); byte(0x0F); byte(0xB7); modrm_mem(dst, m); }
-    void movsx16_load(Reg dst, Mem m) { rex_rm(false, dst, m); byte(0x0F); byte(0xBF); modrm_mem(dst, m); }
+    void mov_load(Reg dst, Mem m) { const Keep keep(*this, dst); rex_rm(true, dst, m); byte(0x8B); modrm_mem(dst, m); }
+    void mov_store(Mem m, Reg src) { const Keep keep(*this); rex_rm(true, src, m); byte(0x89); modrm_mem(src, m); }
+    void mov_load32(Reg dst, Mem m) { const Keep keep(*this, dst); rex_rm(false, dst, m); byte(0x8B); modrm_mem(dst, m); }
+    void mov_store32(Mem m, Reg src) { const Keep keep(*this); rex_rm(false, src, m); byte(0x89); modrm_mem(src, m); }
+    void mov_store8_imm(Mem m, uint8_t imm) { const Keep keep(*this); rex_rm(false, RAX, m); byte(0xC6); modrm_mem(RAX, m); byte(imm); }
+    void mov_store32_imm(Mem m, uint32_t imm) { const Keep keep(*this); rex_rm(false, RAX, m); byte(0xC7); modrm_mem(RAX, m); u32(imm); }
+    void movzx8_load(Reg dst, Mem m) { const Keep keep(*this, dst); rex_rm(false, dst, m); byte(0x0F); byte(0xB6); modrm_mem(dst, m); }
+    void movsx8_load(Reg dst, Mem m) { const Keep keep(*this, dst); rex_rm(false, dst, m); byte(0x0F); byte(0xBE); modrm_mem(dst, m); }
+    void movzx16_load(Reg dst, Mem m) { const Keep keep(*this, dst); rex_rm(false, dst, m); byte(0x0F); byte(0xB7); modrm_mem(dst, m); }
+    void movsx16_load(Reg dst, Mem m) { const Keep keep(*this, dst); rex_rm(false, dst, m); byte(0x0F); byte(0xBF); modrm_mem(dst, m); }
     // The low byte / word of src into memory. A REX prefix is always present so that SIL and DIL name themselves rather than
     // DH and BH.
-    void mov_store8(Mem m, Reg src) {
+    void mov_store8(Mem m, Reg src) { const Keep keep(*this);
         byte(static_cast<uint8_t>(0x40 | ((src >> 3) ? 4 : 0) | (m.index >= 0 && (m.index >> 3) ? 2 : 0) | ((m.base >> 3) ? 1 : 0)));
         byte(0x88);
         modrm_mem(src, m);
     }
-    void mov_store16(Mem m, Reg src) { byte(0x66); rex_rm(false, src, m); byte(0x89); modrm_mem(src, m); }
-    void movzx8(Reg dst, Reg src) {          // movzx dst32, src8
+    void mov_store16(Mem m, Reg src) { const Keep keep(*this); byte(0x66); rex_rm(false, src, m); byte(0x89); modrm_mem(src, m); }
+    void movzx8(Reg dst, Reg src) { const Keep keep(*this, dst);          // movzx dst32, src8
         // A REX prefix (even an empty one) is what makes SIL/DIL etc. addressable.
         byte(static_cast<uint8_t>(0x40 | ((dst >> 3) << 2) | (src >> 3)));
         byte(0x0F); byte(0xB6); modrm_rr(dst, src);
     }
-    void lea(Reg dst, Mem m) { rex_rm(true, dst, m); byte(0x8D); modrm_mem(dst, m); }
-    void prefetcht0(Mem m) { rex_rm(false, static_cast<Reg>(1), m); byte(0x0F); byte(0x18); modrm_mem(static_cast<Reg>(1), m); }
+    void lea(Reg dst, Mem m) { const Keep keep(*this, dst); rex_rm(true, dst, m); byte(0x8D); modrm_mem(dst, m); }
+    void prefetcht0(Mem m) { const Keep keep(*this); rex_rm(false, static_cast<Reg>(1), m); byte(0x0F); byte(0x18); modrm_mem(static_cast<Reg>(1), m); }
 
     // ---- ALU (64-bit unless marked) -----------------------------------
-    void add(Reg d, Reg s) { alu_rr(0x01, d, s); }
-    void sub(Reg d, Reg s) { alu_rr(0x29, d, s); }
-    void and_(Reg d, Reg s) { alu_rr(0x21, d, s); }
-    void or_(Reg d, Reg s) { alu_rr(0x09, d, s); }
-    void xor_(Reg d, Reg s) { alu_rr(0x31, d, s); }
-    void cmp(Reg d, Reg s) { alu_rr(0x39, d, s); }
-    void test(Reg d, Reg s) { alu_rr(0x85, d, s); }
-    void add32(Reg d, Reg s) { alu_rr32(0x01, d, s); }
-    void sub32(Reg d, Reg s) { alu_rr32(0x29, d, s); }
-    void and32(Reg d, Reg s) { alu_rr32(0x21, d, s); }
-    void or32(Reg d, Reg s) { alu_rr32(0x09, d, s); }
-    void xor32(Reg d, Reg s) { alu_rr32(0x31, d, s); }
-    void cmp32(Reg d, Reg s) { alu_rr32(0x39, d, s); }
-    void test32(Reg d, Reg s) { alu_rr32(0x85, d, s); }
-    void add_imm(Reg d, int32_t imm) { alu_ri(0, d, imm, true); }
-    void or_imm(Reg d, int32_t imm) { alu_ri(1, d, imm, true); }
-    void and_imm(Reg d, int32_t imm) { alu_ri(4, d, imm, true); }
-    void sub_imm(Reg d, int32_t imm) { alu_ri(5, d, imm, true); }
-    void cmp_imm(Reg d, int32_t imm) { alu_ri(7, d, imm, true); }
-    void add32_imm(Reg d, int32_t imm) { alu_ri(0, d, imm, false); }
-    void and32_imm(Reg d, int32_t imm) { alu_ri(4, d, imm, false); }
-    void sub32_imm(Reg d, int32_t imm) { alu_ri(5, d, imm, false); }
-    void or32_imm(Reg d, int32_t imm) { alu_ri(1, d, imm, false); }
-    void xor32_imm(Reg d, int32_t imm) { alu_ri(6, d, imm, false); }
-    void sar32_imm(Reg r, uint8_t n) { shift_imm(7, r, n, false); }
-    void cmp32_imm(Reg d, int32_t imm) { alu_ri(7, d, imm, false); }
-    void add32_imm_o(Reg d, int32_t imm) { alu_ri(0, d, imm, false); }      // the same, for an overflow test after it (on arm64 the flags are set only by this form)
-    void sub32_imm_o(Reg d, int32_t imm) { alu_ri(5, d, imm, false); }
-    void cmp_load(Reg a, Mem m) { rex_rm(true, a, m); byte(0x3B); modrm_mem(a, m); }       // cmp a, [m]
-    void cmp32_load(Reg a, Mem m) { rex_rm(false, a, m); byte(0x3B); modrm_mem(a, m); }
-    void cmp_mem_imm(Mem m, int32_t imm) {                                                   // cmp qword [m], imm32
+    void add(Reg d, Reg s) { const Keep keep(*this, d); alu_rr(0x01, d, s); }
+    void sub(Reg d, Reg s) { const Keep keep(*this, d); alu_rr(0x29, d, s); }
+    void and_(Reg d, Reg s) { const Keep keep(*this, d); alu_rr(0x21, d, s); }
+    void or_(Reg d, Reg s) { const Keep keep(*this, d); alu_rr(0x09, d, s); }
+    void xor_(Reg d, Reg s) { const Keep keep(*this, d); alu_rr(0x31, d, s); }
+    void cmp(Reg d, Reg s) { const Keep keep(*this); alu_rr(0x39, d, s); }
+    void test(Reg d, Reg s) { const Keep keep(*this); alu_rr(0x85, d, s); }
+    void add32(Reg d, Reg s) { const Keep keep(*this, d); alu_rr32(0x01, d, s); }
+    void sub32(Reg d, Reg s) { const Keep keep(*this, d); alu_rr32(0x29, d, s); }
+    void and32(Reg d, Reg s) { const Keep keep(*this, d); alu_rr32(0x21, d, s); }
+    void or32(Reg d, Reg s) { const Keep keep(*this, d); alu_rr32(0x09, d, s); }
+    void xor32(Reg d, Reg s) { const Keep keep(*this, d); alu_rr32(0x31, d, s); }
+    void cmp32(Reg d, Reg s) { const Keep keep(*this); alu_rr32(0x39, d, s); }
+    void test32(Reg d, Reg s) { const Keep keep(*this); alu_rr32(0x85, d, s); }
+    void add_imm(Reg d, int32_t imm) { const Keep keep(*this, d); alu_ri(0, d, imm, true); }
+    void or_imm(Reg d, int32_t imm) { const Keep keep(*this, d); alu_ri(1, d, imm, true); }
+    void and_imm(Reg d, int32_t imm) { const Keep keep(*this, d); alu_ri(4, d, imm, true); }
+    void sub_imm(Reg d, int32_t imm) { const Keep keep(*this, d); alu_ri(5, d, imm, true); }
+    void cmp_imm(Reg d, int32_t imm) { const Keep keep(*this); alu_ri(7, d, imm, true); }
+    void add32_imm(Reg d, int32_t imm) { const Keep keep(*this, d); alu_ri(0, d, imm, false); }
+    void and32_imm(Reg d, int32_t imm) { const Keep keep(*this, d); alu_ri(4, d, imm, false); }
+    void sub32_imm(Reg d, int32_t imm) { const Keep keep(*this, d); alu_ri(5, d, imm, false); }
+    void or32_imm(Reg d, int32_t imm) { const Keep keep(*this, d); alu_ri(1, d, imm, false); }
+    void xor32_imm(Reg d, int32_t imm) { const Keep keep(*this, d); alu_ri(6, d, imm, false); }
+    void sar32_imm(Reg r, uint8_t n) { const Keep keep(*this, r); shift_imm(7, r, n, false); }
+    void cmp32_imm(Reg d, int32_t imm) { const Keep keep(*this); alu_ri(7, d, imm, false); }
+    void add32_imm_o(Reg d, int32_t imm) { const Keep keep(*this, d); alu_ri(0, d, imm, false); }      // the same, for an overflow test after it (on arm64 the flags are set only by this form)
+    void sub32_imm_o(Reg d, int32_t imm) { const Keep keep(*this, d); alu_ri(5, d, imm, false); }
+    void cmp_load(Reg a, Mem m) { const Keep keep(*this); rex_rm(true, a, m); byte(0x3B); modrm_mem(a, m); }       // cmp a, [m]
+    void cmp32_load(Reg a, Mem m) { const Keep keep(*this); rex_rm(false, a, m); byte(0x3B); modrm_mem(a, m); }
+    void cmp_mem_imm(Mem m, int32_t imm) { const Keep keep(*this);                                                   // cmp qword [m], imm32
         rex_rm(true, RAX, m); byte(0x81); modrm_mem(static_cast<Reg>(7), m); u32(static_cast<uint32_t>(imm));
     }
-    void cmp32_mem_imm(Mem m, int32_t imm) {                                                 // cmp dword [m], imm32
+    void cmp32_mem_imm(Mem m, int32_t imm) { const Keep keep(*this);                                                 // cmp dword [m], imm32
         rex_rm(false, RAX, m); byte(0x81); modrm_mem(static_cast<Reg>(7), m); u32(static_cast<uint32_t>(imm));
     }
-    void cmp8_mem_imm(Mem m, uint8_t imm) {
+    void cmp8_mem_imm(Mem m, uint8_t imm) { const Keep keep(*this);
         rex_rm(false, RAX, m); byte(0x80); modrm_mem(static_cast<Reg>(7), m); byte(imm);
     }
-    void cmp16_mem_imm16(Mem m, uint16_t imm) {                                              // cmp word [m], imm16
+    void cmp16_mem_imm16(Mem m, uint16_t imm) { const Keep keep(*this);                                              // cmp word [m], imm16
         byte(0x66); rex_rm(false, RAX, m); byte(0x81); modrm_mem(static_cast<Reg>(7), m); byte(static_cast<uint8_t>(imm)); byte(static_cast<uint8_t>(imm >> 8));
     }
-    void cmp16_mem_imm(Mem m, uint8_t imm) {                                                 // cmp word [m], imm8 (sign-extended)
+    void cmp16_mem_imm(Mem m, uint8_t imm) { const Keep keep(*this);                                                 // cmp word [m], imm8 (sign-extended)
         byte(0x66); rex_rm(false, RAX, m); byte(0x83); modrm_mem(static_cast<Reg>(7), m); byte(imm);
     }
-    void sub32_mem_imm(Mem m, int32_t imm) {                                                 // sub dword [m], imm32
+    void sub32_mem_imm(Mem m, int32_t imm) { const Keep keep(*this);                                                 // sub dword [m], imm32
         rex_rm(false, RAX, m); byte(0x81); modrm_mem(static_cast<Reg>(5), m); u32(static_cast<uint32_t>(imm));
     }
-    void test8_mem_imm(Mem m, uint8_t imm) {
+    void test8_mem_imm(Mem m, uint8_t imm) { const Keep keep(*this);
         rex_rm(false, RAX, m); byte(0xF6); modrm_mem(RAX, m); byte(imm);
     }
-    void imul32(Reg d, Reg s) { rex_rr(false, d, s); byte(0x0F); byte(0xAF); modrm_rr(d, s); }
+    void imul32(Reg d, Reg s) { const Keep keep(*this, d); rex_rr(false, d, s); byte(0x0F); byte(0xAF); modrm_rr(d, s); }
     void bsf(Reg d, Reg s) { rex_rr(true, d, s); byte(0x0F); byte(0xBC); modrm_rr(d, s); }      // d = index of s's lowest set bit (s nonzero)
-    void not64(Reg r) { rex(true, 0, 0, r >> 3); byte(0xF7); modrm_rr(static_cast<Reg>(2), r); }
+    void not64(Reg r) { const Keep keep(*this, r); rex(true, 0, 0, r >> 3); byte(0xF7); modrm_rr(static_cast<Reg>(2), r); }
     void bts_rr(Reg d, Reg bit) { rex_rr(true, bit, d); byte(0x0F); byte(0xAB); modrm_rr(bit, d); }   // bts d, bit (register form: one uop, where the memory form is microcoded)
     void bts_store(Mem m, Reg bit) { rex_rm(true, bit, m); byte(0x0F); byte(0xAB); modrm_mem(bit, m); }   // bts qword [m], bit (bit < 64)
-    void neg32(Reg r) { if (r >> 3) byte(0x41); byte(0xF7); modrm_rr(static_cast<Reg>(3), r); }
-    void neg64(Reg r) { rex(true, 0, 0, r >> 3); byte(0xF7); modrm_rr(static_cast<Reg>(3), r); }
-    void not32(Reg r) { if (r >> 3) byte(0x41); byte(0xF7); modrm_rr(static_cast<Reg>(2), r); }
+    void neg32(Reg r) { const Keep keep(*this, r); if (r >> 3) byte(0x41); byte(0xF7); modrm_rr(static_cast<Reg>(3), r); }
+    void neg64(Reg r) { const Keep keep(*this, r); rex(true, 0, 0, r >> 3); byte(0xF7); modrm_rr(static_cast<Reg>(3), r); }
+    void not32(Reg r) { const Keep keep(*this, r); if (r >> 3) byte(0x41); byte(0xF7); modrm_rr(static_cast<Reg>(2), r); }
     void cdq() { byte(0x99); }
     void idiv32(Reg r) { if (r >> 3) byte(0x41); byte(0xF7); modrm_rr(static_cast<Reg>(7), r); }
 
-    void shl_imm(Reg r, uint8_t n) { shift_imm(4, r, n, true); }
-    void shr_imm(Reg r, uint8_t n) { shift_imm(5, r, n, true); }
-    void sar_imm(Reg r, uint8_t n) { shift_imm(7, r, n, true); }
-    void rol_imm(Reg r, uint8_t n) { shift_imm(0, r, n, true); }
-    void cmp16_imm(Reg r, uint16_t imm) { byte(0x66); if (r >> 3) byte(0x41); byte(0x81); modrm_rr(static_cast<Reg>(7), r); byte(static_cast<uint8_t>(imm & 0xFF)); byte(static_cast<uint8_t>(imm >> 8)); }
-    void shl32_imm(Reg r, uint8_t n) { shift_imm(4, r, n, false); }
-    void shr32_imm(Reg r, uint8_t n) { shift_imm(5, r, n, false); }
+    void shl_imm(Reg r, uint8_t n) { const Keep keep(*this, r); shift_imm(4, r, n, true); }
+    void shr_imm(Reg r, uint8_t n) { const Keep keep(*this, r); shift_imm(5, r, n, true); }
+    void sar_imm(Reg r, uint8_t n) { const Keep keep(*this, r); shift_imm(7, r, n, true); }
+    void rol_imm(Reg r, uint8_t n) { const Keep keep(*this, r); shift_imm(0, r, n, true); }
+    void cmp16_imm(Reg r, uint16_t imm) { const Keep keep(*this); byte(0x66); if (r >> 3) byte(0x41); byte(0x81); modrm_rr(static_cast<Reg>(7), r); byte(static_cast<uint8_t>(imm & 0xFF)); byte(static_cast<uint8_t>(imm >> 8)); }
+    void shl32_imm(Reg r, uint8_t n) { const Keep keep(*this, r); shift_imm(4, r, n, false); }
+    void shr32_imm(Reg r, uint8_t n) { const Keep keep(*this, r); shift_imm(5, r, n, false); }
     void shl32_cl(Reg r) { if (r >> 3) byte(0x41); byte(0xD3); modrm_rr(static_cast<Reg>(4), r); }
     void shr32_cl(Reg r) { if (r >> 3) byte(0x41); byte(0xD3); modrm_rr(static_cast<Reg>(5), r); }
     void sar32_cl(Reg r) { if (r >> 3) byte(0x41); byte(0xD3); modrm_rr(static_cast<Reg>(7), r); }
-    void bt(Reg r, Reg bit) {                                                                // bt r64, r64 -> CF (bit `bit` of r)
+    void bt(Reg r, Reg bit) { const Keep keep(*this);                                                                // bt r64, r64 -> CF (bit `bit` of r)
         rex_rr(true, bit, r); byte(0x0F); byte(0xA3); modrm_rr(bit, r);
     }
-    void bt_imm(Reg r, uint8_t bit) {                                                        // bt r64, imm8 -> CF
+    void bt_imm(Reg r, uint8_t bit) { const Keep keep(*this);                                                        // bt r64, imm8 -> CF
         rex(true, 0, 0, r >> 3); byte(0x0F); byte(0xBA); modrm_rr(static_cast<Reg>(4), r); byte(bit);
     }
 
-    void setcc(Cond c, Reg r) {              // setcc r8 (REX forces SIL/DIL, not DH/BH)
+    void setcc(Cond c, Reg r) { const Keep keep(*this, r);              // setcc r8 (REX forces SIL/DIL, not DH/BH)
         byte(static_cast<uint8_t>(0x40 | (r >> 3))); byte(0x0F); byte(0x90 + c); modrm_rr(RAX, r);
     }
-    void cmov(Cond c, Reg d, Reg s) { rex_rr(true, d, s); byte(0x0F); byte(0x40 + c); modrm_rr(d, s); }
+    void cmov(Cond c, Reg d, Reg s) { const Keep keep(*this, d); rex_rr(true, d, s); byte(0x0F); byte(0x40 + c); modrm_rr(d, s); }
 
     // ---- control flow --------------------------------------------------
-    void jmp(Label& l) { byte(0xE9); rel32(l); }
-    void jcc(Cond c, Label& l) { byte(0x0F); byte(0x80 + c); rel32(l); }
+    void jmp(Label& l) { const Keep keep(*this); byte(0xE9); rel32(l); }
+    void jcc(Cond c, Label& l) { const Keep keep(*this); byte(0x0F); byte(0x80 + c); rel32(l); }
     void jmp_reg(Reg r) { if (r >> 3) byte(0x41); byte(0xFF); modrm_rr(static_cast<Reg>(4), r); }
     void call_reg(Reg r) { if (r >> 3) byte(0x41); byte(0xFF); modrm_rr(static_cast<Reg>(2), r); }
     void call_abs(const void* fn) { mov_imm64(RAX, reinterpret_cast<uint64_t>(fn)); call_reg(RAX); }
@@ -234,27 +248,27 @@ public:
     void clc() { byte(0xF8); }
     void stc() { byte(0xF9); }
     void call_mem(Mem m) { rex_rm(false, RAX, m); byte(0xFF); modrm_mem(static_cast<Reg>(2), m); }
-    void push(Reg r) { if (r >> 3) byte(0x41); byte(0x50 + (r & 7)); }
-    void pop(Reg r) { if (r >> 3) byte(0x41); byte(0x58 + (r & 7)); }
+    void push(Reg r) { const Keep keep(*this); if (r >> 3) byte(0x41); byte(0x50 + (r & 7)); }
+    void pop(Reg r) { const Keep keep(*this, r); if (r >> 3) byte(0x41); byte(0x58 + (r & 7)); }
     void int3() { byte(0xCC); }
     void ud2() { byte(0x0F); byte(0x0B); }
 
     // ---- SSE2 ----------------------------------------------------------
-    void movq_to_xmm(Xmm x, Reg r) { byte(0x66); rex(true, x >> 3, 0, r >> 3); byte(0x0F); byte(0x6E); modrm_rr(static_cast<Reg>(x), r); }
-    void movq_from_xmm(Reg r, Xmm x) { byte(0x66); rex(true, x >> 3, 0, r >> 3); byte(0x0F); byte(0x7E); modrm_rr(static_cast<Reg>(x), r); }
-    void addsd(Xmm d, Xmm s) { sse(0xF2, 0x58, d, s); }
-    void movapd(Xmm d, Xmm s) { sse(0x66, 0x28, d, s); }
-    void xorpd(Xmm d, Xmm s) { sse(0x66, 0x57, d, s); }
-    void andpd(Xmm d, Xmm s) { sse(0x66, 0x54, d, s); }
-    void sqrtsd(Xmm d, Xmm s) { sse(0xF2, 0x51, d, s); }
+    void movq_to_xmm(Xmm x, Reg r) { const Keep keep(*this); byte(0x66); rex(true, x >> 3, 0, r >> 3); byte(0x0F); byte(0x6E); modrm_rr(static_cast<Reg>(x), r); }
+    void movq_from_xmm(Reg r, Xmm x) { const Keep keep(*this, r); byte(0x66); rex(true, x >> 3, 0, r >> 3); byte(0x0F); byte(0x7E); modrm_rr(static_cast<Reg>(x), r); }
+    void addsd(Xmm d, Xmm s) { const Keep keep(*this); sse(0xF2, 0x58, d, s); }
+    void movapd(Xmm d, Xmm s) { const Keep keep(*this); sse(0x66, 0x28, d, s); }
+    void xorpd(Xmm d, Xmm s) { const Keep keep(*this); sse(0x66, 0x57, d, s); }
+    void andpd(Xmm d, Xmm s) { const Keep keep(*this); sse(0x66, 0x54, d, s); }
+    void sqrtsd(Xmm d, Xmm s) { const Keep keep(*this); sse(0xF2, 0x51, d, s); }
     // Full 128-bit moves, for saving the callee-saved xmm registers of the Microsoft convention.
-    void movups_load(Xmm d, Mem m) { rex_rm(false, static_cast<Reg>(d), m); byte(0x0F); byte(0x10); modrm_mem(static_cast<Reg>(d), m); }
-    void movups_store(Mem m, Xmm s) { rex_rm(false, static_cast<Reg>(s), m); byte(0x0F); byte(0x11); modrm_mem(static_cast<Reg>(s), m); }
+    void movups_load(Xmm d, Mem m) { const Keep keep(*this); rex_rm(false, static_cast<Reg>(d), m); byte(0x0F); byte(0x10); modrm_mem(static_cast<Reg>(d), m); }
+    void movups_store(Mem m, Xmm s) { const Keep keep(*this); rex_rm(false, static_cast<Reg>(s), m); byte(0x0F); byte(0x11); modrm_mem(static_cast<Reg>(s), m); }
     // vmovdqu ymm, m256 and m256, ymm (AVX: VEX.256.F3.0F 6F / 7F): 32 bytes at a time. Follow a run of them with vzeroupper, or the SSE code after pays for the
     // upper halves.
-    void vmovdqu_load(Xmm d, Mem m) { vex256_f3_0f(static_cast<Reg>(d), m, 0x6F); }
-    void vmovdqu_store(Mem m, Xmm s) { vex256_f3_0f(static_cast<Reg>(s), m, 0x7F); }
-    void vzeroupper() { byte(0xC5); byte(0xF8); byte(0x77); }
+    void vmovdqu_load(Xmm d, Mem m) { const Keep keep(*this); vex256_f3_0f(static_cast<Reg>(d), m, 0x6F); }
+    void vmovdqu_store(Mem m, Xmm s) { const Keep keep(*this); vex256_f3_0f(static_cast<Reg>(s), m, 0x7F); }
+    void vzeroupper() { const Keep keep(*this); byte(0xC5); byte(0xF8); byte(0x77); }
     void vex256_f3_0f(Reg reg, const Mem& m, uint8_t op) {
         const int r = (reg >> 3) & 1, x = m.index >= 0 ? (m.index >> 3) & 1 : 0, b = (m.base >> 3) & 1;
         byte(0xC4);
@@ -263,30 +277,31 @@ public:
         byte(op);
         modrm_mem(reg, m);
     }
-    void movsd_load(Xmm d, Mem m) { byte(0xF2); rex_rm(false, static_cast<Reg>(d), m); byte(0x0F); byte(0x10); modrm_mem(static_cast<Reg>(d), m); }
-    void movss_load(Xmm d, Mem m) { byte(0xF3); rex_rm(false, static_cast<Reg>(d), m); byte(0x0F); byte(0x10); modrm_mem(static_cast<Reg>(d), m); }
-    void movss_store(Mem m, Xmm s) { byte(0xF3); rex_rm(false, static_cast<Reg>(s), m); byte(0x0F); byte(0x11); modrm_mem(static_cast<Reg>(s), m); }
-    void cvtss2sd(Xmm d, Xmm s) { sse(0xF3, 0x5A, d, s); }
-    void cvtsd2ss(Xmm d, Xmm s) { sse(0xF2, 0x5A, d, s); }
-    void movsd_store(Mem m, Xmm s) { byte(0xF2); rex_rm(false, static_cast<Reg>(s), m); byte(0x0F); byte(0x11); modrm_mem(static_cast<Reg>(s), m); }
+    void movsd_load(Xmm d, Mem m) { const Keep keep(*this); byte(0xF2); rex_rm(false, static_cast<Reg>(d), m); byte(0x0F); byte(0x10); modrm_mem(static_cast<Reg>(d), m); }
+    void movss_load(Xmm d, Mem m) { const Keep keep(*this); byte(0xF3); rex_rm(false, static_cast<Reg>(d), m); byte(0x0F); byte(0x10); modrm_mem(static_cast<Reg>(d), m); }
+    void movss_store(Mem m, Xmm s) { const Keep keep(*this); byte(0xF3); rex_rm(false, static_cast<Reg>(s), m); byte(0x0F); byte(0x11); modrm_mem(static_cast<Reg>(s), m); }
+    void cvtss2sd(Xmm d, Xmm s) { const Keep keep(*this); sse(0xF3, 0x5A, d, s); }
+    void cvtsd2ss(Xmm d, Xmm s) { const Keep keep(*this); sse(0xF2, 0x5A, d, s); }
+    void movsd_store(Mem m, Xmm s) { const Keep keep(*this); byte(0xF2); rex_rm(false, static_cast<Reg>(s), m); byte(0x0F); byte(0x11); modrm_mem(static_cast<Reg>(s), m); }
     // d = num % den (signed 32-bit); idiv's fixed registers: num in RAX, den in RCX, remainder in RDX.
     void rem32(Reg rem, Reg num, Reg den) { (void)rem; (void)num; (void)den; cdq(); idiv32(RCX); }
-    void cvttsd2si64(Reg d, Xmm s) { byte(0xF2); rex(true, d >> 3, 0, s >> 3); byte(0x0F); byte(0x2C); modrm_rr(d, static_cast<Reg>(s)); }
-    void addsd_mem(Xmm d, Mem m) { byte(0xF2); rex_rm(false, static_cast<Reg>(d), m); byte(0x0F); byte(0x58); modrm_mem(static_cast<Reg>(d), m); }
-    void subsd(Xmm d, Xmm s) { sse(0xF2, 0x5C, d, s); }
-    void mulsd(Xmm d, Xmm s) { sse(0xF2, 0x59, d, s); }
-    void divsd(Xmm d, Xmm s) { sse(0xF2, 0x5E, d, s); }
-    void ucomisd(Xmm a, Xmm b) { sse(0x66, 0x2E, a, b); }
+    void cvttsd2si64(Reg d, Xmm s) { const Keep keep(*this, d); byte(0xF2); rex(true, d >> 3, 0, s >> 3); byte(0x0F); byte(0x2C); modrm_rr(d, static_cast<Reg>(s)); }
+    void addsd_mem(Xmm d, Mem m) { const Keep keep(*this); byte(0xF2); rex_rm(false, static_cast<Reg>(d), m); byte(0x0F); byte(0x58); modrm_mem(static_cast<Reg>(d), m); }
+    void subsd(Xmm d, Xmm s) { const Keep keep(*this); sse(0xF2, 0x5C, d, s); }
+    void mulsd(Xmm d, Xmm s) { const Keep keep(*this); sse(0xF2, 0x59, d, s); }
+    void divsd(Xmm d, Xmm s) { const Keep keep(*this); sse(0xF2, 0x5E, d, s); }
+    void ucomisd(Xmm a, Xmm b) { const Keep keep(*this); sse(0x66, 0x2E, a, b); }
     // (cvtsi2sd writes the low half of d and keeps the rest, so it waits for whatever wrote d last: a zeroing idiom first cuts that false dependency, which in a
     // loop chains every conversion to the one before.)
-    void cvtsi2sd32(Xmm d, Reg r) { xorpd(d, d); byte(0xF2); rex(false, d >> 3, 0, r >> 3); byte(0x0F); byte(0x2A); modrm_rr(static_cast<Reg>(d), r); }
-    void cvtsi2sd64(Xmm d, Reg r) { xorpd(d, d); byte(0xF2); rex(true, d >> 3, 0, r >> 3); byte(0x0F); byte(0x2A); modrm_rr(static_cast<Reg>(d), r); }
-    void cvttsd2si32(Reg d, Xmm s) { byte(0xF2); rex(false, d >> 3, 0, s >> 3); byte(0x0F); byte(0x2C); modrm_rr(d, static_cast<Reg>(s)); }
+    void cvtsi2sd32(Xmm d, Reg r) { const Keep keep(*this); xorpd(d, d); byte(0xF2); rex(false, d >> 3, 0, r >> 3); byte(0x0F); byte(0x2A); modrm_rr(static_cast<Reg>(d), r); }
+    void cvtsi2sd64(Xmm d, Reg r) { const Keep keep(*this); xorpd(d, d); byte(0xF2); rex(true, d >> 3, 0, r >> 3); byte(0x0F); byte(0x2A); modrm_rr(static_cast<Reg>(d), r); }
+    void cvttsd2si32_load(Reg d, Mem m) { const Keep keep(*this, d); byte(0xF2); rex_rm(false, d, m); byte(0x0F); byte(0x2C); modrm_mem(d, m); }
+    void cvttsd2si32(Reg d, Xmm s) { const Keep keep(*this, d); byte(0xF2); rex(false, d >> 3, 0, s >> 3); byte(0x0F); byte(0x2C); modrm_rr(d, static_cast<Reg>(s)); }
 
     // ---- additions for the WebAssembly JIT ----------------------------------
-    void alu_rm(uint8_t opcode, Reg r, Mem m, bool w) { rex_rm(w, r, m); byte(opcode); modrm_mem(r, m); }   // op r, [m]: 03 add, 2B sub, 23 and, 0B or, 33 xor, 3B cmp
-    void alu_mr(uint8_t opcode, Mem m, Reg r, bool w) { rex_rm(w, r, m); byte(opcode); modrm_mem(r, m); }   // op [m], r: 01 add, 29 sub, 21 and, 09 or, 31 xor, 39 cmp
-    void imul_rm(Reg r, Mem m, bool w) { rex_rm(w, r, m); byte(0x0F); byte(0xAF); modrm_mem(r, m); }
+    void alu_rm(uint8_t opcode, Reg r, Mem m, bool w) { const Keep keep(*this, r); rex_rm(w, r, m); byte(opcode); modrm_mem(r, m); }   // op r, [m]: 03 add, 2B sub, 23 and, 0B or, 33 xor, 3B cmp
+    void alu_mr(uint8_t opcode, Mem m, Reg r, bool w) { const Keep keep(*this); rex_rm(w, r, m); byte(opcode); modrm_mem(r, m); }   // op [m], r: 01 add, 29 sub, 21 and, 09 or, 31 xor, 39 cmp
+    void imul_rm(Reg r, Mem m, bool w) { const Keep keep(*this, r); rex_rm(w, r, m); byte(0x0F); byte(0xAF); modrm_mem(r, m); }
     void imul64(Reg d, Reg s) { rex_rr(true, d, s); byte(0x0F); byte(0xAF); modrm_rr(d, s); }
     void shift_cl(uint8_t ext, Reg r, bool w) { rex(w, 0, 0, r >> 3); byte(0xD3); modrm_rr(static_cast<Reg>(ext), r); }   // 0 rol, 1 ror, 4 shl, 5 shr, 7 sar (by cl)
     void unary_f7(uint8_t ext, Reg r, bool w) { rex(w, 0, 0, r >> 3); byte(0xF7); modrm_rr(static_cast<Reg>(ext), r); }  // 2 not, 3 neg, 4 mul, 6 div, 7 idiv
@@ -297,13 +312,37 @@ public:
     void sse_op_imm(uint8_t prefix, uint8_t op, Xmm d, Xmm s, uint8_t imm) { sse_op(prefix, op, d, s); byte(imm); }   // pshufd and the like
     void movd_to_xmm(Xmm x, Reg r) { byte(0x66); rex(false, x >> 3, 0, r >> 3); byte(0x0F); byte(0x6E); modrm_rr(static_cast<Reg>(x), r); }   // the low 32 bits, the rest of x zero
     void pmovmskb(Reg r, Xmm x) { byte(0x66); rex(false, r >> 3, 0, x >> 3); byte(0x0F); byte(0xD7); modrm_rr(r, static_cast<Reg>(x)); }
+    void sse_mem(uint8_t prefix, uint8_t op, Xmm d, Mem m) { const Keep keep(*this); byte(prefix); rex_rm(false, static_cast<Reg>(d), m); byte(0x0F); byte(op); modrm_mem(static_cast<Reg>(d), m); }
+    void sse_rip(uint8_t prefix, uint8_t op, Xmm d, PoolLabel& l) { const Keep keep(*this);      // op d, [rip + the constant]
+        byte(prefix); rex(false, d >> 3, 0, 0); byte(0x0F); byte(op); byte(static_cast<uint8_t>(((d & 7) << 3) | 5));
+        l.fixups.push_back(static_cast<uint32_t>(buf.size())); u32(0);
+    }
+    void test32_imm(Reg r, int32_t imm) { const Keep keep(*this);
+        if (r < RSP && imm >= 0 && imm <= 127) { byte(0xF6); modrm_rr(static_cast<Reg>(0), r); byte(static_cast<uint8_t>(imm)); return; }      // (al, cl, dl, bl: ZF and SF as of 32 bits)
+        rex_rr(false, static_cast<Reg>(0), r); byte(0xF7); modrm_rr(static_cast<Reg>(0), r); u32(static_cast<uint32_t>(imm));
+    }
+    void lea_rip(Reg d, PoolLabel& l) { const Keep keep(*this, d);
+        rex(true, d >> 3, 0, 0); byte(0x8D); byte(static_cast<uint8_t>(((d & 7) << 3) | 5));
+        l.fixups.push_back(static_cast<uint32_t>(buf.size())); u32(0);
+    }
+    void bind_pool(PoolLabel& l) {
+        for (uint32_t at : l.fixups) patch32(at, static_cast<int32_t>(buf.size()) - static_cast<int32_t>(at + 4));
+        l.fixups.clear();
+    }
+    void imul32_imm(Reg d, Reg s, int32_t imm) { const Keep keep(*this, d);
+        rex_rr(false, d, s);
+        if (imm >= -128 && imm <= 127) { byte(0x6B); modrm_rr(d, s); byte(static_cast<uint8_t>(imm)); }
+        else { byte(0x69); modrm_rr(d, s); u32(static_cast<uint32_t>(imm)); }
+    }
+    void roundsd(Xmm d, Xmm s, uint8_t mode) { const Keep keep(*this); byte(0x66); rex(false, d >> 3, 0, s >> 3); byte(0x0F); byte(0x3A); byte(0x0B); modrm_rr(static_cast<Reg>(d), static_cast<Reg>(s)); byte(mode); }      // (SSE4.1)
+    void rep_stosq() { byte(0xF3); byte(0x48); byte(0xAB); }      // rcx words of rax at rdi
     void cqo() { byte(0x48); byte(0x99); }
     void movsx8_load64(Reg d, Mem m) { rex_rm(true, d, m); byte(0x0F); byte(0xBE); modrm_mem(d, m); }
     void movsx16_load64(Reg d, Mem m) { rex_rm(true, d, m); byte(0x0F); byte(0xBF); modrm_mem(d, m); }
-    void movsxd_load(Reg d, Mem m) { rex_rm(true, d, m); byte(0x63); modrm_mem(d, m); }
-    void movsxd(Reg d, Reg s) { rex_rr(true, d, s); byte(0x63); modrm_rr(d, s); }
-    void cmp_mem_reg(Mem m, Reg r, bool w) { alu_mr(0x39, m, r, w); }
-    void mov_store64_imm32(Mem m, int32_t imm) { rex_rm(true, RAX, m); byte(0xC7); modrm_mem(RAX, m); u32(static_cast<uint32_t>(imm)); }   // mov qword [m], sign-extended imm32
+    void movsxd_load(Reg d, Mem m) { const Keep keep(*this, d); rex_rm(true, d, m); byte(0x63); modrm_mem(d, m); }
+    void movsxd(Reg d, Reg s) { const Keep keep(*this, d); rex_rr(true, d, s); byte(0x63); modrm_rr(d, s); }
+    void cmp_mem_reg(Mem m, Reg r, bool w) { const Keep keep(*this); alu_mr(0x39, m, r, w); }
+    void mov_store64_imm32(Mem m, int32_t imm) { const Keep keep(*this); rex_rm(true, RAX, m); byte(0xC7); modrm_mem(RAX, m); u32(static_cast<uint32_t>(imm)); }   // mov qword [m], sign-extended imm32
 
 private:
     void rex(bool w, int r, int x, int b) {

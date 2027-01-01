@@ -27,9 +27,9 @@ constexpr uint8_t kStringReplaceIntrinsic = 32;
 // it can run script: rx a real RegExp whose lastIndex is a number held in its own slot (and for test, whose exec is
 // still the engine's). True with `out` set (or an exception pending); false, with nothing done, when the call has to
 // be made.
-bool regexp_call_intrinsic(Context& ctx, Object* rx, const String* subject, bool test_only, Value& out);
+bool regexp_call_intrinsic(Context& ctx, Object* rx, const String* subject, bool test_only, Value& out, bool discard = false);
 
 bool regexp_literal_replace(Context& ctx, Object* rx, const std::string& subject, const String* subject_cell,
-                            const std::string& replacement, Value& out);
+                            const std::string& replacement, Value& out, bool discard = false);
 
 } // namespace Quanta

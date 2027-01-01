@@ -648,24 +648,41 @@ public:
     // (is_mutable_binding/is_initialized_binding/the deletable check all
     // read this way) -- get these wrong and a binding whose flags were never
     // explicitly set (see initialize_binding) silently gets the wrong ones.
+    // Sixteen bytes: the value, and a word that holds the flags in its top bits and, for a slot that is an entry of a SlotMap, the interned name of the
+    // binding in the 48 below them (an address fits in those). A slot copied or assigned takes the value and the flags; the name stays the entry's.
     struct BindingSlot {
         Value value;
-        bool mutable_flag = true;   // is_mutable_binding: absent -> mutable
-        bool initialized = false;   // is_initialized_binding: absent -> not yet
-        bool deletable = false;     // ES1 DontDelete: absent -> not deletable
+        uint64_t name_ : 48;
+        uint64_t mutable_flag : 1;   // is_mutable_binding: absent -> mutable
+        uint64_t initialized : 1;    // is_initialized_binding: absent -> not yet
+        uint64_t deletable : 1;      // ES1 DontDelete: absent -> not deletable
         // Whether the binding came from a let/const (and which). These are
         // facts about one binding, so they belong on it -- they used to live in
         // a pair of name-keyed hash sets, which meant a block with a let paid a
         // set, its bucket array and a copy of every name, on every entry.
         // Object environments keep no slot, so those still use the sets below.
-        bool lexical = false;
-        bool const_binding = false;
+        uint64_t lexical : 1;
+        uint64_t const_binding : 1;
         // An import: `value` holds the ImportBindingObject that says which
         // module and which export, and a read resolves through it. The bit
-        // costs nothing (it lands in padding the other flags already use) and
         // keeps the resolution off every ordinary read.
-        bool indirect = false;
+        uint64_t indirect : 1;
+        // Where generated code finds the flags: this byte of the slot, these bits of it.
+        static constexpr size_t kFlagByte = sizeof(Value) + 6;
+        static constexpr uint8_t kMutableBit = 1, kInitializedBit = 2;
+        BindingSlot(const Value& v = Value(), bool is_mutable = true, bool init = false, bool can_delete = false, bool is_lexical = false)
+            : value(v), name_(0), mutable_flag(is_mutable), initialized(init), deletable(can_delete), lexical(is_lexical), const_binding(0), indirect(0) {}
+        BindingSlot(const BindingSlot& o)
+            : value(o.value), name_(0), mutable_flag(o.mutable_flag), initialized(o.initialized), deletable(o.deletable), lexical(o.lexical),
+              const_binding(o.const_binding), indirect(o.indirect) {}
+        BindingSlot& operator=(const BindingSlot& o) {
+            value = o.value;
+            mutable_flag = o.mutable_flag; initialized = o.initialized; deletable = o.deletable;
+            lexical = o.lexical; const_binding = o.const_binding; indirect = o.indirect;
+            return *this;
+        }
     };
+    static_assert(sizeof(BindingSlot) == 2 * sizeof(Value));
 
     // Like HybridDescriptorMap's inline array (Object.h), but can't copy its
     // migrate-to-overflow-when-full step: stable_binding_slot() hands out a
@@ -695,14 +712,15 @@ public:
         struct InlineEntry {
             // Null means the entry is free. A populated entry's key always
             // comes from Shape::intern, so it is never null, which makes the
-            // pointer both the key and the occupancy flag.
-            const std::string* key = nullptr;
-            // Left unconstructed until the entry is taken: every way of taking one assigns
+            // pointer both the key and the occupancy flag. (It is in the slot's own second word: see BindingSlot.)
+            const std::string* key() const { return reinterpret_cast<const std::string*>(static_cast<uintptr_t>(slot.name_)); }
+            void set_key(const std::string* k) { slot.name_ = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(k)); }
+            // The value is left unconstructed until the entry is taken: every way of taking one assigns
             // `slot = BindingSlot{}` first, and nothing reads a slot whose key is null. An
             // environment is built per call, and writing six empty slots into each of them
             // was most of what building one cost.
             union { BindingSlot slot; };
-            InlineEntry() noexcept {}
+            InlineEntry() noexcept { static_cast<void>(new (reinterpret_cast<char*>(this) + sizeof(Value)) uint64_t(0)); }
         };
         std::array<InlineEntry, kInlineCapacity> inline_entries;
         // Exact-sized continuation of inline_entries, for an environment whose
@@ -742,7 +760,7 @@ public:
             for (size_t h = index_hash(key) & index_mask_;; h = (h + 1) & index_mask_) {
                 const uint16_t v = index_[h];
                 if (v == 0) return -1;
-                if (v != kIndexGone && ext[v - 1].key == key) return v - 1;
+                if (v != kIndexGone && ext[v - 1].key() == key) return v - 1;
             }
         }
         bool indexed() const { return overflow && overflow->index; }
@@ -751,16 +769,16 @@ public:
             uint16_t* index_ = overflow->index.get();
             const size_t index_mask_ = overflow->index_mask;
             const uint16_t pos = static_cast<uint16_t>(e - ext);
-            for (size_t h = index_hash(e->key) & index_mask_;; h = (h + 1) & index_mask_) {
+            for (size_t h = index_hash(e->key()) & index_mask_;; h = (h + 1) & index_mask_) {
                 if (index_[h] == 0 || index_[h] == kIndexGone) { index_[h] = static_cast<uint16_t>(pos + 1); return; }
             }
         }
         void index_erase(const InlineEntry* e) {
-            if (!indexed() || e < ext || e >= ext + ext_capacity || !e->key) return;
+            if (!indexed() || e < ext || e >= ext + ext_capacity || !e->key()) return;
             uint16_t* index_ = overflow->index.get();
             const size_t index_mask_ = overflow->index_mask;
             const uint16_t pos = static_cast<uint16_t>(e - ext);
-            for (size_t h = index_hash(e->key) & index_mask_;; h = (h + 1) & index_mask_) {
+            for (size_t h = index_hash(e->key()) & index_mask_;; h = (h + 1) & index_mask_) {
                 if (index_[h] == 0) return;
                 if (index_[h] == pos + 1) { index_[h] = kIndexGone; return; }
             }
@@ -785,7 +803,7 @@ public:
             // (An environment made without a count has the room after it that one made with kDefaultSlots has: past that, while none of it is bound, the
             // room is an array of its own instead, as it was for every environment before they carried their entries after themselves.)
             if (ext_owned) return;
-            for (uint16_t i = 0; i < ext_capacity; i++) if (ext[i].key) return;
+            for (uint16_t i = 0; i < ext_capacity; i++) if (ext[i].key()) return;
             ext_capacity = static_cast<uint16_t>(total - kInlineCapacity);
             ext = new InlineEntry[ext_capacity];
             ext_owned = true;
@@ -821,10 +839,10 @@ public:
                 return key ? find_interned(key) : nullptr;
             }
             for (auto& e : inline_entries) {
-                if (e.key && *e.key == name) return &e.slot;
+                if (e.key() && *e.key() == name) return &e.slot;
             }
             for (uint16_t i = 0; i < ext_capacity; i++) {
-                if (ext[i].key && *ext[i].key == name) return &ext[i].slot;
+                if (ext[i].key() && *ext[i].key() == name) return &ext[i].slot;
             }
             if (overflow) {
                 // Every overflow key is interned, so a name the pool has never
@@ -851,7 +869,7 @@ public:
         BindingSlot* create_if_absent(const std::string& name) {
             if (find(name)) return nullptr;
             if (InlineEntry* e = free_entry()) {
-                e->key = Shape::intern(name);
+                e->set_key(Shape::intern(name));
                 e->slot = BindingSlot{};
                 index_insert(e);
                 return &e->slot;
@@ -865,14 +883,14 @@ public:
         // from Shape::intern, where equal strings are the same pointer.
         BindingSlot* find_interned(const std::string* key) {
             for (auto& e : inline_entries) {
-                if (e.key == key) return &e.slot;
+                if (e.key() == key) return &e.slot;
             }
             if (indexed()) {
                 const int32_t at = index_find(key);
                 if (at >= 0) return &ext[at].slot;
             } else if (ext_capacity) {
                 for (uint16_t i = 0; i < ext_capacity; i++) {
-                    if (ext[i].key == key) return &ext[i].slot;
+                    if (ext[i].key() == key) return &ext[i].slot;
                 }
                 if (ext_capacity >= kIndexMin && ++scans_ >= 4) index_build();
             }
@@ -898,16 +916,16 @@ public:
         BindingSlot* create_interned_if_absent(const std::string* key) {
             InlineEntry* free_entry_found = nullptr;
             for (auto& e : inline_entries) {
-                if (e.key == key) return nullptr;
-                if (!e.key && !free_entry_found) free_entry_found = &e;
+                if (e.key() == key) return nullptr;
+                if (!e.key() && !free_entry_found) free_entry_found = &e;
             }
             for (uint16_t i = 0; i < ext_capacity; i++) {
-                if (ext[i].key == key) return nullptr;
-                if (!ext[i].key && !free_entry_found) free_entry_found = &ext[i];
+                if (ext[i].key() == key) return nullptr;
+                if (!ext[i].key() && !free_entry_found) free_entry_found = &ext[i];
             }
             if (overflow && overflow->find(key) != overflow->end()) return nullptr;
             if (free_entry_found) {
-                free_entry_found->key = key;
+                free_entry_found->set_key(key);
                 free_entry_found->slot = BindingSlot{};
                 index_insert(free_entry_found);
                 return &free_entry_found->slot;
@@ -919,7 +937,7 @@ public:
         BindingSlot& get_or_create_interned(const std::string* key) {
             if (BindingSlot* existing = find_interned(key)) return *existing;
             if (InlineEntry* e = free_entry()) {
-                e->key = key;
+                e->set_key(key);
                 e->slot = BindingSlot{};
                 index_insert(e);
                 return e->slot;
@@ -931,7 +949,7 @@ public:
         BindingSlot& get_or_create(const std::string& name) {
             if (BindingSlot* existing = find(name)) return *existing;
             if (InlineEntry* e = free_entry()) {
-                e->key = Shape::intern(name);
+                e->set_key(Shape::intern(name));
                 e->slot = BindingSlot{};
                 index_insert(e);
                 return e->slot;
@@ -949,8 +967,8 @@ public:
         // First free entry across both regions, or null when both are full and
         // the caller has to fall back to the overflow map.
         InlineEntry* free_entry() {
-            for (auto& e : inline_entries) if (!e.key) return &e;
-            for (uint16_t i = 0; i < ext_capacity; i++) if (!ext[i].key) return &ext[i];
+            for (auto& e : inline_entries) if (!e.key()) return &e;
+            for (uint16_t i = 0; i < ext_capacity; i++) if (!ext[i].key()) return &ext[i];
             return nullptr;
         }
 
@@ -960,10 +978,10 @@ public:
         bool erase(const std::string& name) {
             for (size_t i = 0; i < kInlineCapacity + ext_capacity; i++) {
                 InlineEntry* e = entry_at(i);
-                if (e->key && *e->key == name) {
+                if (e->key() && *e->key() == name) {
                     index_erase(e);
                     e->slot = BindingSlot{};
-                    e->key = nullptr;
+                    e->set_key(nullptr);
                     return true;
                 }
             }
@@ -974,8 +992,8 @@ public:
 
         size_t size() const {
             size_t n = 0;
-            for (const auto& e : inline_entries) if (e.key) n++;
-            for (uint16_t i = 0; i < ext_capacity; i++) if (ext[i].key) n++;
+            for (const auto& e : inline_entries) if (e.key()) n++;
+            for (uint16_t i = 0; i < ext_capacity; i++) if (ext[i].key()) n++;
             if (overflow) n += overflow->size();
             return n;
         }
@@ -983,10 +1001,10 @@ public:
         template <typename Fn>
         void for_each(Fn&& fn) const {
             for (const auto& e : inline_entries) {
-                if (e.key) fn(*e.key, e.slot);
+                if (e.key()) fn(*e.key(), e.slot);
             }
             for (uint16_t i = 0; i < ext_capacity; i++) {
-                if (ext[i].key) fn(*ext[i].key, ext[i].slot);
+                if (ext[i].key()) fn(*ext[i].key(), ext[i].slot);
             }
             if (overflow) {
                 for (const auto& kv : *overflow) fn(*kv.first, kv.second);
@@ -1046,8 +1064,8 @@ public:
     // The same edges for a visitor that takes them without a virtual call between them (the collector's marking visitors).
     template <class V>
     void trace_fast(V& v) const {
-        for (const auto& e : slots_.inline_entries) if (e.key) v.edge_value(e.slot.value);
-        for (uint16_t i = 0; i < slots_.ext_capacity; i++) if (slots_.ext[i].key) v.edge_value(slots_.ext[i].slot.value);
+        for (const auto& e : slots_.inline_entries) if (e.key()) v.edge_value(e.slot.value);
+        for (uint16_t i = 0; i < slots_.ext_capacity; i++) if (slots_.ext[i].key()) v.edge_value(slots_.ext[i].slot.value);
         if (slots_.overflow) for (const auto& kv : *slots_.overflow) v.edge_value(kv.second.value);
         if (binding_object_) v.edge_object(binding_object_);
         if (outer_environment_) v.edge_environment(outer_environment_);
@@ -1073,8 +1091,8 @@ public:
     // Whether no binding has been made here (nor is there an object whose properties would be bindings).
     bool has_no_bindings() const {
         if (binding_object_ || slots_.overflow) return false;
-        for (const auto& e : slots_.inline_entries) if (e.key) return false;
-        for (uint16_t i = 0; i < slots_.ext_capacity; i++) if (slots_.ext[i].key) return false;
+        for (const auto& e : slots_.inline_entries) if (e.key()) return false;
+        for (uint16_t i = 0; i < slots_.ext_capacity; i++) if (slots_.ext[i].key()) return false;
         return true;
     }
     bool is_with_environment() const { return is_with_environment_; }
@@ -1120,7 +1138,7 @@ public:
     // Where a slot stable_binding_slot_interned answered sits among the inline and reserved entries (SlotMap::entry_at), or -1 (an overflow entry).
     int32_t binding_entry_index(const Value* v) const {
         for (size_t i = 0; i < SlotMap::kInlineCapacity; i++)
-            if (slots_.inline_entries[i].key && &slots_.inline_entries[i].slot.value == v) return static_cast<int32_t>(i);
+            if (slots_.inline_entries[i].key() && &slots_.inline_entries[i].slot.value == v) return static_cast<int32_t>(i);
         if (slots_.ext && v >= &slots_.ext[0].slot.value && v <= &slots_.ext[slots_.ext_capacity - 1].slot.value) {
             const size_t e = static_cast<size_t>(reinterpret_cast<const char*>(v) - reinterpret_cast<const char*>(&slots_.ext[0].slot.value)) / sizeof(SlotMap::InlineEntry);
             if (e < slots_.ext_capacity && &slots_.ext[e].slot.value == v) return static_cast<int32_t>(SlotMap::kInlineCapacity + e);
@@ -1130,7 +1148,7 @@ public:
     // stable_binding_slot_interned's answer for the binding at entry `index`, when that entry holds `key`; null otherwise (bound then says whether it holds it).
     Value* stable_binding_slot_at(uint32_t index, const std::string* key, bool& bound, bool& writable) {
         SlotMap::InlineEntry* e = slots_.entry_at(index);
-        bound = e && e->key == key;
+        bound = e && e->key() == key;
         if (!bound) return nullptr;
         BindingSlot* slot = &e->slot;
         if (slot->indirect || slot->deletable || !slot->initialized) return nullptr;
@@ -1139,7 +1157,7 @@ public:
     }
     // Whether one of the inline entries holds `key` (the quick half of a lookup, without the reserved entries' scan).
     bool binds_inline(const std::string* key) const {
-        for (const auto& e : slots_.inline_entries) if (e.key == key) return true;
+        for (const auto& e : slots_.inline_entries) if (e.key() == key) return true;
         return false;
     }
     Value* stable_binding_slot_interned(const std::string* key, bool& bound, bool& writable) {
@@ -1289,7 +1307,7 @@ public:
     // to the name-based path," never "this binding doesn't exist."
     SlotMap::InlineEntry* inline_slot(size_t index, const std::string& name) {
         SlotMap::InlineEntry* e = slots_.entry_at(index);
-        if (e && e->key && *e->key == name) return e;
+        if (e && e->key() && *e->key() == name) return e;
         return nullptr;
     }
     // Interned counterpart. An inline entry's key is always interned (every
@@ -1298,7 +1316,7 @@ public:
     // exactly what the byte compare above means.
     SlotMap::InlineEntry* inline_slot_interned(size_t index, const std::string* key) {
         SlotMap::InlineEntry* e = slots_.entry_at(index);
-        if (e && e->key == key) return e;
+        if (e && e->key() == key) return e;
         return nullptr;
     }
     // Sizes the slot storage to the binding count this environment is known
@@ -1306,6 +1324,11 @@ public:
     // declares, so every declared binding gets an index instead of spilling
     // into the hash map. Sized once, never grown.
     void reserve_slots(size_t total) { slots_.reserve(total); }
+    // Whether this is a call's environment with nothing bound yet that reserve_slots(total) would give an array of its own.
+    bool needs_room_apart(size_t total) const {
+        return type_ == Type::Function && !slots_.overflow && !slots_.inline_entries[0].key() && !slots_.ext_owned && !lexical_names_ && !binding_object_ &&
+               std::min(total, SlotMap::kMaxReservedSlots) > SlotMap::kInlineCapacity + slots_.ext_capacity;
+    }
     // Whether this is a declarative environment that has nothing bound yet and room for `n`
     // bindings in its entries, so that seed_binding can lay them down by index.
     // The optimizing tier makes a call environment in place (Opt.inc, K::NewEnv): a copy of an image of a fresh one, seeded, with its outer patched in.
@@ -1315,7 +1338,11 @@ public:
     static size_t jit_outer_offset();
     static size_t jit_layout_id_offset();
     uint32_t layout_id() const { return layout_id_; }
-    void stamp_layout(uint32_t id) { layout_id_ = id; }
+    // (An environment that carries its entries after itself, as Environment::create makes them, has each at a fixed distance from it, and nothing replaces that room
+    // once the plan has bound it. One made before its chunk was compiled, whose room was made apart afterwards -- the first call's -- has the same
+    // layout with kFarEntries: its entries are found through the pointer to them.)
+    static constexpr uint32_t kFarEntries = 0x80000000u;
+    void stamp_layout(uint32_t id) { layout_id_ = slots_.ext_capacity == 0 || slots_.ext == reinterpret_cast<SlotMap::InlineEntry*>(this + 1) ? id : id | kFarEntries; }
     // A seed plan's keys and, per entry, what never changes about its binding (bit 0: initialized from the start, a parameter's or a var's; bit 1: mutable):
     // registered once per plan, kept for the life of the process (an environment can outlive its chunk), and named by an id no other plan ever gets.
     struct LayoutRecord { std::vector<const std::string*> keys; std::vector<uint8_t> flags; };
@@ -1326,20 +1353,20 @@ public:
     static size_t jit_referenced_offset();
     static size_t jit_inner_count_offset();
     bool fresh_with_room(size_t n) const {
-        return type_ != Type::Object && !slots_.overflow && !slots_.inline_entries[0].key &&
+        return type_ != Type::Object && !slots_.overflow && !slots_.inline_entries[0].key() &&
                n <= SlotMap::kInlineCapacity + slots_.ext_capacity;
     }
     // How many entries a fresh environment (as above) can lay down by index: every one it was given room for, which for a scope of more names than a slot
     // operand can name is SlotMap::kMaxReservedSlots. 0 when it is not fresh.
     size_t fresh_room() const {
-        return type_ != Type::Object && !slots_.overflow && !slots_.inline_entries[0].key ? SlotMap::kInlineCapacity + slots_.ext_capacity : 0;
+        return type_ != Type::Object && !slots_.overflow && !slots_.inline_entries[0].key() ? SlotMap::kInlineCapacity + slots_.ext_capacity : 0;
     }
     // Binds `key` in entry `index` with no lookup. Only on an environment fresh_with_room says
     // yes to, with distinct keys; no write barrier, since an environment nothing has traced
     // yet needs none (see Collector::write_barrier_env).
     void seed_binding(size_t index, const std::string* key, const BindingSlot& slot) {
         SlotMap::InlineEntry* e = slots_.entry_at(index);
-        e->key = key;
+        e->set_key(key);
         e->slot = slot;
         slots_.index_insert(e);
     }

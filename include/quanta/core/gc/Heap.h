@@ -303,8 +303,12 @@ public:
 
     // Allocation-triggered GC request; the interpreter's safepoint consumes it.
     static bool gc_requested() { return gc_requested_; }
-    static void request_gc()   { gc_requested_ = true; }
-    static void clear_gc_request() { gc_requested_ = false; }
+    static void request_gc()   { gc_requested_ = true; poll_word_ = 1; }
+    static void clear_gc_request() { gc_requested_ = false; refresh_poll(); }
+    // Collector::safepoint_armed() as one word of the thread, which a loop's back edge in compiled code compares with zero in place. Every writer of the three
+    // things it is made of says so here; a poll that finds it set asks safepoint_armed() itself, and refreshes it.
+    static void refresh_poll();
+    static const uint32_t* poll_word_addr() { return &poll_word_; }
     // Bytes allocated since the last major finished, and the live set it left
     // behind. A major is due once the heap has grown by a share of what was
     // live: that is the signal that old-generation garbage is piling up, and
@@ -383,6 +387,7 @@ private:
     static inline std::atomic<uint32_t> next_id_{1};
     uint32_t id_ = next_id_.fetch_add(1, std::memory_order_relaxed);
     static constinit thread_local bool gc_requested_;
+    static constinit thread_local uint32_t poll_word_;
     static constinit thread_local size_t bytes_since_major_;
     static constinit thread_local size_t live_after_major_;
     static constinit thread_local size_t offheap_since_major_;
